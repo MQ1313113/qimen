@@ -1,0 +1,187 @@
+# Qimen 设计方案 v0.3
+
+> v0.3（2026-11-30）：按「最好、最兼容、最稳定」复审。修正达梦/Oracle 驱动在 macOS 不可行的问题，引入 JDBC 桥；补充老服务器兼容、凭据主密钥、稳定性与测试策略。
+
+> 跨平台「连接工作台」：SSH 终端 + 数据库客户端 + Redis 客户端，三合一，统一管理连接、凭据和隧道。
+
+## 1. 定位与目标
+
+| 维度 | 目标 |
+|---|---|
+| 平台 | **macOS 10.15+（Universal：Apple Silicon + Intel）+ Windows 10 1803+ / 11 x64，同时发布** |
+| 体验 | 启动 < 1s、内存占用低；遵循各平台习惯（macOS 用 ⌘、Windows 用 Ctrl），深色模式 |
+| 核心价值 | **一个连接树管所有资源**：同一台服务器下挂 SSH、MySQL、Redis，数据库/Redis 可一键走该服务器的 SSH 隧道 |
+| 不做（v1） | 团队协作/云同步、ER 设计器、数据迁移/ETL、可视化报表、RDP/VNC |
+
+交互参考：
+- SSH：**Xshell、MobaXterm**
+- 数据库：**Navicat、TablePlus**
+- Redis：**Navicat**
+
+## 2. 技术选型：Tauri 2 + Rust + React/TypeScript
+
+| 层 | 选型 | 理由 |
+|---|---|---|
+| 壳 | Tauri 2（锁定 2.12.x，插件生态跟上后再整体升级） | macOS 用系统 WebKit，Windows 用 WebView2（Win10/11 自带，安装器兜底引导安装）；包体 ~10–20MB |
+| 后端 | Rust + tokio | 协议实现、连接池、隧道都在这里，性能和稳定性好 |
+| SSH / SFTP | `russh` / `russh-sftp` | 纯 Rust，两平台行为一致；**legacy 算法全部开启但排在现代算法之后**（dh-group1/14-sha1、ssh-rsa、aes-cbc、3des），CentOS 6、老交换机也能连 |
+| 终端编码 | `encoding_rs` | UTF-8 / GBK / GB18030 / Big5，每个会话单独设置 |
+| Redis | `redis-rs`（含 cluster / sentinel / TLS） | 成熟 |
+| 数据库 | 见第 3 节 | |
+| 终端渲染 | xterm.js（WebGL 渲染器） | VS Code 同款，兼容性最好 |
+| SQL 编辑器 | Monaco 或 CodeMirror 6 | 补全、高亮、多光标 |
+| 大表格 | 虚拟滚动表格（Glide Data Grid 或 TanStack Table + 虚拟化） | 百万行结果不卡 |
+| 本地存储 | SQLite（连接配置、历史、收藏） | 单文件、可备份 |
+| 凭据 | 系统凭据库只存**一把主密钥**（`keyring`）；密码/私钥 AES-256-GCM 加密存 SQLite，AAD 绑定「连接ID\|字段」 | 只弹一次钥匙串授权；绕开 Windows 凭据单条 2560 字节上限；明文永不回传前端 |
+| TLS | `native-tls`（系统 TLS） | 比 rustls 更容易连上 TLS 1.0 老服务端；支持自签和客户端证书 |
+| JDBC 桥 | Java 子进程 + stdio JSON-RPC（见第 3 节） | 国产库、Oracle、老版本服务端的兼容兜底 |
+
+不选 Electron：包体 150MB+、内存占用高，正是现有 Mac 客户端"用着不舒服"的主要原因之一。
+不选 SwiftUI：无法出 Windows 包。
+
+## 3. 数据库驱动策略
+
+| 数据库 | 接入方式 | 分级 | 备注 |
+|---|---|---|---|
+| MySQL / MariaDB | `mysql_async`（或 `sqlx`） | 内置 | 纯 Rust |
+| PostgreSQL | `tokio-postgres` | 内置 | 纯 Rust |
+| 人大金仓 Kingbase | 复用 PG 驱动 | 内置 | PG 协议兼容，方言差异单独处理 |
+| SQLite | `rusqlite`（bundled） | 内置 | 本地文件 |
+| SQL Server | `tiberius` | 内置 | 纯 Rust |
+| ClickHouse | HTTP 接口（`clickhouse` crate） | 内置 | 纯 Rust |
+| MongoDB | 官方 `mongodb` crate | 内置 | 文档模型，单独一套 UI（集合 / 文档 JSON 视图 + 表格视图） |
+| Oracle | 官方 ojdbc11（JDBC 桥） | 按需安装 | 一个 jar 覆盖 11g–23ai；Instant Client 23 不再支持老服务端，故不用 |
+| 达梦 DM | 官方 DmJdbcDriver（JDBC 桥） | 按需安装 | 达梦 DPI/ODBC/Go 驱动均无 macOS 版，Mac 上只有 JDBC 可行 |
+| 其他长尾 | 自定义 JDBC（用户指定 jar + 驱动类） | 按需 | DBeaver 做法；ODBC 在 Mac 上缺驱动，不采用 |
+
+**JDBC 桥**：`qimen-jdbc-bridge` Java 子进程，stdio JSON-RPC 通信，结果分批流式返回，崩溃自动重启不影响主程序。运行环境为 jlink 裁剪的 Temurin JRE 17（约 45MB），首次使用 JDBC 时下载，不进安装包。
+
+**每个连接都有「驱动：内置 / JDBC」开关**：MySQL 5.1、SQL Server 2008 等老版本内置驱动握手失败时，一键切到官方 JDBC 驱动。人大金仓默认用 PG 驱动，Oracle 兼容模式/国密认证时切官方 JDBC。MongoDB Rust 驱动只支持 4.0+，更老的走 JDBC 桥（P2）。
+
+设计要点：
+- 统一 `trait DbDriver { connect / list_schemas / list_objects / describe / execute_stream / cancel }`，新增数据库只实现 trait。
+- **方言层**单独抽象：补全关键字、分页语法（LIMIT / TOP / ROWNUM / FETCH）、元数据查询、标识符引号。
+- 驱动管理页：查看已安装驱动、版本、下载/删除按需驱动。
+
+## 4. 架构
+
+```
+┌──────────────────── 前端 (React/TS, WebView) ────────────────────┐
+│ 连接树 │ 标签页容器 │ 终端(xterm) │ SQL编辑器+结果表 │ Redis浏览器 │
+└────────────────────────────┬─────────────────────────────────────┘
+                 Tauri IPC（命令 + 事件流 / Channel）
+┌────────────────────────────┴─────────────────────────────────────┐
+│ Rust Core                                                         │
+│  ├─ ConnectionManager   连接配置 CRUD、分组、标签、导入导出        │
+│  ├─ SecretStore         Keychain / Credential Manager 封装         │
+│  ├─ TunnelManager       SSH 本地转发 / 跳板链，供 DB/Redis 复用    │
+│  ├─ SshService          会话、PTY、SFTP、端口转发、ZMODEM          │
+│  ├─ DbService           DbDriver trait + 方言层 + 驱动管理         │
+│  ├─ RedisService        SCAN 浏览、类型化读写、命令执行、监控      │
+│  └─ Storage (SQLite)    配置、查询历史、命令历史、片段             │
+└───────────────────────────────────────────────────────────────────┘
+```
+
+关键设计点：
+- **隧道是一等公民**：任何 DB/Redis 连接都可选"经由 SSH 连接 X"（可多跳），TunnelManager 复用同一 SSH 会话，按引用计数关闭。
+- **流式结果**：查询结果按批（如 500 行）推给前端，支持中途取消。
+- **终端数据通道**：PTY 输出用 Tauri Channel 二进制推送，不走 JSON，保证大量输出和 `top` 刷新流畅。
+
+## 5. 功能规划
+
+### 5.1 通用
+- 左侧连接树：分组 / 标签 / 环境颜色（本地/测试/生产，TablePlus 式配色，生产红色警示）/ 搜索
+- 快速打开（⌘K / Ctrl+K）
+- 多标签 + 分屏；会话恢复（重启后恢复打开的标签）
+- 配置加密导出/导入备份
+
+### 5.2 SSH 客户端（Xshell / MobaXterm 风格）
+| 优先级 | 功能 |
+|---|---|
+| P0 | 左侧会话管理器树 + 顶部**快速连接栏**（输入 `user@host:port` 回车即连） |
+| P0 | 密码/私钥（OpenSSH、PEM、PuTTY .ppk，可浏览选择文件）/ssh-agent（macOS SSH_AUTH_SOCK；Windows OpenSSH agent + Pageant）/ **keyboard-interactive（OTP、JumpServer 堡垒机）**、known_hosts 校验、xterm 终端、多标签、断线重连、主题/字体/编码 |
+| P0 | 跳板机（多跳）、本地端口转发 |
+| P0 | **终端左侧 SFTP 侧栏，跟随终端当前目录**（MobaXterm 式），拖拽上传下载、传输队列 |
+| P1 | **rz/sz（ZMODEM）** |
+| P1 | 多会话命令广播（Xshell 撰写栏 / MobaXterm MultiExec）、命令片段 |
+| P1 | 会话导入：`~/.ssh/config`、Xshell `.xsh`、MobaXterm `.mxtsessions` |
+| P2 | 远程/动态转发（SOCKS）、服务器资源监控小面板、X11 转发、Telnet、串口 |
+
+### 5.3 数据库客户端（Navicat / TablePlus 风格）
+| 优先级 | 功能 |
+|---|---|
+| P0 | 连接树展开 库 → 模式 → 表/视图/函数/存储过程 |
+| P0 | 选中节点后主区显示**对象列表页**（Navicat 式：表名、行数、大小、引擎、注释） |
+| P0 | 双击表打开数据网格：筛选栏、排序、分页、虚拟滚动；复制为 CSV/JSON/INSERT |
+| P0 | SQL 编辑器：高亮、基于元数据的补全、执行选中/当前语句、多结果集、执行计划 |
+| P1 | 网格行内编辑，**提交前显示待执行 SQL**（TablePlus 式 ⌘S/Ctrl+S 提交） |
+| P1 | 表设计器（字段/索引/外键 GUI 编辑，生成 ALTER 预览） |
+| P1 | 导出 CSV/Excel/SQL、导入 CSV；查询历史、收藏 |
+| P1 | 生产库危险语句二次确认（无 WHERE 的 UPDATE/DELETE、DROP、TRUNCATE） |
+| P2 | 结构对比、数据对比 |
+
+### 5.4 Redis 客户端（Navicat Redis 风格）
+| 优先级 | 功能 |
+|---|---|
+| P0 | 单机 / Sentinel / Cluster / TLS / ACL 用户名；db 切换 |
+| P0 | 左侧 key 按 `:` 分组成树，SCAN 分页加载（绝不 KEYS *）、模式过滤 |
+| P0 | 右侧按类型的值编辑器：String（JSON 格式化/十六进制）、Hash、List、Set、ZSet、Stream；TTL 设置 |
+| P0 | 底部命令行（补全 + 历史） |
+| P1 | 批量删除（按模式，带预览）、内存占用分析 |
+| P1 | 值解码器：JSON / MsgPack / Java 序列化 / gzip / Protobuf（需 schema） |
+| P2 | INFO 监控面板、慢日志、Pub/Sub 订阅、MONITOR |
+
+## 6. 安全
+- 密码、私钥口令只存系统凭据库；SQLite 中只存引用 ID
+- 可选"打开生产连接需验证"：macOS Touch ID，Windows Hello（P2）
+- known_hosts 严格校验，指纹变化明确告警
+- 生产标记连接：只读模式开关、危险命令确认（`FLUSHALL`、`FLUSHDB`、`DROP`、无条件 `DELETE`）
+- 日志中脱敏密码与连接串
+
+## 6.1 稳定性
+- 每个连接是独立 tokio 任务；连接、查询都有超时、可取消、有心跳保活；单个任务 panic 不影响其他连接（release 不用 `panic = "abort"`）
+- SQLite 开 WAL，迁移前 `VACUUM INTO` 自动备份
+- `tracing` 按天滚动日志（保留 14 天），连接串脱敏；设置里可一键导出日志
+- `rust-toolchain.toml` 锁定 Rust 版本；提交 Cargo.lock、package-lock.json，Tauri 前后端版本精确对齐
+
+## 6.2 测试
+- Rust 单元测试：配置库增删改查/迁移、加解密、真实钥匙串往返（`--ignored`）
+- 前端 UI：Playwright + WebKit（与 macOS WKWebView 同引擎）+ 模拟 IPC（tauri-driver 不支持 macOS）
+- 集成测试（M1 起，Docker）：MySQL 5.6/5.7/8.0/8.4、MariaDB、PG 9.6–17、SQL Server 2017–2022、Redis 3–7（含 cluster/sentinel）、Mongo 4.4–7、ClickHouse、Oracle 21c/23ai、DM8、OpenSSH 5.3/7.4/9.x、Dropbear
+
+## 7. 打包与发布
+- **macOS**：`.dmg`（Universal），Apple Developer ID 签名 + 公证（否则用户需右键打开/手动放行）
+- **Windows**：NSIS `.exe` 安装包，两个版本：在线版（自动下载 WebView2）和**离线版**（内置 WebView2 离线安装器，适合无外网内网）；代码签名证书（无证书会触发 SmartScreen 警告）
+- Windows 包在用户自己的 Windows 电脑上打，步骤见 `docs/build-windows.md`
+- `tauri-plugin-updater` 自动更新
+- 平台差异统一处理：快捷键（⌘ ↔ Ctrl）在前端快捷键层映射；路径、换行、凭据库在 Rust 层封装
+
+## 8. 里程碑
+
+| 阶段 | 内容 | 产出 |
+|---|---|---|
+| M0 骨架 | Tauri 工程、连接树、凭据存储、SQLite 配置库、标签页框架；**CI 出双平台安装包** | 两个平台都能装的空壳，从第一天验证跨平台 |
+| M1 SSH | 终端、密钥/agent、跳板机、端口转发、SFTP 跟随目录 | 可替代 Xshell 日常使用 |
+| M2 Redis | 浏览/编辑/命令行，支持走 SSH 隧道 | 可替代 Navicat Redis 日常使用 |
+| M3 DB 第一批 | MySQL、PostgreSQL、SQLite、SQL Server、人大金仓 | 日常查询可用 |
+| M4 DB 第二批 | ClickHouse、MongoDB、**JDBC 桥** + Oracle、达梦、自定义 JDBC、内置/JDBC 切换 | 数据库全覆盖 |
+| M5 打磨 | 表设计器、导入导出、会话导入、rz/sz、签名公证、自动更新 | 1.0 |
+
+## 9. 目录结构（预设）
+
+```
+Qimen/
+├─ src-tauri/          # Rust
+│  └─ src/{ssh,db,redis,tunnel,store,secret}/
+│     └─ db/drivers/{mysql,postgres,sqlite,mssql,clickhouse,mongo,oracle,dm,odbc}/
+├─ src/                # React 前端
+│  ├─ features/{ssh,db,redis,connections}/
+│  └─ components/
+├─ .github/workflows/  # 双平台构建
+└─ docs/
+```
+
+## 10. 待确认问题
+1. 是否有 Apple 开发者账号（$99/年，用于签名公证）和 Windows 代码签名证书？没有的话前期可以先出未签名包自用。
+2. 达梦、Oracle 需要支持的具体版本（影响驱动选型，例如达梦 DM8、Oracle 11g 还是 19c+）。
+3. 是否需要多设备间同步连接配置（目前列为不做）。

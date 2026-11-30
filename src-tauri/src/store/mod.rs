@@ -1,0 +1,478 @@
+//! 本地配置库（SQLite）：分组、连接、加密凭据。
+
+mod migrations;
+
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use rusqlite::{Connection as Db, OptionalExtension, Row, params};
+use zeroize::Zeroizing;
+
+use crate::error::{AppError, AppResult};
+use crate::model::{Connection, ConnectionInput, Group, SecretField, Tree};
+use crate::secret::{self, Vault};
+
+pub struct Store {
+    db: Db,
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
+}
+
+fn new_id() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
+/// 把 TEXT 列解析成字符串枚举，解析失败转成 rusqlite 错误。
+fn parse_col<T: std::str::FromStr<Err = AppError>>(row: &Row, idx: usize) -> rusqlite::Result<T> {
+    let s: String = row.get(idx)?;
+    s.parse().map_err(|e: AppError| {
+        rusqlite::Error::FromSqlConversionFailure(idx, rusqlite::types::Type::Text, e.to_string().into())
+    })
+}
+
+const CONN_COLS: &str = "id, group_id, kind, name, host, port, username, env, driver_mode, tunnel_id, options_json, sort, created_at, updated_at";
+
+fn row_to_connection(row: &Row) -> rusqlite::Result<Connection> {
+    let options_json: String = row.get(10)?;
+    Ok(Connection {
+        id: row.get(0)?,
+        group_id: row.get(1)?,
+        kind: parse_col(row, 2)?,
+        name: row.get(3)?,
+        host: row.get(4)?,
+        port: row.get(5)?,
+        username: row.get(6)?,
+        env: parse_col(row, 7)?,
+        driver_mode: parse_col(row, 8)?,
+        tunnel_id: row.get(9)?,
+        options: serde_json::from_str(&options_json).unwrap_or_else(|_| serde_json::json!({})),
+        sort: row.get(11)?,
+        created_at: row.get(12)?,
+        updated_at: row.get(13)?,
+        saved_secrets: Vec::new(),
+    })
+}
+
+impl Store {
+    pub fn open(path: &Path) -> AppResult<Self> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let db = Db::open(path)?;
+        Self::init(db, Some(path))
+    }
+
+    #[cfg(test)]
+    pub fn open_in_memory() -> AppResult<Self> {
+        Self::init(Db::open_in_memory()?, None)
+    }
+
+    fn init(mut db: Db, path: Option<&Path>) -> AppResult<Self> {
+        // WAL：崩溃安全、读写不互斥；busy_timeout 避免偶发锁冲突直接报错
+        db.pragma_update(None, "journal_mode", "WAL")?;
+        db.pragma_update(None, "synchronous", "NORMAL")?;
+        db.pragma_update(None, "foreign_keys", true)?;
+        db.busy_timeout(std::time::Duration::from_secs(5))?;
+        migrations::run(&mut db, path)?;
+        Ok(Self { db })
+    }
+
+    // ---------- 分组 ----------
+
+    pub fn create_group(&self, name: &str, parent_id: Option<&str>) -> AppResult<Group> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(AppError::Invalid("分组名称不能为空".into()));
+        }
+        if let Some(p) = parent_id {
+            self.ensure_group(p)?;
+        }
+        let sort: i64 = self.db.query_row(
+            "SELECT COALESCE(MAX(sort), -1) + 1 FROM groups WHERE parent_id IS ?1",
+            [parent_id],
+            |r| r.get(0),
+        )?;
+        let g = Group { id: new_id(), parent_id: parent_id.map(Into::into), name: name.into(), sort };
+        self.db.execute(
+            "INSERT INTO groups (id, parent_id, name, sort) VALUES (?1, ?2, ?3, ?4)",
+            params![g.id, g.parent_id, g.name, g.sort],
+        )?;
+        Ok(g)
+    }
+
+    pub fn rename_group(&self, id: &str, name: &str) -> AppResult<()> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(AppError::Invalid("分组名称不能为空".into()));
+        }
+        let n = self.db.execute("UPDATE groups SET name = ?2 WHERE id = ?1", params![id, name])?;
+        if n == 0 {
+            return Err(AppError::NotFound(format!("分组 {id}")));
+        }
+        Ok(())
+    }
+
+    pub fn move_group(&self, id: &str, parent_id: Option<&str>) -> AppResult<()> {
+        self.ensure_group(id)?;
+        if let Some(p) = parent_id {
+            self.ensure_group(p)?;
+            // 不允许移到自己或自己的子孙下面，避免成环
+            let cyclic: bool = self.db.query_row(
+                "WITH RECURSIVE up(id) AS (SELECT ?1 UNION SELECT g.parent_id FROM groups g JOIN up ON g.id = up.id WHERE g.parent_id IS NOT NULL)
+                 SELECT EXISTS(SELECT 1 FROM up WHERE id = ?2)",
+                params![p, id],
+                |r| r.get(0),
+            )?;
+            if cyclic {
+                return Err(AppError::Invalid("不能把分组移到它自己的子分组里".into()));
+            }
+        }
+        self.db.execute("UPDATE groups SET parent_id = ?2 WHERE id = ?1", params![id, parent_id])?;
+        Ok(())
+    }
+
+    /// 删除分组：其中的连接和子分组上移到父分组，不会删除任何连接。
+    pub fn delete_group(&mut self, id: &str) -> AppResult<()> {
+        let parent: Option<String> = self
+            .db
+            .query_row("SELECT parent_id FROM groups WHERE id = ?1", [id], |r| r.get(0))
+            .optional()?
+            .ok_or_else(|| AppError::NotFound(format!("分组 {id}")))?;
+        let tx = self.db.transaction()?;
+        tx.execute("UPDATE connections SET group_id = ?2 WHERE group_id = ?1", params![id, parent])?;
+        tx.execute("UPDATE groups SET parent_id = ?2 WHERE parent_id = ?1", params![id, parent])?;
+        tx.execute("DELETE FROM groups WHERE id = ?1", [id])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn ensure_group(&self, id: &str) -> AppResult<()> {
+        let exists: bool =
+            self.db.query_row("SELECT EXISTS(SELECT 1 FROM groups WHERE id = ?1)", [id], |r| r.get(0))?;
+        if exists { Ok(()) } else { Err(AppError::NotFound(format!("分组 {id}"))) }
+    }
+
+    // ---------- 连接 ----------
+
+    pub fn list_tree(&self) -> AppResult<Tree> {
+        let mut stmt = self.db.prepare("SELECT id, parent_id, name, sort FROM groups ORDER BY sort, name")?;
+        let groups = stmt
+            .query_map([], |r| Ok(Group { id: r.get(0)?, parent_id: r.get(1)?, name: r.get(2)?, sort: r.get(3)? }))?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let mut stmt = self.db.prepare(&format!("SELECT {CONN_COLS} FROM connections ORDER BY sort, name"))?;
+        let mut connections = stmt.query_map([], row_to_connection)?.collect::<Result<Vec<_>, _>>()?;
+
+        let mut stmt = self.db.prepare("SELECT conn_id, field FROM secrets")?;
+        let mut saved: std::collections::HashMap<String, Vec<SecretField>> = Default::default();
+        for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, parse_col::<SecretField>(r, 1)?)))? {
+            let (cid, f) = row?;
+            saved.entry(cid).or_default().push(f);
+        }
+        for c in &mut connections {
+            c.saved_secrets = saved.remove(&c.id).unwrap_or_default();
+        }
+        Ok(Tree { groups, connections })
+    }
+
+    pub fn get_connection(&self, id: &str) -> AppResult<Connection> {
+        let mut c = self
+            .db
+            .query_row(&format!("SELECT {CONN_COLS} FROM connections WHERE id = ?1"), [id], row_to_connection)
+            .optional()?
+            .ok_or_else(|| AppError::NotFound(format!("连接 {id}")))?;
+        c.saved_secrets = self.secret_fields(id)?;
+        Ok(c)
+    }
+
+    fn check_refs(&self, input: &ConnectionInput, self_id: Option<&str>) -> AppResult<()> {
+        if let Some(g) = &input.group_id {
+            self.ensure_group(g)?;
+        }
+        if let Some(t) = &input.tunnel_id {
+            if Some(t.as_str()) == self_id {
+                return Err(AppError::Invalid("连接不能经由自己建立隧道".into()));
+            }
+            let kind: Option<String> =
+                self.db.query_row("SELECT kind FROM connections WHERE id = ?1", [t], |r| r.get(0)).optional()?;
+            match kind.as_deref() {
+                Some("ssh") => {}
+                Some(_) => return Err(AppError::Invalid("隧道只能经由 SSH 连接".into())),
+                None => return Err(AppError::NotFound(format!("隧道连接 {t}"))),
+            }
+        }
+        Ok(())
+    }
+
+    pub fn create_connection(&self, input: &ConnectionInput) -> AppResult<Connection> {
+        input.validate()?;
+        self.check_refs(input, None)?;
+        let id = new_id();
+        let now = now_ms();
+        let sort: i64 = self.db.query_row(
+            "SELECT COALESCE(MAX(sort), -1) + 1 FROM connections WHERE group_id IS ?1",
+            [&input.group_id],
+            |r| r.get(0),
+        )?;
+        self.db.execute(
+            &format!("INSERT INTO connections ({CONN_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13)"),
+            params![
+                id,
+                input.group_id,
+                input.kind.as_str(),
+                input.name.trim(),
+                input.host.trim(),
+                input.port,
+                input.username,
+                input.env.as_str(),
+                input.driver_mode.as_str(),
+                input.tunnel_id,
+                input.options.to_string(),
+                sort,
+                now,
+            ],
+        )?;
+        self.get_connection(&id)
+    }
+
+    pub fn update_connection(&self, id: &str, input: &ConnectionInput) -> AppResult<Connection> {
+        input.validate()?;
+        self.check_refs(input, Some(id))?;
+        let n = self.db.execute(
+            "UPDATE connections SET group_id = ?2, kind = ?3, name = ?4, host = ?5, port = ?6, username = ?7, env = ?8,
+             driver_mode = ?9, tunnel_id = ?10, options_json = ?11, updated_at = ?12 WHERE id = ?1",
+            params![
+                id,
+                input.group_id,
+                input.kind.as_str(),
+                input.name.trim(),
+                input.host.trim(),
+                input.port,
+                input.username,
+                input.env.as_str(),
+                input.driver_mode.as_str(),
+                input.tunnel_id,
+                input.options.to_string(),
+                now_ms(),
+            ],
+        )?;
+        if n == 0 {
+            return Err(AppError::NotFound(format!("连接 {id}")));
+        }
+        self.get_connection(id)
+    }
+
+    pub fn move_connection(&self, id: &str, group_id: Option<&str>) -> AppResult<()> {
+        if let Some(g) = group_id {
+            self.ensure_group(g)?;
+        }
+        let n = self.db.execute("UPDATE connections SET group_id = ?2 WHERE id = ?1", params![id, group_id])?;
+        if n == 0 {
+            return Err(AppError::NotFound(format!("连接 {id}")));
+        }
+        Ok(())
+    }
+
+    /// 删除连接（其凭据级联删除；以它为隧道的连接自动改为直连）。
+    pub fn delete_connection(&self, id: &str) -> AppResult<()> {
+        let n = self.db.execute("DELETE FROM connections WHERE id = ?1", [id])?;
+        if n == 0 {
+            return Err(AppError::NotFound(format!("连接 {id}")));
+        }
+        Ok(())
+    }
+
+    // ---------- 凭据 ----------
+
+    pub fn secret_fields(&self, conn_id: &str) -> AppResult<Vec<SecretField>> {
+        let mut stmt = self.db.prepare("SELECT field FROM secrets WHERE conn_id = ?1 ORDER BY field")?;
+        let v = stmt.query_map([conn_id], |r| parse_col(r, 0))?.collect::<Result<Vec<_>, _>>()?;
+        Ok(v)
+    }
+
+    pub fn has_any_secret(&self) -> AppResult<bool> {
+        Ok(self.db.query_row("SELECT EXISTS(SELECT 1 FROM secrets)", [], |r| r.get(0))?)
+    }
+
+    pub fn set_secret(&self, vault: &Vault, conn_id: &str, field: SecretField, value: &str) -> AppResult<()> {
+        self.get_connection(conn_id)?;
+        let sealed = vault.seal(&secret::aad(conn_id, field.as_str()), value.as_bytes())?;
+        self.db.execute(
+            "INSERT INTO secrets (conn_id, field, nonce, ciphertext) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (conn_id, field) DO UPDATE SET nonce = excluded.nonce, ciphertext = excluded.ciphertext",
+            params![conn_id, field.as_str(), sealed.nonce, sealed.ciphertext],
+        )?;
+        Ok(())
+    }
+
+    pub fn clear_secret(&self, conn_id: &str, field: SecretField) -> AppResult<()> {
+        self.db.execute("DELETE FROM secrets WHERE conn_id = ?1 AND field = ?2", params![conn_id, field.as_str()])?;
+        Ok(())
+    }
+
+    /// 解密读取（只在 Rust 内部使用，不暴露为前端命令）。
+    #[allow(dead_code)] // M1 起由 SSH / DB / Redis 连接使用
+    pub fn get_secret(&self, vault: &Vault, conn_id: &str, field: SecretField) -> AppResult<Option<Zeroizing<String>>> {
+        let row: Option<(Vec<u8>, Vec<u8>)> = self
+            .db
+            .query_row(
+                "SELECT nonce, ciphertext FROM secrets WHERE conn_id = ?1 AND field = ?2",
+                params![conn_id, field.as_str()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((nonce, ct)) = row else { return Ok(None) };
+        let plain = vault.open(&secret::aad(conn_id, field.as_str()), &nonce, &ct)?;
+        let s = String::from_utf8(plain.to_vec()).map_err(|_| AppError::SecretUnavailable)?;
+        Ok(Some(Zeroizing::new(s)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{ConnectionKind, DriverMode, Env};
+    use crate::secret::testing::MemorySource;
+
+    fn input(kind: ConnectionKind, name: &str) -> ConnectionInput {
+        ConnectionInput {
+            group_id: None,
+            kind,
+            name: name.into(),
+            host: "10.0.0.1".into(),
+            port: Some(22),
+            username: "root".into(),
+            env: Env::Test,
+            driver_mode: DriverMode::Native,
+            tunnel_id: None,
+            options: serde_json::json!({ "auth": "password" }),
+        }
+    }
+
+    #[test]
+    fn connection_crud() {
+        let s = Store::open_in_memory().unwrap();
+        let g = s.create_group("生产", None).unwrap();
+        let mut i = input(ConnectionKind::Ssh, "web-01");
+        i.group_id = Some(g.id.clone());
+        let c = s.create_connection(&i).unwrap();
+        assert_eq!(c.kind, ConnectionKind::Ssh);
+        assert_eq!(c.options["auth"], "password");
+
+        i.name = "web-01-renamed".into();
+        i.env = Env::Prod;
+        let c2 = s.update_connection(&c.id, &i).unwrap();
+        assert_eq!(c2.name, "web-01-renamed");
+        assert_eq!(c2.env, Env::Prod);
+        assert_eq!(c2.created_at, c.created_at);
+
+        let t = s.list_tree().unwrap();
+        assert_eq!(t.groups.len(), 1);
+        assert_eq!(t.connections.len(), 1);
+
+        s.delete_connection(&c.id).unwrap();
+        assert!(s.list_tree().unwrap().connections.is_empty());
+        assert!(matches!(s.delete_connection(&c.id), Err(AppError::NotFound(_))));
+    }
+
+    #[test]
+    fn validation() {
+        let s = Store::open_in_memory().unwrap();
+        let mut i = input(ConnectionKind::Mysql, " ");
+        assert!(matches!(s.create_connection(&i), Err(AppError::Invalid(_))));
+        i.name = "db".into();
+        i.host = "".into();
+        assert!(matches!(s.create_connection(&i), Err(AppError::Invalid(_))));
+        // SQLite 不需要主机
+        let mut q = input(ConnectionKind::Sqlite, "local");
+        q.host = "".into();
+        q.port = None;
+        assert!(s.create_connection(&q).is_ok());
+    }
+
+    #[test]
+    fn tunnel_rules() {
+        let s = Store::open_in_memory().unwrap();
+        let jump = s.create_connection(&input(ConnectionKind::Ssh, "jump")).unwrap();
+        let mut r = input(ConnectionKind::Redis, "redis");
+        r.tunnel_id = Some(jump.id.clone());
+        let redis = s.create_connection(&r).unwrap();
+
+        // 非 SSH 连接不能做隧道
+        let mut m = input(ConnectionKind::Mysql, "mysql");
+        m.tunnel_id = Some(redis.id.clone());
+        assert!(matches!(s.create_connection(&m), Err(AppError::Invalid(_))));
+
+        // 删除跳板机后，依赖它的连接改为直连
+        s.delete_connection(&jump.id).unwrap();
+        assert_eq!(s.get_connection(&redis.id).unwrap().tunnel_id, None);
+    }
+
+    #[test]
+    fn delete_group_keeps_connections() {
+        let mut s = Store::open_in_memory().unwrap();
+        let parent = s.create_group("A", None).unwrap();
+        let child = s.create_group("B", Some(&parent.id)).unwrap();
+        let mut i = input(ConnectionKind::Ssh, "x");
+        i.group_id = Some(child.id.clone());
+        let c = s.create_connection(&i).unwrap();
+
+        s.delete_group(&child.id).unwrap();
+        assert_eq!(s.get_connection(&c.id).unwrap().group_id, Some(parent.id.clone()));
+        s.delete_group(&parent.id).unwrap();
+        assert_eq!(s.get_connection(&c.id).unwrap().group_id, None);
+    }
+
+    #[test]
+    fn move_group_rejects_cycle() {
+        let s = Store::open_in_memory().unwrap();
+        let a = s.create_group("A", None).unwrap();
+        let b = s.create_group("B", Some(&a.id)).unwrap();
+        assert!(matches!(s.move_group(&a.id, Some(&b.id)), Err(AppError::Invalid(_))));
+        assert!(matches!(s.move_group(&a.id, Some(&a.id)), Err(AppError::Invalid(_))));
+        s.move_group(&b.id, None).unwrap();
+    }
+
+    #[test]
+    fn secrets_encrypted_and_cascade() {
+        let s = Store::open_in_memory().unwrap();
+        let v = Vault::unlock(&MemorySource::default()).unwrap();
+        let c = s.create_connection(&input(ConnectionKind::Ssh, "x")).unwrap();
+        s.set_secret(&v, &c.id, SecretField::Password, "hunter2").unwrap();
+
+        // 库里没有明文
+        let ct: Vec<u8> = s.db.query_row("SELECT ciphertext FROM secrets", [], |r| r.get(0)).unwrap();
+        assert!(!ct.windows(7).any(|w| w == b"hunter2"));
+
+        assert_eq!(
+            s.get_secret(&v, &c.id, SecretField::Password).unwrap().as_deref().map(|s| s.as_str()),
+            Some("hunter2")
+        );
+        assert_eq!(s.get_connection(&c.id).unwrap().saved_secrets, vec![SecretField::Password]);
+
+        s.clear_secret(&c.id, SecretField::Password).unwrap();
+        assert!(s.get_secret(&v, &c.id, SecretField::Password).unwrap().is_none());
+
+        s.set_secret(&v, &c.id, SecretField::PrivateKey, "-----BEGIN-----").unwrap();
+        s.delete_connection(&c.id).unwrap();
+        assert!(!s.has_any_secret().unwrap());
+    }
+
+    #[test]
+    fn file_db_persists_and_migrates_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("qimen.db");
+        {
+            let s = Store::open(&path).unwrap();
+            s.create_connection(&input(ConnectionKind::Redis, "r")).unwrap();
+        }
+        let s = Store::open(&path).unwrap();
+        assert_eq!(s.list_tree().unwrap().connections.len(), 1);
+        let v: i64 = s.db.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(v, migrations::LATEST);
+        let mode: String = s.db.query_row("PRAGMA journal_mode", [], |r| r.get(0)).unwrap();
+        assert_eq!(mode, "wal");
+    }
+}

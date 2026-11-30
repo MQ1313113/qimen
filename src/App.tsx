@@ -1,0 +1,86 @@
+import { useEffect, useRef, useState } from "react";
+
+import { ConnectionDialog } from "./features/connections/ConnectionDialog";
+import { ConnectionTree } from "./features/connections/ConnectionTree";
+import { QuickOpen } from "./features/connections/QuickOpen";
+import { TabArea } from "./features/tabs/TabArea";
+import { useShortcuts } from "./lib/shortcuts";
+import { useConnections } from "./stores/connections";
+import { useTabs } from "./stores/tabs";
+
+const SIDEBAR_KEY = "qimen.sidebarWidth";
+
+export default function App() {
+  const { load, connections, toast, setToast } = useConnections();
+  const tabs = useTabs();
+  const [quickOpen, setQuickOpen] = useState(false);
+  const [newConn, setNewConn] = useState(false);
+  const searchRef = useRef<HTMLInputElement>(null);
+  const [sidebar, setSidebar] = useState(() => Number(localStorage.getItem(SIDEBAR_KEY)) || 260);
+
+  useEffect(() => {
+    load();
+  }, [load]);
+
+  useEffect(() => {
+    if (!toast) return;
+    const t = setTimeout(() => setToast(null), 6000);
+    return () => clearTimeout(t);
+  }, [toast, setToast]);
+
+  useShortcuts({
+    "mod+k": () => setQuickOpen(true),
+    "mod+n": () => setNewConn(true),
+    "mod+f": () => searchRef.current?.focus(),
+    "mod+w": () => tabs.activeId && tabs.close(tabs.activeId),
+    "ctrl+tab": () => tabs.cycle(1),
+    "ctrl+shift+tab": () => tabs.cycle(-1),
+    ...Object.fromEntries(Array.from({ length: 9 }, (_, i) => [`mod+${i + 1}`, () => tabs.activateIndex(i)])),
+  });
+
+  const startResize = (e: React.MouseEvent) => {
+    e.preventDefault();
+    const startX = e.clientX;
+    const startW = sidebar;
+    let w = startW;
+    const onMove = (ev: MouseEvent) => {
+      w = Math.min(520, Math.max(180, startW + ev.clientX - startX));
+      setSidebar(w);
+    };
+    const onUp = () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+      localStorage.setItem(SIDEBAR_KEY, String(w));
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  };
+
+  return (
+    <div className="flex h-full flex-col">
+      <div className="flex min-h-0 flex-1">
+        <aside style={{ width: sidebar }} className="shrink-0 border-r border-line">
+          <ConnectionTree searchRef={searchRef} />
+        </aside>
+        <div className="w-1 shrink-0 cursor-col-resize hover:bg-accent/40" onMouseDown={startResize} />
+        <main className="min-w-0 flex-1">
+          <TabArea />
+        </main>
+      </div>
+      <footer className="flex h-[22px] shrink-0 items-center gap-4 border-t border-line bg-panel px-3 text-[11px] text-muted">
+        <span>{connections.length} 个连接</span>
+        <span>{tabs.tabs.length} 个标签</span>
+        {toast && (
+          <span className="ml-auto truncate text-danger" title={toast} onClick={() => setToast(null)}>
+            {toast}
+          </span>
+        )}
+      </footer>
+
+      <QuickOpen open={quickOpen} onClose={() => setQuickOpen(false)} />
+      {newConn && (
+        <ConnectionDialog target={{ editing: null, kind: "ssh", groupId: null }} onClose={() => setNewConn(false)} />
+      )}
+    </div>
+  );
+}

@@ -1,0 +1,70 @@
+mod commands;
+mod db;
+mod error;
+mod jdbc_bridge;
+mod logging;
+mod model;
+mod redis;
+mod secret;
+mod ssh;
+mod store;
+mod tunnel;
+
+use tauri::Manager;
+
+use crate::commands::AppState;
+use crate::secret::{KEYRING_SERVICE, KeyringSource};
+use crate::store::Store;
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let builder = tauri::Builder::default();
+    // macOS 默认菜单把 ⌘W 绑定为关闭窗口，会和"关闭标签"冲突，所以自定义菜单
+    #[cfg(target_os = "macos")]
+    let builder = builder.menu(macos_menu);
+    builder
+        .plugin(tauri_plugin_dialog::init())
+        .setup(|app| {
+            let paths = app.path();
+            logging::init(&paths.app_log_dir()?);
+            let db_path = paths.app_data_dir()?.join("qimen.db");
+            tracing::info!(version = env!("CARGO_PKG_VERSION"), ?db_path, "Qimen 启动");
+            let store = Store::open(&db_path)?;
+            app.manage(AppState::new(store, Box::new(KeyringSource::new(KEYRING_SERVICE))));
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            commands::list_tree,
+            commands::create_group,
+            commands::rename_group,
+            commands::move_group,
+            commands::delete_group,
+            commands::create_connection,
+            commands::update_connection,
+            commands::move_connection,
+            commands::delete_connection,
+            commands::set_secret,
+        ])
+        .run(tauri::generate_context!())
+        .expect("Qimen 启动失败");
+}
+
+#[cfg(target_os = "macos")]
+fn macos_menu(app: &tauri::AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
+    use tauri::menu::{MenuBuilder, SubmenuBuilder};
+    let app_menu = SubmenuBuilder::new(app, "Qimen")
+        .about(None)
+        .separator()
+        .services()
+        .separator()
+        .hide()
+        .hide_others()
+        .show_all()
+        .separator()
+        .quit()
+        .build()?;
+    // 编辑菜单必须保留，否则 WebView 里 ⌘C / ⌘V 等不可用
+    let edit = SubmenuBuilder::new(app, "编辑").undo().redo().separator().cut().copy().paste().select_all().build()?;
+    let window = SubmenuBuilder::new(app, "窗口").minimize().maximize().separator().fullscreen().build()?;
+    MenuBuilder::new(app).items(&[&app_menu, &edit, &window]).build()
+}

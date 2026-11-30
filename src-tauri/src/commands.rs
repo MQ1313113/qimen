@@ -1,0 +1,107 @@
+//! 前端可调用的 Tauri 命令。全部为 async，在后台线程执行，不阻塞 UI 主线程。
+
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use tauri::State;
+
+use crate::error::{AppError, AppResult};
+use crate::model::{Connection, ConnectionInput, Group, SecretField, Tree};
+use crate::secret::{KeySource, Vault};
+use crate::store::Store;
+
+pub struct AppState {
+    store: Mutex<Store>,
+    key_source: Box<dyn KeySource>,
+    /// 首次需要加解密时才读取主密钥（macOS 此时才弹钥匙串授权）。
+    vault: Mutex<Option<Arc<Vault>>>,
+}
+
+impl AppState {
+    pub fn new(store: Store, key_source: Box<dyn KeySource>) -> Self {
+        Self { store: Mutex::new(store), key_source, vault: Mutex::new(None) }
+    }
+
+    fn store(&self) -> AppResult<MutexGuard<'_, Store>> {
+        self.store.lock().map_err(|_| AppError::Internal("配置库锁已损坏".into()))
+    }
+
+    pub fn vault(&self) -> AppResult<Arc<Vault>> {
+        let mut slot = self.vault.lock().map_err(|_| AppError::Internal("密钥锁已损坏".into()))?;
+        if let Some(v) = slot.as_ref() {
+            return Ok(v.clone());
+        }
+        let v = Arc::new(Vault::unlock(self.key_source.as_ref())?);
+        if v.newly_created && self.store()?.has_any_secret()? {
+            tracing::warn!("系统凭据库中的主密钥丢失，已生成新密钥；此前保存的密码需要重新输入");
+        }
+        *slot = Some(v.clone());
+        Ok(v)
+    }
+}
+
+#[tauri::command]
+pub async fn list_tree(state: State<'_, AppState>) -> AppResult<Tree> {
+    state.store()?.list_tree()
+}
+
+#[tauri::command]
+pub async fn create_group(state: State<'_, AppState>, name: String, parent_id: Option<String>) -> AppResult<Group> {
+    state.store()?.create_group(&name, parent_id.as_deref())
+}
+
+#[tauri::command]
+pub async fn rename_group(state: State<'_, AppState>, id: String, name: String) -> AppResult<()> {
+    state.store()?.rename_group(&id, &name)
+}
+
+#[tauri::command]
+pub async fn move_group(state: State<'_, AppState>, id: String, parent_id: Option<String>) -> AppResult<()> {
+    state.store()?.move_group(&id, parent_id.as_deref())
+}
+
+#[tauri::command]
+pub async fn delete_group(state: State<'_, AppState>, id: String) -> AppResult<()> {
+    state.store()?.delete_group(&id)
+}
+
+#[tauri::command]
+pub async fn create_connection(state: State<'_, AppState>, input: ConnectionInput) -> AppResult<Connection> {
+    state.store()?.create_connection(&input)
+}
+
+#[tauri::command]
+pub async fn update_connection(
+    state: State<'_, AppState>,
+    id: String,
+    input: ConnectionInput,
+) -> AppResult<Connection> {
+    state.store()?.update_connection(&id, &input)
+}
+
+#[tauri::command]
+pub async fn move_connection(state: State<'_, AppState>, id: String, group_id: Option<String>) -> AppResult<()> {
+    state.store()?.move_connection(&id, group_id.as_deref())
+}
+
+#[tauri::command]
+pub async fn delete_connection(state: State<'_, AppState>, id: String) -> AppResult<()> {
+    state.store()?.delete_connection(&id)
+}
+
+/// 保存或清除敏感字段（value 为 null 表示清除）。明文只进不出。
+#[tauri::command]
+pub async fn set_secret(
+    state: State<'_, AppState>,
+    conn_id: String,
+    field: SecretField,
+    value: Option<String>,
+) -> AppResult<()> {
+    match value.map(zeroize::Zeroizing::new) {
+        Some(v) => {
+            let vault = state.vault()?;
+            state.store()?.set_secret(&vault, &conn_id, field, &v)
+        }
+        // 清除不需要主密钥，避免仅为删除而弹钥匙串授权
+        None => state.store()?.clear_secret(&conn_id, field),
+    }
+}

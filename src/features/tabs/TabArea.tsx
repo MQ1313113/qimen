@@ -1,0 +1,124 @@
+import { X } from "lucide-react";
+
+import { KindIcon } from "../../components/ui";
+import type { Connection, ConnectionKind } from "../../lib/ipc";
+import { DRIVER_LABEL, ENV_CLASS, ENV_LABEL, KINDS } from "../../lib/kinds";
+import { formatShortcut } from "../../lib/shortcuts";
+import { useConnections } from "../../stores/connections";
+import { useTabs } from "../../stores/tabs";
+
+/** 各类型在哪个里程碑实现（占位页提示用） */
+function milestone(kind: ConnectionKind): string {
+  if (kind === "ssh") return "M1：SSH 终端 + SFTP";
+  if (kind === "redis") return "M2：Redis 浏览器";
+  if (["mysql", "postgres", "sqlite", "sql_server", "kingbase"].includes(kind)) return "M3：数据库客户端（第一批）";
+  return "M4：数据库客户端（第二批 / JDBC 桥）";
+}
+
+export function TabArea() {
+  const { tabs, activeId, activate, close } = useTabs();
+  const connections = useConnections((s) => s.connections);
+  const byId = new Map(connections.map((c) => [c.id, c]));
+  const active = tabs.find((t) => t.id === activeId);
+  const activeConn = active ? byId.get(active.connId) : undefined;
+
+  if (tabs.length === 0) return <Welcome />;
+
+  return (
+    <div className="flex h-full flex-col">
+      <div className="flex h-[34px] shrink-0 items-end overflow-x-auto border-b border-line bg-panel" role="tablist">
+        {tabs.map((t) => {
+          const c = byId.get(t.connId);
+          const isActive = t.id === activeId;
+          return (
+            <div
+              key={t.id}
+              role="tab"
+              aria-selected={isActive}
+              onMouseDown={(e) => e.button === 0 && activate(t.id)}
+              onAuxClick={(e) => e.button === 1 && close(t.id)}
+              className={`group relative flex h-[30px] max-w-[220px] min-w-[120px] shrink-0 items-center gap-1.5 border-r border-line px-2.5 text-[12px] ${
+                isActive ? "bg-bg" : "text-muted hover:bg-hover"
+              }`}
+              title={c?.name}
+            >
+              {c && <span className={`absolute top-0 right-0 left-0 h-[2px] ${isActive && c.env === "local" ? "bg-accent" : ENV_CLASS[c.env]}`} />}
+              {c && <KindIcon kind={c.kind} size={14} />}
+              <span className="truncate">{c?.name ?? "（已删除）"}</span>
+              <button
+                className={`ml-auto rounded p-0.5 hover:bg-hover ${isActive ? "" : "opacity-0 group-hover:opacity-100"}`}
+                onMouseDown={(e) => e.stopPropagation()}
+                onClick={() => close(t.id)}
+                aria-label="关闭标签"
+              >
+                <X size={12} />
+              </button>
+            </div>
+          );
+        })}
+      </div>
+      <div className="min-h-0 flex-1 overflow-auto">{activeConn && <Placeholder conn={activeConn} />}</div>
+    </div>
+  );
+}
+
+function Placeholder({ conn }: { conn: Connection }) {
+  const meta = KINDS[conn.kind];
+  const tunnel = useConnections((s) => s.connections.find((c) => c.id === conn.tunnelId));
+  const rows: [string, string][] = [
+    ["类型", meta.label],
+    ["地址", conn.kind === "sqlite" ? String(conn.options.filePath ?? "") : `${conn.host}${conn.port ? ":" + conn.port : ""}`],
+    ["用户", conn.username || "—"],
+    ["环境", ENV_LABEL[conn.env]],
+    ["驱动", DRIVER_LABEL[conn.driverMode]],
+    ["隧道", tunnel ? tunnel.name : "直连"],
+    ["已存凭据", conn.savedSecrets.length ? conn.savedSecrets.join("、") : "无"],
+  ];
+  return (
+    <div className="flex h-full items-center justify-center">
+      <div className="w-[380px] rounded-lg border border-line p-5">
+        <div className="mb-4 flex items-center gap-2">
+          <KindIcon kind={conn.kind} size={24} />
+          <span className="text-[15px] font-semibold">{conn.name}</span>
+        </div>
+        <table className="selectable w-full text-[12px]">
+          <tbody>
+            {rows.map(([k, v]) => (
+              <tr key={k}>
+                <td className="w-20 py-0.5 text-muted">{k}</td>
+                <td className="py-0.5 break-all">{v}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+        <div className="mt-4 rounded bg-panel px-3 py-2 text-[12px] text-muted">该类型的连接功能将在 {milestone(conn.kind)} 实现。</div>
+      </div>
+    </div>
+  );
+}
+
+function Welcome() {
+  const tips: [string, string][] = [
+    [formatShortcut("mod+k"), "快速打开连接"],
+    [formatShortcut("mod+n"), "新建连接"],
+    [formatShortcut("mod+f"), "搜索连接树"],
+    [formatShortcut("mod+w"), "关闭标签"],
+    [formatShortcut("mod+1"), "切换到第 1–9 个标签"],
+  ];
+  return (
+    <div className="flex h-full flex-col items-center justify-center gap-6 text-muted">
+      <div className="text-[28px] font-light tracking-[0.3em] text-fg">QIMEN</div>
+      <table className="text-[12px]">
+        <tbody>
+          {tips.map(([k, v]) => (
+            <tr key={v}>
+              <td className="py-1 pr-4 text-right font-mono">{k}</td>
+              <td className="py-1">{v}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      <div className="text-[12px]">双击左侧连接即可打开</div>
+    </div>
+  );
+}

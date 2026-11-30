@@ -1,0 +1,71 @@
+//! 本地配置库的版本化迁移。只追加，不修改已发布的迁移。
+
+use std::path::Path;
+
+use rusqlite::Connection;
+
+use crate::error::AppResult;
+
+const MIGRATIONS: &[&str] = &[
+    // v1：分组、连接、加密凭据
+    r#"
+    CREATE TABLE groups (
+        id         TEXT PRIMARY KEY,
+        parent_id  TEXT REFERENCES groups(id) ON DELETE SET NULL,
+        name       TEXT NOT NULL,
+        sort       INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE TABLE connections (
+        id           TEXT PRIMARY KEY,
+        group_id     TEXT REFERENCES groups(id) ON DELETE SET NULL,
+        kind         TEXT NOT NULL,
+        name         TEXT NOT NULL,
+        host         TEXT NOT NULL DEFAULT '',
+        port         INTEGER,
+        username     TEXT NOT NULL DEFAULT '',
+        env          TEXT NOT NULL DEFAULT 'local',
+        driver_mode  TEXT NOT NULL DEFAULT 'native',
+        tunnel_id    TEXT REFERENCES connections(id) ON DELETE SET NULL,
+        options_json TEXT NOT NULL DEFAULT '{}',
+        sort         INTEGER NOT NULL DEFAULT 0,
+        created_at   INTEGER NOT NULL,
+        updated_at   INTEGER NOT NULL
+    );
+    CREATE INDEX idx_connections_group ON connections(group_id);
+    CREATE TABLE secrets (
+        conn_id    TEXT NOT NULL REFERENCES connections(id) ON DELETE CASCADE,
+        field      TEXT NOT NULL,
+        nonce      BLOB NOT NULL,
+        ciphertext BLOB NOT NULL,
+        PRIMARY KEY (conn_id, field)
+    );
+    "#,
+];
+
+pub const LATEST: i64 = MIGRATIONS.len() as i64;
+
+fn current_version(db: &Connection) -> AppResult<i64> {
+    Ok(db.query_row("PRAGMA user_version", [], |r| r.get(0))?)
+}
+
+/// 执行未应用的迁移。已有数据的库在迁移前先用 `VACUUM INTO` 做一致性备份。
+pub fn run(db: &mut Connection, db_path: Option<&Path>) -> AppResult<()> {
+    let version = current_version(db)?;
+    if version >= LATEST {
+        return Ok(());
+    }
+    if let Some(path) = db_path.filter(|_| version > 0) {
+        let backup = path.with_extension(format!("db.bak-v{version}"));
+        let _ = std::fs::remove_file(&backup);
+        db.execute("VACUUM INTO ?1", [backup.to_string_lossy()])?;
+        tracing::info!(?backup, "迁移前已备份配置库");
+    }
+    let tx = db.transaction()?;
+    for (i, sql) in MIGRATIONS.iter().enumerate().skip(version as usize) {
+        tx.execute_batch(sql)?;
+        tx.pragma_update(None, "user_version", (i + 1) as i64)?;
+        tracing::info!(to = i + 1, "配置库迁移完成");
+    }
+    tx.commit()?;
+    Ok(())
+}

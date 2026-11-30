@@ -1,0 +1,5 @@
+[toolchain]
+channel = "1.100.1"
+components = ["clippy", "rustfmt"]
+# macOS Universal 包需要两个架构（Windows 上也会下载这两个标准库，无害，仅占几十 MB）
+targets = ["aarch64-apple-darwin", "x86_64-apple-darwin"]

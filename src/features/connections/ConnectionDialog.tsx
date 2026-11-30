@@ -1,0 +1,411 @@
+import { useMemo, useState } from "react";
+
+import { Button, Checkbox, FileInput, Field, KindIcon, Modal, Select, TextInput } from "../../components/ui";
+import type { Connection, ConnectionInput, ConnectionKind, DriverMode, Env, Group, SecretField } from "../../lib/ipc";
+import { DRIVER_LABEL, ENCODINGS, ENV_LABEL, KIND_ORDER, KINDS, SSH_AUTH } from "../../lib/kinds";
+import { isMac } from "../../lib/shortcuts";
+import { useConnections, type SecretChanges } from "../../stores/connections";
+
+type Options = Record<string, unknown>;
+
+export interface ConnectionDialogTarget {
+  /** 编辑已有连接；为空表示新建 */
+  editing: Connection | null;
+  kind: ConnectionKind;
+  groupId: string | null;
+}
+
+/** 分组按层级展开成带缩进的下拉选项 */
+export function groupOptions(groups: Group[]) {
+  const out: { value: string; label: string }[] = [{ value: "", label: "（不分组）" }];
+  const walk = (parentId: string | null, depth: number) => {
+    for (const g of groups.filter((g) => g.parentId === parentId)) {
+      out.push({ value: g.id, label: `${"　".repeat(depth)}${g.name}` });
+      walk(g.id, depth + 1);
+    }
+  };
+  walk(null, 0);
+  return out;
+}
+
+export function ConnectionDialog({ target, onClose }: { target: ConnectionDialogTarget; onClose: () => void }) {
+  const { groups, connections, saveConnection } = useConnections();
+  const editing = target.editing;
+
+  const [kind, setKind] = useState<ConnectionKind>(editing?.kind ?? target.kind);
+  const meta = KINDS[kind];
+  const [name, setName] = useState(editing?.name ?? "");
+  const [groupId, setGroupId] = useState(editing?.groupId ?? target.groupId ?? "");
+  const [env, setEnv] = useState<Env>(editing?.env ?? "local");
+  const [host, setHost] = useState(editing?.host ?? "");
+  const [port, setPort] = useState(editing?.port?.toString() ?? "");
+  const [username, setUsername] = useState(editing?.username ?? (kind === "ssh" ? "root" : ""));
+  const [driverMode, setDriverMode] = useState<DriverMode>(editing?.driverMode ?? meta.drivers[0]);
+  const [tunnelId, setTunnelId] = useState(editing?.tunnelId ?? "");
+  const [options, setOptions] = useState<Options>(editing?.options ?? {});
+  const [secrets, setSecrets] = useState<Partial<Record<SecretField, string>>>({});
+  const [clearSecrets, setClearSecrets] = useState<Partial<Record<SecretField, boolean>>>({});
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const opt = <T,>(key: string, fallback: T) => (options[key] as T | undefined) ?? fallback;
+  const setOpt = (key: string, value: unknown) => setOptions((o) => ({ ...o, [key]: value }));
+  const saved = (f: SecretField) => editing?.savedSecrets.includes(f) ?? false;
+
+  const changeKind = (k: ConnectionKind) => {
+    setKind(k);
+    setDriverMode(KINDS[k].drivers[0]);
+    setOptions({});
+    // 只替换上一个类型的默认用户名，不覆盖用户手填的值
+    setUsername((u) => (u === "" || u === "root" ? (k === "ssh" ? "root" : "") : u));
+  };
+
+  const sshConns = useMemo(
+    () => connections.filter((c) => c.kind === "ssh" && c.id !== editing?.id),
+    [connections, editing?.id],
+  );
+
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    const layout = meta.layout;
+    if (!name.trim()) return setError("请填写连接名称");
+    if (layout !== "sqlite" && layout !== "jdbc" && !host.trim()) return setError("请填写主机地址");
+    if (layout === "sqlite" && !opt("filePath", "")) return setError("请填写数据库文件路径");
+    if (layout === "jdbc" && !opt("jdbcUrl", "")) return setError("请填写 JDBC URL");
+    const portNum = port.trim() ? Number(port) : null;
+    if (portNum !== null && !(Number.isInteger(portNum) && portNum >= 1 && portNum <= 65535))
+      return setError("端口必须是 1–65535 的整数");
+
+    const input: ConnectionInput = {
+      groupId: groupId || null,
+      kind,
+      name: name.trim(),
+      host: host.trim(),
+      port: portNum ?? meta.defaultPort,
+      username: username.trim(),
+      env,
+      driverMode,
+      tunnelId: tunnelId || null,
+      options,
+    };
+    const changes: SecretChanges = {};
+    for (const f of ["password", "private_key", "passphrase"] as SecretField[]) {
+      if (secrets[f]) changes[f] = secrets[f];
+      else if (clearSecrets[f]) changes[f] = null;
+    }
+    setBusy(true);
+    try {
+      await saveConnection(editing?.id ?? null, input, changes);
+      onClose();
+    } catch (err) {
+      setError(String((err as { message?: string })?.message ?? err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const secretField = (field: SecretField, label: string) => (
+    <Field label={label} hint={saved(field) && !clearSecrets[field] ? "已加密保存；留空则保持不变" : undefined}>
+      <TextInput
+        type="password"
+        autoComplete="off"
+        value={secrets[field] ?? ""}
+        disabled={clearSecrets[field]}
+        placeholder={saved(field) ? "••••••••" : ""}
+        onChange={(e) => setSecrets((s) => ({ ...s, [field]: e.target.value }))}
+      />
+      {saved(field) && (
+        <Checkbox
+          label={`清除已保存的${label}`}
+          checked={!!clearSecrets[field]}
+          onChange={(v) => setClearSecrets((c) => ({ ...c, [field]: v }))}
+        />
+      )}
+    </Field>
+  );
+
+  const hostPort = (
+    <Field label="主机">
+      <span className="grid grid-cols-[1fr_88px] gap-2">
+        <TextInput value={host} onChange={(e) => setHost(e.target.value)} placeholder="IP 或域名" autoFocus={!!editing} />
+        <TextInput
+          value={port}
+          inputMode="numeric"
+          onChange={(e) => setPort(e.target.value.replace(/\D/g, ""))}
+          placeholder={meta.defaultPort?.toString() ?? "端口"}
+        />
+      </span>
+    </Field>
+  );
+
+  const usernameField = (label = "用户名", placeholder = "") => (
+    <Field label={label}>
+      <TextInput value={username} onChange={(e) => setUsername(e.target.value)} placeholder={placeholder} />
+    </Field>
+  );
+
+  const tunnelField = (
+    <Field
+      label={kind === "ssh" ? "跳板机" : "SSH 隧道"}
+      hint={kind === "ssh" ? "先登录跳板机，再从跳板机连到本机（可多级）" : "经由所选 SSH 连接转发到目标地址"}
+    >
+      <Select
+        value={tunnelId}
+        onChange={setTunnelId}
+        options={[
+          { value: "", label: "不使用（直连）" },
+          ...sshConns.map((c) => ({ value: c.id, label: `${c.name}（${c.username}@${c.host}）` })),
+        ]}
+      />
+    </Field>
+  );
+
+  const tlsField = (
+    <Field label="SSL / TLS">
+      <Select
+        value={opt("tls", "prefer")}
+        onChange={(v) => setOpt("tls", v)}
+        options={[
+          { value: "disable", label: "不使用" },
+          { value: "prefer", label: "优先使用（服务端支持时）" },
+          { value: "require", label: "必须使用" },
+          { value: "verify", label: "必须使用并校验证书" },
+        ]}
+      />
+    </Field>
+  );
+
+  const driverField =
+    meta.drivers.length > 1 ? (
+      <Field label="驱动" hint={driverMode === "jdbc" ? "老版本服务端无法用内置驱动连接时使用；首次使用会下载运行环境" : undefined}>
+        <Select
+          value={driverMode}
+          onChange={setDriverMode}
+          options={meta.drivers.map((d) => ({ value: d, label: DRIVER_LABEL[d] }))}
+        />
+      </Field>
+    ) : null;
+
+  const layoutFields = () => {
+    switch (meta.layout) {
+      case "ssh": {
+        const auth = opt<string>("auth", "password");
+        return (
+          <>
+            {hostPort}
+            {usernameField()}
+            <Field label="认证方式">
+              <Select value={auth} onChange={(v) => setOpt("auth", v)} options={SSH_AUTH} />
+            </Field>
+            {auth === "password" && secretField("password", "密码")}
+            {auth === "key" && (
+              <>
+                <Field
+                  label="私钥文件"
+                  hint={`支持 OpenSSH、PEM、PuTTY .ppk 格式${isMac ? "；选择框中按 ⌘⇧. 可显示隐藏文件" : ""}`}
+                >
+                  <FileInput
+                    title="选择私钥文件"
+                    value={opt("privateKeyPath", "")}
+                    onChange={(v) => setOpt("privateKeyPath", v)}
+                    placeholder="~/.ssh/id_ed25519"
+                    defaultDir="~/.ssh"
+                  />
+                </Field>
+                {secretField("passphrase", "私钥口令")}
+              </>
+            )}
+            {tunnelField}
+            <Field label="终端编码">
+              <Select
+                value={opt("encoding", "UTF-8")}
+                onChange={(v) => setOpt("encoding", v)}
+                options={ENCODINGS.map((e) => ({ value: e, label: e }))}
+              />
+            </Field>
+          </>
+        );
+      }
+      case "redis": {
+        const mode = opt<string>("mode", "standalone");
+        return (
+          <>
+            <Field label="模式">
+              <Select
+                value={mode}
+                onChange={(v) => setOpt("mode", v)}
+                options={[
+                  { value: "standalone", label: "单机" },
+                  { value: "sentinel", label: "哨兵 Sentinel" },
+                  { value: "cluster", label: "集群 Cluster" },
+                ]}
+              />
+            </Field>
+            {hostPort}
+            {mode === "sentinel" && (
+              <Field label="主节点名称">
+                <TextInput value={opt("sentinelMaster", "")} onChange={(e) => setOpt("sentinelMaster", e.target.value)} placeholder="mymaster" />
+              </Field>
+            )}
+            {usernameField("用户名", "Redis 6+ ACL，可留空")}
+            {secretField("password", "密码")}
+            {mode !== "cluster" && (
+              <Field label="默认数据库">
+                <TextInput
+                  value={String(opt("db", 0))}
+                  inputMode="numeric"
+                  onChange={(e) => setOpt("db", Number(e.target.value.replace(/\D/g, "") || 0))}
+                />
+              </Field>
+            )}
+            <Field label="SSL / TLS">
+              <Checkbox label="使用 TLS 连接" checked={opt("tls", false)} onChange={(v) => setOpt("tls", v)} />
+            </Field>
+            {tunnelField}
+          </>
+        );
+      }
+      case "sql":
+        return (
+          <>
+            {hostPort}
+            {usernameField()}
+            {secretField("password", "密码")}
+            {kind === "oracle" ? (
+              <Field label="服务名 / SID">
+                <span className="grid grid-cols-[96px_1fr] gap-2">
+                  <Select
+                    value={opt("oracleConnectBy", "service")}
+                    onChange={(v) => setOpt("oracleConnectBy", v)}
+                    options={[
+                      { value: "service", label: "服务名" },
+                      { value: "sid", label: "SID" },
+                    ]}
+                  />
+                  <TextInput value={opt("database", "")} onChange={(e) => setOpt("database", e.target.value)} placeholder="ORCLPDB1" />
+                </span>
+              </Field>
+            ) : (
+              <Field label="数据库">
+                <TextInput value={opt("database", "")} onChange={(e) => setOpt("database", e.target.value)} placeholder="可留空" />
+              </Field>
+            )}
+            {driverField}
+            {driverMode === "jdbc" && (
+              <Field label="JDBC URL" hint="留空则根据主机、端口、数据库自动生成">
+                <TextInput value={opt("jdbcUrl", "")} onChange={(e) => setOpt("jdbcUrl", e.target.value)} />
+              </Field>
+            )}
+            {tlsField}
+            {tunnelField}
+          </>
+        );
+      case "sqlite":
+        return (
+          <Field label="数据库文件">
+            <FileInput
+              title="选择 SQLite 数据库文件"
+              value={opt("filePath", "")}
+              onChange={(v) => setOpt("filePath", v)}
+              placeholder="/path/to/data.db"
+              filters={[
+                { name: "SQLite 数据库", extensions: ["db", "sqlite", "sqlite3", "db3"] },
+                { name: "所有文件", extensions: ["*"] },
+              ]}
+            />
+          </Field>
+        );
+      case "mongo":
+        return (
+          <>
+            {hostPort}
+            {usernameField("用户名", "可留空")}
+            {secretField("password", "密码")}
+            <Field label="数据库">
+              <TextInput value={opt("database", "")} onChange={(e) => setOpt("database", e.target.value)} placeholder="可留空" />
+            </Field>
+            <Field label="认证库">
+              <TextInput value={opt("authSource", "")} onChange={(e) => setOpt("authSource", e.target.value)} placeholder="admin" />
+            </Field>
+            <Field label="SSL / TLS">
+              <Checkbox label="使用 TLS 连接" checked={opt("tls", false)} onChange={(v) => setOpt("tls", v)} />
+            </Field>
+            {tunnelField}
+          </>
+        );
+      case "jdbc":
+        return (
+          <>
+            <Field label="驱动 JAR">
+              <FileInput
+                title="选择 JDBC 驱动"
+                value={opt("driverJar", "")}
+                onChange={(v) => setOpt("driverJar", v)}
+                placeholder="/path/to/driver.jar"
+                filters={[{ name: "JDBC 驱动", extensions: ["jar"] }]}
+              />
+            </Field>
+            <Field label="驱动类名">
+              <TextInput value={opt("driverClass", "")} onChange={(e) => setOpt("driverClass", e.target.value)} placeholder="com.example.Driver" />
+            </Field>
+            <Field label="JDBC URL" hint="密码请填在下方密码框，不要写进 URL">
+              <TextInput value={opt("jdbcUrl", "")} onChange={(e) => setOpt("jdbcUrl", e.target.value)} placeholder="jdbc:..." />
+            </Field>
+            {usernameField()}
+            {secretField("password", "密码")}
+            {tunnelField}
+          </>
+        );
+    }
+  };
+
+  return (
+    <Modal
+      open
+      onOpenChange={(o) => !o && onClose()}
+      title={editing ? `编辑连接 · ${editing.name}` : "新建连接"}
+      width={520}
+      footer={
+        <>
+          {error && <span className="mr-auto self-center text-[12px] text-danger">{error}</span>}
+          <Button onClick={onClose}>取消</Button>
+          <Button variant="primary" type="submit" form="conn-form" disabled={busy}>
+            保存
+          </Button>
+        </>
+      }
+    >
+      <form id="conn-form" onSubmit={submit} autoComplete="off">
+        <Field label="类型">
+          <span className="flex items-center gap-2">
+            <KindIcon kind={kind} size={20} />
+            <span className="flex-1">
+              <Select
+                value={kind}
+                onChange={changeKind}
+                disabled={!!editing}
+                options={KIND_ORDER.map((k) => ({ value: k, label: `${KINDS[k].category} · ${KINDS[k].label}` }))}
+              />
+            </span>
+          </span>
+        </Field>
+        <Field label="名称">
+          <TextInput autoFocus={!editing} value={name} onChange={(e) => setName(e.target.value)} placeholder="例如：生产-订单库" />
+        </Field>
+        <Field label="分组">
+          <Select value={groupId} onChange={setGroupId} options={groupOptions(groups)} />
+        </Field>
+        <Field label="环境" hint={env === "prod" ? "生产环境：标红显示，危险操作需二次确认" : undefined}>
+          <Select
+            value={env}
+            onChange={setEnv}
+            options={(Object.keys(ENV_LABEL) as Env[]).map((e) => ({ value: e, label: ENV_LABEL[e] }))}
+          />
+        </Field>
+        <div className="my-3 border-t border-line" />
+        {layoutFields()}
+      </form>
+    </Modal>
+  );
+}
