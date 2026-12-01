@@ -1,14 +1,17 @@
 import { useState } from "react";
 
-import { Button, Field, Modal, Select, TextInput } from "../../components/ui";
-import { errorMessage, importApi, type ImportItem, type ImportPreview, type ImportSource } from "../../lib/ipc";
+import { Button, Field, KindIcon, Modal, Select, TextInput } from "../../components/ui";
+import { errorMessage, importApi, type ImportItem, type ImportPreview, type ImportResult, type ImportSource } from "../../lib/ipc";
+import { KINDS } from "../../lib/kinds";
 import { isMac } from "../../lib/shortcuts";
 import { useConnections } from "../../stores/connections";
 import { groupOptions } from "./ConnectionDialog";
 
-const SOURCES: { value: ImportSource; label: string; hint: string; pick: "file" | "dir-or-file" | "none" }[] = [
-  { value: "ssh_config", label: "~/.ssh/config（OpenSSH）", hint: "读取 Host 条目，含 ProxyJump 跳板关系", pick: "none" },
+/** pick：none = 不需要文件；file-optional = 可留空用默认位置 */
+const SOURCES: { value: ImportSource; label: string; hint: string; pick: "file" | "dir-or-file" | "none" | "file-optional"; group: string }[] = [
+  { group: "SSH", value: "ssh_config", label: "~/.ssh/config（OpenSSH）", hint: "读取 Host 条目，含 ProxyJump 跳板关系", pick: "none" },
   {
+    group: "SSH",
     value: "xshell",
     label: "Xshell 会话（.xsh）",
     hint: isMac
@@ -16,8 +19,33 @@ const SOURCES: { value: ImportSource; label: string; hint: string; pick: "file" 
       : "默认在「文档\\NetSarang Computer\\<版本>\\Xshell\\Sessions」，可选整个文件夹或单个 .xsh",
     pick: "dir-or-file",
   },
-  { value: "moba_xterm", label: "MobaXterm 会话（.mxtsessions）", hint: "MobaXterm → Sessions → 右键 → Export，导出的文件", pick: "file" },
+  { group: "SSH", value: "moba_xterm", label: "MobaXterm 会话（.mxtsessions）", hint: "MobaXterm → Sessions → 右键 → Export，导出的文件", pick: "file" },
+  {
+    group: "数据库 / Redis",
+    value: "navicat",
+    label: "Navicat 连接（.ncx）",
+    hint: "Navicat → 文件 → 导出连接。支持 MySQL / PostgreSQL / Oracle / SQL Server / SQLite / MongoDB / Redis，分组和 SSH 隧道设置一并导入",
+    pick: "file",
+  },
+  {
+    group: "数据库 / Redis",
+    value: "dbeaver",
+    label: "DBeaver（data-sources.json）",
+    hint: isMac
+      ? "留空读取 ~/Library/DBeaverData/workspace6/General/.dbeaver/data-sources.json；分组、环境（开发 / 测试 / 生产）、SSH 隧道一并导入"
+      : "留空读取 %APPDATA%\\DBeaverData\\workspace6\\General\\.dbeaver\\data-sources.json；分组、环境、SSH 隧道一并导入",
+    pick: "file-optional",
+  },
+  {
+    group: "数据库 / Redis",
+    value: "data_grip",
+    label: "DataGrip / IntelliJ（dataSources.xml）",
+    hint: "项目目录下 .idea/dataSources.xml，或「导出设置」解压后的 settings/options/dataSources.xml；同目录的 dataSources.local.xml 会一并读取用户名",
+    pick: "file",
+  },
 ];
+
+const ENV_BADGE: Record<string, string> = { prod: "生产", test: "测试" };
 
 const AUTH_LABEL: Record<ImportItem["auth"], string> = {
   password: "密码",
@@ -36,7 +64,7 @@ export function ImportDialog({ onClose }: { onClose: () => void }) {
   const [groupId, setGroupId] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [result, setResult] = useState<{ created: number; groupsCreated: number; unresolvedJumps: string[] } | null>(null);
+  const [result, setResult] = useState<ImportResult | null>(null);
 
   const meta = SOURCES.find((s) => s.value === source)!;
 
@@ -46,7 +74,18 @@ export function ImportDialog({ onClose }: { onClose: () => void }) {
       multiple: false,
       directory: false,
       title: "选择要导入的文件",
-      filters: source === "xshell" ? [{ name: "Xshell 会话", extensions: ["xsh"] }] : source === "moba_xterm" ? [{ name: "MobaXterm 会话", extensions: ["mxtsessions"] }] : undefined,
+      filters:
+        source === "xshell"
+          ? [{ name: "Xshell 会话", extensions: ["xsh"] }]
+          : source === "moba_xterm"
+            ? [{ name: "MobaXterm 会话", extensions: ["mxtsessions"] }]
+            : source === "navicat"
+              ? [{ name: "Navicat 连接", extensions: ["ncx"] }]
+              : source === "dbeaver"
+                ? [{ name: "DBeaver 数据源", extensions: ["json"] }]
+                : source === "data_grip"
+                  ? [{ name: "DataGrip 数据源", extensions: ["xml"] }]
+                  : undefined,
     }).catch(() => null);
     if (typeof r === "string") setPath(r);
   };
@@ -97,7 +136,7 @@ export function ImportDialog({ onClose }: { onClose: () => void }) {
     <Modal
       open
       onOpenChange={(o) => !o && onClose()}
-      title="导入会话"
+      title="导入连接"
       width={640}
       footer={
         <>
@@ -114,7 +153,8 @@ export function ImportDialog({ onClose }: { onClose: () => void }) {
       {result ? (
         <div className="text-[12px] leading-relaxed">
           <p>
-            已导入 <b>{result.created}</b> 个连接{result.groupsCreated > 0 && <>，新建 {result.groupsCreated} 个分组</>}。
+            已导入 <b>{result.created}</b> 个连接{result.groupsCreated > 0 && <>，新建 {result.groupsCreated} 个分组</>}
+            {result.tunnelsCreated > 0 && <>，为 SSH 隧道自动创建了 {result.tunnelsCreated} 个跳板连接</>}。
           </p>
           <p className="mt-2 text-muted">密码没有导入（其他工具的密码是各自加密的）。首次连接时输入一次并勾选「记住」即可。</p>
           {result.unresolvedJumps.length > 0 && (
@@ -126,15 +166,28 @@ export function ImportDialog({ onClose }: { onClose: () => void }) {
       ) : (
         <>
           <Field label="来源">
-            <Select value={source} onChange={(v) => { setSource(v); setPreview(null); setPath(""); setError(null); }} options={SOURCES.map((s) => ({ value: s.value, label: s.label }))} />
+            <Select
+              value={source}
+              onChange={(v) => {
+                setSource(v);
+                setPreview(null);
+                setPath("");
+                setError(null);
+              }}
+              options={SOURCES.map((s) => ({ value: s.value, label: `${s.group} · ${s.label}` }))}
+            />
             <span className="text-[11px] text-muted">{meta.hint}</span>
           </Field>
           <Field label={meta.pick === "none" ? "文件" : "位置"}>
             <span className="flex gap-2">
-              <TextInput value={path} onChange={(e) => setPath(e.target.value)} placeholder={meta.pick === "none" ? "留空使用 ~/.ssh/config" : "选择或粘贴路径"} />
+              <TextInput
+                value={path}
+                onChange={(e) => setPath(e.target.value)}
+                placeholder={meta.pick === "none" ? "留空使用 ~/.ssh/config" : meta.pick === "file-optional" ? "留空使用默认位置，或选择文件" : "选择或粘贴路径"}
+              />
               {meta.pick !== "none" && <Button onClick={pick}>选文件…</Button>}
               {meta.pick === "dir-or-file" && <Button onClick={pickDir}>选文件夹…</Button>}
-              <Button variant="primary" disabled={busy || (meta.pick !== "none" && !path.trim())} onClick={scan}>
+              <Button variant="primary" disabled={busy || ((meta.pick === "file" || meta.pick === "dir-or-file") && !path.trim())} onClick={scan}>
                 读取
               </Button>
             </span>
@@ -162,6 +215,7 @@ export function ImportDialog({ onClose }: { onClose: () => void }) {
                   <thead className="sticky top-0 bg-panel text-left text-muted">
                     <tr>
                       <th className="w-6 px-2 py-1" />
+                      <th className="px-2 py-1">类型</th>
                       <th className="px-2 py-1">名称</th>
                       <th className="px-2 py-1">地址</th>
                       <th className="px-2 py-1">用户</th>
@@ -187,15 +241,36 @@ export function ImportDialog({ onClose }: { onClose: () => void }) {
                             }
                           />
                         </td>
-                        <td className="selectable px-2 py-1">{it.name}</td>
+                        <td className="px-2 py-1">
+                          <span className="flex items-center gap-1.5 whitespace-nowrap">
+                            <KindIcon kind={it.kind} size={14} />
+                            {KINDS[it.kind]?.label ?? it.kind}
+                          </span>
+                        </td>
+                        <td className="selectable px-2 py-1">
+                          {it.name}
+                          {it.env && ENV_BADGE[it.env] && <span className="ml-1 rounded bg-danger/15 px-1 text-[10px] text-danger">{ENV_BADGE[it.env]}</span>}
+                        </td>
                         <td className="selectable px-2 py-1 font-mono">
-                          {it.host}
-                          {it.port !== 22 ? `:${it.port}` : ""}
+                          {it.kind === "sqlite" ? (
+                            String(it.options.filePath ?? "")
+                          ) : (
+                            <>
+                              {it.host}
+                              {it.port && it.port !== (KINDS[it.kind]?.defaultPort ?? 22) ? `:${it.port}` : ""}
+                              {typeof it.options.database === "string" && it.options.database && <span className="text-muted">/{it.options.database}</span>}
+                            </>
+                          )}
                           {it.jump && <span className="ml-1 text-muted">经 {it.jump}</span>}
+                          {it.ssh && (
+                            <span className="ml-1 text-muted" title={`SSH 隧道：${it.ssh.username ? it.ssh.username + "@" : ""}${it.ssh.host}:${it.ssh.port}`}>
+                              经 SSH {it.ssh.host}
+                            </span>
+                          )}
                         </td>
                         <td className="selectable px-2 py-1">{it.username || <span className="text-muted">—</span>}</td>
                         <td className="px-2 py-1">
-                          {AUTH_LABEL[it.auth]}
+                          {it.kind === "ssh" ? AUTH_LABEL[it.auth] : "密码"}
                           {it.keyPath && <span className="ml-1 font-mono text-[11px] text-muted" title={it.keyPath}>🔑</span>}
                         </td>
                         <td className="px-2 py-1 text-muted">{it.folder.join(" / ")}</td>
@@ -214,7 +289,7 @@ export function ImportDialog({ onClose }: { onClose: () => void }) {
                   </ul>
                 </details>
               )}
-              <p className="mt-2 text-[11px] text-muted">不会读取其他工具保存的密码；私钥路径原样带过来，Windows 路径需在本机重新选择文件。</p>
+              <p className="mt-2 text-[11px] text-muted">不会读取其他工具保存的密码（包括 SSH 隧道的密码）；私钥路径原样带过来，Windows 路径需在本机重新选择文件。</p>
             </>
           )}
         </>

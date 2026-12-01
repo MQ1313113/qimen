@@ -12,29 +12,85 @@ use crate::error::{AppError, AppResult};
 use crate::model::{ConnectionInput, ConnectionKind, DriverMode, Env};
 use crate::store::Store;
 
+mod db;
+
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Source {
     SshConfig,
     Xshell,
     MobaXterm,
+    /// Navicat「导出连接」生成的 .ncx
+    Navicat,
+    /// DBeaver 的 data-sources.json
+    Dbeaver,
+    /// DataGrip / IntelliJ 的 dataSources.xml
+    DataGrip,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ImportItem {
     pub name: String,
+    /// 连接类型（`ConnectionKind` 的字符串形式，如 ssh / mysql / redis）
+    #[serde(default = "default_kind")]
+    pub kind: String,
     pub host: String,
     pub port: u16,
     pub username: String,
-    /// password / key / agent / unknown
+    /// password / key / agent / interactive / unknown（SSH 连接的认证方式；数据库连接恒为 password）
     pub auth: String,
     pub key_path: Option<String>,
     /// 来源工具里的文件夹路径（用 / 分隔），导入时建成分组
     pub folder: Vec<String>,
-    /// ProxyJump 等跳板的别名（同批次里按名称解析）
+    /// ProxyJump 等跳板的别名（同批次里按名称解析，仅 SSH）
     pub jump: Option<String>,
     pub note: Option<String>,
+    /// 类型专有选项（database / filePath / db / tls / authSource / oracleConnectBy …），原样写入连接的 options
+    #[serde(default)]
+    pub options: serde_json::Map<String, serde_json::Value>,
+    /// 环境标记：local / test / prod（DBeaver 的连接类型）
+    #[serde(default)]
+    pub env: Option<String>,
+    /// 来源工具里内嵌的 SSH 隧道设置（Navicat / DBeaver）；导入时建成单独的 SSH 连接并关联
+    #[serde(default)]
+    pub ssh: Option<SshTunnelSpec>,
+}
+
+fn default_kind() -> String {
+    "ssh".into()
+}
+
+impl Default for ImportItem {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            kind: default_kind(),
+            host: String::new(),
+            port: 22,
+            username: String::new(),
+            auth: "password".into(),
+            key_path: None,
+            folder: Vec::new(),
+            jump: None,
+            note: None,
+            options: Default::default(),
+            env: None,
+            ssh: None,
+        }
+    }
+}
+
+/// 数据库连接内嵌的 SSH 隧道
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SshTunnelSpec {
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    /// password / key / agent
+    pub auth: String,
+    pub key_path: Option<String>,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -170,6 +226,7 @@ pub fn parse_ssh_config(text: &str) -> Preview {
                 folder: vec![],
                 jump,
                 note,
+                ..Default::default()
             });
         }
     }
@@ -262,6 +319,7 @@ pub fn parse_xsh(name: &str, text: &str, folder: &[String]) -> Result<ImportItem
             (Some(n), Some(d)) => Some(format!("{n}；备注：{d}")),
             (n, d) => n.or(d),
         },
+        ..Default::default()
     })
 }
 
@@ -331,6 +389,7 @@ pub fn parse_mxtsessions(text: &str) -> Preview {
                 folder: folder.clone(),
                 jump: None,
                 note: Some("密码未导入，首次连接时输入并勾选记住".into()),
+                ..Default::default()
             });
         }
     }
@@ -365,6 +424,9 @@ pub fn scan(source: Source, path: Option<&Path>) -> AppResult<Preview> {
             scan_xshell(path.ok_or_else(|| AppError::Invalid("请选择 .xsh 文件或 Sessions 文件夹".into()))?)
         }
         Source::MobaXterm => scan_mobaxterm(path.ok_or_else(|| AppError::Invalid("请选择 .mxtsessions 文件".into()))?),
+        Source::Navicat => db::scan_navicat(path.ok_or_else(|| AppError::Invalid("请选择 Navicat 导出的 .ncx 文件".into()))?),
+        Source::Dbeaver => db::scan_dbeaver(path),
+        Source::DataGrip => db::scan_datagrip(path.ok_or_else(|| AppError::Invalid("请选择 dataSources.xml".into()))?),
     }
 }
 
@@ -373,6 +435,8 @@ pub fn scan(source: Source, path: Option<&Path>) -> AppResult<Preview> {
 pub struct ImportResult {
     pub created: usize,
     pub groups_created: usize,
+    /// 为内嵌隧道自动创建的 SSH 连接数
+    pub tunnels_created: usize,
     /// 跳板别名找不到对应条目的连接
     pub unresolved_jumps: Vec<String>,
 }
@@ -405,37 +469,101 @@ pub fn apply(store: &Store, items: &[ImportItem], root_group: Option<&str>) -> A
     // 先建所有连接，再回填跳板（跳板可能在后面）
     let mut created_ids: HashMap<String, String> = HashMap::new();
     let mut created = 0;
+    let mut tunnels_created = 0;
+    // 内嵌的 SSH 隧道：同一台跳板只建一条；本机已有同主机 / 端口 / 用户的 SSH 连接则直接复用
+    let mut tunnel_ids: HashMap<(String, u16, String), String> = tree
+        .connections
+        .iter()
+        .filter(|c| c.kind == ConnectionKind::Ssh)
+        .map(|c| ((c.host.clone(), c.port.unwrap_or(22), c.username.clone()), c.id.clone()))
+        .collect();
     for it in items {
         let group_id = ensure_folder(&it.folder)?;
-        let mut options = serde_json::Map::new();
-        options.insert(
-            "auth".into(),
-            serde_json::Value::String(
-                match it.auth.as_str() {
-                    "key" => "key",
-                    "agent" => "agent",
-                    "interactive" => "interactive",
-                    _ => "password",
-                }
-                .into(),
-            ),
-        );
-        if let Some(k) = &it.key_path {
-            options.insert("privateKeyPath".into(), serde_json::Value::String(k.clone()));
+        let kind: ConnectionKind =
+            it.kind.parse().map_err(|_| AppError::Invalid(format!("{}：未知的连接类型 {}", it.name, it.kind)))?;
+        let mut options = it.options.clone();
+        if kind == ConnectionKind::Ssh {
+            options.insert(
+                "auth".into(),
+                serde_json::Value::String(
+                    match it.auth.as_str() {
+                        "key" => "key",
+                        "agent" => "agent",
+                        "interactive" => "interactive",
+                        _ => "password",
+                    }
+                    .into(),
+                ),
+            );
+            if let Some(k) = &it.key_path {
+                options.insert("privateKeyPath".into(), serde_json::Value::String(k.clone()));
+            }
         }
         if let Some(n) = &it.note {
             options.insert("importNote".into(), serde_json::Value::String(n.clone()));
         }
+        let tunnel_id = match &it.ssh {
+            Some(t) => {
+                let key = (t.host.clone(), t.port, t.username.clone());
+                let id = match tunnel_ids.get(&key) {
+                    Some(id) => id.clone(),
+                    None => {
+                        let mut o = serde_json::Map::new();
+                        o.insert(
+                            "auth".into(),
+                            serde_json::Value::String(
+                                match t.auth.as_str() {
+                                    "key" => "key",
+                                    "agent" => "agent",
+                                    _ => "password",
+                                }
+                                .into(),
+                            ),
+                        );
+                        if let Some(k) = &t.key_path {
+                            o.insert("privateKeyPath".into(), serde_json::Value::String(k.clone()));
+                        }
+                        o.insert(
+                            "importNote".into(),
+                            serde_json::Value::String(format!("由「{}」的 SSH 隧道设置自动创建；密码未导入", it.name)),
+                        );
+                        let c = store.create_connection(&ConnectionInput {
+                            group_id: group_id.clone(),
+                            kind: ConnectionKind::Ssh,
+                            name: format!("跳板 {}", t.host),
+                            host: t.host.clone(),
+                            port: Some(t.port),
+                            username: t.username.clone(),
+                            env: Env::Local,
+                            driver_mode: DriverMode::Native,
+                            tunnel_id: None,
+                            options: serde_json::Value::Object(o),
+                        })?;
+                        tunnels_created += 1;
+                        tunnel_ids.insert(key, c.id.clone());
+                        c.id
+                    }
+                };
+                Some(id)
+            }
+            None => None,
+        };
+        let env = it.env.as_deref().and_then(|e| e.parse::<Env>().ok()).unwrap_or(Env::Local);
+        let driver_mode = if matches!(kind, ConnectionKind::Oracle | ConnectionKind::Dameng | ConnectionKind::CustomJdbc) {
+            DriverMode::Jdbc
+        } else {
+            DriverMode::Native
+        };
         let input = ConnectionInput {
             group_id,
-            kind: ConnectionKind::Ssh,
+            kind,
             name: it.name.clone(),
             host: it.host.clone(),
-            port: Some(it.port),
+            port: (it.port > 0).then_some(it.port),
             username: it.username.clone(),
-            env: Env::Local,
-            driver_mode: DriverMode::Native,
-            tunnel_id: None,
+            env,
+            driver_mode,
+            tunnel_id,
             options: serde_json::Value::Object(options),
         };
         let c = store.create_connection(&input)?;
@@ -465,7 +593,7 @@ pub fn apply(store: &Store, items: &[ImportItem], root_group: Option<&str>) -> A
         };
         store.update_connection(conn_id, &input)?;
     }
-    Ok(ImportResult { created, groups_created, unresolved_jumps: unresolved })
+    Ok(ImportResult { created, groups_created, tunnels_created, unresolved_jumps: unresolved })
 }
 
 #[cfg(test)]
@@ -571,6 +699,7 @@ Host proxycmd
                 folder: vec![],
                 jump: None,
                 note: None,
+                ..Default::default()
             },
             ImportItem {
                 name: "web".into(),
@@ -582,6 +711,7 @@ Host proxycmd
                 folder: vec!["生产".into(), "前端".into()],
                 jump: Some("jump".into()),
                 note: None,
+                ..Default::default()
             },
             ImportItem {
                 name: "api".into(),
@@ -593,6 +723,7 @@ Host proxycmd
                 folder: vec!["生产".into()],
                 jump: Some("missing".into()),
                 note: None,
+                ..Default::default()
             },
         ];
         let r = apply(&store, &items, Some(&root.id)).unwrap();
@@ -610,5 +741,53 @@ Host proxycmd
         // 再导一次：分组复用，不重复创建
         let r2 = apply(&store, &items[1..2], Some(&root.id)).unwrap();
         assert_eq!(r2.groups_created, 0);
+    }
+
+    #[test]
+    fn apply_db_items_create_and_reuse_tunnels() {
+        let store = Store::open_in_memory().unwrap();
+        let tunnel = SshTunnelSpec { host: "203.0.113.10".into(), port: 2222, username: "deploy".into(), auth: "key".into(), key_path: Some("~/.ssh/k".into()) };
+        let mut mysql = ImportItem {
+            name: "订单库".into(),
+            kind: "mysql".into(),
+            host: "10.0.0.5".into(),
+            port: 3306,
+            username: "app".into(),
+            folder: vec!["生产".into()],
+            env: Some("prod".into()),
+            ssh: Some(tunnel.clone()),
+            ..Default::default()
+        };
+        mysql.options.insert("database".into(), serde_json::Value::String("orders".into()));
+        let mut redis = ImportItem { name: "cache".into(), kind: "redis".into(), host: "r".into(), port: 6379, ssh: Some(tunnel.clone()), ..Default::default() };
+        redis.options.insert("db".into(), serde_json::Value::from(3));
+        let mut sqlite = ImportItem { name: "本地".into(), kind: "sqlite".into(), host: String::new(), port: 0, ..Default::default() };
+        sqlite.options.insert("filePath".into(), serde_json::Value::String("/tmp/a.db".into()));
+        let oracle = ImportItem { name: "ERP".into(), kind: "oracle".into(), host: "ora".into(), port: 1521, username: "erp".into(), ..Default::default() };
+
+        let r = apply(&store, &[mysql, redis, sqlite, oracle], None).unwrap();
+        assert_eq!((r.created, r.tunnels_created, r.groups_created), (4, 1, 1), "两条共用一台跳板只建一条");
+        let tree = store.list_tree().unwrap();
+        let jump = tree.connections.iter().find(|c| c.kind == ConnectionKind::Ssh).expect("应自动创建跳板连接");
+        assert_eq!((jump.host.as_str(), jump.port, jump.username.as_str()), ("203.0.113.10", Some(2222), "deploy"));
+        assert_eq!(jump.options["auth"], "key");
+        let m = tree.connections.iter().find(|c| c.name == "订单库").unwrap();
+        assert_eq!((m.kind, m.env, m.tunnel_id.as_deref()), (ConnectionKind::Mysql, Env::Prod, Some(jump.id.as_str())));
+        assert_eq!(m.options["database"], "orders");
+        let c = tree.connections.iter().find(|c| c.name == "cache").unwrap();
+        assert_eq!((c.kind, c.tunnel_id.as_deref()), (ConnectionKind::Redis, Some(jump.id.as_str())));
+        let s = tree.connections.iter().find(|c| c.name == "本地").unwrap();
+        assert_eq!((s.kind, s.port, s.options["filePath"].as_str()), (ConnectionKind::Sqlite, None, Some("/tmp/a.db")));
+        let o = tree.connections.iter().find(|c| c.name == "ERP").unwrap();
+        assert_eq!(o.driver_mode, DriverMode::Jdbc);
+
+        // 再导入一个同跳板的库：复用已有的跳板连接，不再新建
+        let pg = ImportItem { name: "报表".into(), kind: "postgres".into(), host: "pg".into(), port: 5432, ssh: Some(tunnel), ..Default::default() };
+        let r2 = apply(&store, &[pg], None).unwrap();
+        assert_eq!(r2.tunnels_created, 0);
+        assert_eq!(store.list_tree().unwrap().connections.iter().filter(|c| c.kind == ConnectionKind::Ssh).count(), 1);
+        // 未知类型报错
+        let bad = ImportItem { name: "x".into(), kind: "foo".into(), host: "h".into(), ..Default::default() };
+        assert!(matches!(apply(&store, &[bad], None), Err(AppError::Invalid(_))));
     }
 }

@@ -193,32 +193,56 @@ test("rz/sz：服务器 sz 时弹出保存位置选择，rz 时弹出文件选�
   ]);
 });
 
-test("导入会话：读取预览、取消勾选、导入到分组", async ({ page }) => {
+test("导入连接：SSH 与数据库混合预览、取消勾选、导入到分组并自动建跳板", async ({ page }) => {
   await page.getByTitle("新建分组").click();
   await page.getByRole("dialog").getByRole("textbox").fill("旧工具");
   await page.getByRole("button", { name: "确定" }).click();
 
   await page.getByTitle(/导入会话/).click();
-  const dlg = page.getByRole("dialog", { name: "导入会话" });
+  const dlg = page.getByRole("dialog", { name: "导入连接" });
+  // 来源列表里有数据库工具
+  await expect(dlg.locator("select").first().locator("option", { hasText: "Navicat" })).toHaveCount(1);
+  await expect(dlg.locator("select").first().locator("option", { hasText: "DBeaver" })).toHaveCount(1);
+  await expect(dlg.locator("select").first().locator("option", { hasText: "DataGrip" })).toHaveCount(1);
+  await dlg.locator("select").first().selectOption("navicat");
+  // Navicat 必须先选文件
+  await expect(dlg.getByRole("button", { name: "读取" })).toBeDisabled();
+  await dlg.getByRole("button", { name: "选文件…" }).click();
   await dlg.getByRole("button", { name: "读取" }).click();
-  await expect(dlg.getByText("找到 3 条，已选 3 条")).toBeVisible();
+
+  await expect(dlg.getByText("找到 5 条，已选 5 条")).toBeVisible();
   await expect(dlg.getByText("经 jump")).toBeVisible();
+  // 数据库条目：类型、库名、环境标记、内嵌隧道
+  const mysqlRow = dlg.getByRole("row", { name: /订单库/ });
+  await expect(mysqlRow).toContainText("MySQL");
+  await expect(mysqlRow).toContainText("/orders");
+  await expect(mysqlRow).toContainText("经 SSH 203.0.113.10");
+  await expect(mysqlRow).toContainText("生产");
+  await expect(dlg.getByRole("row", { name: /cache/ })).toContainText("Redis");
+  await expect(dlg.getByRole("row", { name: /cache/ })).toContainText("r.local:6380");
   await dlg.getByText("已跳过 1 条").click();
   await expect(dlg.getByText("*.internal：通配符主机")).toBeVisible();
   await dlg.getByLabel("导入 telnet-old").uncheck();
-  await expect(dlg.getByText("找到 3 条，已选 2 条")).toBeVisible();
+  await expect(dlg.getByText("找到 5 条，已选 4 条")).toBeVisible();
   await dlg.locator("select").nth(1).selectOption({ label: "旧工具" });
   await page.screenshot({ path: "e2e/shots/14-import.png" });
-  await dlg.getByRole("button", { name: "导入 2 项" }).click();
-  await expect(dlg.getByText(/已导入 2 个连接/)).toBeVisible();
+  await dlg.getByRole("button", { name: "导入 4 项" }).click();
+  await expect(dlg.getByText(/已导入 4 个连接/)).toBeVisible();
+  await expect(dlg.getByText(/自动创建了 1 个跳板连接/)).toBeVisible();
   await dlg.getByRole("button", { name: "完成" }).click();
 
   await expect(page.getByRole("treeitem", { name: /jump/ })).toBeVisible();
-  await expect(page.getByRole("treeitem", { name: /web/ })).toBeVisible();
+  await expect(page.getByRole("treeitem", { name: /订单库/ })).toBeVisible();
+  await expect(page.getByRole("treeitem", { name: /cache/ })).toBeVisible();
+  await expect(page.getByRole("treeitem", { name: /跳板 203\.0\.113\.10/ })).toBeVisible();
   await expect(page.getByRole("treeitem", { name: /telnet-old/ })).toHaveCount(0);
-  const applied = await page.evaluate(() => (window as unknown as { __QIMEN_MOCK__: { importApplied: { items: { name: string }[]; groupId: string | null } } }).__QIMEN_MOCK__.importApplied);
-  expect(applied.items.map((i) => i.name)).toEqual(["jump", "web"]);
-  expect(applied.groupId).not.toBeNull();
+  const m = await page.evaluate(() => (window as unknown as { __QIMEN_MOCK__: { importScans: { source: string; path: string | null }[]; importApplied: { items: { name: string; kind: string }[]; groupId: string | null }; connections: { name: string; kind: string; tunnelId: string | null }[] } }).__QIMEN_MOCK__);
+  expect(m.importScans.at(-1)).toMatchObject({ source: "navicat", path: "/Users/test/.ssh/id_ed25519" });
+  expect(m.importApplied.items.map((i) => `${i.kind}:${i.name}`)).toEqual(["ssh:jump", "ssh:web", "mysql:订单库", "redis:cache"]);
+  expect(m.importApplied.groupId).not.toBeNull();
+  const order = m.connections.find((c) => c.name === "订单库")!;
+  const jump = m.connections.find((c) => c.name === "跳板 203.0.113.10")!;
+  expect(order.tunnelId).toBe(jump.id);
 });
 
 test("备份：导出需口令一致；恢复校验口令，跳过已存在的连接", async ({ page }) => {

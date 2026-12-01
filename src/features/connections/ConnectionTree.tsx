@@ -220,7 +220,7 @@ export function ConnectionTree({ searchRef }: { searchRef: React.RefObject<HTMLI
         <button className="rounded p-1 text-muted hover:bg-hover" title="新建分组" onClick={() => setDialog({ type: "newGroup", parentId: null })}>
           <FolderPlus size={15} />
         </button>
-        <button className="rounded p-1 text-muted hover:bg-hover" title="导入会话（ssh config / Xshell / MobaXterm）" onClick={() => setDialog({ type: "import" })}>
+        <button className="rounded p-1 text-muted hover:bg-hover" title="导入会话与数据库连接（ssh config / Xshell / MobaXterm / Navicat / DBeaver / DataGrip）" onClick={() => setDialog({ type: "import" })}>
           <Import size={15} />
         </button>
       </div>
@@ -250,7 +250,7 @@ export function ConnectionTree({ searchRef }: { searchRef: React.RefObject<HTMLI
             <MenuItem onSelect={() => newConn("ssh", null)}>新建连接…</MenuItem>
             <MenuItem onSelect={() => setDialog({ type: "newGroup", parentId: null })}>新建分组…</MenuItem>
             <ContextMenu.Separator className="my-1 h-px bg-line" />
-            <MenuItem onSelect={() => setDialog({ type: "import" })}>导入会话…</MenuItem>
+            <MenuItem onSelect={() => setDialog({ type: "import" })}>导入连接…</MenuItem>
           </ContextMenu.Content>
         </ContextMenu.Portal>
       </ContextMenu.Root>

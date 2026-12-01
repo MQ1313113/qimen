@@ -287,9 +287,11 @@
       if (path && path.includes("empty")) return err("invalid", "该位置没有找到 .xsh 会话文件");
       return {
         items: [
-          { name: "jump", host: "203.0.113.10", port: 2222, username: "deploy", auth: "key", keyPath: "~/.ssh/jump_key", folder: [], jump: null, note: null },
-          { name: "web", host: "10.0.0.8", port: 22, username: "root", auth: "password", keyPath: null, folder: ["生产"], jump: "jump", note: "密码未导入，首次连接时输入并勾选记住" },
-          { name: "telnet-old", host: "10.0.0.2", port: 23, username: "", auth: "unknown", keyPath: null, folder: [], jump: null, note: null },
+          { name: "jump", kind: "ssh", host: "203.0.113.10", port: 2222, username: "deploy", auth: "key", keyPath: "~/.ssh/jump_key", folder: [], jump: null, note: null, options: {}, env: null, ssh: null },
+          { name: "web", kind: "ssh", host: "10.0.0.8", port: 22, username: "root", auth: "password", keyPath: null, folder: ["生产"], jump: "jump", note: "密码未导入，首次连接时输入并勾选记住", options: {}, env: null, ssh: null },
+          { name: "telnet-old", kind: "ssh", host: "10.0.0.2", port: 23, username: "", auth: "unknown", keyPath: null, folder: [], jump: null, note: null, options: {}, env: null, ssh: null },
+          { name: "订单库", kind: "mysql", host: "10.0.0.5", port: 3306, username: "app", auth: "password", keyPath: null, folder: ["生产", "数据库"], jump: null, note: "密码未导入，首次连接时输入并勾选记住", options: { database: "orders", tls: "require" }, env: "prod", ssh: { host: "203.0.113.10", port: 2222, username: "deploy", auth: "key", keyPath: "/Users/test/.ssh/id_ed25519" } },
+          { name: "cache", kind: "redis", host: "r.local", port: 6380, username: "", auth: "password", keyPath: null, folder: [], jump: null, note: null, options: { db: 3 }, env: null, ssh: null },
         ],
         skipped: ["*.internal：通配符主机，无法对应单台服务器"],
       };
@@ -297,10 +299,23 @@
     import_apply: ({ items, groupId }) => {
       db.importApplied = { items, groupId };
       const now = Date.now();
+      const tunnels = new Map();
       for (const it of items) {
-        db.connections.push({ id: id(), groupId: groupId ?? null, kind: "ssh", name: it.name, host: it.host, port: it.port, username: it.username, env: "local", driverMode: "native", tunnelId: null, options: { auth: it.auth === "unknown" ? "password" : it.auth }, sort: 0, createdAt: now, updatedAt: now });
+        let tunnelId = null;
+        if (it.ssh) {
+          const key = `${it.ssh.host}:${it.ssh.port}:${it.ssh.username}`;
+          if (!tunnels.has(key)) {
+            const t = { id: id(), groupId: groupId ?? null, kind: "ssh", name: `跳板 ${it.ssh.host}`, host: it.ssh.host, port: it.ssh.port, username: it.ssh.username, env: "local", driverMode: "native", tunnelId: null, options: { auth: it.ssh.auth }, sort: 0, createdAt: now, updatedAt: now };
+            db.connections.push(t);
+            tunnels.set(key, t.id);
+          }
+          tunnelId = tunnels.get(key);
+        }
+        const kind = it.kind ?? "ssh";
+        const options = kind === "ssh" ? { ...it.options, auth: it.auth === "unknown" ? "password" : it.auth } : { ...it.options };
+        db.connections.push({ id: id(), groupId: groupId ?? null, kind, name: it.name, host: it.host, port: it.port || null, username: it.username, env: it.env ?? "local", driverMode: kind === "oracle" ? "jdbc" : "native", tunnelId, options, sort: 0, createdAt: now, updatedAt: now });
       }
-      return { created: items.length, groupsCreated: new Set(items.flatMap((i) => i.folder)).size, unresolvedJumps: items.some((i) => i.name === "web") && !items.some((i) => i.name === "jump") ? ["web → jump"] : [] };
+      return { created: items.length, groupsCreated: new Set(items.flatMap((i) => i.folder)).size, tunnelsCreated: tunnels.size, unresolvedJumps: items.some((i) => i.name === "web") && !items.some((i) => i.name === "jump") ? ["web → jump"] : [] };
     },
     backup_export: ({ path, password }) => {
       if (password.length < 6) return err("invalid", "参数无效：备份口令至少 6 个字符");

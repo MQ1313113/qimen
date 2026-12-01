@@ -212,10 +212,20 @@ export const sftpApi = {
 
 // ---------- 导入 ----------
 
-export type ImportSource = "ssh_config" | "xshell" | "moba_xterm";
+export type ImportSource = "ssh_config" | "xshell" | "moba_xterm" | "navicat" | "dbeaver" | "data_grip";
+
+/** 数据库连接内嵌的 SSH 隧道（Navicat / DBeaver） */
+export interface ImportSshTunnel {
+  host: string;
+  port: number;
+  username: string;
+  auth: "password" | "key" | "agent";
+  keyPath: string | null;
+}
 
 export interface ImportItem {
   name: string;
+  kind: ConnectionKind;
   host: string;
   port: number;
   username: string;
@@ -224,6 +234,10 @@ export interface ImportItem {
   folder: string[];
   jump: string | null;
   note: string | null;
+  /** 类型专有选项（database / filePath / db / tls …） */
+  options: Record<string, unknown>;
+  env: Env | null;
+  ssh: ImportSshTunnel | null;
 }
 
 export interface ImportPreview {
@@ -234,6 +248,7 @@ export interface ImportPreview {
 export interface ImportResult {
   created: number;
   groupsCreated: number;
+  tunnelsCreated: number;
   unresolvedJumps: string[];
 }
 
