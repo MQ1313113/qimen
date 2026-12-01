@@ -29,6 +29,10 @@ pub enum SessionEvent {
         route: String,
         banner: Option<String>,
     },
+    /// 端口转发的启动结果
+    Forwards {
+        items: Vec<crate::tunnel::ForwardStatus>,
+    },
     /// 会话结束
     Closed {
         reason: CloseReason,

@@ -384,3 +384,141 @@ async fn large_output_completes() {
     assert!(text.contains("END_MARK"));
     assert!(out.len() > 20_000_000, "收到 {} 字节", out.len());
 }
+
+// ---------------- 端口转发 / 共享连接池 ----------------
+
+/// 本地回显服务：收到什么就发回什么
+async fn echo_server() -> u16 {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = l.accept().await else { break };
+            tokio::spawn(async move {
+                let (mut r, mut w) = s.split();
+                let _ = tokio::io::copy(&mut r, &mut w).await;
+            });
+        }
+    });
+    port
+}
+
+async fn roundtrip(port: u16, payload: &[u8]) -> Vec<u8> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let (mut r, mut w) = s.into_split();
+    let data = payload.to_vec();
+    let writer = tokio::spawn(async move {
+        w.write_all(&data).await.unwrap();
+        w.shutdown().await.unwrap();
+    });
+    let mut out = Vec::new();
+    tokio::time::timeout(Duration::from_secs(30), r.read_to_end(&mut out)).await.expect("转发读取超时").unwrap();
+    writer.await.unwrap();
+    out
+}
+
+#[tokio::test]
+#[ignore]
+async fn local_port_forward() {
+    use crate::tunnel::{ForwardSpec, start_forward, start_forwards};
+    let s = sshd("", "ed25519");
+    let echo = echo_server().await;
+    let e = env();
+    let c = ctx(&e, Arc::new(ScriptedAsker::new(vec![accept(false)])));
+    let link = Arc::new(connect_chain(&[hop("srv", s.port, key_auth("ed25519_plain", None))], &c).await.unwrap());
+
+    let f = start_forward(link.clone(), "127.0.0.1", 0, "127.0.0.1".into(), echo).await.unwrap();
+    let port = f.local_addr.port();
+    assert_eq!(roundtrip(port, b"ping").await, b"ping");
+    // 大数据 + 多个并发连接
+    let big: Vec<u8> = (0..8_000_000u32).map(|i| (i * 31 % 251) as u8).collect();
+    let (a, b) = tokio::join!(roundtrip(port, &big), roundtrip(port, b"second"));
+    assert!(a == big, "大数据经转发后不一致（{} / {} 字节）", a.len(), big.len());
+    assert_eq!(b, b"second");
+
+    // 端口被占用：给出明确提示，且不影响其他条目
+    let specs = vec![
+        ForwardSpec {
+            bind_host: "127.0.0.1".into(),
+            bind_port: port,
+            remote_host: "127.0.0.1".into(),
+            remote_port: echo,
+        },
+        ForwardSpec { bind_host: "127.0.0.1".into(), bind_port: 0, remote_host: "127.0.0.1".into(), remote_port: echo },
+        ForwardSpec { bind_host: "127.0.0.1".into(), bind_port: 0, remote_host: "".into(), remote_port: 0 },
+    ];
+    let (running, statuses) = start_forwards(link.clone(), &specs).await;
+    assert!(statuses[0].error.as_deref().unwrap().contains("已被占用"), "{:?}", statuses[0]);
+    assert!(statuses[1].error.is_none());
+    assert!(statuses[2].error.is_some());
+    assert_eq!(running.len(), 1);
+    assert_eq!(roundtrip(statuses[1].local_port.unwrap(), b"ok").await, b"ok");
+
+    // 远端不可达：本地连接被关闭，不会卡住
+    let dead = start_forward(link.clone(), "127.0.0.1", 0, "127.0.0.1".into(), free_port()).await.unwrap();
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut sock = tokio::net::TcpStream::connect(dead.local_addr).await.unwrap();
+        let _ = sock.write_all(b"x").await;
+        let mut buf = Vec::new();
+        // 正常关闭（EOF）或被重置都可以，关键是不会一直挂着
+        let r = tokio::time::timeout(Duration::from_secs(20), sock.read_to_end(&mut buf)).await.expect("应很快被关闭");
+        assert!(r.is_err() || buf.is_empty());
+    }
+
+    // 停止转发后端口释放
+    drop(f);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_err(), "转发停止后端口应关闭");
+    link.disconnect().await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn shared_link_pool() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use crate::tunnel::{TunnelManager, set_test_linger};
+    set_test_linger(Duration::from_millis(300));
+    let s = sshd("", "ed25519");
+    let echo = echo_server().await;
+    let e = Arc::new(env());
+    let logins = Arc::new(AtomicUsize::new(0));
+    let pool = TunnelManager::new();
+    let connect = || {
+        let (e, logins, port) = (e.clone(), logins.clone(), s.port);
+        async move {
+            logins.fetch_add(1, Ordering::SeqCst);
+            let c = ctx(&e, Arc::new(ScriptedAsker::new(vec![accept(true)])));
+            connect_chain(&[hop("srv", port, key_auth("ed25519_plain", None))], &c).await
+        }
+    };
+
+    // 两个用户同时要隧道：只登录一次
+    let (a, b) = tokio::join!(
+        pool.forward("conn-1", "127.0.0.1", echo, connect),
+        pool.forward("conn-1", "127.0.0.1", echo, connect)
+    );
+    let (a, b) = (a.unwrap(), b.unwrap());
+    assert_eq!(logins.load(Ordering::SeqCst), 1);
+    assert_ne!(a.local_port, b.local_port);
+    assert_eq!(roundtrip(a.local_port, b"A").await, b"A");
+    assert_eq!(roundtrip(b.local_port, b"B").await, b"B");
+    assert_eq!(pool.active().await, vec![("conn-1".to_string(), 2)]);
+
+    // 全部释放后在保留期内重新使用：不重新登录
+    drop(a);
+    drop(b);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let c = pool.forward("conn-1", "127.0.0.1", echo, connect).await.unwrap();
+    assert_eq!(logins.load(Ordering::SeqCst), 1);
+    drop(c);
+
+    // 超过保留期：连接断开；再用时重新登录
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert!(pool.active().await.is_empty(), "空闲超时后应断开");
+    let d = pool.forward("conn-1", "127.0.0.1", echo, connect).await.unwrap();
+    assert_eq!(logins.load(Ordering::SeqCst), 2);
+    assert_eq!(roundtrip(d.local_port, b"D").await, b"D");
+}

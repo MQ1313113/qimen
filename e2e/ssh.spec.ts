@@ -113,3 +113,41 @@ test("快速连接地址解析", async ({ page }) => {
     null,
   ]);
 });
+
+test("端口转发：编辑器校验、保存，打开终端后显示转发状态", async ({ page }) => {
+  await page.getByTitle("新建连接").click();
+  const dlg = page.getByRole("dialog");
+  await dlg.getByPlaceholder("例如：生产-订单库").fill("db-jump");
+  await dlg.getByPlaceholder("IP 或域名").fill("jump.local");
+
+  await dlg.getByRole("button", { name: "添加端口转发" }).click();
+  // 远程端口未填：保存被拦下
+  await dlg.getByRole("button", { name: "保存" }).click();
+  await expect(dlg.getByText("第 1 条端口转发缺少远程主机或端口")).toBeVisible();
+
+  await dlg.getByPlaceholder("自动").first().fill("13306");
+  await dlg.getByPlaceholder("127.0.0.1").first().fill("10.0.0.5");
+  await dlg.getByPlaceholder("3306").first().fill("3306");
+  await dlg.getByRole("button", { name: "添加端口转发" }).click();
+  await dlg.getByPlaceholder("自动").nth(1).fill("6380");
+  await dlg.getByPlaceholder("3306").nth(1).fill("6379");
+  await expect(dlg.getByText("第 1 条端口转发缺少远程主机或端口")).toBeHidden();
+  await page.screenshot({ path: "e2e/shots/8-forwards-editor.png" });
+  await dlg.getByRole("button", { name: "保存" }).click();
+  await expect(dlg).toBeHidden();
+
+  const saved = await page.evaluate(
+    () => (window as unknown as { __QIMEN_MOCK__: { connections: { options: { forwards: unknown[] } }[] } }).__QIMEN_MOCK__.connections[0].options.forwards,
+  );
+  expect(saved).toEqual([
+    { bindHost: "127.0.0.1", bindPort: 13306, remoteHost: "10.0.0.5", remotePort: 3306 },
+    { bindHost: "127.0.0.1", bindPort: 6380, remoteHost: "127.0.0.1", remotePort: 6379 },
+  ]);
+
+  await page.getByRole("treeitem", { name: /db-jump/ }).dblclick();
+  await page.getByRole("button", { name: "接受并保存" }).click();
+  await expect(page.getByText("127.0.0.1:13306 → 10.0.0.5:3306")).toBeVisible();
+  await expect(page.getByText("✕ 127.0.0.1:6380 → 127.0.0.1:6379")).toBeVisible();
+  await expectTerm(page, "端口转发 127.0.0.1:6380 → 127.0.0.1:6379 未启动");
+  await page.screenshot({ path: "e2e/shots/9-forwards-status.png" });
+});

@@ -16,6 +16,7 @@ use super::session::{self, CloseReason, Flow, Input, PtyOptions, SessionEvent};
 use crate::commands::AppState;
 use crate::error::{AppError, AppResult};
 use crate::model::{Connection, ConnectionKind, SecretField};
+use crate::tunnel::{self, ForwardSpec};
 
 /// 跳板链最大层数（防止配置错误导致无限递归）
 const MAX_HOPS: usize = 8;
@@ -60,6 +61,15 @@ impl SshManager {
         self.with(id, |h| h.link.lock().ok().and_then(|l| l.clone()))?
             .ok_or_else(|| AppError::Ssh("会话尚未连接".into()))
     }
+}
+
+/// 连接设置里的端口转发列表；格式不对的条目跳过
+fn forward_specs(c: &Connection) -> Vec<ForwardSpec> {
+    c.options
+        .get("forwards")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|x| serde_json::from_value(x.clone()).ok()).collect())
+        .unwrap_or_default()
 }
 
 fn opt_str(c: &Connection, key: &str) -> String {
@@ -142,12 +152,12 @@ pub async fn ssh_open(
     rows: u32,
     output: IpcChannel<InvokeResponseBody>,
 ) -> AppResult<()> {
-    let (hops, encoding) = match &target {
+    let (hops, encoding, forwards) = match &target {
         OpenTarget::Saved { conn_id } => {
             let hops = resolve_chain(&state, conn_id)?;
             let c = state.store()?.get_connection(conn_id)?;
             let enc = opt_str(&c, "encoding");
-            (hops, if enc.is_empty() { "UTF-8".to_string() } else { enc })
+            (hops, if enc.is_empty() { "UTF-8".to_string() } else { enc }, forward_specs(&c))
         }
         OpenTarget::Adhoc { host, port, username } => {
             if host.trim().is_empty() {
@@ -162,7 +172,7 @@ pub async fn ssh_open(
                 auth: AuthSpec::Password { saved: None },
                 keepalive_secs: DEFAULT_KEEPALIVE_SECS,
             };
-            (vec![hop], "UTF-8".to_string())
+            (vec![hop], "UTF-8".to_string(), Vec::new())
         }
     };
 
@@ -205,6 +215,17 @@ pub async fn ssh_open(
             if let Ok(mut s) = link_slot.lock() {
                 *s = Some(link.clone());
             }
+            // 端口转发与会话同生命周期：_running 在会话结束时丢弃，监听随之关闭
+            let _running = if forwards.is_empty() {
+                Vec::new()
+            } else {
+                let (running, items) = tunnel::start_forwards(link.clone(), &forwards).await;
+                for it in items.iter().filter(|i| i.error.is_some()) {
+                    tracing::warn!("端口转发 {} 启动失败：{:?}", it.label, it.error);
+                }
+                events(SessionEvent::Forwards { items });
+                running
+            };
             let r = session::run_shell(link.clone(), opts, output, events, flow, rx).await;
             link.disconnect().await;
             r

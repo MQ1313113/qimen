@@ -88,9 +88,23 @@ export type OpenTarget =
 
 export type CloseReason = "exited" | "disconnected" | "closed" | "failed";
 
+export interface ForwardSpec {
+  bindHost: string;
+  bindPort: number;
+  remoteHost: string;
+  remotePort: number;
+}
+
+export interface ForwardStatus {
+  label: string;
+  localPort: number | null;
+  error: string | null;
+}
+
 export type SessionEvent =
   | { type: "progress"; message: string }
   | { type: "connected"; route: string; banner: string | null }
+  | { type: "forwards"; items: ForwardStatus[] }
   | { type: "closed"; reason: CloseReason; message: string };
 
 export interface KiPrompt {

@@ -10,7 +10,7 @@ import "@xterm/xterm/css/xterm.css";
 import { ChevronDown, ChevronUp, RotateCw, Search, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 
-import { errorMessage, sshApi, type OpenTarget, type SessionEvent } from "../../lib/ipc";
+import { errorMessage, sshApi, type ForwardStatus, type OpenTarget, type SessionEvent } from "../../lib/ipc";
 import { formatShortcut, isMac } from "../../lib/shortcuts";
 import { usePrompts } from "../../stores/prompts";
 import { useTabs } from "../../stores/tabs";
@@ -59,6 +59,7 @@ export function TerminalView({
   const sessionRef = useRef<string>("");
   const [phase, setPhase] = useState<Phase>("connecting");
   const [route, setRoute] = useState<string>("");
+  const [forwards, setForwards] = useState<ForwardStatus[]>([]);
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchText, setSearchText] = useState("");
   const setStatus = useTabs((s) => s.setStatus);
@@ -87,12 +88,16 @@ export function TerminalView({
       const ev = e.payload;
       if (ev.type === "progress") {
         term.write(ANSI.dim(ev.message) + "\r\n");
+      } else if (ev.type === "forwards") {
+        setForwards(ev.items);
+        for (const f of ev.items.filter((x) => x.error)) term.write(ANSI.red(`端口转发 ${f.label} 未启动：${f.error}`) + "\r\n");
       } else if (ev.type === "connected") {
         setRoute(ev.route);
         if (ev.banner) term.write(ev.banner.replace(/\r?\n/g, "\r\n"));
         updatePhase("connected");
       } else if (ev.type === "closed") {
         unlisten();
+        setForwards([]);
         if (ev.reason === "closed") return;
         const color = ev.reason === "exited" ? ANSI.yellow : ANSI.red;
         term.write(`\r\n${color(ev.message)}  ${ANSI.dim("· 按回车重新连接")}\r\n`);
@@ -284,6 +289,18 @@ export function TerminalView({
           {phase === "connected" ? "已连接" : phase === "connecting" ? "连接中…" : "未连接"}
         </span>
         {route && route.includes("→") && <span title="连接路径">{route}</span>}
+        {forwards.map((f) => (
+          <span
+            key={f.label}
+            className={`selectable rounded px-1.5 py-0.5 font-mono ${
+              f.error ? "bg-danger/15 text-danger" : "bg-green-500/15 text-green-700 dark:text-green-400"
+            }`}
+            title={f.error ?? `本机端口 ${f.localPort} 已转发到服务器侧的 ${f.label.split(" → ")[1]}`}
+          >
+            {f.error ? "✕ " : ""}
+            {f.localPort ? f.label.replace(/:\d+ →/, `:${f.localPort} →`) : f.label}
+          </span>
+        ))}
         <span className="ml-auto flex items-center gap-1">
           {phase === "closed" && (
             <button className="flex items-center gap-1 rounded px-1.5 py-0.5 hover:bg-hover" onClick={() => connect()}>

@@ -1,10 +1,20 @@
 import { useMemo, useState } from "react";
 
 import { Button, Checkbox, FileInput, Field, KindIcon, Modal, Select, TextInput } from "../../components/ui";
-import type { Connection, ConnectionInput, ConnectionKind, DriverMode, Env, Group, SecretField } from "../../lib/ipc";
+import type {
+  Connection,
+  ConnectionInput,
+  ConnectionKind,
+  DriverMode,
+  Env,
+  ForwardSpec,
+  Group,
+  SecretField,
+} from "../../lib/ipc";
 import { DRIVER_LABEL, ENCODINGS, ENV_LABEL, KIND_ORDER, KINDS, SSH_AUTH } from "../../lib/kinds";
 import { isMac } from "../../lib/shortcuts";
 import { useConnections, type SecretChanges } from "../../stores/connections";
+import { ForwardsEditor } from "./ForwardsEditor";
 
 type Options = Record<string, unknown>;
 
@@ -49,7 +59,10 @@ export function ConnectionDialog({ target, onClose }: { target: ConnectionDialog
   const [error, setError] = useState<string | null>(null);
 
   const opt = <T,>(key: string, fallback: T) => (options[key] as T | undefined) ?? fallback;
-  const setOpt = (key: string, value: unknown) => setOptions((o) => ({ ...o, [key]: value }));
+  const setOpt = (key: string, value: unknown) => {
+    setOptions((o) => ({ ...o, [key]: value }));
+    setError(null);
+  };
   const saved = (f: SecretField) => editing?.savedSecrets.includes(f) ?? false;
 
   const changeKind = (k: ConnectionKind) => {
@@ -76,6 +89,12 @@ export function ConnectionDialog({ target, onClose }: { target: ConnectionDialog
     const portNum = port.trim() ? Number(port) : null;
     if (portNum !== null && !(Number.isInteger(portNum) && portNum >= 1 && portNum <= 65535))
       return setError("端口必须是 1–65535 的整数");
+
+    const forwards = (options.forwards as ForwardSpec[] | undefined) ?? [];
+    const badForward = forwards.findIndex((f) => !f.remoteHost || !f.remotePort);
+    if (meta.layout === "ssh" && badForward >= 0) return setError(`第 ${badForward + 1} 条端口转发缺少远程主机或端口`);
+    const ports = forwards.filter((f) => f.bindPort).map((f) => `${f.bindHost}:${f.bindPort}`);
+    if (new Set(ports).size !== ports.length) return setError("端口转发中有重复的本地端口");
 
     const input: ConnectionInput = {
       groupId: groupId || null,
@@ -236,6 +255,17 @@ export function ConnectionDialog({ target, onClose }: { target: ConnectionDialog
                 ]}
               />
             </Field>
+            {/* 不用 Field（label 元素）：里面有多个输入框和按钮 */}
+            <div className="mb-2.5 grid grid-cols-[96px_1fr] items-start gap-2">
+              <span className="pt-1.5 text-right text-[12px] text-muted">端口转发</span>
+              <div className="flex flex-col gap-1">
+                <ForwardsEditor
+                  value={opt<ForwardSpec[]>("forwards", [])}
+                  onChange={(v) => setOpt("forwards", v)}
+                />
+                <span className="text-[11px] text-muted">打开终端时自动建立，关闭终端时停止。本地端口留空则自动分配。</span>
+              </div>
+            </div>
           </>
         );
       }

@@ -71,6 +71,17 @@
       }
     }
     sessions.set(sessionId, { output });
+    const conn = target.type === "saved" ? db.connections.find((c) => c.id === target.connId) : null;
+    const fw = conn?.options?.forwards ?? [];
+    if (fw.length)
+      ev({
+        type: "forwards",
+        items: fw.map((f, i) => ({
+          label: `${f.bindHost}:${f.bindPort} → ${f.remoteHost}:${f.remotePort}`,
+          localPort: i === 0 ? f.bindPort || 50000 + i : null,
+          error: i === 0 ? null : `本地端口 ${f.bindHost}:${f.bindPort} 已被占用`,
+        })),
+      });
     ev({ type: "connected", route: host, banner: null });
     pushChannel(output, bytes(`Welcome to ${host}\r\n\x1b[32mroot@${host}\x1b[0m:~# `));
   }
