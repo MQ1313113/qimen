@@ -338,6 +338,64 @@
       }
       return { groupsCreated: 0, connectionsCreated: created, connectionsUpdated: updated, skipped, secretsRestored: 0 };
     },
+    // ---- Redis（内存模拟）----
+    redis_connect: ({ connId }) => {
+      const c = db.connections.find((x) => x.id === connId);
+      if (!c) return err("not_found", "连接不存在");
+      if (c.host.includes("fail")) return err("ssh", "连接被拒绝（端口未开放或被防火墙拦截）");
+      db.redisConnected = [...(db.redisConnected ?? []), connId];
+      db.redisDb ??= { 0: { "user:1": { type: "string", value: '{"name":"张三"}', ttl: -1 }, "user:2": { type: "string", value: "b", ttl: 120 }, "session:abc": { type: "hash", value: ["token", "t1", "uid", "1"], ttl: -1 }, "queue": { type: "list", value: ["a", "b", "c"], ttl: -1 }, "tags": { type: "set", value: ["x", "y"], ttl: -1 }, "rank": { type: "zset", value: ["p1", "10", "p2", "20"], ttl: -1 } }, 1: { "other": { type: "string", value: "1", ttl: -1 } } };
+      db.redisCur = 0;
+      return { version: "7.2.4", dbSize: Object.keys(db.redisDb[0]).length, db: 0, viaTunnel: !!c.tunnelId };
+    },
+    redis_close: ({ connId }) => void (db.redisConnected = (db.redisConnected ?? []).filter((x) => x !== connId)),
+    redis_select: ({ db: n }) => void (db.redisCur = n),
+    redis_dbsize: () => Object.keys(db.redisDb[db.redisCur] ?? {}).length,
+    redis_scan: ({ pattern }) => {
+      // 与后端一致：空模式等于 *
+      const re = new RegExp("^" + (pattern || "*").replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".") + "$");
+      return { cursor: 0, keys: Object.keys(db.redisDb[db.redisCur] ?? {}).filter((k) => re.test(k)) };
+    },
+    redis_key_info: ({ key }) => {
+      const k = db.redisDb[db.redisCur]?.[key];
+      if (!k) return { kind: "none", ttl: -2, encoding: null, len: null };
+      const len = k.type === "string" ? k.value.length : k.type === "hash" || k.type === "zset" ? k.value.length / 2 : k.value.length;
+      return { kind: k.type, ttl: k.ttl, encoding: k.type === "string" ? "embstr" : "listpack", len };
+    },
+    redis_key_value: ({ key }) => {
+      const k = db.redisDb[db.redisCur]?.[key];
+      return k ? { type: k.type, ttl: k.ttl, value: k.value } : { type: "none", ttl: -2, value: null };
+    },
+    redis_key_delete: ({ key }) => { const d = db.redisDb[db.redisCur]; const had = key in d; delete d[key]; return had ? 1 : 0; },
+    redis_key_rename: ({ key, newKey }) => { const d = db.redisDb[db.redisCur]; d[newKey] = d[key]; delete d[key]; },
+    redis_key_expire: ({ key, ttl }) => void (db.redisDb[db.redisCur][key].ttl = ttl == null ? -1 : ttl),
+    redis_string_set: ({ key, value, ttl }) => void (db.redisDb[db.redisCur][key] = { type: "string", value, ttl: ttl ?? -1 }),
+    redis_hash_set: ({ key, field, value }) => {
+      const k = db.redisDb[db.redisCur][key] ??= { type: "hash", value: [], ttl: -1 };
+      const i = k.value.findIndex((v, j) => j % 2 === 0 && v === field);
+      if (i >= 0) k.value[i + 1] = value; else k.value.push(field, value);
+    },
+    redis_hash_del: ({ key, field }) => { const k = db.redisDb[db.redisCur][key]; const i = k.value.findIndex((v, j) => j % 2 === 0 && v === field); if (i >= 0) k.value.splice(i, 2); },
+    redis_list_push: ({ key, value, left }) => { const k = db.redisDb[db.redisCur][key] ??= { type: "list", value: [], ttl: -1 }; left ? k.value.unshift(value) : k.value.push(value); },
+    redis_list_set: ({ key, index, value }) => void (db.redisDb[db.redisCur][key].value[index] = value),
+    redis_list_remove: ({ key, index }) => void db.redisDb[db.redisCur][key].value.splice(index, 1),
+    redis_set_add: ({ key, member }) => { const k = db.redisDb[db.redisCur][key] ??= { type: "set", value: [], ttl: -1 }; if (!k.value.includes(member)) k.value.push(member); },
+    redis_set_remove: ({ key, member }) => { const k = db.redisDb[db.redisCur][key]; k.value = k.value.filter((m) => m !== member); },
+    redis_zset_add: ({ key, member, score }) => { const k = db.redisDb[db.redisCur][key] ??= { type: "zset", value: [], ttl: -1 }; const i = k.value.findIndex((v, j) => j % 2 === 0 && v === member); if (i >= 0) k.value[i + 1] = String(score); else k.value.push(member, String(score)); },
+    redis_zset_remove: ({ key, member }) => { const k = db.redisDb[db.redisCur][key]; const i = k.value.findIndex((v, j) => j % 2 === 0 && v === member); if (i >= 0) k.value.splice(i, 2); },
+    redis_exec: ({ line }) => {
+      db.redisExec = [...(db.redisExec ?? []), line];
+      const [c, ...a] = line.trim().split(/\s+/);
+      const d = db.redisDb[db.redisCur];
+      switch ((c ?? "").toUpperCase()) {
+        case "PING": return "PONG";
+        case "GET": return d[a[0]]?.value ?? null;
+        case "SET": d[a[0]] = { type: "string", value: a.slice(1).join(" "), ttl: -1 }; return "OK";
+        case "DEL": { const had = a[0] in d; delete d[a[0]]; return had ? 1 : 0; }
+        case "DBSIZE": return Object.keys(d).length;
+        default: return err("redis", `ERR unknown command '${c}'`);
+      }
+    },
     app_paths: () => ({ dataDir: "/Users/test/Library/Application Support/com.qimen.app", logDir: "/Users/test/Library/Logs/com.qimen.app", configDb: "/Users/test/Library/Application Support/com.qimen.app/qimen.db" }),
 
     // ---- 插件 ----

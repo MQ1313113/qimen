@@ -6,11 +6,11 @@ import { DRIVER_LABEL, ENV_CLASS, ENV_LABEL, KINDS } from "../../lib/kinds";
 import { formatShortcut } from "../../lib/shortcuts";
 import { useConnections } from "../../stores/connections";
 import { tabStatus, useTabs, type Tab } from "../../stores/tabs";
+import { RedisView } from "../redis/RedisView";
 import { PaneLayer } from "./PaneTree";
 
 /** 各类型在哪个里程碑实现（占位页提示用） */
 function milestone(kind: ConnectionKind): string {
-  if (kind === "redis") return "M2：Redis 浏览器";
   if (["mysql", "postgres", "sqlite", "sql_server", "kingbase"].includes(kind)) return "M3：数据库客户端（第一批）";
   return "M4：数据库客户端（第二批 / JDBC 桥）";
 }
@@ -82,7 +82,17 @@ export function TabArea() {
         </div>
         {tabs.map((t) => {
           const c = t.connId ? byId.get(t.connId) : undefined;
-          if (t.id !== activeId || !c || isSshTab(t)) return null;
+          if (!c || isSshTab(t)) return null;
+          const active = t.id === activeId;
+          // Redis 视图保持挂载（切换标签只隐藏），避免每次切回来都重连
+          if (c.kind === "redis") {
+            return (
+              <div key={t.id} className="absolute inset-0 bg-bg" style={{ visibility: active ? "visible" : "hidden" }}>
+                <RedisView conn={c} active={active} />
+              </div>
+            );
+          }
+          if (!active) return null;
           return (
             <div key={t.id} className="absolute inset-0 overflow-auto bg-bg">
               <Placeholder conn={c} />

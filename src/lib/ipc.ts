@@ -280,3 +280,63 @@ export const backupApi = {
   restore: (path: string, password: string, conflict: "skip" | "overwrite") =>
     invoke<RestoreResult>("backup_restore", { path, password, conflict }),
 };
+
+// ---------------- Redis（M2） ----------------
+
+export interface RedisInfo {
+  version: string;
+  dbSize: number;
+  db: number;
+  viaTunnel: boolean;
+}
+
+export interface RedisScanPage {
+  /** 0 表示本轮扫描结束 */
+  cursor: number;
+  keys: string[];
+}
+
+export interface RedisKeyInfo {
+  kind: string;
+  /** -1 永不过期 */
+  ttl: number;
+  encoding: string | null;
+  len: number | null;
+}
+
+export interface RedisKeyValue {
+  type: string;
+  ttl: number;
+  /** 后端按类型返回：string 为字符串；hash 为 [字段, 值, …]；list/set 为数组；zset 为 [成员, 分数, …]；stream 为嵌套数组 */
+  value: unknown;
+}
+
+export const redisApi = {
+  connect: (connId: string) => invoke<RedisInfo>("redis_connect", { connId }),
+  close: (connId: string) => invoke<void>("redis_close", { connId }),
+  select: (connId: string, db: number) => invoke<void>("redis_select", { connId, db }),
+  dbsize: (connId: string) => invoke<number>("redis_dbsize", { connId }),
+  scan: (connId: string, cursor: number, pattern: string, count = 500) =>
+    invoke<RedisScanPage>("redis_scan", { connId, cursor, pattern, count }),
+  keyInfo: (connId: string, key: string) => invoke<RedisKeyInfo>("redis_key_info", { connId, key }),
+  keyValue: (connId: string, key: string) => invoke<RedisKeyValue>("redis_key_value", { connId, key }),
+  keyDelete: (connId: string, key: string) => invoke<number>("redis_key_delete", { connId, key }),
+  keyRename: (connId: string, key: string, newKey: string) => invoke<void>("redis_key_rename", { connId, key, newKey }),
+  keyExpire: (connId: string, key: string, ttl: number | null) => invoke<void>("redis_key_expire", { connId, key, ttl }),
+  stringSet: (connId: string, key: string, value: string, ttl: number | null) =>
+    invoke<void>("redis_string_set", { connId, key, value, ttl }),
+  hashSet: (connId: string, key: string, field: string, value: string) =>
+    invoke<void>("redis_hash_set", { connId, key, field, value }),
+  hashDel: (connId: string, key: string, field: string) => invoke<void>("redis_hash_del", { connId, key, field }),
+  listPush: (connId: string, key: string, value: string, left: boolean) =>
+    invoke<void>("redis_list_push", { connId, key, value, left }),
+  listSet: (connId: string, key: string, index: number, value: string) =>
+    invoke<void>("redis_list_set", { connId, key, index, value }),
+  listRemove: (connId: string, key: string, index: number) => invoke<void>("redis_list_remove", { connId, key, index }),
+  setAdd: (connId: string, key: string, member: string) => invoke<void>("redis_set_add", { connId, key, member }),
+  setRemove: (connId: string, key: string, member: string) => invoke<void>("redis_set_remove", { connId, key, member }),
+  zsetAdd: (connId: string, key: string, member: string, score: number) =>
+    invoke<void>("redis_zset_add", { connId, key, member, score }),
+  zsetRemove: (connId: string, key: string, member: string) => invoke<void>("redis_zset_remove", { connId, key, member }),
+  exec: (connId: string, line: string) => invoke<unknown>("redis_exec", { connId, line }),
+};

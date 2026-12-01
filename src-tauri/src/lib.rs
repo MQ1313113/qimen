@@ -37,6 +37,7 @@ pub fn run() {
             app.manage(AppState::new(store, Box::new(KeyringSource::new(KEYRING_SERVICE))));
             let known_hosts = paths.app_data_dir()?.join("known_hosts");
             app.manage(ssh::SshManager::new(app.handle().clone(), known_hosts));
+            app.manage(redis::RedisManager::new());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -71,6 +72,27 @@ pub fn run() {
             ssh::manager::sftp_chmod,
             ssh::manager::sftp_transfer,
             ssh::manager::sftp_cancel,
+            redis::redis_connect,
+            redis::redis_close,
+            redis::redis_select,
+            redis::redis_dbsize,
+            redis::redis_scan,
+            redis::redis_key_info,
+            redis::redis_key_value,
+            redis::redis_key_delete,
+            redis::redis_key_rename,
+            redis::redis_key_expire,
+            redis::redis_string_set,
+            redis::redis_hash_set,
+            redis::redis_hash_del,
+            redis::redis_list_push,
+            redis::redis_list_set,
+            redis::redis_list_remove,
+            redis::redis_set_add,
+            redis::redis_set_remove,
+            redis::redis_zset_add,
+            redis::redis_zset_remove,
+            redis::redis_exec,
         ])
         .run(tauri::generate_context!())
         .expect("Qimen 启动失败");

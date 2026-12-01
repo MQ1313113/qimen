@@ -28,6 +28,10 @@ pub enum AppError {
     #[error("{0}")]
     Ssh(String),
 
+    /// Redis 协议 / 命令错误（服务器返回的错误原文）
+    #[error("{0}")]
+    Redis(String),
+
     #[error("认证失败：{0}")]
     AuthFailed(String),
 
@@ -52,6 +56,7 @@ impl AppError {
             AppError::Invalid(_) => "invalid",
             AppError::Internal(_) => "internal",
             AppError::Ssh(_) => "ssh",
+            AppError::Redis(_) => "redis",
             AppError::AuthFailed(_) => "auth_failed",
             AppError::HostKeyRejected => "host_key_rejected",
             AppError::Timeout(_) => "timeout",
