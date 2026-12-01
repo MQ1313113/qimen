@@ -22,6 +22,7 @@
     closed: [],
     transfers: [],
     cancelledTransfers: new Set(),
+    importScans: [],
     fs: {
       "/": [entry("home", "dir"), entry("etc", "dir"), entry("var", "dir")],
       "/home": [entry("mm5dps2", "dir")],
@@ -273,6 +274,26 @@
     },
     ssh_detect_cwd: () => db.detectCwd ?? null,
 
+    import_scan: ({ source, path }) => {
+      db.importScans.push({ source, path });
+      if (path && path.includes("empty")) return err("invalid", "该位置没有找到 .xsh 会话文件");
+      return {
+        items: [
+          { name: "jump", host: "203.0.113.10", port: 2222, username: "deploy", auth: "key", keyPath: "~/.ssh/jump_key", folder: [], jump: null, note: null },
+          { name: "web", host: "10.0.0.8", port: 22, username: "root", auth: "password", keyPath: null, folder: ["生产"], jump: "jump", note: "密码未导入，首次连接时输入并勾选记住" },
+          { name: "telnet-old", host: "10.0.0.2", port: 23, username: "", auth: "unknown", keyPath: null, folder: [], jump: null, note: null },
+        ],
+        skipped: ["*.internal：通配符主机，无法对应单台服务器"],
+      };
+    },
+    import_apply: ({ items, groupId }) => {
+      db.importApplied = { items, groupId };
+      const now = Date.now();
+      for (const it of items) {
+        db.connections.push({ id: id(), groupId: groupId ?? null, kind: "ssh", name: it.name, host: it.host, port: it.port, username: it.username, env: "local", driverMode: "native", tunnelId: null, options: { auth: it.auth === "unknown" ? "password" : it.auth }, sort: 0, createdAt: now, updatedAt: now });
+      }
+      return { created: items.length, groupsCreated: new Set(items.flatMap((i) => i.folder)).size, unresolvedJumps: items.some((i) => i.name === "web") && !items.some((i) => i.name === "jump") ? ["web → jump"] : [] };
+    },
     app_paths: () => ({ dataDir: "/Users/test/Library/Application Support/com.qimen.app", logDir: "/Users/test/Library/Logs/com.qimen.app", configDb: "/Users/test/Library/Application Support/com.qimen.app/qimen.db" }),
 
     // ---- 插件 ----

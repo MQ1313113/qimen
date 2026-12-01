@@ -127,3 +127,18 @@ pub async fn app_paths(app: tauri::AppHandle) -> AppResult<AppPaths> {
         log_dir: log.to_string_lossy().into_owned(),
     })
 }
+
+#[tauri::command]
+pub async fn import_scan(source: crate::importer::Source, path: Option<String>) -> AppResult<crate::importer::Preview> {
+    crate::importer::scan(source, path.as_deref().map(std::path::Path::new))
+}
+
+#[tauri::command]
+pub async fn import_apply(
+    state: State<'_, AppState>,
+    items: Vec<crate::importer::ImportItem>,
+    group_id: Option<String>,
+) -> AppResult<crate::importer::ImportResult> {
+    let store = state.store()?;
+    crate::importer::apply(&store, &items, group_id.as_deref())
+}

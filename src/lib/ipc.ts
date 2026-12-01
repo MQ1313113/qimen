@@ -209,3 +209,35 @@ export const sftpApi = {
   /** 查询终端 shell 当前目录；不支持时返回 null */
   detectCwd: (sessionId: string) => invoke<string | null>("ssh_detect_cwd", { sessionId }),
 };
+
+// ---------- 导入 ----------
+
+export type ImportSource = "ssh_config" | "xshell" | "moba_xterm";
+
+export interface ImportItem {
+  name: string;
+  host: string;
+  port: number;
+  username: string;
+  auth: "password" | "key" | "agent" | "interactive" | "unknown";
+  keyPath: string | null;
+  folder: string[];
+  jump: string | null;
+  note: string | null;
+}
+
+export interface ImportPreview {
+  items: ImportItem[];
+  skipped: string[];
+}
+
+export interface ImportResult {
+  created: number;
+  groupsCreated: number;
+  unresolvedJumps: string[];
+}
+
+export const importApi = {
+  scan: (source: ImportSource, path: string | null) => invoke<ImportPreview>("import_scan", { source, path }),
+  apply: (items: ImportItem[], groupId: string | null) => invoke<ImportResult>("import_apply", { items, groupId }),
+};

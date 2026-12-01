@@ -1,5 +1,5 @@
 import * as ContextMenu from "@radix-ui/react-context-menu";
-import { ChevronDown, ChevronRight, Folder, FolderOpen, FolderPlus, Plus, Search } from "lucide-react";
+import { ChevronDown, ChevronRight, Folder, FolderOpen, FolderPlus, Import, Plus, Search } from "lucide-react";
 import { forwardRef, useMemo, useState, type ReactNode } from "react";
 
 import { ConfirmDialog, KindIcon, PromptDialog } from "../../components/ui";
@@ -9,13 +9,15 @@ import { useConnections } from "../../stores/connections";
 import { useTabs } from "../../stores/tabs";
 import { QuickConnectBar } from "../ssh/QuickConnectBar";
 import { ConnectionDialog, type ConnectionDialogTarget } from "./ConnectionDialog";
+import { ImportDialog } from "./ImportDialog";
 
 type Dialog =
   | { type: "conn"; target: ConnectionDialogTarget }
   | { type: "newGroup"; parentId: string | null }
   | { type: "renameGroup"; group: Group }
   | { type: "deleteGroup"; group: Group }
-  | { type: "deleteConn"; conn: Connection };
+  | { type: "deleteConn"; conn: Connection }
+  | { type: "import" };
 
 const DRAG_MIME = "application/x-qimen-conn";
 
@@ -218,6 +220,9 @@ export function ConnectionTree({ searchRef }: { searchRef: React.RefObject<HTMLI
         <button className="rounded p-1 text-muted hover:bg-hover" title="新建分组" onClick={() => setDialog({ type: "newGroup", parentId: null })}>
           <FolderPlus size={15} />
         </button>
+        <button className="rounded p-1 text-muted hover:bg-hover" title="导入会话（ssh config / Xshell / MobaXterm）" onClick={() => setDialog({ type: "import" })}>
+          <Import size={15} />
+        </button>
       </div>
 
       <ContextMenu.Root>
@@ -244,6 +249,8 @@ export function ConnectionTree({ searchRef }: { searchRef: React.RefObject<HTMLI
           <ContextMenu.Content className={menuCls}>
             <MenuItem onSelect={() => newConn("ssh", null)}>新建连接…</MenuItem>
             <MenuItem onSelect={() => setDialog({ type: "newGroup", parentId: null })}>新建分组…</MenuItem>
+            <ContextMenu.Separator className="my-1 h-px bg-line" />
+            <MenuItem onSelect={() => setDialog({ type: "import" })}>导入会话…</MenuItem>
           </ContextMenu.Content>
         </ContextMenu.Portal>
       </ContextMenu.Root>
@@ -274,6 +281,8 @@ function TreeDialogs({ dialog, onClose }: { dialog: Dialog | null; onClose: () =
   switch (dialog.type) {
     case "conn":
       return <ConnectionDialog target={dialog.target} onClose={onClose} />;
+    case "import":
+      return <ImportDialog onClose={onClose} />;
     case "newGroup":
       return <PromptDialog open title="新建分组" label="分组名称" onClose={onClose} onSubmit={(n) => createGroup(n, dialog.parentId)} />;
     case "renameGroup":

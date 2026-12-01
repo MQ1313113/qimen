@@ -1,6 +1,7 @@
 mod commands;
 mod db;
 mod error;
+mod importer;
 mod jdbc_bridge;
 mod logging;
 mod model;
@@ -49,6 +50,8 @@ pub fn run() {
             commands::delete_connection,
             commands::set_secret,
             commands::app_paths,
+            commands::import_scan,
+            commands::import_apply,
             ssh::manager::ssh_open,
             ssh::manager::ssh_write,
             ssh::manager::ssh_resize,

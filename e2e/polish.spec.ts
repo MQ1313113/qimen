@@ -166,3 +166,31 @@ test("rz/sz：服务器 sz 时弹出保存位置选择，rz 时弹出文件选�
     { type: "texts", values: ["/Users/test/.ssh/id_ed25519", "/Users/test/b.txt"] },
   ]);
 });
+
+test("导入会话：读取预览、取消勾选、导入到分组", async ({ page }) => {
+  await page.getByTitle("新建分组").click();
+  await page.getByRole("dialog").getByRole("textbox").fill("旧工具");
+  await page.getByRole("button", { name: "确定" }).click();
+
+  await page.getByTitle(/导入会话/).click();
+  const dlg = page.getByRole("dialog", { name: "导入会话" });
+  await dlg.getByRole("button", { name: "读取" }).click();
+  await expect(dlg.getByText("找到 3 条，已选 3 条")).toBeVisible();
+  await expect(dlg.getByText("经 jump")).toBeVisible();
+  await dlg.getByText("已跳过 1 条").click();
+  await expect(dlg.getByText("*.internal：通配符主机")).toBeVisible();
+  await dlg.getByLabel("导入 telnet-old").uncheck();
+  await expect(dlg.getByText("找到 3 条，已选 2 条")).toBeVisible();
+  await dlg.locator("select").nth(1).selectOption({ label: "旧工具" });
+  await page.screenshot({ path: "e2e/shots/14-import.png" });
+  await dlg.getByRole("button", { name: "导入 2 项" }).click();
+  await expect(dlg.getByText(/已导入 2 个连接/)).toBeVisible();
+  await dlg.getByRole("button", { name: "完成" }).click();
+
+  await expect(page.getByRole("treeitem", { name: /jump/ })).toBeVisible();
+  await expect(page.getByRole("treeitem", { name: /web/ })).toBeVisible();
+  await expect(page.getByRole("treeitem", { name: /telnet-old/ })).toHaveCount(0);
+  const applied = await page.evaluate(() => (window as unknown as { __QIMEN_MOCK__: { importApplied: { items: { name: string }[]; groupId: string | null } } }).__QIMEN_MOCK__.importApplied);
+  expect(applied.items.map((i) => i.name)).toEqual(["jump", "web"]);
+  expect(applied.groupId).not.toBeNull();
+});

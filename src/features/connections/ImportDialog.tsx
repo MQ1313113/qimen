@@ -1,0 +1,224 @@
+import { useState } from "react";
+
+import { Button, Field, Modal, Select, TextInput } from "../../components/ui";
+import { errorMessage, importApi, type ImportItem, type ImportPreview, type ImportSource } from "../../lib/ipc";
+import { isMac } from "../../lib/shortcuts";
+import { useConnections } from "../../stores/connections";
+import { groupOptions } from "./ConnectionDialog";
+
+const SOURCES: { value: ImportSource; label: string; hint: string; pick: "file" | "dir-or-file" | "none" }[] = [
+  { value: "ssh_config", label: "~/.ssh/config（OpenSSH）", hint: "读取 Host 条目，含 ProxyJump 跳板关系", pick: "none" },
+  {
+    value: "xshell",
+    label: "Xshell 会话（.xsh）",
+    hint: isMac
+      ? "把 Windows 上的 Sessions 文件夹拷到本机后选择；子文件夹会成为分组"
+      : "默认在「文档\\NetSarang Computer\\<版本>\\Xshell\\Sessions」，可选整个文件夹或单个 .xsh",
+    pick: "dir-or-file",
+  },
+  { value: "moba_xterm", label: "MobaXterm 会话（.mxtsessions）", hint: "MobaXterm → Sessions → 右键 → Export，导出的文件", pick: "file" },
+];
+
+const AUTH_LABEL: Record<ImportItem["auth"], string> = {
+  password: "密码",
+  key: "私钥",
+  agent: "Agent",
+  interactive: "键盘交互",
+  unknown: "未指定",
+};
+
+export function ImportDialog({ onClose }: { onClose: () => void }) {
+  const { groups, load, setToast } = useConnections();
+  const [source, setSource] = useState<ImportSource>("ssh_config");
+  const [path, setPath] = useState("");
+  const [preview, setPreview] = useState<ImportPreview | null>(null);
+  const [checked, setChecked] = useState<Set<number>>(new Set());
+  const [groupId, setGroupId] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [result, setResult] = useState<{ created: number; groupsCreated: number; unresolvedJumps: string[] } | null>(null);
+
+  const meta = SOURCES.find((s) => s.value === source)!;
+
+  const pick = async () => {
+    const { open } = await import("@tauri-apps/plugin-dialog");
+    const r = await open({
+      multiple: false,
+      directory: false,
+      title: "选择要导入的文件",
+      filters: source === "xshell" ? [{ name: "Xshell 会话", extensions: ["xsh"] }] : source === "moba_xterm" ? [{ name: "MobaXterm 会话", extensions: ["mxtsessions"] }] : undefined,
+    }).catch(() => null);
+    if (typeof r === "string") setPath(r);
+  };
+  const pickDir = async () => {
+    const { open } = await import("@tauri-apps/plugin-dialog");
+    const r = await open({ multiple: false, directory: true, title: "选择 Sessions 文件夹" }).catch(() => null);
+    if (typeof r === "string") setPath(r);
+  };
+
+  const scan = async () => {
+    setBusy(true);
+    setError(null);
+    setResult(null);
+    try {
+      const p = await importApi.scan(source, meta.pick === "none" ? (path.trim() || null) : path.trim() || null);
+      setPreview(p);
+      // 默认全选能导入的条目（22 端口以外的 telnet 之类已被后端跳过；这里只排除 auth 未知且无用户名的可疑项）
+      setChecked(new Set(p.items.map((_, i) => i)));
+    } catch (e) {
+      setPreview(null);
+      setError(errorMessage(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const apply = async () => {
+    if (!preview) return;
+    const items = preview.items.filter((_, i) => checked.has(i));
+    if (items.length === 0) return setError("没有选中任何条目");
+    setBusy(true);
+    setError(null);
+    try {
+      const r = await importApi.apply(items, groupId || null);
+      setResult(r);
+      await load();
+      setToast(null);
+    } catch (e) {
+      setError(errorMessage(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const toggleAll = (on: boolean) => setChecked(on ? new Set(preview!.items.map((_, i) => i)) : new Set());
+
+  return (
+    <Modal
+      open
+      onOpenChange={(o) => !o && onClose()}
+      title="导入会话"
+      width={640}
+      footer={
+        <>
+          {error && <span className="mr-auto self-center text-[12px] text-danger">{error}</span>}
+          <Button onClick={onClose}>{result ? "完成" : "取消"}</Button>
+          {!result && preview && (
+            <Button variant="primary" disabled={busy || checked.size === 0} onClick={apply}>
+              导入 {checked.size} 项
+            </Button>
+          )}
+        </>
+      }
+    >
+      {result ? (
+        <div className="text-[12px] leading-relaxed">
+          <p>
+            已导入 <b>{result.created}</b> 个连接{result.groupsCreated > 0 && <>，新建 {result.groupsCreated} 个分组</>}。
+          </p>
+          <p className="mt-2 text-muted">密码没有导入（其他工具的密码是各自加密的）。首次连接时输入一次并勾选「记住」即可。</p>
+          {result.unresolvedJumps.length > 0 && (
+            <p className="mt-2 text-amber-600">
+              以下连接的跳板机不在本次导入范围内，已改为直连，请手动设置：{result.unresolvedJumps.join("；")}
+            </p>
+          )}
+        </div>
+      ) : (
+        <>
+          <Field label="来源">
+            <Select value={source} onChange={(v) => { setSource(v); setPreview(null); setPath(""); setError(null); }} options={SOURCES.map((s) => ({ value: s.value, label: s.label }))} />
+            <span className="text-[11px] text-muted">{meta.hint}</span>
+          </Field>
+          <Field label={meta.pick === "none" ? "文件" : "位置"}>
+            <span className="flex gap-2">
+              <TextInput value={path} onChange={(e) => setPath(e.target.value)} placeholder={meta.pick === "none" ? "留空使用 ~/.ssh/config" : "选择或粘贴路径"} />
+              {meta.pick !== "none" && <Button onClick={pick}>选文件…</Button>}
+              {meta.pick === "dir-or-file" && <Button onClick={pickDir}>选文件夹…</Button>}
+              <Button variant="primary" disabled={busy || (meta.pick !== "none" && !path.trim())} onClick={scan}>
+                读取
+              </Button>
+            </span>
+          </Field>
+          {preview && (
+            <>
+              <Field label="导入到分组">
+                <Select value={groupId} onChange={setGroupId} options={groupOptions(groups)} />
+              </Field>
+              <div className="mb-1 flex items-center text-[12px] text-muted">
+                <span>
+                  找到 {preview.items.length} 条，已选 {checked.size} 条
+                </span>
+                <span className="flex-1" />
+                <button className="hover:text-fg" onClick={() => toggleAll(true)}>
+                  全选
+                </button>
+                <span className="mx-1">/</span>
+                <button className="hover:text-fg" onClick={() => toggleAll(false)}>
+                  全不选
+                </button>
+              </div>
+              <div className="max-h-[300px] overflow-auto rounded border border-line">
+                <table className="w-full text-[12px]">
+                  <thead className="sticky top-0 bg-panel text-left text-muted">
+                    <tr>
+                      <th className="w-6 px-2 py-1" />
+                      <th className="px-2 py-1">名称</th>
+                      <th className="px-2 py-1">地址</th>
+                      <th className="px-2 py-1">用户</th>
+                      <th className="px-2 py-1">认证</th>
+                      <th className="px-2 py-1">分组</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {preview.items.map((it, i) => (
+                      <tr key={i} className={`border-t border-line ${checked.has(i) ? "" : "text-muted"}`} title={it.note ?? undefined}>
+                        <td className="px-2 py-1">
+                          <input
+                            type="checkbox"
+                            aria-label={`导入 ${it.name}`}
+                            checked={checked.has(i)}
+                            onChange={(e) =>
+                              setChecked((s) => {
+                                const n = new Set(s);
+                                if (e.target.checked) n.add(i);
+                                else n.delete(i);
+                                return n;
+                              })
+                            }
+                          />
+                        </td>
+                        <td className="selectable px-2 py-1">{it.name}</td>
+                        <td className="selectable px-2 py-1 font-mono">
+                          {it.host}
+                          {it.port !== 22 ? `:${it.port}` : ""}
+                          {it.jump && <span className="ml-1 text-muted">经 {it.jump}</span>}
+                        </td>
+                        <td className="selectable px-2 py-1">{it.username || <span className="text-muted">—</span>}</td>
+                        <td className="px-2 py-1">
+                          {AUTH_LABEL[it.auth]}
+                          {it.keyPath && <span className="ml-1 font-mono text-[11px] text-muted" title={it.keyPath}>🔑</span>}
+                        </td>
+                        <td className="px-2 py-1 text-muted">{it.folder.join(" / ")}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+              {preview.skipped.length > 0 && (
+                <details className="mt-2 text-[11px] text-muted">
+                  <summary>已跳过 {preview.skipped.length} 条</summary>
+                  <ul className="selectable mt-1 list-disc pl-5">
+                    {preview.skipped.map((s, i) => (
+                      <li key={i}>{s}</li>
+                    ))}
+                  </ul>
+                </details>
+              )}
+              <p className="mt-2 text-[11px] text-muted">不会读取其他工具保存的密码；私钥路径原样带过来，Windows 路径需在本机重新选择文件。</p>
+            </>
+          )}
+        </>
+      )}
+    </Modal>
+  );
+}
