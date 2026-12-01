@@ -24,7 +24,7 @@ fn keys_dir() -> PathBuf {
     super::testkeys::dir().to_path_buf()
 }
 
-fn free_port() -> u16 {
+pub(crate) fn free_port() -> u16 {
     TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
 }
 
@@ -32,9 +32,9 @@ fn user() -> String {
     std::env::var("USER").unwrap()
 }
 
-struct Sshd {
+pub(crate) struct Sshd {
     child: Child,
-    port: u16,
+    pub(crate) port: u16,
     _dir: tempfile::TempDir,
 }
 
@@ -46,7 +46,7 @@ impl Drop for Sshd {
 }
 
 /// 启动一个 sshd。`extra` 为追加的 sshd_config 行；`host_key_type` 如 "ed25519" / "rsa"
-fn sshd(extra: &str, host_key_type: &str) -> Sshd {
+pub(crate) fn sshd(extra: &str, host_key_type: &str) -> Sshd {
     let dir = tempfile::tempdir().unwrap();
     let hk = dir.path().join("host_key");
     let st = Command::new("ssh-keygen").args(["-q", "-t", host_key_type, "-N", "", "-f"]).arg(&hk).status().unwrap();
@@ -91,7 +91,7 @@ fn sshd(extra: &str, host_key_type: &str) -> Sshd {
     panic!("sshd 未能在端口 {port} 启动");
 }
 
-fn hop(name: &str, port: u16, auth: AuthSpec) -> HopSpec {
+pub(crate) fn hop(name: &str, port: u16, auth: AuthSpec) -> HopSpec {
     HopSpec {
         conn_id: None,
         name: name.into(),
@@ -103,26 +103,26 @@ fn hop(name: &str, port: u16, auth: AuthSpec) -> HopSpec {
     }
 }
 
-fn key_auth(file: &str, pass: Option<&str>) -> AuthSpec {
+pub(crate) fn key_auth(file: &str, pass: Option<&str>) -> AuthSpec {
     AuthSpec::Key {
         path: keys_dir().join(file).to_string_lossy().into_owned(),
         passphrase: pass.map(|p| Zeroizing::new(p.to_string())),
     }
 }
 
-struct Env {
+pub(crate) struct Env {
     _kh_dir: tempfile::TempDir,
     kh: Arc<KnownHosts>,
 }
 
-fn env() -> Env {
+pub(crate) fn env() -> Env {
     let d = tempfile::tempdir().unwrap();
     // 系统 known_hosts 指向不存在的文件，测试不受本机配置影响
     let kh = Arc::new(KnownHosts::with_paths(None, d.path().join("known_hosts")));
     Env { _kh_dir: d, kh }
 }
 
-fn ctx(env: &Env, asker: Arc<ScriptedAsker>) -> ConnectCtx {
+pub(crate) fn ctx(env: &Env, asker: Arc<ScriptedAsker>) -> ConnectCtx {
     ConnectCtx {
         session_id: "test".into(),
         known_hosts: env.kh.clone(),
@@ -132,7 +132,7 @@ fn ctx(env: &Env, asker: Arc<ScriptedAsker>) -> ConnectCtx {
     }
 }
 
-fn accept(save: bool) -> Answer {
+pub(crate) fn accept(save: bool) -> Answer {
     Answer::Accept { save }
 }
 

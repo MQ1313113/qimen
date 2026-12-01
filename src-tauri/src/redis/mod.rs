@@ -11,7 +11,7 @@ use std::time::Duration;
 use redis::{cmd, ConnectionAddr, IntoConnectionInfo, RedisConnectionInfo, Value};
 use serde::Serialize;
 use serde_json::{json, Value as J};
-use tauri::{AppHandle, State};
+use tauri::State;
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::commands::AppState;
@@ -28,7 +28,10 @@ const VALUE_LIMIT: usize = 1000;
 
 type Conn = redis::aio::ConnectionManager;
 
-struct Session {
+#[cfg(all(test, unix))]
+mod itest;
+
+pub struct Session {
     conn: AsyncMutex<Conn>,
     /// 经 SSH 隧道时持有租约；连接断开或会话关闭时自动释放
     _tunnel: Option<TunnelLease>,
@@ -134,10 +137,59 @@ fn opt_str(c: &crate::model::Connection, key: &str) -> String {
     c.options.get(key).and_then(|v| v.as_str()).unwrap_or_default().to_string()
 }
 
+/// 一次连接所需的全部参数（命令层从配置库解出；集成测试直接构造）
+pub struct RedisSpec {
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    pub password: Option<zeroize::Zeroizing<String>>,
+    pub db: i64,
+    pub tls: bool,
+}
+
+/// 建立 Redis 会话。`tunnel` 不为空时实际连本地转发端口。
+pub async fn open_session(spec: &RedisSpec, tunnel: Option<TunnelLease>) -> AppResult<(Session, RedisInfo)> {
+    let (host, port) = match &tunnel {
+        Some(t) => ("127.0.0.1".to_string(), t.local_port),
+        None => (spec.host.trim().to_string(), spec.port),
+    };
+    let addr = if spec.tls {
+        ConnectionAddr::TcpTls { host, port, insecure: false, tls_params: None }
+    } else {
+        ConnectionAddr::Tcp(host, port)
+    };
+    let mut auth = RedisConnectionInfo::default().set_db(spec.db);
+    if !spec.username.trim().is_empty() {
+        auth = auth.set_username(spec.username.trim());
+    }
+    if let Some(p) = spec.password.as_deref() {
+        auth = auth.set_password(p);
+    }
+    let info = ConnectionAddr::into_connection_info(addr).map_err(redis_err)?.set_redis_settings(auth);
+    let client = redis::Client::open(info).map_err(redis_err)?;
+    let conn = tokio::time::timeout(CONNECT_TIMEOUT, Conn::new(client))
+        .await
+        .map_err(|_| AppError::Timeout(format!("连接 Redis {}:{} 超时", spec.host, spec.port)))?
+        .map_err(redis_err)?;
+
+    // 先验证一下连接真的可用（认证错误在这里暴露），顺便拿版本和键数
+    let mut c0 = conn.clone();
+    let version = timed(async { cmd("INFO").arg("server").query_async::<String>(&mut c0).await.map_err(redis_err) })
+        .await?
+        .lines()
+        .find_map(|l| l.strip_prefix("redis_version:").map(|v| v.trim().to_string()))
+        .unwrap_or_default();
+    let mut c1 = conn.clone();
+    let db_size = timed(async { cmd("DBSIZE").query_async::<u64>(&mut c1).await.map_err(redis_err) }).await.unwrap_or(0);
+
+    let via_tunnel = tunnel.is_some();
+    let info = RedisInfo { version, db_size, db: spec.db, via_tunnel };
+    Ok((Session { conn: AsyncMutex::new(conn), _tunnel: tunnel }, info))
+}
+
 /// 建立会话（已存在则替换）。密码只在内存里，不写日志。
 #[tauri::command]
 pub async fn redis_connect(
-    _app: AppHandle,
     state: State<'_, AppState>,
     ssh: State<'_, SshManager>,
     mgr: State<'_, RedisManager>,
@@ -150,15 +202,6 @@ pub async fn redis_connect(
     if c.host.trim().is_empty() {
         return Err(AppError::Invalid("Redis 主机地址不能为空".into()));
     }
-    let password = if c.saved_secrets.contains(&SecretField::Password) {
-        let vault = state.vault()?;
-        state.store()?.get_secret(&vault, &c.id, SecretField::Password)?
-    } else {
-        None
-    };
-    let port = c.port.unwrap_or(6379);
-    let db = c.options.get("db").and_then(|v| v.as_i64()).unwrap_or(0).clamp(0, i64::from(i32::MAX));
-    let tls = c.options.get("tls").and_then(|v| v.as_bool()).unwrap_or(false);
     let mode = opt_str(&c, "mode");
     if mode == "cluster" || mode == "sentinel" {
         return Err(AppError::Invalid(format!(
@@ -166,6 +209,20 @@ pub async fn redis_connect(
             if mode == "cluster" { "集群" } else { "哨兵" }
         )));
     }
+    let password = if c.saved_secrets.contains(&SecretField::Password) {
+        let vault = state.vault()?;
+        state.store()?.get_secret(&vault, &c.id, SecretField::Password)?
+    } else {
+        None
+    };
+    let spec = RedisSpec {
+        host: c.host.clone(),
+        port: c.port.unwrap_or(6379),
+        username: c.username.clone(),
+        password,
+        db: c.options.get("db").and_then(|v| v.as_i64()).unwrap_or(0).clamp(0, i64::from(i32::MAX)),
+        tls: c.options.get("tls").and_then(|v| v.as_bool()).unwrap_or(false),
+    };
 
     // 经 SSH 隧道：在本地开一个转发端口，Redis 客户端连 127.0.0.1
     let tunnel = match c.tunnel_id.as_deref() {
@@ -178,65 +235,17 @@ pub async fn redis_connect(
                 save_secret: None,
                 progress: Arc::new(|_: String| {}),
             };
-            let target_host = c.host.clone();
-            Some(mgr.tunnels.forward(tid, &target_host, port, || connect_chain(&hops, &ctx)).await?)
+            Some(mgr.tunnels.forward(tid, &spec.host, spec.port, || connect_chain(&hops, &ctx)).await?)
         }
         None => None,
     };
-    let (host, port) = match &tunnel {
-        Some(t) => ("127.0.0.1".to_string(), t.local_port),
-        None => (c.host.trim().to_string(), port),
-    };
-
-    let addr = if tls {
-        ConnectionAddr::TcpTls { host, port, insecure: false, tls_params: None }
-    } else {
-        ConnectionAddr::Tcp(host, port)
-    };
-    let mut auth = RedisConnectionInfo::default().set_db(db);
-    if !c.username.trim().is_empty() {
-        auth = auth.set_username(c.username.trim());
-    }
-    if let Some(p) = password.as_deref() {
-        auth = auth.set_password(p);
-    }
-    let info = ConnectionAddr::into_connection_info(addr)
-        .map_err(redis_err)?
-        .set_redis_settings(auth);
-    let client = redis::Client::open(info).map_err(redis_err)?;
-    let conn = tokio::time::timeout(CONNECT_TIMEOUT, Conn::new(client))
-        .await
-        .map_err(|_| AppError::Timeout(format!("连接 Redis {}:{} 超时", c.host, port)))?
-        .map_err(redis_err)?;
-
-    // 拿一下版本和当前库大小，确认连接真的可用
-    let mut c0 = conn.clone();
-    let version = timed(async {
-        cmd("INFO").arg("server").query_async::<String>(&mut c0).await.map_err(redis_err)
-    })
-    .await
-    .map(|s| {
-        s.lines()
-            .find_map(|l| l.strip_prefix("redis_version:").map(|v| v.trim().to_string()))
-            .unwrap_or_default()
-    })
-    .unwrap_or_default();
-    let mut c1 = conn.clone();
-    let db_size = timed(async { cmd("DBSIZE").query_async::<u64>(&mut c1).await.map_err(redis_err) })
-        .await
-        .unwrap_or(0);
-
-    let via_tunnel = tunnel.is_some();
-    mgr.put(&conn_id, Arc::new(Session { conn: AsyncMutex::new(conn), _tunnel: tunnel }))?;
-    tracing::info!(conn = %conn_id, db, via_tunnel, "Redis 连接就绪");
-    Ok(RedisInfo { version, db_size, db, via_tunnel })
+    let (session, info) = open_session(&spec, tunnel).await?;
+    mgr.put(&conn_id, Arc::new(session))?;
+    tracing::info!(conn = %conn_id, db = info.db, via_tunnel = info.via_tunnel, "Redis 连接就绪");
+    Ok(info)
 }
 
-#[tauri::command]
-pub async fn redis_close(mgr: State<'_, RedisManager>, conn_id: String) -> AppResult<()> {
-    mgr.remove(&conn_id);
-    Ok(())
-}
+// ---------------- 辅助 ----------------
 
 async fn with_conn<T, F>(mgr: &RedisManager, conn_id: &str, f: F) -> AppResult<T>
 where
@@ -248,24 +257,6 @@ where
     timed(f(&mut conn)).await
 }
 
-#[tauri::command]
-pub async fn redis_select(mgr: State<'_, RedisManager>, conn_id: String, db: i64) -> AppResult<()> {
-    if !(0..=i64::from(i32::MAX)).contains(&db) {
-        return Err(AppError::Invalid("数据库编号无效".into()));
-    }
-    with_conn(&mgr, &conn_id, |c| {
-        Box::pin(async move { cmd("SELECT").arg(db).query_async::<()>(c).await.map_err(redis_err) })
-    })
-    .await
-}
-
-#[tauri::command]
-pub async fn redis_dbsize(mgr: State<'_, RedisManager>, conn_id: String) -> AppResult<u64> {
-    with_conn(&mgr, &conn_id, |c| {
-        Box::pin(async move { cmd("DBSIZE").query_async::<u64>(c).await.map_err(redis_err) })
-    })
-    .await
-}
 
 fn as_str(v: Value) -> String {
     match v {
@@ -276,42 +267,6 @@ fn as_str(v: Value) -> String {
     }
 }
 
-/// SCAN <cursor> MATCH <pattern> COUNT <n>
-#[tauri::command]
-pub async fn redis_scan(
-    mgr: State<'_, RedisManager>,
-    conn_id: String,
-    cursor: u64,
-    pattern: String,
-    count: u32,
-) -> AppResult<ScanPage> {
-    let pattern = if pattern.trim().is_empty() { "*".to_string() } else { pattern };
-    let count = count.clamp(10, 5000);
-    with_conn(&mgr, &conn_id, move |c| {
-        Box::pin(async move {
-            let v: Value = cmd("SCAN")
-                .arg(cursor)
-                .arg("MATCH")
-                .arg(&pattern)
-                .arg("COUNT")
-                .arg(count)
-                .query_async(c)
-                .await
-                .map_err(redis_err)?;
-            let Value::Array(items) = v else {
-                return Err(AppError::Redis("SCAN 返回了意外的结果".into()));
-            };
-            let mut it = items.into_iter();
-            let next = it.next().map(as_str).and_then(|s| s.parse().ok()).unwrap_or(0);
-            let keys = match it.next() {
-                Some(Value::Array(ks)) => ks.into_iter().map(as_str).collect(),
-                _ => Vec::new(),
-            };
-            Ok(ScanPage { cursor: next, keys })
-        })
-    })
-    .await
-}
 
 /// 二进制值：合法 UTF-8 直接显示，否则给出十六进制，避免界面出现乱码
 fn bytes_json(b: &[u8]) -> J {
@@ -320,6 +275,7 @@ fn bytes_json(b: &[u8]) -> J {
         Err(_) => json!({ "$binaryHex": b.iter().map(|x| format!("{x:02x}")).collect::<String>() }),
     }
 }
+
 
 pub fn value_json(v: &Value) -> J {
     match v {
@@ -364,229 +320,363 @@ pub fn value_json(v: &Value) -> J {
     }
 }
 
+impl RedisManager {
+    pub async fn close(&self, conn_id: String) -> AppResult<()> {
+        self.remove(&conn_id);
+        Ok(())
+    }
+
+
+    pub async fn select(&self, conn_id: String, db: i64) -> AppResult<()> {
+        if !(0..=i64::from(i32::MAX)).contains(&db) {
+            return Err(AppError::Invalid("数据库编号无效".into()));
+        }
+        with_conn(self, &conn_id, |c| {
+            Box::pin(async move { cmd("SELECT").arg(db).query_async::<()>(c).await.map_err(redis_err) })
+        })
+        .await
+    }
+
+
+    pub async fn dbsize(&self, conn_id: String) -> AppResult<u64> {
+        with_conn(self, &conn_id, |c| {
+            Box::pin(async move { cmd("DBSIZE").query_async::<u64>(c).await.map_err(redis_err) })
+        })
+        .await
+    }
+
+
+    /// SCAN <cursor> MATCH <pattern> COUNT <n>
+    pub async fn scan(&self, conn_id: String, cursor: u64, pattern: String, count: u32) -> AppResult<ScanPage> {
+        let pattern = if pattern.trim().is_empty() { "*".to_string() } else { pattern };
+        let count = count.clamp(10, 5000);
+        with_conn(self, &conn_id, move |c| {
+            Box::pin(async move {
+                let v: Value = cmd("SCAN")
+                    .arg(cursor)
+                    .arg("MATCH")
+                    .arg(&pattern)
+                    .arg("COUNT")
+                    .arg(count)
+                    .query_async(c)
+                    .await
+                    .map_err(redis_err)?;
+                let Value::Array(items) = v else {
+                    return Err(AppError::Redis("SCAN 返回了意外的结果".into()));
+                };
+                let mut it = items.into_iter();
+                let next = it.next().map(as_str).and_then(|s| s.parse().ok()).unwrap_or(0);
+                let keys = match it.next() {
+                    Some(Value::Array(ks)) => ks.into_iter().map(as_str).collect(),
+                    _ => Vec::new(),
+                };
+                Ok(ScanPage { cursor: next, keys })
+            })
+        })
+        .await
+    }
+
+
+    pub async fn key_info(&self, conn_id: String, key: String) -> AppResult<KeyInfo> {
+        with_conn(self, &conn_id, move |c| {
+            Box::pin(async move {
+                let kind = as_str(cmd("TYPE").arg(&key).query_async::<Value>(c).await.map_err(redis_err)?);
+                let ttl: i64 = cmd("TTL").arg(&key).query_async(c).await.map_err(redis_err)?;
+                let encoding: Option<String> = cmd("OBJECT").arg("ENCODING").arg(&key)
+                    .query_async::<Option<String>>(c)
+                    .await
+                    .ok()
+                    .flatten();
+                let len = match kind.as_str() {
+                    "none" => None,
+                    "string" => {
+                        let v: Value = cmd("STRLEN").arg(&key).query_async(c).await.map_err(redis_err)?;
+                        match v { Value::Int(i) => Some(i), _ => None }
+                    }
+                    "list" => Some(cmd("LLEN").arg(&key).query_async(c).await.map_err(redis_err)?),
+                    "set" => Some(cmd("SCARD").arg(&key).query_async(c).await.map_err(redis_err)?),
+                    "zset" => Some(cmd("ZCARD").arg(&key).query_async(c).await.map_err(redis_err)?),
+                    "hash" => Some(cmd("HLEN").arg(&key).query_async(c).await.map_err(redis_err)?),
+                    "stream" => Some(cmd("XLEN").arg(&key).query_async(c).await.map_err(redis_err)?),
+                    _ => None,
+                };
+                Ok(KeyInfo { kind, ttl, encoding, len })
+            })
+        })
+        .await
+    }
+
+
+    /// 按类型读取完整值（大 key 只取前 VALUE_LIMIT 条）
+    pub async fn key_value(&self, conn_id: String, key: String) -> AppResult<J> {
+        with_conn(self, &conn_id, move |c| {
+            Box::pin(async move {
+                let info = {
+                    let kind = as_str(cmd("TYPE").arg(&key).query_async::<Value>(c).await.map_err(redis_err)?);
+                    (kind, cmd("TTL").arg(&key).query_async::<i64>(c).await.map_err(redis_err)?)
+                };
+                let (kind, ttl) = info;
+                let v: Value = match kind.as_str() {
+                    "none" => Value::Nil,
+                    "string" => cmd("GET").arg(&key).query_async(c).await.map_err(redis_err)?,
+                    "hash" => cmd("HGETALL").arg(&key).query_async(c).await.map_err(redis_err)?,
+                    "list" => cmd("LRANGE").arg(&key).arg(0).arg((VALUE_LIMIT - 1) as i64).query_async(c).await.map_err(redis_err)?,
+                    "set" => {
+                        // SSCAN 循环取前 VALUE_LIMIT 个
+                        let mut out = Vec::new();
+                        let mut cur: u64 = 0;
+                        loop {
+                            let page: Value = cmd("SSCAN").arg(&key).arg(cur).arg("COUNT").arg(500).query_async(c).await.map_err(redis_err)?;
+                            let Value::Array(mut items) = page else { break };
+                            if items.len() != 2 { break }
+                            let members = items.pop().unwrap_or(Value::Array(vec![]));
+                            if let Value::Array(ms) = members { out.extend(ms) }
+                            cur = as_str(items.pop().unwrap_or(Value::Int(0))).parse().unwrap_or(0);
+                            if cur == 0 || out.len() >= VALUE_LIMIT { break }
+                        }
+                        out.truncate(VALUE_LIMIT);
+                        Value::Array(out)
+                    }
+                    "zset" => cmd("ZRANGE").arg(&key).arg(0).arg((VALUE_LIMIT - 1) as i64).arg("WITHSCORES").query_async(c).await.map_err(redis_err)?,
+                    "stream" => cmd("XRANGE").arg(&key).arg("-").arg("+").arg("COUNT").arg(100).query_async(c).await.map_err(redis_err)?,
+                    _ => Value::Nil,
+                };
+                Ok(json!({ "type": kind, "ttl": ttl, "value": value_json(&v) }))
+            })
+        })
+        .await
+    }
+
+
+    pub async fn key_delete(&self, conn_id: String, key: String) -> AppResult<u64> {
+        with_conn(self, &conn_id, move |c| {
+            Box::pin(async move { cmd("DEL").arg(&key).query_async(c).await.map_err(redis_err) })
+        })
+        .await
+    }
+
+
+    pub async fn key_rename(&self, conn_id: String, key: String, new_key: String) -> AppResult<()> {
+        if new_key.trim().is_empty() {
+            return Err(AppError::Invalid("新的键名不能为空".into()));
+        }
+        with_conn(self, &conn_id, move |c| {
+            Box::pin(async move { cmd("RENAME").arg(&key).arg(&new_key).query_async::<()>(c).await.map_err(redis_err) })
+        })
+        .await
+    }
+
+
+    /// ttl 为 None 表示永不过期，否则为秒数
+    pub async fn key_expire(&self, conn_id: String, key: String, ttl: Option<i64>) -> AppResult<()> {
+        with_conn(self, &conn_id, move |c| {
+            Box::pin(async move {
+                match ttl {
+                    Some(0) | None => cmd("PERSIST").arg(&key).query_async::<()>(c).await.map_err(redis_err),
+                    Some(secs) if secs > 0 => cmd("EXPIRE").arg(&key).arg(secs).query_async::<()>(c).await.map_err(redis_err),
+                    Some(_) => Err(AppError::Invalid("过期时间必须是正数秒".into())),
+                }
+            })
+        })
+        .await
+    }
+
+
+    pub async fn string_set(&self, conn_id: String, key: String, value: String, ttl: Option<i64>) -> AppResult<()> {
+        with_conn(self, &conn_id, move |c| {
+            Box::pin(async move {
+                cmd("SET").arg(&key).arg(&value).query_async::<()>(c).await.map_err(redis_err)?;
+                if let Some(secs) = ttl.filter(|s| *s > 0) {
+                    cmd("EXPIRE").arg(&key).arg(secs).query_async::<()>(c).await.map_err(redis_err)?;
+                }
+                Ok(())
+            })
+        })
+        .await
+    }
+
+
+    pub async fn hash_set(&self, conn_id: String, key: String, field: String, value: String) -> AppResult<()> {
+        with_conn(self, &conn_id, move |c| {
+            Box::pin(async move { cmd("HSET").arg(&key).arg(&field).arg(&value).query_async::<()>(c).await.map_err(redis_err) })
+        })
+        .await
+    }
+
+
+    pub async fn hash_del(&self, conn_id: String, key: String, field: String) -> AppResult<()> {
+        with_conn(self, &conn_id, move |c| {
+            Box::pin(async move { cmd("HDEL").arg(&key).arg(&field).query_async::<()>(c).await.map_err(redis_err) })
+        })
+        .await
+    }
+
+
+    pub async fn list_push(&self, conn_id: String, key: String, value: String, left: bool) -> AppResult<()> {
+        with_conn(self, &conn_id, move |c| {
+            Box::pin(async move {
+                cmd(if left { "LPUSH" } else { "RPUSH" }).arg(&key).arg(&value).query_async::<()>(c).await.map_err(redis_err)
+            })
+        })
+        .await
+    }
+
+
+    pub async fn list_set(&self, conn_id: String, key: String, index: i64, value: String) -> AppResult<()> {
+        with_conn(self, &conn_id, move |c| {
+            Box::pin(async move { cmd("LSET").arg(&key).arg(index).arg(&value).query_async::<()>(c).await.map_err(redis_err) })
+        })
+        .await
+    }
+
+
+    pub async fn list_remove(&self, conn_id: String, key: String, index: i64) -> AppResult<()> {
+        with_conn(self, &conn_id, move |c| {
+            Box::pin(async move {
+                // 用标记值 LSET 再 LREM，保证按下标删除且不影响其他元素
+                let marker = format!("__qimen_removed_{}__", uuid::Uuid::new_v4());
+                cmd("LSET").arg(&key).arg(index).arg(&marker).query_async::<()>(c).await.map_err(redis_err)?;
+                cmd("LREM").arg(&key).arg(1).arg(&marker).query_async::<()>(c).await.map_err(redis_err)?;
+                Ok(())
+            })
+        })
+        .await
+    }
+
+
+    pub async fn set_add(&self, conn_id: String, key: String, member: String) -> AppResult<()> {
+        with_conn(self, &conn_id, move |c| {
+            Box::pin(async move { cmd("SADD").arg(&key).arg(&member).query_async::<()>(c).await.map_err(redis_err) })
+        })
+        .await
+    }
+
+
+    pub async fn set_remove(&self, conn_id: String, key: String, member: String) -> AppResult<()> {
+        with_conn(self, &conn_id, move |c| {
+            Box::pin(async move { cmd("SREM").arg(&key).arg(&member).query_async::<()>(c).await.map_err(redis_err) })
+        })
+        .await
+    }
+
+
+    pub async fn zset_add(&self, conn_id: String, key: String, member: String, score: f64) -> AppResult<()> {
+        with_conn(self, &conn_id, move |c| {
+            Box::pin(async move { cmd("ZADD").arg(&key).arg(score).arg(&member).query_async::<()>(c).await.map_err(redis_err) })
+        })
+        .await
+    }
+
+
+    pub async fn zset_remove(&self, conn_id: String, key: String, member: String) -> AppResult<()> {
+        with_conn(self, &conn_id, move |c| {
+            Box::pin(async move { cmd("ZREM").arg(&key).arg(&member).query_async::<()>(c).await.map_err(redis_err) })
+        })
+        .await
+    }
+
+
+    /// 命令行：执行用户输入的一行命令（支持引号，按 shell 规则拆分）
+    pub async fn exec(&self, conn_id: String, line: String) -> AppResult<J> {
+        let args = split_command(&line)?;
+        if args.is_empty() {
+            return Err(AppError::Invalid("命令不能为空".into()));
+        }
+        with_conn(self, &conn_id, move |c| {
+            Box::pin(async move {
+                let mut command = cmd(&args[0]);
+                for a in &args[1..] {
+                    command.arg(a);
+                }
+                let v: Value = command.query_async(c).await.map_err(redis_err)?;
+                Ok(value_json(&v))
+            })
+        })
+        .await
+    }
+}
+
+// ---------------- Tauri 命令（薄封装） ----------------
+
+#[tauri::command]
+pub async fn redis_close(mgr: State<'_, RedisManager>, conn_id: String) -> AppResult<()> {
+    mgr.close(conn_id).await
+}
+#[tauri::command]
+pub async fn redis_select(mgr: State<'_, RedisManager>, conn_id: String, db: i64) -> AppResult<()> {
+    mgr.select(conn_id, db).await
+}
+#[tauri::command]
+pub async fn redis_dbsize(mgr: State<'_, RedisManager>, conn_id: String) -> AppResult<u64> {
+    mgr.dbsize(conn_id).await
+}
+#[tauri::command]
+pub async fn redis_scan(mgr: State<'_, RedisManager>, conn_id: String, cursor: u64, pattern: String, count: u32) -> AppResult<ScanPage> {
+    mgr.scan(conn_id, cursor, pattern, count).await
+}
 #[tauri::command]
 pub async fn redis_key_info(mgr: State<'_, RedisManager>, conn_id: String, key: String) -> AppResult<KeyInfo> {
-    with_conn(&mgr, &conn_id, move |c| {
-        Box::pin(async move {
-            let kind = as_str(cmd("TYPE").arg(&key).query_async::<Value>(c).await.map_err(redis_err)?);
-            let ttl: i64 = cmd("TTL").arg(&key).query_async(c).await.map_err(redis_err)?;
-            let encoding: Option<String> = cmd("OBJECT").arg("ENCODING").arg(&key)
-                .query_async::<Option<String>>(c)
-                .await
-                .ok()
-                .flatten();
-            let len = match kind.as_str() {
-                "none" => None,
-                "string" => {
-                    let v: Value = cmd("STRLEN").arg(&key).query_async(c).await.map_err(redis_err)?;
-                    match v { Value::Int(i) => Some(i), _ => None }
-                }
-                "list" => Some(cmd("LLEN").arg(&key).query_async(c).await.map_err(redis_err)?),
-                "set" => Some(cmd("SCARD").arg(&key).query_async(c).await.map_err(redis_err)?),
-                "zset" => Some(cmd("ZCARD").arg(&key).query_async(c).await.map_err(redis_err)?),
-                "hash" => Some(cmd("HLEN").arg(&key).query_async(c).await.map_err(redis_err)?),
-                "stream" => Some(cmd("XLEN").arg(&key).query_async(c).await.map_err(redis_err)?),
-                _ => None,
-            };
-            Ok(KeyInfo { kind, ttl, encoding, len })
-        })
-    })
-    .await
+    mgr.key_info(conn_id, key).await
 }
-
-/// 按类型读取完整值（大 key 只取前 VALUE_LIMIT 条）
 #[tauri::command]
 pub async fn redis_key_value(mgr: State<'_, RedisManager>, conn_id: String, key: String) -> AppResult<J> {
-    with_conn(&mgr, &conn_id, move |c| {
-        Box::pin(async move {
-            let info = {
-                let kind = as_str(cmd("TYPE").arg(&key).query_async::<Value>(c).await.map_err(redis_err)?);
-                (kind, cmd("TTL").arg(&key).query_async::<i64>(c).await.map_err(redis_err)?)
-            };
-            let (kind, ttl) = info;
-            let v: Value = match kind.as_str() {
-                "none" => Value::Nil,
-                "string" => cmd("GET").arg(&key).query_async(c).await.map_err(redis_err)?,
-                "hash" => cmd("HGETALL").arg(&key).query_async(c).await.map_err(redis_err)?,
-                "list" => cmd("LRANGE").arg(&key).arg(0).arg((VALUE_LIMIT - 1) as i64).query_async(c).await.map_err(redis_err)?,
-                "set" => {
-                    // SSCAN 循环取前 VALUE_LIMIT 个
-                    let mut out = Vec::new();
-                    let mut cur: u64 = 0;
-                    loop {
-                        let page: Value = cmd("SSCAN").arg(&key).arg(cur).arg("COUNT").arg(500).query_async(c).await.map_err(redis_err)?;
-                        let Value::Array(mut items) = page else { break };
-                        if items.len() != 2 { break }
-                        let members = items.pop().unwrap_or(Value::Array(vec![]));
-                        if let Value::Array(ms) = members { out.extend(ms) }
-                        cur = as_str(items.pop().unwrap_or(Value::Int(0))).parse().unwrap_or(0);
-                        if cur == 0 || out.len() >= VALUE_LIMIT { break }
-                    }
-                    out.truncate(VALUE_LIMIT);
-                    Value::Array(out)
-                }
-                "zset" => cmd("ZRANGE").arg(&key).arg(0).arg((VALUE_LIMIT - 1) as i64).arg("WITHSCORES").query_async(c).await.map_err(redis_err)?,
-                "stream" => cmd("XRANGE").arg(&key).arg("-").arg("+").arg("COUNT").arg(100).query_async(c).await.map_err(redis_err)?,
-                _ => Value::Nil,
-            };
-            Ok(json!({ "type": kind, "ttl": ttl, "value": value_json(&v) }))
-        })
-    })
-    .await
+    mgr.key_value(conn_id, key).await
 }
-
 #[tauri::command]
 pub async fn redis_key_delete(mgr: State<'_, RedisManager>, conn_id: String, key: String) -> AppResult<u64> {
-    with_conn(&mgr, &conn_id, move |c| {
-        Box::pin(async move { cmd("DEL").arg(&key).query_async(c).await.map_err(redis_err) })
-    })
-    .await
+    mgr.key_delete(conn_id, key).await
 }
-
 #[tauri::command]
 pub async fn redis_key_rename(mgr: State<'_, RedisManager>, conn_id: String, key: String, new_key: String) -> AppResult<()> {
-    if new_key.trim().is_empty() {
-        return Err(AppError::Invalid("新的键名不能为空".into()));
-    }
-    with_conn(&mgr, &conn_id, move |c| {
-        Box::pin(async move { cmd("RENAME").arg(&key).arg(&new_key).query_async::<()>(c).await.map_err(redis_err) })
-    })
-    .await
+    mgr.key_rename(conn_id, key, new_key).await
 }
-
-/// ttl 为 None 表示永不过期，否则为秒数
 #[tauri::command]
 pub async fn redis_key_expire(mgr: State<'_, RedisManager>, conn_id: String, key: String, ttl: Option<i64>) -> AppResult<()> {
-    with_conn(&mgr, &conn_id, move |c| {
-        Box::pin(async move {
-            match ttl {
-                Some(0) | None => cmd("PERSIST").arg(&key).query_async::<()>(c).await.map_err(redis_err),
-                Some(secs) if secs > 0 => cmd("EXPIRE").arg(&key).arg(secs).query_async::<()>(c).await.map_err(redis_err),
-                Some(_) => Err(AppError::Invalid("过期时间必须是正数秒".into())),
-            }
-        })
-    })
-    .await
+    mgr.key_expire(conn_id, key, ttl).await
 }
-
 #[tauri::command]
-pub async fn redis_string_set(
-    mgr: State<'_, RedisManager>,
-    conn_id: String,
-    key: String,
-    value: String,
-    ttl: Option<i64>,
-) -> AppResult<()> {
-    with_conn(&mgr, &conn_id, move |c| {
-        Box::pin(async move {
-            cmd("SET").arg(&key).arg(&value).query_async::<()>(c).await.map_err(redis_err)?;
-            if let Some(secs) = ttl.filter(|s| *s > 0) {
-                cmd("EXPIRE").arg(&key).arg(secs).query_async::<()>(c).await.map_err(redis_err)?;
-            }
-            Ok(())
-        })
-    })
-    .await
+pub async fn redis_string_set(mgr: State<'_, RedisManager>, conn_id: String, key: String, value: String, ttl: Option<i64>) -> AppResult<()> {
+    mgr.string_set(conn_id, key, value, ttl).await
 }
-
 #[tauri::command]
 pub async fn redis_hash_set(mgr: State<'_, RedisManager>, conn_id: String, key: String, field: String, value: String) -> AppResult<()> {
-    with_conn(&mgr, &conn_id, move |c| {
-        Box::pin(async move { cmd("HSET").arg(&key).arg(&field).arg(&value).query_async::<()>(c).await.map_err(redis_err) })
-    })
-    .await
+    mgr.hash_set(conn_id, key, field, value).await
 }
-
 #[tauri::command]
 pub async fn redis_hash_del(mgr: State<'_, RedisManager>, conn_id: String, key: String, field: String) -> AppResult<()> {
-    with_conn(&mgr, &conn_id, move |c| {
-        Box::pin(async move { cmd("HDEL").arg(&key).arg(&field).query_async::<()>(c).await.map_err(redis_err) })
-    })
-    .await
+    mgr.hash_del(conn_id, key, field).await
 }
-
 #[tauri::command]
 pub async fn redis_list_push(mgr: State<'_, RedisManager>, conn_id: String, key: String, value: String, left: bool) -> AppResult<()> {
-    with_conn(&mgr, &conn_id, move |c| {
-        Box::pin(async move {
-            cmd(if left { "LPUSH" } else { "RPUSH" }).arg(&key).arg(&value).query_async::<()>(c).await.map_err(redis_err)
-        })
-    })
-    .await
+    mgr.list_push(conn_id, key, value, left).await
 }
-
 #[tauri::command]
 pub async fn redis_list_set(mgr: State<'_, RedisManager>, conn_id: String, key: String, index: i64, value: String) -> AppResult<()> {
-    with_conn(&mgr, &conn_id, move |c| {
-        Box::pin(async move { cmd("LSET").arg(&key).arg(index).arg(&value).query_async::<()>(c).await.map_err(redis_err) })
-    })
-    .await
+    mgr.list_set(conn_id, key, index, value).await
 }
-
 #[tauri::command]
 pub async fn redis_list_remove(mgr: State<'_, RedisManager>, conn_id: String, key: String, index: i64) -> AppResult<()> {
-    with_conn(&mgr, &conn_id, move |c| {
-        Box::pin(async move {
-            // 用标记值 LSET 再 LREM，保证按下标删除且不影响其他元素
-            let marker = format!("__qimen_removed_{}__", uuid::Uuid::new_v4());
-            cmd("LSET").arg(&key).arg(index).arg(&marker).query_async::<()>(c).await.map_err(redis_err)?;
-            cmd("LREM").arg(&key).arg(1).arg(&marker).query_async::<()>(c).await.map_err(redis_err)?;
-            Ok(())
-        })
-    })
-    .await
+    mgr.list_remove(conn_id, key, index).await
 }
-
 #[tauri::command]
 pub async fn redis_set_add(mgr: State<'_, RedisManager>, conn_id: String, key: String, member: String) -> AppResult<()> {
-    with_conn(&mgr, &conn_id, move |c| {
-        Box::pin(async move { cmd("SADD").arg(&key).arg(&member).query_async::<()>(c).await.map_err(redis_err) })
-    })
-    .await
+    mgr.set_add(conn_id, key, member).await
 }
-
 #[tauri::command]
 pub async fn redis_set_remove(mgr: State<'_, RedisManager>, conn_id: String, key: String, member: String) -> AppResult<()> {
-    with_conn(&mgr, &conn_id, move |c| {
-        Box::pin(async move { cmd("SREM").arg(&key).arg(&member).query_async::<()>(c).await.map_err(redis_err) })
-    })
-    .await
+    mgr.set_remove(conn_id, key, member).await
 }
-
 #[tauri::command]
 pub async fn redis_zset_add(mgr: State<'_, RedisManager>, conn_id: String, key: String, member: String, score: f64) -> AppResult<()> {
-    with_conn(&mgr, &conn_id, move |c| {
-        Box::pin(async move { cmd("ZADD").arg(&key).arg(score).arg(&member).query_async::<()>(c).await.map_err(redis_err) })
-    })
-    .await
+    mgr.zset_add(conn_id, key, member, score).await
 }
-
 #[tauri::command]
 pub async fn redis_zset_remove(mgr: State<'_, RedisManager>, conn_id: String, key: String, member: String) -> AppResult<()> {
-    with_conn(&mgr, &conn_id, move |c| {
-        Box::pin(async move { cmd("ZREM").arg(&key).arg(&member).query_async::<()>(c).await.map_err(redis_err) })
-    })
-    .await
+    mgr.zset_remove(conn_id, key, member).await
 }
-
-/// 命令行：执行用户输入的一行命令（支持引号，按 shell 规则拆分）
 #[tauri::command]
 pub async fn redis_exec(mgr: State<'_, RedisManager>, conn_id: String, line: String) -> AppResult<J> {
-    let args = split_command(&line)?;
-    if args.is_empty() {
-        return Err(AppError::Invalid("命令不能为空".into()));
-    }
-    with_conn(&mgr, &conn_id, move |c| {
-        Box::pin(async move {
-            let mut command = cmd(&args[0]);
-            for a in &args[1..] {
-                command.arg(a);
-            }
-            let v: Value = command.query_async(c).await.map_err(redis_err)?;
-            Ok(value_json(&v))
-        })
-    })
-    .await
+    mgr.exec(conn_id, line).await
 }
 
 /// 把一行命令拆成参数：支持单/双引号和反斜杠转义

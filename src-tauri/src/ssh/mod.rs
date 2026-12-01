@@ -10,7 +10,7 @@ pub mod session;
 pub use manager::SshManager;
 
 #[cfg(all(test, unix))]
-mod itest;
+pub(crate) mod itest;
 pub mod sftp;
 #[cfg(test)]
 mod testkeys;

@@ -9,6 +9,7 @@
 - 交互参考：SSH 学 Xshell / MobaXterm；数据库和 Redis 学 Navicat / TablePlus。
 - 完整方案见 `docs/design.md`（当前 v0.3）。里程碑：M0 骨架 ✅ → M1 SSH ✅（终端 / 端口转发 / SFTP / 分屏 / rz-sz / 导入 / 备份 / 设置页）→ M2 Redis → M3 DB 第一批 → M4 DB 第二批 + JDBC 桥 → M5 打磨。
 - M1 收尾时用户点名补齐的功能已全部完成（2026-12-01）；M5 剩余：多会话命令广播、会话恢复、签名公证、自动更新。
+- M2 Redis：单机模式已可用（键树 / 类型化编辑 / 命令行 / 经 SSH 隧道，2026-12-01）。**集群、哨兵、TLS 自定义证书、值解码器（JSON/MsgPack 等）、批量删除、INFO 面板还没做**。
 - 用户决定：SFTP「跟随终端目录」**不向 shell 注入命令**，只被动识别 OSC 7，另有「同步到终端目录」按钮（读服务器 `/proc`）。known_hosts：读系统文件、只写 Qimen 自己的文件。
 
 ## 技术栈
@@ -27,6 +28,7 @@ npx playwright test        # 前端 UI 测试（WebKit + 模拟 IPC，需 1420 �
 cd src-tauri && cargo test && cargo clippy --all-targets -- -D warnings
 cargo test -- --ignored keyring   # 真实钥匙串往返测试
 cargo test --lib ssh::itest -- --ignored --test-threads=1   # SSH/SFTP/rz-sz 集成测试：自动起本机 sshd（高位端口，不需 root）；rz/sz 用例需要 lrzsz
+cargo test --lib redis::itest -- --ignored --test-threads=1 # Redis 集成测试：自动起本机 redis-server（brew install redis），含经 sshd 隧道的用例
 npm run build:mac          # macOS Universal .app + .dmg
 ```
 
@@ -54,3 +56,5 @@ npm run build:mac          # macOS Universal .app + .dmg
 - 弹框（`Prompt`）新增类型时三处同步：`ssh/prompt.rs`、`lib/ipc.ts` 的 `Prompt`、`PromptDialogs.tsx` 的 switch。
 - 备份文件 `.qimen-backup`：Argon2id（19MB/2 轮）+ AES-256-GCM，信封字段做 AAD；恢复按原 ID 合并。
 - rz/sz：`ssh/zmodem.rs` 的 `Detector` 在输出写入终端前识别 `**\x18B00/01`；集成测试依赖 `brew install lrzsz`，缺失时自动跳过。
+- Redis：`redis/mod.rs` 里业务逻辑是 `impl RedisManager` 的方法，`#[tauri::command]` 只是薄封装（集成测试直接调方法）。一个连接一个会话，命令串行（SELECT 会改共享连接的状态）。密码只在内存，不进日志。经隧道时用 `TunnelManager::forward` 开本地端口，隧道的提问会话 ID 为 `redis-tunnel-<connId>`，前端 `RedisView` 用同前缀的 `PromptHost` 显示。
+- 非 SSH 的标签视图（如 `RedisView`）在 `TabArea` 里切换标签时只隐藏不卸载，避免反复重连。
