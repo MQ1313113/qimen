@@ -596,6 +596,7 @@ export function TerminalView({
               />
             </div>
             <div
+              data-sftp-resizer
               className="w-1 shrink-0 cursor-col-resize hover:bg-accent/40"
               onMouseDown={(e) => {
                 e.preventDefault();

@@ -109,12 +109,55 @@ test("自动重连：开启时断线后倒计时重连，按键可取消；关�
   await expect.poll(() => termText(page)).not.toContain("manual.local\n2 秒后");
 });
 
-test("SFTP 列表显示权限列", async ({ page }) => {
+test("SFTP 列表显示权限列；列宽可拖、可收起并记住；单行不换行；面板太窄自动收起右侧列", async ({ page }) => {
+  // 面板给够宽，所有列都显示
+  await page.evaluate(() => localStorage.setItem("qimen.sftp.width", "440"));
   await quickConnect(page, "p.local");
   await page.getByRole("button", { name: "显示文件面板（SFTP）" }).click();
   const box = page.getByRole("listbox", { name: "远程文件" });
   await expect(box.getByText("drwxr-xr-x").first()).toBeVisible();
   await expect(box.getByText("-rw-r--r--").first()).toBeVisible();
+  // 每行固定 24px 高：时间再长也不能折成两行把名称挤没
+  const row = box.getByRole("option").first();
+  expect((await row.boundingBox())!.height).toBeLessThanOrEqual(25);
+
+  // 拖「权限」列右缘向右 40px → 列变宽
+  const modeCell = row.locator("span").last();
+  const w0 = (await modeCell.boundingBox())!.width;
+  const sep = page.getByRole("separator", { name: "调整「权限」列宽" });
+  let b = (await sep.boundingBox())!;
+  await page.mouse.move(b.x + 3, b.y + 5);
+  await page.mouse.down();
+  await page.mouse.move(b.x + 43, b.y + 5, { steps: 5 });
+  await page.mouse.up();
+  const w1 = (await modeCell.boundingBox())!.width;
+  expect(Math.round(w1 - w0)).toBe(40);
+
+  // 把「大小」列拖到最窄 → 整列隐藏，名称列变宽
+  const name0 = (await row.locator("span").nth(0).boundingBox())!.width;
+  b = (await page.getByRole("separator", { name: "调整「大小」列宽" }).boundingBox())!;
+  await page.mouse.move(b.x + 3, b.y + 5);
+  await page.mouse.down();
+  await page.mouse.move(b.x - 200, b.y + 5, { steps: 5 });
+  await page.mouse.up();
+  await expect(page.getByRole("separator", { name: "调整「大小」列宽" })).toHaveCount(0);
+  const name1 = (await row.locator("span").nth(0).boundingBox())!.width;
+  expect(name1).toBeGreaterThan(name0);
+
+  const saved = await page.evaluate(() => JSON.parse(localStorage.getItem("qimen.sftp.cols")!));
+  expect(saved).toMatchObject({ size: 0, mode: 72 + 40 });
+
+  // 把面板拖窄到约 260px：权限列自动收起（不改已保存的列宽），名称列仍 ≥ 100px
+  const panelSep = page.locator("[data-sftp-resizer]");
+  const sb = (await panelSep.boundingBox())!;
+  await page.mouse.move(sb.x + 2, sb.y + 200);
+  await page.mouse.down();
+  await page.mouse.move(sb.x + 2 - 180, sb.y + 200, { steps: 6 });
+  await page.mouse.up();
+  await expect(page.getByRole("separator", { name: "调整「权限」列宽" })).toHaveCount(0);
+  await expect(page.getByRole("separator", { name: "调整「修改时间」列宽" })).toHaveCount(1);
+  expect((await row.locator("span").nth(0).boundingBox())!.width).toBeGreaterThanOrEqual(100);
+  expect(await page.evaluate(() => JSON.parse(localStorage.getItem("qimen.sftp.cols")!).mode)).toBe(112);
 });
 
 test("分屏：把已打开的标签并进来（不重连），焦点切换，拆出，关闭窗格", async ({ page }) => {
@@ -467,4 +510,37 @@ test("Redis 键栏：拖拽分隔条调宽并记住", async ({ page }) => {
   await page.getByRole("treeitem", { name: /cache/ }).dblclick();
   const again = (await page.getByRole("tree", { name: "Redis 键" }).boundingBox())!.width;
   expect(Math.round(again)).toBe(Math.round(after));
+});
+
+test("标签栏：标签多时按比例缩窄，不出现横向滚动", async ({ page }) => {
+  test.setTimeout(60000);
+  // 用 Redis 连接：打开不弹指纹确认框，不会挡住后面的双击
+  const N = 8;
+  for (let i = 0; i < N; i++) {
+    await page.getByTitle("新建连接").click();
+    const dlg = page.getByRole("dialog");
+    await dlg.locator("select").first().selectOption("redis");
+    await dlg.getByPlaceholder("例如：生产-订单库").fill(`very-long-connection-name-${i}`);
+    await dlg.getByPlaceholder("IP 或域名").fill(`h${i}.local`);
+    await dlg.getByRole("button", { name: "保存" }).click();
+    await expect(dlg).toBeHidden();
+  }
+  for (let i = 0; i < N; i++) await page.getByRole("treeitem", { name: new RegExp(`very-long-connection-name-${i}$`) }).dblclick();
+  const tabs = page.getByRole("tab");
+  await expect(tabs).toHaveCount(N);
+  const bar = page.getByRole("tablist");
+  const scroll = await bar.evaluate((e) => ({ sw: e.scrollWidth, cw: e.clientWidth }));
+  expect(scroll.sw).toBeLessThanOrEqual(scroll.cw + 1);
+  const w = (await tabs.first().boundingBox())!.width;
+  expect(w).toBeLessThan(180);
+  expect(w).toBeGreaterThanOrEqual(96);
+  // 非活动标签不显示关闭按钮（不占标题空间），悬停后出现
+  const first = tabs.first();
+  await expect(first.getByLabel("关闭标签")).toBeHidden();
+  await first.hover();
+  await expect(first.getByLabel("关闭标签")).toBeVisible();
+  // 标题至少能显示几个字，不是只剩省略号
+  const title = await first.locator("span.truncate").evaluate((e) => ({ w: e.getBoundingClientRect().width }));
+  expect(title.w).toBeGreaterThan(40);
+  await page.screenshot({ path: "e2e/shots/16-many-tabs.png" });
 });

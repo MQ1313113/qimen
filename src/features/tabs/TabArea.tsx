@@ -54,17 +54,23 @@ export function TabArea() {
               aria-selected={isActive}
               onMouseDown={(e) => e.button === 0 && activate(t.id)}
               onAuxClick={(e) => e.button === 1 && requestClose(t.id)}
-              className={`group relative flex h-[30px] max-w-[220px] min-w-[120px] shrink-0 items-center gap-1.5 border-r border-line px-2.5 text-[12px] ${
-                isActive ? "bg-bg" : "text-muted hover:bg-hover"
+              // 标签多时按比例缩窄（最窄 96px，保证标题还能看到几个字），再放不下才横向滚动
+              className={`group relative flex h-[30px] max-w-[220px] min-w-[96px] flex-[1_1_180px] items-center gap-1.5 border-r border-line pl-2 text-[12px] ${
+                isActive ? "bg-bg pr-6" : "pr-2 text-muted hover:bg-hover hover:pr-6"
               }`}
               title={tabTitle(t)}
             >
               <span className={`absolute top-0 right-0 left-0 h-[2px] ${isActive && env === "local" ? "bg-accent" : ENV_CLASS[env]}`} />
-              {kind && <KindIcon kind={kind} size={14} />}
-              <span className="truncate">{tabTitle(t)}</span>
+              {kind && (
+                <span className="shrink-0">
+                  <KindIcon kind={kind} size={14} />
+                </span>
+              )}
+              <span className="min-w-0 truncate">{tabTitle(t)}</span>
               {kind === "ssh" && <StatusDot status={tabStatus(t)} />}
+              {/* 关闭按钮浮在右侧：非活动标签不占位，悬停才出现，窄标签把空间留给标题 */}
               <button
-                className={`ml-auto rounded p-0.5 hover:bg-hover ${isActive ? "" : "opacity-0 group-hover:opacity-100"}`}
+                className={`absolute top-1/2 right-1 -translate-y-1/2 rounded p-0.5 hover:bg-hover ${isActive ? "" : "hidden group-hover:block"}`}
                 onMouseDown={(e) => e.stopPropagation()}
                 onClick={() => requestClose(t.id)}
                 aria-label="关闭标签"

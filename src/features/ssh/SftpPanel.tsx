@@ -29,6 +29,29 @@ const ON_EXISTS: { value: OnExists; label: string }[] = [
   { value: "rename", label: "自动改名" },
 ];
 const ON_EXISTS_KEY = "qimen.sftp.onExists";
+const COLS_KEY = "qimen.sftp.cols";
+
+/** 列宽（px）：大小 / 时间 / 权限；名称列占剩余宽度 */
+type ColWidths = { size: number; time: number; mode: number };
+const DEFAULT_COLS: ColWidths = { size: 48, time: 80, mode: 72 };
+const COL_MIN: ColWidths = { size: 0, time: 0, mode: 0 };
+const COL_MAX = 240;
+/** 名称列至少保留这么宽；不够时从右往左自动收起列（面板拉宽后自动恢复） */
+const NAME_MIN = 100;
+const COL_ORDER: (keyof ColWidths)[] = ["size", "time", "mode"];
+/** 行内固定开销：左右 padding 8+8、图标列 16 */
+const ROW_FIXED = 32;
+const GAP = 6;
+
+function loadCols(): ColWidths {
+  try {
+    const v = JSON.parse(localStorage.getItem(COLS_KEY) ?? "");
+    const num = (x: unknown, d: number) => (typeof x === "number" && x >= 0 && x <= COL_MAX ? x : d);
+    return { size: num(v?.size, DEFAULT_COLS.size), time: num(v?.time, DEFAULT_COLS.time), mode: num(v?.mode, DEFAULT_COLS.mode) };
+  } catch {
+    return DEFAULT_COLS;
+  }
+}
 
 export function formatSize(n: number): string {
   if (n < 1024) return `${n} B`;
@@ -42,12 +65,16 @@ export function formatSize(n: number): string {
   return `${v < 10 ? v.toFixed(1) : Math.round(v)} ${units[i]}`;
 }
 
-function formatTime(ts: number | null): string {
+/** 列表里显示的时间：当年省略年份；跨年只显示 "YY-MM-DD"，避免一行放不下折成两行（完整时间见悬停提示） */
+function formatTime(ts: number | null, full = false): string {
   if (!ts) return "";
   const d = new Date(ts * 1000);
   const pad = (x: number) => String(x).padStart(2, "0");
+  const md = `${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  const hm = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  if (full) return `${d.getFullYear()}-${md} ${hm}`;
   const sameYear = d.getFullYear() === new Date().getFullYear();
-  return `${sameYear ? "" : d.getFullYear() + "-"}${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  return sameYear ? `${md} ${hm}` : `${String(d.getFullYear()).slice(2)}-${md}`;
 }
 
 export function formatMode(mode: number): string {
@@ -98,8 +125,60 @@ export function SftpPanel({ sessionId, connected, shellCwd, onClose }: SftpPanel
   const [dialog, setDialog] = useState<Dialog | null>(null);
   const [dropActive, setDropActive] = useState(false);
   const [syncing, setSyncing] = useState(false);
-  const listRef = useRef<HTMLDivElement>(null);
   const rootRef = useRef<HTMLDivElement>(null);
+  const [cols, setCols] = useState<ColWidths>(loadCols);
+  const [panelWidth, setPanelWidth] = useState(0);
+  useEffect(() => {
+    const el = rootRef.current;
+    if (!el) return;
+    const ro = new ResizeObserver(([entry]) => setPanelWidth(entry.contentRect.width));
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+  /** 实际显示的列：用户设为 0 的不显示；面板太窄时从右往左自动收起，保证名称列 ≥ NAME_MIN */
+  const shown = useMemo(() => {
+    const visible = new Set(COL_ORDER.filter((k) => cols[k] > 0));
+    if (panelWidth > 0) {
+      const nameWidth = () => panelWidth - ROW_FIXED - GAP * visible.size - [...visible].reduce((a, k) => a + cols[k], 0);
+      for (const k of [...COL_ORDER].reverse()) {
+        if (nameWidth() >= NAME_MIN) break;
+        visible.delete(k);
+      }
+    }
+    return visible;
+  }, [cols, panelWidth]);
+  // 名称列 minmax(0,1fr)：面板再窄网格也不会撑出面板（否则最后一列会压到终端上）
+  const gridCols = useMemo(() => {
+    const parts = ["16px", "minmax(0,1fr)"];
+    for (const k of COL_ORDER) if (shown.has(k)) parts.push(`${cols[k]}px`);
+    return parts.join(" ");
+  }, [cols, shown]);
+  const startColResize = (key: keyof ColWidths) => (e: React.MouseEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const startX = e.clientX;
+    const startW = cols[key];
+    // 拖宽的上限：名称列不能被挤到 NAME_MIN 以下
+    const others = [...shown].filter((k) => k !== key).reduce((a, k) => a + cols[k], 0);
+    const room = panelWidth > 0 ? panelWidth - ROW_FIXED - GAP * shown.size - others - NAME_MIN : COL_MAX;
+    let next = cols;
+    const onMove = (ev: MouseEvent) => {
+      // 拖动表头右缘：向右拉大该列（名称列相应缩小）
+      const w = Math.min(COL_MAX, Math.max(room, startW), Math.max(COL_MIN[key], startW + ev.clientX - startX));
+      next = { ...next, [key]: w < 24 ? 0 : w };
+      setCols(next);
+    };
+    const onUp = () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+      document.body.style.cursor = "";
+      localStorage.setItem(COLS_KEY, JSON.stringify(next));
+    };
+    document.body.style.cursor = "col-resize";
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  };
+  const listRef = useRef<HTMLDivElement>(null);
   // 选择器必须返回稳定引用（filter 每次都是新数组会导致无限重渲染），所以先取全部再 useMemo
   const allTransfers = useTransfers((s) => s.items);
   const transfers = useMemo(() => allTransfers.filter((t) => t.sessionId === sessionId), [allTransfers, sessionId]);
@@ -327,6 +406,24 @@ export function SftpPanel({ sessionId, connected, shellCwd, onClose }: SftpPanel
         />
       </form>
 
+      {/* 表头：拖动列右缘调宽；拖到最窄即隐藏该列 */}
+      <div
+        className="grid h-[20px] shrink-0 items-center gap-1.5 overflow-hidden border-b border-line px-2 text-[10px] text-muted select-none"
+        style={{ gridTemplateColumns: gridCols }}
+        role="row"
+        aria-label="列标题"
+      >
+        <span />
+        <span className="truncate">名称</span>
+        {shown.has("size") && (
+          <ColHeader label="大小" align="right" onResize={startColResize("size")} />
+        )}
+        {shown.has("time") && (
+          <ColHeader label="修改时间" align="right" onResize={startColResize("time")} />
+        )}
+        {shown.has("mode") && <ColHeader label="权限" onResize={startColResize("mode")} />}
+      </div>
+
       <ContextMenu.Root>
         <ContextMenu.Trigger asChild>
           <div
@@ -346,9 +443,10 @@ export function SftpPanel({ sessionId, connected, shellCwd, onClose }: SftpPanel
                     role="option"
                     aria-selected={selected.has(entry.path)}
                     title={`${entry.path}${entry.linkTarget ? " → " + entry.linkTarget : ""}\n${formatMode(entry.mode)}  ${entry.owner ?? ""}:${entry.group ?? ""}`}
-                    className={`grid h-[24px] cursor-default grid-cols-[16px_1fr_60px_84px_76px] items-center gap-1.5 px-2 ${
+                    className={`grid h-[24px] cursor-default items-center gap-1.5 overflow-hidden px-2 ${
                       selected.has(entry.path) ? "bg-selected" : "hover:bg-hover"
                     }`}
+                    style={{ gridTemplateColumns: gridCols }}
                     onClick={(e) => onRowClick(e, entry, i)}
                     onDoubleClick={() => enter(entry)}
                     onContextMenu={() => !selected.has(entry.path) && setSelected(new Set([entry.path]))}
@@ -360,13 +458,26 @@ export function SftpPanel({ sessionId, connected, shellCwd, onClose }: SftpPanel
                     ) : (
                       <FileIcon size={14} className="text-muted" />
                     )}
-                    <span className="selectable truncate">{entry.name}</span>
-                    <span className="text-right font-mono text-[11px] text-muted">{entry.kind === "file" || (entry.kind === "symlink" && !entry.linkIsDir) ? formatSize(entry.size) : ""}</span>
-                    <span className="text-right font-mono text-[11px] text-muted">{formatTime(entry.mtime)}</span>
-                    <span className="font-mono text-[11px] text-muted" title={`${entry.mode.toString(8).padStart(4, "0")}  ${entry.owner ?? ""}:${entry.group ?? ""}`}>
-                      {entry.kind === "dir" ? "d" : entry.kind === "symlink" ? "l" : "-"}
-                      {formatMode(entry.mode)}
-                    </span>
+                    <span className="selectable min-w-0 truncate">{entry.name}</span>
+                    {shown.has("size") && (
+                      <span className="truncate text-right font-mono text-[11px] whitespace-nowrap text-muted">
+                        {entry.kind === "file" || (entry.kind === "symlink" && !entry.linkIsDir) ? formatSize(entry.size) : ""}
+                      </span>
+                    )}
+                    {shown.has("time") && (
+                      <span className="truncate text-right font-mono text-[11px] whitespace-nowrap text-muted" title={formatTime(entry.mtime, true)}>
+                        {formatTime(entry.mtime)}
+                      </span>
+                    )}
+                    {shown.has("mode") && (
+                      <span
+                        className="truncate font-mono text-[11px] whitespace-nowrap text-muted"
+                        title={`${entry.mode.toString(8).padStart(4, "0")}  ${entry.owner ?? ""}:${entry.group ?? ""}`}
+                      >
+                        {entry.kind === "dir" ? "d" : entry.kind === "symlink" ? "l" : "-"}
+                        {formatMode(entry.mode)}
+                      </span>
+                    )}
                   </div>
                 </ContextMenu.Trigger>
                 <ContextMenu.Portal>
@@ -625,3 +736,18 @@ function TransferList({ items, onCancel, onRemove, onClear }: { items: Transfer[
   );
 }
 
+/** 列标题：右缘可拖动调宽 */
+function ColHeader({ label, align, onResize }: { label: string; align?: "right"; onResize: (e: React.MouseEvent) => void }) {
+  return (
+    <span className={`relative flex items-center ${align === "right" ? "justify-end" : ""}`}>
+      <span className="truncate">{label}</span>
+      <span
+        role="separator"
+        aria-orientation="vertical"
+        aria-label={`调整「${label}」列宽`}
+        className="absolute top-0 right-0 bottom-0 w-[6px] cursor-col-resize hover:bg-accent/40"
+        onMouseDown={onResize}
+      />
+    </span>
+  );
+}
