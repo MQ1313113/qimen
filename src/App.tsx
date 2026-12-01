@@ -31,6 +31,17 @@ export default function App() {
     return () => clearTimeout(t);
   }, [toast, setToast]);
 
+  const openSplit = (dir: "row" | "col") => {
+    const t = tabs.tabs.find((x) => x.id === tabs.activeId);
+    if (!t) return;
+    if (tabs.tabs.length > 1) {
+      const btn = document.querySelector<HTMLButtonElement>(`[data-pane-id="${t.focusedPane}"] button[aria-label="${dir === "row" ? "左右分屏" : "上下分屏"}"]`);
+      btn?.click();
+    } else {
+      tabs.splitPane(t.focusedPane, dir);
+    }
+  };
+
   useShortcuts({
     "mod+k": () => setQuickOpen(true),
     "mod+n": () => setNewConn(true),
@@ -46,14 +57,9 @@ export default function App() {
       if (Object.keys(t.panes).length > 1) tabs.closePane(t.focusedPane);
       else tabs.requestClose(t.id);
     },
-    "mod+d": () => {
-      const t = tabs.tabs.find((x) => x.id === tabs.activeId);
-      if (t) tabs.splitPane(t.focusedPane, "row");
-    },
-    "mod+shift+d": () => {
-      const t = tabs.tabs.find((x) => x.id === tabs.activeId);
-      if (t) tabs.splitPane(t.focusedPane, "col");
-    },
+    // 分屏：有其他标签时弹出选择菜单；只有一个标签时直接同一连接再开一个
+    "mod+d": () => openSplit("row"),
+    "mod+shift+d": () => openSplit("col"),
     "mod+]": () => tabs.cycleFocus(1),
     "mod+[": () => tabs.cycleFocus(-1),
     "ctrl+tab": () => tabs.cycle(1),

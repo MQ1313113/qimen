@@ -49,6 +49,7 @@ npm run build:mac          # macOS Universal .app + .dmg
 - Tauri 前后端版本必须一致：Rust `tauri ~2.12` + 插件 `~2.x`，npm 精确版本；加插件后用 `cargo tree`/`npm ls` 核对。
 - russh：加密后端用 `ring`（不用 aws-lc-rs，Windows 不需装 CMake/NASM）；russh-sftp 开 `raw-string`（路径按字节，GBK 文件名才正确）。
 - 私钥：`ssh::client::decode_key` 先交给 russh，失败再经 `keyfix` 把显式曲线参数的 ECDSA PKCS#8 转标准格式。
+- 分屏：所有 SSH 窗格由 `PaneLayer` 在同一层渲染、key 固定为窗格 ID；标签只决定窗格的位置和可见性。合并 / 拆出标签时窗格不卸载、会话不重连。**不要**改回按标签分别渲染。
 - 终端焦点：任何「把焦点还给终端」的逻辑都要先过 `userTypingElsewhere()`，否则会抢走快速连接栏 / 对话框里的输入（曾导致间歇性 UI 测试失败）。
 - 弹框（`Prompt`）新增类型时三处同步：`ssh/prompt.rs`、`lib/ipc.ts` 的 `Prompt`、`PromptDialogs.tsx` 的 switch。
 - 备份文件 `.qimen-backup`：Argon2id（19MB/2 轮）+ AES-256-GCM，信封字段做 AAD；恢复按原 ID 合并。

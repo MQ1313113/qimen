@@ -111,6 +111,8 @@
         return;
       }
     }
+    // 连接期间已被关闭（StrictMode 双挂载会先开再关一次）：不再注册
+    if (db.closed.includes(sessionId)) return;
     sessions.set(sessionId, { output });
     db.sessionIds.push(sessionId);
     const conn = target.type === "saved" ? db.connections.find((c) => c.id === target.connId) : null;
@@ -208,6 +210,8 @@
     ssh_close: ({ sessionId }) => {
       db.closed.push(sessionId);
       sessions.delete(sessionId);
+      // sessionIds 只保留仍然活着的会话（StrictMode 双挂载会先开再关一次）
+      db.sessionIds = db.sessionIds.filter((id) => id !== sessionId);
     },
     ssh_answer: ({ promptId, answer }) => {
       const r = pendingPrompts.get(promptId);

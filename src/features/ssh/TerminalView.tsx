@@ -7,7 +7,8 @@ import { WebLinksAddon } from "@xterm/addon-web-links";
 import { WebglAddon } from "@xterm/addon-webgl";
 import { Terminal } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
-import { BookmarkPlus, ChevronDown, ChevronUp, Columns2, FolderTree, RotateCw, Rows2, Search, X } from "lucide-react";
+import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
+import { BookmarkPlus, ChevronDown, ChevronUp, Columns2, ExternalLink, FolderTree, RotateCw, Rows2, Search, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import { errorMessage, sshApi, type ForwardStatus, type OpenTarget, type SessionEvent } from "../../lib/ipc";
@@ -32,6 +33,51 @@ const ANSI = {
 };
 
 type Phase = "connecting" | "connected" | "closed";
+
+export interface SplitActions {
+  /** 可以并进来的其他标签 */
+  others: { id: string; title: string; panes: number }[];
+  /** 同一连接再开一个会话 */
+  duplicate: (dir: "row" | "col") => void;
+  /** 把某个标签整个并进来 */
+  merge: (sourceTabId: string, dir: "row" | "col") => void;
+  /** 拆成独立标签（多窗格时可用） */
+  detach?: () => void;
+}
+
+const menuCls = "z-50 min-w-[220px] rounded-md border border-line bg-bg p-1 text-[12px] shadow-lg";
+const itemCls = "flex cursor-default items-center gap-2 rounded px-2 py-1 outline-none data-[highlighted]:bg-accent data-[highlighted]:text-white data-[disabled]:opacity-40";
+
+/** 分屏菜单：选一个已打开的标签并到当前窗格旁边；也可以同一连接再开一个 */
+function SplitMenu({ split, dir }: { split: SplitActions; dir: "row" | "col" }) {
+  const label = dir === "row" ? "左右分屏" : "上下分屏";
+  const combo = dir === "row" ? "mod+d" : "mod+shift+d";
+  return (
+    <DropdownMenu.Root>
+      <DropdownMenu.Trigger asChild>
+        <button className="rounded p-1 hover:bg-hover" title={`${label}（${formatShortcut(combo, true)}）`} aria-label={label}>
+          {dir === "row" ? <Columns2 size={13} /> : <Rows2 size={13} />}
+        </button>
+      </DropdownMenu.Trigger>
+      <DropdownMenu.Portal>
+        <DropdownMenu.Content className={menuCls} align="end" sideOffset={4}>
+          <DropdownMenu.Label className="px-2 py-1 text-[11px] text-muted">{label}：把哪个标签并进来</DropdownMenu.Label>
+          {split.others.length === 0 && <div className="px-2 py-1 text-muted">没有其他已打开的标签</div>}
+          {split.others.map((o) => (
+            <DropdownMenu.Item key={o.id} className={itemCls} onSelect={() => split.merge(o.id, dir)}>
+              <span className="truncate">{o.title}</span>
+              {o.panes > 1 && <span className="ml-auto text-[11px] text-muted">{o.panes} 个窗格</span>}
+            </DropdownMenu.Item>
+          ))}
+          <DropdownMenu.Separator className="my-1 h-px bg-line" />
+          <DropdownMenu.Item className={itemCls} onSelect={() => split.duplicate(dir)}>
+            同一连接再开一个会话
+          </DropdownMenu.Item>
+        </DropdownMenu.Content>
+      </DropdownMenu.Portal>
+    </DropdownMenu.Root>
+  );
+}
 
 /** 焦点在终端以外的输入控件里（快速连接栏、搜索框、对话框…） */
 function userTypingElsewhere(): boolean {
@@ -64,7 +110,7 @@ export function TerminalView({
   active,
   focused = active,
   title,
-  onSplit,
+  split,
   onClosePane,
 }: {
   /** 窗格 ID（也用作会话 ID 前缀） */
@@ -75,7 +121,8 @@ export function TerminalView({
   /** 是否为当前焦点窗格 */
   focused?: boolean;
   title: string;
-  onSplit?: (dir: "row" | "col") => void;
+  /** 分屏能力：把其他标签并进来 / 同一连接再开一个 / 拆出去 */
+  split?: SplitActions;
   /** 有多个窗格时提供：关闭本窗格 */
   onClosePane?: () => void;
 }) {
@@ -445,14 +492,15 @@ export function TerminalView({
           </span>
         ))}
         <span className="ml-auto flex items-center gap-1">
-          {onSplit && (
+          {split && (
             <>
-              <button className="rounded p-1 hover:bg-hover" title={`左右分屏（${formatShortcut("mod+d", true)}）`} onClick={() => onSplit("row")}>
-                <Columns2 size={13} />
-              </button>
-              <button className="rounded p-1 hover:bg-hover" title={`上下分屏（${formatShortcut("mod+shift+d", true)}）`} onClick={() => onSplit("col")}>
-                <Rows2 size={13} />
-              </button>
+              <SplitMenu split={split} dir="row" />
+              <SplitMenu split={split} dir="col" />
+              {split.detach && (
+                <button className="rounded p-1 hover:bg-hover" title="拆成独立标签" aria-label="拆成独立标签" onClick={split.detach}>
+                  <ExternalLink size={13} />
+                </button>
+              )}
             </>
           )}
           {onClosePane && (

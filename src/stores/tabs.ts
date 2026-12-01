@@ -56,6 +56,10 @@ interface TabsState {
 
   /** 把窗格一分为二：row = 左右并排（新窗格在右），col = 上下（新窗格在下）；新窗格复用同一连接 */
   splitPane: (paneId: string, dir: "row" | "col") => void;
+  /** 把另一个标签整个并进来，放在 paneId 的右边 / 下边；会话原样搬过来，不重连 */
+  mergeTab: (paneId: string, sourceTabId: string, dir: "row" | "col") => void;
+  /** 把窗格拆出去，成为独立标签（会话原样搬过去） */
+  detachPane: (paneId: string) => void;
   /** 关闭窗格；最后一个窗格关闭时关闭整个标签 */
   closePane: (paneId: string) => void;
   focusPane: (paneId: string) => void;
@@ -223,6 +227,63 @@ export const useTabs = create<TabsState>((set, get) => {
           connId: first?.connId ?? tab.connId,
           adhoc: first?.adhoc,
         };
+      });
+    },
+
+    mergeTab: (paneId, sourceTabId, dir) => {
+      const target = findTab(paneId);
+      const source = get().tabs.find((t) => t.id === sourceTabId);
+      if (!target || !source || target.id === source.id) return;
+      set((s) => ({
+        tabs: s.tabs
+          .filter((t) => t.id !== source.id)
+          .map((t) =>
+            t.id !== target.id
+              ? t
+              : {
+                  ...t,
+                  panes: { ...t.panes, ...source.panes },
+                  layout: replaceLeaf(t.layout, paneId, {
+                    type: "split",
+                    dir,
+                    ratio: 0.5,
+                    a: { type: "leaf", paneId },
+                    b: source.layout,
+                  }),
+                  focusedPane: source.focusedPane,
+                },
+          ),
+        activeId: target.id,
+        confirmCloseId: s.confirmCloseId === source.id ? null : s.confirmCloseId,
+      }));
+    },
+
+    detachPane: (paneId) => {
+      const t = findTab(paneId);
+      if (!t || Object.keys(t.panes).length < 2) return;
+      const layout = removeLeaf(t.layout, paneId);
+      if (!layout) return;
+      const pane = t.panes[paneId];
+      const order = paneOrder(layout);
+      const fresh: Tab = {
+        id: newId("tab"),
+        connId: pane.connId,
+        adhoc: pane.adhoc,
+        panes: { [paneId]: pane },
+        layout: { type: "leaf", paneId },
+        focusedPane: paneId,
+      };
+      set((s) => {
+        const idx = s.tabs.findIndex((x) => x.id === t.id);
+        const tabs = s.tabs.map((x) => {
+          if (x.id !== t.id) return x;
+          const panes = { ...x.panes };
+          delete panes[paneId];
+          const first = x.panes[order[0]];
+          return { ...x, panes, layout, focusedPane: x.focusedPane === paneId ? order[0] : x.focusedPane, connId: first?.connId ?? x.connId, adhoc: first?.adhoc };
+        });
+        tabs.splice(idx + 1, 0, fresh);
+        return { tabs, activeId: fresh.id };
       });
     },
 

@@ -6,7 +6,7 @@ import { DRIVER_LABEL, ENV_CLASS, ENV_LABEL, KINDS } from "../../lib/kinds";
 import { formatShortcut } from "../../lib/shortcuts";
 import { useConnections } from "../../stores/connections";
 import { tabStatus, useTabs, type Tab } from "../../stores/tabs";
-import { PaneTree } from "./PaneTree";
+import { PaneLayer } from "./PaneTree";
 
 /** 各类型在哪个里程碑实现（占位页提示用） */
 function milestone(kind: ConnectionKind): string {
@@ -19,6 +19,12 @@ export function TabArea() {
   const { tabs, activeId, activate, requestClose, confirmCloseId, cancelClose, close } = useTabs();
   const connections = useConnections((s) => s.connections);
   const byId = new Map(connections.map((c) => [c.id, c]));
+
+  const isSshTab = (t: Tab) => {
+    const c = t.connId ? byId.get(t.connId) : undefined;
+    return c?.kind === "ssh" || (!t.connId && !!t.adhoc);
+  };
+  const sshTabs = tabs.filter(isSshTab);
 
   if (tabs.length === 0) return <Welcome />;
 
@@ -70,21 +76,15 @@ export function TabArea() {
         })}
       </div>
       <div className="relative min-h-0 flex-1">
+        {/* 所有 SSH 窗格放在同一层（切换标签只隐藏，合并 / 拆出不重建终端） */}
+        <div className="absolute inset-0">
+          <PaneLayer tabs={sshTabs} activeId={activeId} titleOf={titleOf} />
+        </div>
         {tabs.map((t) => {
           const c = t.connId ? byId.get(t.connId) : undefined;
-          const isActive = t.id === activeId;
-          // SSH 标签切走时只隐藏不卸载，保持会话和终端内容
-          const isSsh = c?.kind === "ssh" || (!t.connId && t.adhoc);
-          if (isSsh) {
-            return (
-              <div key={t.id} className="absolute inset-0" style={{ visibility: isActive ? "visible" : "hidden" }}>
-                <PaneTree tab={t} active={isActive} titleOf={titleOf} />
-              </div>
-            );
-          }
-          if (!isActive || !c) return null;
+          if (t.id !== activeId || !c || isSshTab(t)) return null;
           return (
-            <div key={t.id} className="absolute inset-0 overflow-auto">
+            <div key={t.id} className="absolute inset-0 overflow-auto bg-bg">
               <Placeholder conn={c} />
             </div>
           );
@@ -152,7 +152,7 @@ function Welcome() {
     [formatShortcut("mod+n"), "新建连接"],
     [formatShortcut("mod+f"), "搜索连接树 / 终端内查找"],
     [formatShortcut("mod+w"), "关闭标签 / 窗格"],
-    [formatShortcut("mod+d") + " / " + formatShortcut("mod+shift+d"), "左右 / 上下分屏"],
+    [formatShortcut("mod+d") + " / " + formatShortcut("mod+shift+d"), "分屏（与其他标签并排）"],
     [formatShortcut("mod+]"), "切换到下一个窗格"],
     [formatShortcut("mod+1"), "切换到第 1–9 个标签"],
   ];

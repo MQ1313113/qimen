@@ -10,22 +10,28 @@ type MockDb = {
 };
 const mock = (page: Page) => page.evaluate(() => (window as unknown as { __QIMEN_MOCK__: MockDb }).__QIMEN_MOCK__);
 
-const termText = (page: Page) =>
-  page.evaluate(() => {
-    const els = [...document.querySelectorAll<HTMLElement & { readText?: () => string }>("[aria-label$=' 终端']")];
+const termText = (page: Page, title?: string) =>
+  page.evaluate((t) => {
+    const sel = t ? `[aria-label="${t} 终端"]` : "[aria-label$=' 终端']";
+    const els = [...document.querySelectorAll<HTMLElement & { readText?: () => string }>(sel)];
     return els.map((e) => e.readText?.() ?? "").join("\n");
-  });
+  }, title);
 
 test.beforeEach(async ({ page }) => {
   await page.addInitScript({ path: path.join(import.meta.dirname, "mock-ipc.js") });
   await page.goto("/");
 });
 
+/** 可见窗格里的「已连接」（隐藏标签的窗格仍在 DOM 里，不计入） */
+const connectedVisible = (page: Page) => page.locator("[data-pane-id]:visible").getByText("已连接", { exact: true });
+
 async function quickConnect(page: Page, host: string) {
   await page.getByPlaceholder("快速连接：user@host:port").fill(host);
   await page.keyboard.press("Enter");
   await page.getByRole("button", { name: "接受并保存" }).click();
-  await expect(page.getByText("已连接", { exact: true })).toBeVisible();
+  // 标签标题是 user@host（不含端口）；按主机名匹配
+  const bare = host.replace(/^ssh\s+/, "").split("@").pop()!.split(":")[0];
+  await expect(page.locator("[data-pane-id]:visible").filter({ has: page.locator(`[aria-label*="${bare} 终端"]`) }).getByText("已连接", { exact: true })).toBeVisible();
 }
 
 test("设置：改字号立即生效并持久化；恢复默认；打开日志文件夹", async ({ page }) => {
@@ -111,39 +117,59 @@ test("SFTP 列表显示权限列", async ({ page }) => {
   await expect(box.getByText("-rw-r--r--").first()).toBeVisible();
 });
 
-test("分屏：⌘D 左右分屏复用连接，焦点切换，关闭窗格回到单窗格", async ({ page }) => {
-  await quickConnect(page, "split.local");
+test("分屏：把已打开的标签并进来（不重连），焦点切换，拆出，关闭窗格", async ({ page }) => {
+  await quickConnect(page, "a.local");
   await page.locator(".xterm").click();
-  await page.keyboard.press("Meta+d");
-  await expect(page.locator("[data-pane-id]")).toHaveCount(2);
-  // 新窗格自动连接，同一台主机，不再问指纹（已保存）
-  await expect(page.getByText("已连接", { exact: true })).toHaveCount(2);
-  await expect(page.getByRole("tab", { name: /split\.local（2）/ })).toBeVisible();
-  await expect(page.locator("[data-pane-id][data-focused]")).toHaveCount(1);
+  await page.keyboard.type("echo FROM-A");
+  await page.keyboard.press("Enter");
+  await quickConnect(page, "b.local");
+  await expect(page.getByRole("tab")).toHaveCount(2);
+  const sessionsBefore = (await mock(page)).sessionIds.length;
 
-  await page.keyboard.press("Meta+Shift+d");
-  await expect(page.locator("[data-pane-id]")).toHaveCount(3);
-  await expect(page.getByRole("separator")).toHaveCount(2);
+  // 在 b 上左右分屏，选择把 a 并进来
+  await page.locator('[data-pane-id][data-tab-id]:visible button[aria-label="左右分屏"]').click();
+  const menu = page.getByRole("menu");
+  await expect(menu.getByText("左右分屏：把哪个标签并进来")).toBeVisible();
+  await expect(menu.getByText("同一连接再开一个会话")).toBeVisible();
+  await menu.getByRole("menuitem", { name: /a\.local/ }).click();
+
+  // 标签合二为一，两个窗格都在，a 的输出保留，没有新建会话
+  await expect(page.getByRole("tab")).toHaveCount(1);
+  await expect(page.getByRole("tab", { name: /b\.local（2）/ })).toBeVisible();
+  await expect(page.locator("[data-pane-id]:visible")).toHaveCount(2);
+  await expect(page.getByRole("separator")).toHaveCount(1);
+  await expect.poll(() => termText(page, "a.local")).toContain("FROM-A");
+  expect((await mock(page)).sessionIds.length).toBe(sessionsBefore);
+  await expect(connectedVisible(page)).toHaveCount(2);
   await page.screenshot({ path: "e2e/shots/13-split.png" });
 
-  // ⌘] 切换焦点
+  // 焦点在并进来的 a 上；⌘] 切到 b
   const focusedBefore = await page.locator("[data-pane-id][data-focused]").getAttribute("data-pane-id");
   await page.keyboard.press("Meta+]");
   const focusedAfter = await page.locator("[data-pane-id][data-focused]").getAttribute("data-pane-id");
   expect(focusedAfter).not.toBe(focusedBefore);
 
-  // 关闭窗格不能让兄弟窗格重连（会话 ID 数不变）
-  const sessionsBefore = (await mock(page)).sessionIds.length;
-  // ⌘W 只关当前窗格；最后一个窗格时关标签（已连接要确认）
+  // 上下分屏再并一个同一连接的新会话（顶栏按钮；⌘⇧D 快捷键在单标签时直接复制、多标签时打开同一菜单）
+  await page.locator("[data-pane-id][data-focused] button[aria-label=\"上下分屏\"]").click();
+  await page.getByRole("menu").getByText("同一连接再开一个会话").click();
+  await expect(page.locator("[data-pane-id]:visible")).toHaveCount(3);
+  await expect(connectedVisible(page)).toHaveCount(3);
+  expect((await mock(page)).sessionIds.length).toBe(sessionsBefore + 1);
+
+  // 把 a 拆回独立标签：窗格数减一，标签数加一，仍然没有重连
+  // 此时有两个 a.local 窗格（原来的 + 刚复制的），拆出第一个
+  await page.locator("[data-pane-id]:visible").filter({ has: page.locator('[aria-label="a.local 终端"]') }).first().locator('button[aria-label="拆成独立标签"]').click();
+  await expect(page.getByRole("tab")).toHaveCount(2);
+  await expect(page.getByRole("tab", { name: /^.*a\.local/ })).toBeVisible();
+  await expect.poll(() => termText(page, "a.local")).toContain("FROM-A");
+  expect((await mock(page)).sessionIds.length).toBe(sessionsBefore + 1);
+
+  // 回到 b 标签：⌘W 只关当前窗格；最后一个窗格时关标签（已连接要确认）
+  await page.getByRole("tab", { name: /b\.local/ }).click();
+  await expect(page.locator("[data-pane-id]:visible")).toHaveCount(2);
   await page.keyboard.press("Meta+w");
-  await expect(page.locator("[data-pane-id]")).toHaveCount(2);
-  await page.getByRole("button", { name: "关闭此窗格" }).first().click();
-  await expect(page.locator("[data-pane-id]")).toHaveCount(1);
+  await expect(page.locator("[data-pane-id]:visible")).toHaveCount(1);
   await expect(page.getByRole("button", { name: "关闭此窗格" })).toHaveCount(0);
-  await expect(page.getByRole("tab", { name: /split\.local（/ })).toHaveCount(0);
-  await expect(page.getByRole("tab", { name: /split\.local/ })).toBeVisible();
-  expect((await mock(page)).sessionIds.length).toBe(sessionsBefore);
-  await expect(page.getByText("已连接", { exact: true })).toHaveCount(1);
   await page.keyboard.press("Meta+w");
   await expect(page.getByRole("dialog", { name: "关闭会话" })).toBeVisible();
 });
