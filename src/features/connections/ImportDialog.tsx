@@ -30,10 +30,10 @@ const SOURCES: { value: ImportSource; label: string; hint: string; pick: "file" 
   {
     group: "数据库 / Redis",
     value: "dbeaver",
-    label: "DBeaver（data-sources.json）",
+    label: "DBeaver（.dbp 导出包 / data-sources.json）",
     hint: isMac
-      ? "留空读取 ~/Library/DBeaverData/workspace6/General/.dbeaver/data-sources.json；分组、环境（开发 / 测试 / 生产）、SSH 隧道一并导入"
-      : "留空读取 %APPDATA%\\DBeaverData\\workspace6\\General\\.dbeaver\\data-sources.json；分组、环境、SSH 隧道一并导入",
+      ? "推荐选「导出项目」生成的 .dbp；也可以留空读取 ~/Library/DBeaverData/workspace6/General/.dbeaver/data-sources.json。分组、环境、SSH 隧道一并导入"
+      : "推荐选「导出项目」生成的 .dbp；也可以留空读取 %APPDATA%\\DBeaverData\\workspace6\\General\\.dbeaver\\data-sources.json。分组、环境、SSH 隧道一并导入",
     pick: "file-optional",
   },
   {
@@ -82,7 +82,7 @@ export function ImportDialog({ onClose }: { onClose: () => void }) {
             : source === "navicat"
               ? [{ name: "Navicat 连接", extensions: ["ncx"] }]
               : source === "dbeaver"
-                ? [{ name: "DBeaver 数据源", extensions: ["json"] }]
+                ? [{ name: "DBeaver 项目 / 数据源", extensions: ["dbp", "json", "zip"] }]
                 : source === "data_grip"
                   ? [{ name: "DataGrip 数据源", extensions: ["xml"] }]
                   : undefined,

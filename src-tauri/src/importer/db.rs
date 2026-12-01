@@ -1,4 +1,4 @@
-//! 数据库 / Redis 客户端的连接导入：Navicat（`.ncx`）、DBeaver（`data-sources.json`）、DataGrip（`dataSources.xml`）。
+//! 数据库 / Redis 客户端的连接导入：Navicat（`.ncx`）、DBeaver（`data-sources.json` / `.dbp` 项目导出）、DataGrip（`dataSources.xml`）。
 //!
 //! 只导入地址、端口、用户名、库名、分组、环境标记和内嵌的 SSH 隧道设置。
 //! **不读取任何密码**（Navicat 的密码字段、DBeaver 的 credentials 一律忽略）。
@@ -426,9 +426,85 @@ pub fn scan_dbeaver(path: Option<&Path>) -> AppResult<Preview> {
         Some(p) => p.to_path_buf(),
         None => default_dbeaver_path().ok_or_else(|| AppError::Invalid("找不到用户目录".into()))?,
     };
+    let is_zip = p
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("dbp") || e.eq_ignore_ascii_case("zip"))
+        || is_zip_file(&p);
+    if is_zip {
+        return scan_dbp(&p);
+    }
     let text = std::fs::read_to_string(&p)
-        .map_err(|e| AppError::Invalid(format!("无法读取 {}：{e}（DBeaver 未安装，或请手动选择 data-sources.json）", p.display())))?;
+        .map_err(|e| AppError::Invalid(format!("无法读取 {}：{e}（DBeaver 未安装，或请手动选择 data-sources.json / .dbp）", p.display())))?;
     parse_dbeaver(&text)
+}
+
+fn is_zip_file(p: &Path) -> bool {
+    std::fs::File::open(p)
+        .ok()
+        .and_then(|mut f| {
+            let mut head = [0u8; 4];
+            std::io::Read::read_exact(&mut f, &mut head).ok().map(|_| head == *b"PK\x03\x04")
+        })
+        .unwrap_or(false)
+}
+
+/// DBeaver「导出项目」生成的 `.dbp`：zip 包，连接在 `projects/<项目名>/.dbeaver/data-sources.json`。
+/// 一个文件里可能有多个项目，全部合并导入；包里的 credentials-config.json 一律不读。
+pub fn scan_dbp(path: &Path) -> AppResult<Preview> {
+    let file = std::fs::File::open(path)
+        .map_err(|e| AppError::Invalid(format!("无法打开 {}：{e}", path.display())))?;
+    let mut zip = zip::ZipArchive::new(file)
+        .map_err(|_| AppError::Invalid("这不是有效的 .dbp 文件（应为 DBeaver「导出项目」生成的文件）".into()))?;
+    let mut projects: Vec<(String, String)> = Vec::new(); // (项目名, 内容)
+    for i in 0..zip.len() {
+        let mut entry = match zip.by_index(i) {
+            Ok(e) => e,
+            Err(_) => continue,
+        };
+        let Ok(name) = entry.name().map(|n| n.to_string()) else {
+            continue;
+        };
+        // 只认每个项目的 data-sources.json；.bak 是备份副本，跳过
+        let marker = "/.dbeaver/data-sources.json";
+        if !name.ends_with(marker) {
+            continue;
+        }
+        let project = name
+            .trim_end_matches(marker)
+            .rsplit('/')
+            .next()
+            .unwrap_or("General")
+            .to_string();
+        let mut text = String::new();
+        if std::io::Read::read_to_string(&mut entry, &mut text).is_ok() {
+            projects.push((project, text));
+        }
+    }
+    if projects.is_empty() {
+        return Err(AppError::Invalid(
+            "这个 .dbp 里没有连接配置（只导出了脚本 / 设置时不会包含 data-sources.json）".into(),
+        ));
+    }
+    let multi = projects.len() > 1;
+    let mut out = Preview::default();
+    for (project, text) in projects {
+        let mut p = match parse_dbeaver(&text) {
+            Ok(p) => p,
+            Err(_) => continue,
+        };
+        if multi {
+            // 多个项目时，把项目名放到分组最前面，避免不同项目的同名分组混在一起
+            for it in &mut p.items {
+                it.folder.insert(0, project.clone());
+            }
+        }
+        out.items.append(&mut p.items);
+        out.skipped.append(&mut p.skipped);
+    }
+    if out.items.is_empty() && out.skipped.is_empty() {
+        return Err(AppError::Invalid("这个 .dbp 里的连接都无法识别".into()));
+    }
+    Ok(out)
 }
 
 fn jstr<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
@@ -483,9 +559,19 @@ pub fn parse_dbeaver(text: &str) -> AppResult<Preview> {
             p.skipped.push(format!("{name}：{} 暂不支持", if provider.is_empty() { "未知类型" } else { provider.as_str() }));
             continue;
         };
-        let host = jstr(&cfg, "host").map(String::from).or_else(|| jdbc.as_ref().map(|j| j.host.clone()).filter(|h| !h.is_empty())).unwrap_or_default();
-        let port = jstr(&cfg, "port").and_then(|v| v.parse().ok()).or_else(|| jdbc.as_ref().and_then(|j| j.port));
-        let database = jstr(&cfg, "database").map(String::from).or_else(|| jdbc.as_ref().map(|j| j.database.clone())).unwrap_or_default();
+        // configurationType = URL 时以 url 为准（DBeaver 里 host 字段常是过期的 localhost）
+        let by_url = jstr(&cfg, "configurationType").is_some_and(|t| t.eq_ignore_ascii_case("URL"));
+        let jdbc_host = jdbc.as_ref().map(|j| j.host.clone()).filter(|h| !h.is_empty());
+        let cfg_host = jstr(&cfg, "host").map(String::from);
+        let jdbc_port = jdbc.as_ref().and_then(|j| j.port);
+        let cfg_port = jstr(&cfg, "port").and_then(|v| v.parse().ok());
+        let jdbc_db = jdbc.as_ref().map(|j| j.database.clone()).filter(|d| !d.is_empty());
+        let cfg_db = jstr(&cfg, "database").map(String::from);
+        let (host, port, database) = if by_url {
+            (jdbc_host.clone().or(cfg_host).unwrap_or_default(), jdbc_port.or(cfg_port), jdbc_db.clone().or(cfg_db).unwrap_or_default())
+        } else {
+            (cfg_host.or(jdbc_host).unwrap_or_default(), cfg_port.or(jdbc_port), cfg_db.or(jdbc_db).unwrap_or_default())
+        };
         let username = jstr(&cfg, "user").map(String::from).or_else(|| jdbc.as_ref().and_then(|j| j.user.clone())).unwrap_or_default();
         if host.is_empty() && !matches!(kind, ConnectionKind::Sqlite | ConnectionKind::CustomJdbc) {
             p.skipped.push(format!("{name}：没有主机地址"));
@@ -842,6 +928,75 @@ mod tests {
         assert_eq!((h2.kind.as_str(), h2.options["jdbcUrl"].as_str()), ("custom_jdbc", Some("jdbc:h2:tcp://h2host:9092/db")));
         assert!(by("CRM").note.as_deref().unwrap().contains("Windows 身份验证"));
         assert!(p.skipped.iter().any(|s| s.starts_with("BQ")));
+    }
+
+    fn write_zip(entries: &[(&str, &str)]) -> Vec<u8> {
+        use std::io::Write;
+        let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        for (name, body) in entries {
+            w.start_file(*name, zip::write::SimpleFileOptions::default()).unwrap();
+            w.write_all(body.as_bytes()).unwrap();
+        }
+        w.finish().unwrap().into_inner()
+    }
+
+    fn tmp_file(name: &str, data: &[u8]) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("qimen-dbp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join(name);
+        std::fs::write(&p, data).unwrap();
+        p
+    }
+
+    #[test]
+    fn dbeaver_dbp_package_one_and_multi_project() {
+        let ds = r#"{"folders":{"本地":{}},"connections":{
+            "mysql8-1":{"provider":"mysql","driver":"mysql8","name":"订单库","folder":"本地",
+              "configuration":{"host":"localhost","port":"3306","database":"orders","user":"app","configurationType":"MANUAL"}},
+            "ch-2":{"provider":"clickhouse","driver":"com_clickhouse","name":"日本","folder":"本地",
+              "configuration":{"host":"localhost","port":"8123","url":"jdbc:clickhouse://8.216.91.155:8123/default","configurationType":"URL"}}
+        }}"#;
+        let file = write_zip(&[
+            ("projects/General/.dbeaver/data-sources.json", ds),
+            ("projects/General/.dbeaver/credentials-config.json", "{\"x\":\"secret-pw\"}"),
+            ("meta.xml", "<archive/>"),
+        ]);
+        let p = scan_dbp(&tmp_file("one.dbp", &file)).unwrap();
+        assert_eq!(p.items.len(), 2);
+        assert!(!serde_json::to_string(&p.items).unwrap().contains("secret-pw"));
+        let by = |n: &str| p.items.iter().find(|i| i.name == n).unwrap().clone();
+        // 单项目不加项目名前缀
+        assert_eq!(by("订单库").folder, vec!["本地"]);
+        // configurationType=URL：以 url 为准，不吃过期的 localhost
+        let ch = by("日本");
+        assert_eq!((ch.host.as_str(), ch.port, ch.options["database"].as_str()), ("8.216.91.155", 8123, Some("default")));
+
+        let ds2 = r#"{"connections":{"pg-1":{"provider":"postgresql","driver":"postgres-jdbc","name":"报表","configuration":{"host":"pg","port":"5432","database":"bi"}}}}"#;
+        let multi = write_zip(&[
+            ("projects/General/.dbeaver/data-sources.json", ds),
+            ("projects/业务/.dbeaver/data-sources.json", ds2),
+        ]);
+        let p = scan_dbp(&tmp_file("multi.dbp", &multi)).unwrap();
+        assert_eq!(p.items.len(), 3);
+        assert_eq!(p.items.iter().find(|i| i.name == "报表").unwrap().folder, vec!["业务"]);
+        assert_eq!(p.items.iter().find(|i| i.name == "订单库").unwrap().folder, vec!["General", "本地"]);
+
+        // 没有 data-sources.json 的包给出明确提示
+        let empty = write_zip(&[("projects/G/Scripts/a.sql", "select 1")]);
+        assert!(matches!(scan_dbp(&tmp_file("empty.dbp", &empty)), Err(AppError::Invalid(m)) if m.contains("没有连接配置")));
+        // 不是 zip
+        assert!(scan_dbp(&tmp_file("bad.dbp", b"not a zip")).is_err());
+    }
+
+    #[test]
+    fn scan_dbeaver_accepts_dbp_by_extension_and_magic() {
+        let ds = r#"{"connections":{"m-1":{"provider":"mysql","driver":"mysql8","name":"m","configuration":{"host":"h","port":"3306"}}}}"#;
+        let file = write_zip(&[("projects/G/.dbeaver/data-sources.json", ds)]);
+        let dbp = tmp_file("ext.dbp", &file);
+        assert_eq!(scan_dbeaver(Some(&dbp)).unwrap().items.len(), 1);
+        // 扩展名不是 .dbp，但文件头是 PK\x03\x04，也按包处理
+        let zip_noext = tmp_file("pkg.bin", &file);
+        assert_eq!(scan_dbeaver(Some(&zip_noext)).unwrap().items.len(), 1);
     }
 
     #[test]
