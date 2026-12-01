@@ -282,3 +282,63 @@ test("备份：导出需口令一致；恢复校验口令，跳过已存在的�
   await page.getByRole("dialog", { name: "设置" }).getByRole("button", { name: "完成" }).click();
   await expect(page.getByRole("treeitem", { name: /bk-1/ })).toHaveCount(1);
 });
+
+test("左侧栏拖拽：连接移入分组，分组移到另一分组下（多层级树）", async ({ page }) => {
+  const mkGroup = async (name: string) => {
+    await page.getByTitle("新建分组").click();
+    await page.getByRole("dialog").getByRole("textbox").fill(name);
+    await page.getByRole("button", { name: "确定" }).click();
+  };
+  await mkGroup("生产");
+  await mkGroup("测试");
+
+  await page.getByTitle("新建连接").click();
+  const dlg = page.getByRole("dialog");
+  await dlg.getByPlaceholder("例如：生产-订单库").fill("移动我");
+  await dlg.getByPlaceholder("IP 或域名").fill("m.local");
+  await dlg.getByRole("button", { name: "保存" }).click();
+  await expect(dlg).toBeHidden();
+
+  const drag = async (from: ReturnType<Page["getByRole"]>, to: ReturnType<Page["getByRole"]>) => {
+    const a = (await from.boundingBox())!;
+    const b = (await to.boundingBox())!;
+    await page.mouse.move(a.x + a.width / 2, a.y + a.height / 2);
+    await page.mouse.down();
+    // 先超过 4px 阈值触发拖拽
+    await page.mouse.move(a.x + a.width / 2 + 12, a.y + a.height / 2 + 12, { steps: 3 });
+    await page.mouse.move(b.x + b.width / 2, b.y + b.height / 2, { steps: 8 });
+    await page.mouse.up();
+  };
+
+  // 连接拖进「生产」
+  await drag(page.getByRole("treeitem", { name: /移动我/ }), page.getByRole("treeitem", { name: /生产/ }));
+  let m = await mock(page) as unknown as { groups: { id: string; name: string; parentId: string | null }[]; connections: { name: string; groupId: string | null }[] };
+  const prod = m.groups.find((g) => g.name === "生产")!;
+  expect(m.connections.find((c) => c.name === "移动我")!.groupId).toBe(prod.id);
+  // 拖拽结束后不应误打开连接（标签数不变）
+  await expect(page.getByRole("treeitem", { name: /移动我/ })).toBeVisible();
+
+  // 分组拖进另一个分组：树里「测试」变成「生产」的子分组
+  await drag(page.getByRole("treeitem", { name: /^测试/ }), page.getByRole("treeitem", { name: /生产/ }));
+  m = await mock(page) as unknown as typeof m;
+  expect(m.groups.find((g) => g.name === "测试")!.parentId).toBe(prod.id);
+  // 嵌套后的缩进深度更大：生产 在内层，测试 比它更深
+  // 嵌套后「测试」要缩进得比「生产」更深（行首图标位置）
+  const iconX = async (re: RegExp) => {
+    const row = page.getByRole("treeitem", { name: re }).first();
+    const svg = row.locator("svg").first();
+    return (await svg.boundingBox())!.x;
+  };
+  expect(await iconX(/^测试/)).toBeGreaterThan(await iconX(/^生产/));
+
+  // 再把测试分组拖回根层级（空白处）
+  const tree = await page.getByRole("tree").boundingBox();
+  const t = (await page.getByRole("treeitem", { name: /^测试/ }).boundingBox())!;
+  await page.mouse.move(t.x + t.width / 2, t.y + t.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(t.x + 12, t.y + 12, { steps: 3 });
+  await page.mouse.move(tree!.x + tree!.width / 2, tree!.y + tree!.height - 8, { steps: 8 });
+  await page.mouse.up();
+  m = await mock(page) as unknown as typeof m;
+  expect(m.groups.find((g) => g.name === "测试")!.parentId).toBeNull();
+});

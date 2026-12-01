@@ -19,6 +19,7 @@ interface ConnectionsState {
   deleteGroup: (id: string) => Promise<void>;
   saveConnection: (id: string | null, input: ConnectionInput, secrets: SecretChanges) => Promise<Connection>;
   moveConnection: (id: string, groupId: string | null) => Promise<void>;
+  moveGroup: (id: string, parentId: string | null) => Promise<void>;
   deleteConnection: (id: string) => Promise<void>;
   setToast: (msg: string | null) => void;
 }
@@ -66,6 +67,7 @@ export const useConnections = create<ConnectionsState>((set, get) => {
       }),
 
     moveConnection: (id, groupId) => mutate(() => api.moveConnection(id, groupId)),
+    moveGroup: (id, parentId) => mutate(() => api.moveGroup(id, parentId)),
     deleteConnection: (id) => mutate(() => api.deleteConnection(id)),
     setToast: (toast) => set({ toast }),
   };

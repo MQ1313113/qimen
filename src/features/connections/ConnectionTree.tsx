@@ -1,6 +1,6 @@
 import * as ContextMenu from "@radix-ui/react-context-menu";
 import { ChevronDown, ChevronRight, Folder, FolderOpen, FolderPlus, Import, Plus, Search } from "lucide-react";
-import { forwardRef, useMemo, useState, type ReactNode } from "react";
+import { forwardRef, useMemo, useRef, useState, type ReactNode } from "react";
 
 import { ConfirmDialog, KindIcon, PromptDialog } from "../../components/ui";
 import type { Connection, ConnectionKind, Group } from "../../lib/ipc";
@@ -19,8 +19,6 @@ type Dialog =
   | { type: "deleteConn"; conn: Connection }
   | { type: "import" };
 
-const DRAG_MIME = "application/x-qimen-conn";
-
 const menuCls = "min-w-[160px] rounded-md border border-line bg-bg p-1 text-[12px] shadow-lg";
 const itemCls = "flex cursor-default items-center rounded px-2 py-1 outline-none data-[highlighted]:bg-accent data-[highlighted]:text-white";
 
@@ -35,13 +33,18 @@ function MenuItem({ children, onSelect, danger }: { children: ReactNode; onSelec
 const QUICK_KINDS: ConnectionKind[] = ["ssh", "redis", "mysql", "postgres", "sql_server", "oracle", "dameng", "kingbase"];
 
 export function ConnectionTree({ searchRef }: { searchRef: React.RefObject<HTMLInputElement | null> }) {
-  const { groups, connections, loaded, error, moveConnection } = useConnections();
+  const { groups, connections, loaded, error, moveConnection, moveGroup } = useConnections();
   const openTab = useTabs((s) => s.open);
   const [query, setQuery] = useState("");
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
   const [selected, setSelected] = useState<string | null>(null);
   const [dialog, setDialog] = useState<Dialog | null>(null);
   const [dropTarget, setDropTarget] = useState<string | null>(null);
+  const [drag, setDrag] = useState<{ kind: "conn" | "group"; id: string; label: string; x: number; y: number } | null>(null);
+  /** 拖拽的落点：undefined = 不是有效目标，null = 根层级，字符串 = 分组 ID */
+  const dropRef = useRef<string | null | undefined>(undefined);
+  const suppressClick = useRef(false);
+  const expandTimer = useRef<number | null>(null);
 
   const q = query.trim().toLowerCase();
   const visibleConns = useMemo(
@@ -81,25 +84,67 @@ export function ConnectionTree({ searchRef }: { searchRef: React.RefObject<HTMLI
   const newConn = (kind: ConnectionKind, groupId: string | null) =>
     setDialog({ type: "conn", target: { editing: null, kind, groupId } });
 
-  const onDrop = (e: React.DragEvent, groupId: string | null) => {
-    e.preventDefault();
-    e.stopPropagation();
-    setDropTarget(null);
-    const id = e.dataTransfer.getData(DRAG_MIME);
-    const conn = connections.find((c) => c.id === id);
-    if (conn && conn.groupId !== groupId) moveConnection(id, groupId).catch(() => {});
-  };
+  /** 拖拽结束后紧跟着的 click / dblclick 要忽略，避免误打开连接 */
+  const blocked = () => suppressClick.current;
 
-  const dropProps = (key: string, groupId: string | null) => ({
-    onDragOver: (e: React.DragEvent) => {
-      if (!e.dataTransfer.types.includes(DRAG_MIME)) return;
-      e.preventDefault();
-      e.stopPropagation();
-      setDropTarget(key);
-    },
-    onDragLeave: () => setDropTarget((t) => (t === key ? null : t)),
-    onDrop: (e: React.DragEvent) => onDrop(e, groupId),
-  });
+  /**
+   * 用指针事件实现拖拽，而不是 HTML5 拖放：Tauri 的 WKWebView 里 HTML5 拖放不可靠。
+   * 连接和分组都能拖：落到分组行上进入该分组，落到空白处移到根层级。
+   */
+  const beginDrag = (e: React.PointerEvent, kind: "conn" | "group", id: string, label: string) => {
+    if (e.button !== 0) return;
+    const sx = e.clientX;
+    const sy = e.clientY;
+    let active = false;
+    dropRef.current = undefined;
+    const move = (ev: PointerEvent) => {
+      if (!active) {
+        if (Math.hypot(ev.clientX - sx, ev.clientY - sy) < 4) return;
+        active = true;
+        document.body.style.cursor = "grabbing";
+      }
+      setDrag({ kind, id, label, x: ev.clientX, y: ev.clientY });
+      const el = (document.elementFromPoint(ev.clientX, ev.clientY) as HTMLElement | null)?.closest<HTMLElement>("[data-drop]");
+      const key = el?.dataset.drop;
+      const next = key === undefined ? undefined : key === "root" ? null : key;
+      if (next === dropRef.current) return;
+      dropRef.current = next;
+      setDropTarget(key === undefined ? null : key);
+      if (expandTimer.current) window.clearTimeout(expandTimer.current);
+      // 悬停在折叠的分组上 0.5 秒自动展开，方便拖进它的子分组
+      if (next && collapsed.has(next)) expandTimer.current = window.setTimeout(() => toggle(next), 500);
+    };
+    const up = () => {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", up);
+      window.removeEventListener("pointercancel", up);
+      if (expandTimer.current) {
+        window.clearTimeout(expandTimer.current);
+        expandTimer.current = null;
+      }
+      document.body.style.cursor = "";
+      setDrag(null);
+      setDropTarget(null);
+      if (!active) return;
+      // 浏览器在 pointerup 之后同步派发 click（同一轮事件处理），下一轮再恢复
+      suppressClick.current = true;
+      window.setTimeout(() => (suppressClick.current = false), 0);
+      const target = dropRef.current;
+      dropRef.current = undefined;
+      if (target === undefined) return; // 拖到空白处，不做任何移动
+      if (kind === "conn") {
+        const c = connections.find((x) => x.id === id);
+        if (c && c.groupId !== target) moveConnection(id, target).catch(() => {});
+      } else {
+        const g = groups.find((x) => x.id === id);
+        // 拖到自己身上或自己当前父分组上都不处理；成环由后端拦截
+        if (g && target !== id && g.parentId !== target) moveGroup(id, target).catch(() => {});
+      }
+    };
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", up);
+    window.addEventListener("pointercancel", up);
+  };
 
   const renderConn = (c: Connection, depth: number) => (
     <ContextMenu.Root key={c.id}>
@@ -107,13 +152,9 @@ export function ConnectionTree({ searchRef }: { searchRef: React.RefObject<HTMLI
         <Row
           depth={depth}
           selected={selected === c.id}
-          draggable
-          onDragStart={(e) => {
-            e.dataTransfer.setData(DRAG_MIME, c.id);
-            e.dataTransfer.effectAllowed = "move";
-          }}
-          onClick={() => setSelected(c.id)}
-          onDoubleClick={() => openTab(c.id)}
+          onPointerDown={(e) => beginDrag(e, "conn", c.id, c.name)}
+          onClick={() => !blocked() && setSelected(c.id)}
+          onDoubleClick={() => !blocked() && openTab(c.id)}
           onKeyDown={(e) => e.key === "Enter" && openTab(c.id)}
           title={`${KINDS[c.kind].label}  ${c.username ? c.username + "@" : ""}${c.host}${c.port ? ":" + c.port : ""}`}
         >
@@ -146,13 +187,20 @@ export function ConnectionTree({ searchRef }: { searchRef: React.RefObject<HTMLI
     const childGroups = visibleGroups.filter((x) => x.parentId === g.id);
     const childConns = visibleConns.filter((c) => c.groupId === g.id);
     return (
-      <div key={g.id} {...dropProps(g.id, g.id)}>
+      <div key={g.id} data-drop={g.id}>
         <ContextMenu.Root>
           <ContextMenu.Trigger asChild>
-            <Row depth={depth} selected={selected === g.id} highlight={dropTarget === g.id} onClick={() => {
+            <Row
+              depth={depth}
+              selected={selected === g.id}
+              highlight={dropTarget === g.id}
+              onPointerDown={(e) => beginDrag(e, "group", g.id, g.name)}
+              onClick={() => {
+                if (blocked()) return;
                 setSelected(g.id);
                 toggle(g.id);
-              }}>
+              }}
+            >
               {open ? <ChevronDown size={14} className="shrink-0 text-muted" /> : <ChevronRight size={14} className="shrink-0 text-muted" />}
               {open ? <FolderOpen size={15} className="shrink-0 text-muted" /> : <Folder size={15} className="shrink-0 text-muted" />}
               <span className="truncate">{g.name}</span>
@@ -230,7 +278,7 @@ export function ConnectionTree({ searchRef }: { searchRef: React.RefObject<HTMLI
           <div
             className={`min-h-0 flex-1 overflow-y-auto py-1 ${dropTarget === "root" ? "bg-selected/40" : ""}`}
             role="tree"
-            {...dropProps("root", null)}
+            data-drop="root"
           >
             {error && <div className="px-3 py-2 text-[12px] text-danger">{error}</div>}
             {empty && (
@@ -256,6 +304,15 @@ export function ConnectionTree({ searchRef }: { searchRef: React.RefObject<HTMLI
       </ContextMenu.Root>
 
       <TreeDialogs dialog={dialog} onClose={() => setDialog(null)} />
+      {drag && (
+        <div
+          className="pointer-events-none fixed z-50 max-w-56 truncate rounded border border-accent bg-bg px-2 py-1 text-[12px] shadow-lg"
+          style={{ left: drag.x + 12, top: drag.y + 8 }}
+        >
+          {drag.kind === "group" ? "📁 " : ""}
+          {drag.label}
+        </div>
+      )}
     </div>
   );
 }
@@ -341,17 +398,17 @@ type RowProps = React.HTMLAttributes<HTMLDivElement> & {
   draggable?: boolean;
 };
 
-const Row = forwardRef<HTMLDivElement, RowProps>(function Row({ depth, selected, highlight, className, children, ...rest }, ref) {
+const Row = forwardRef<HTMLDivElement, RowProps>(function Row({ depth, selected, highlight, className, style, children, ...rest }, ref) {
   return (
     <div
       ref={ref}
       role="treeitem"
       tabIndex={0}
-      className={`relative flex h-[26px] items-center gap-1.5 pr-2 text-[13px] outline-none ${
+      className={`relative flex h-[26px] cursor-default items-center gap-1.5 pr-2 text-[13px] outline-none select-none ${
         selected ? "bg-selected" : highlight ? "bg-selected/60" : "hover:bg-hover"
       } focus-visible:ring-1 focus-visible:ring-accent ${className ?? ""}`}
-      style={{ paddingLeft: 8 + depth * 14 }}
       {...rest}
+      style={{ paddingLeft: 8 + depth * 14, ...style }}
     >
       {children}
     </div>
