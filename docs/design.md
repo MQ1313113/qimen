@@ -92,8 +92,8 @@
 ### 5.1 通用
 - 左侧连接树：分组 / 标签 / 环境颜色（本地/测试/生产，TablePlus 式配色，生产红色警示）/ 搜索
 - 快速打开（⌘K / Ctrl+K）
-- 多标签 + 分屏；会话恢复（重启后恢复打开的标签）
-- 配置加密导出/导入备份
+- 多标签 + 分屏 ✅；会话恢复（重启后恢复打开的标签）— M5
+- 配置加密导出/导入备份 ✅
 
 ### 5.2 SSH 客户端（Xshell / MobaXterm 风格）
 | 优先级 | 功能 |
@@ -102,9 +102,9 @@
 | P0 | 密码/私钥（OpenSSH、PEM、PuTTY .ppk，可浏览选择文件）/ssh-agent（macOS SSH_AUTH_SOCK；Windows OpenSSH agent + Pageant）/ **keyboard-interactive（OTP、JumpServer 堡垒机）**、known_hosts 校验、xterm 终端、多标签、断线重连、主题/字体/编码 |
 | P0 | 跳板机（多跳）、本地端口转发 |
 | P0 | **终端左侧 SFTP 侧栏，跟随终端当前目录**（MobaXterm 式），拖拽上传下载、传输队列 |
-| P1 | **rz/sz（ZMODEM）** |
+| P1 ✅ | **rz/sz（ZMODEM）** |
 | P1 | 多会话命令广播（Xshell 撰写栏 / MobaXterm MultiExec）、命令片段 |
-| P1 | 会话导入：`~/.ssh/config`、Xshell `.xsh`、MobaXterm `.mxtsessions` |
+| P1 ✅ | 会话导入：`~/.ssh/config`、Xshell `.xsh`、MobaXterm `.mxtsessions` |
 | P2 | 远程/动态转发（SOCKS）、服务器资源监控小面板、X11 转发、Telnet、串口 |
 
 ### 5.3 数据库客户端（Navicat / TablePlus 风格）
@@ -161,7 +161,7 @@
 | 阶段 | 内容 | 产出 |
 |---|---|---|
 | M0 骨架 | Tauri 工程、连接树、凭据存储、SQLite 配置库、标签页框架；**CI 出双平台安装包** | 两个平台都能装的空壳，从第一天验证跨平台 |
-| M1 SSH ✅ | 终端、四种认证、主机指纹、多级跳板、旧算法兼容、编码、背压、端口转发、共享连接池、SFTP（队列 / 续传 / 递归 / GBK 文件名 / 被动跟随目录） | 2026-12-01 完成；rz/sz、广播、会话导入留在 M5 |
+| M1 SSH ✅ | 终端、四种认证、主机指纹、多级跳板、旧算法兼容、编码、背压、端口转发、共享连接池、SFTP（队列 / 续传 / 递归 / GBK 文件名 / 被动跟随目录）、自动重连、分屏、设置页、rz/sz、导入 ssh config / Xshell / MobaXterm、加密备份 | 2026-12-01 完成；多会话广播、会话恢复留在 M5 |
 | M2 Redis | 浏览/编辑/命令行，支持走 SSH 隧道 | 可替代 Navicat Redis 日常使用 |
 | M3 DB 第一批 | MySQL、PostgreSQL、SQLite、SQL Server、人大金仓 | 日常查询可用 |
 | M4 DB 第二批 | ClickHouse、MongoDB、**JDBC 桥** + Oracle、达梦、自定义 JDBC、内置/JDBC 切换 | 数据库全覆盖 |

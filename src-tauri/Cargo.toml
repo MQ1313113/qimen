@@ -50,6 +50,7 @@ p521 = { version = "0.14", features = ["pkcs8", "pem"] }
 tauri-plugin-clipboard-manager = "~2.5"
 tauri-plugin-opener = "~2.7"
 zmodem2 = "0.7"
+argon2 = "0.5"
 
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration

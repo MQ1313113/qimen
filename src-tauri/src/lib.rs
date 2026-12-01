@@ -1,3 +1,4 @@
+mod backup;
 mod commands;
 mod db;
 mod error;
@@ -52,6 +53,9 @@ pub fn run() {
             commands::app_paths,
             commands::import_scan,
             commands::import_apply,
+            commands::backup_export,
+            commands::backup_inspect,
+            commands::backup_restore,
             ssh::manager::ssh_open,
             ssh::manager::ssh_write,
             ssh::manager::ssh_resize,

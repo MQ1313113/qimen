@@ -7,7 +7,8 @@
 - 同时出 **macOS（Universal）和 Windows** 安装包；Windows 包由用户在自己的 Windows 电脑上打（`docs/build-windows.md`），不用 CI。
 - 用户要求：技术和功能实现都要「**最好、最兼容、最稳定**」。选型时优先兼容老服务端、优先稳定版本。
 - 交互参考：SSH 学 Xshell / MobaXterm；数据库和 Redis 学 Navicat / TablePlus。
-- 完整方案见 `docs/design.md`（当前 v0.3）。里程碑：M0 骨架 ✅ → M1 SSH ✅（终端 / 端口转发 / SFTP）→ M2 Redis → M3 DB 第一批 → M4 DB 第二批 + JDBC 桥 → M5 打磨。
+- 完整方案见 `docs/design.md`（当前 v0.3）。里程碑：M0 骨架 ✅ → M1 SSH ✅（终端 / 端口转发 / SFTP / 分屏 / rz-sz / 导入 / 备份 / 设置页）→ M2 Redis → M3 DB 第一批 → M4 DB 第二批 + JDBC 桥 → M5 打磨。
+- M1 收尾时用户点名补齐的功能已全部完成（2026-12-01）；M5 剩余：多会话命令广播、会话恢复、签名公证、自动更新。
 - 用户决定：SFTP「跟随终端目录」**不向 shell 注入命令**，只被动识别 OSC 7，另有「同步到终端目录」按钮（读服务器 `/proc`）。known_hosts：读系统文件、只写 Qimen 自己的文件。
 
 ## 技术栈
@@ -25,7 +26,7 @@ npm run lint               # eslint + tsc
 npx playwright test        # 前端 UI 测试（WebKit + 模拟 IPC，需 1420 端口的 vite）
 cd src-tauri && cargo test && cargo clippy --all-targets -- -D warnings
 cargo test -- --ignored keyring   # 真实钥匙串往返测试
-cargo test --lib ssh::itest -- --ignored --test-threads=1   # SSH/SFTP 集成测试：自动起本机 sshd（高位端口，不需 root）
+cargo test --lib ssh::itest -- --ignored --test-threads=1   # SSH/SFTP/rz-sz 集成测试：自动起本机 sshd（高位端口，不需 root）；rz/sz 用例需要 lrzsz
 npm run build:mac          # macOS Universal .app + .dmg
 ```
 
@@ -48,3 +49,7 @@ npm run build:mac          # macOS Universal .app + .dmg
 - Tauri 前后端版本必须一致：Rust `tauri ~2.12` + 插件 `~2.x`，npm 精确版本；加插件后用 `cargo tree`/`npm ls` 核对。
 - russh：加密后端用 `ring`（不用 aws-lc-rs，Windows 不需装 CMake/NASM）；russh-sftp 开 `raw-string`（路径按字节，GBK 文件名才正确）。
 - 私钥：`ssh::client::decode_key` 先交给 russh，失败再经 `keyfix` 把显式曲线参数的 ECDSA PKCS#8 转标准格式。
+- 终端焦点：任何「把焦点还给终端」的逻辑都要先过 `userTypingElsewhere()`，否则会抢走快速连接栏 / 对话框里的输入（曾导致间歇性 UI 测试失败）。
+- 弹框（`Prompt`）新增类型时三处同步：`ssh/prompt.rs`、`lib/ipc.ts` 的 `Prompt`、`PromptDialogs.tsx` 的 switch。
+- 备份文件 `.qimen-backup`：Argon2id（19MB/2 轮）+ AES-256-GCM，信封字段做 AAD；恢复按原 ID 合并。
+- rz/sz：`ssh/zmodem.rs` 的 `Detector` 在输出写入终端前识别 `**\x18B00/01`；集成测试依赖 `brew install lrzsz`，缺失时自动跳过。

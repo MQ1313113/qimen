@@ -4,6 +4,7 @@ import { Button, Checkbox, Field, Modal, Select, TextInput } from "../../compone
 import { api } from "../../lib/ipc";
 import { isMac } from "../../lib/shortcuts";
 import { useSettings } from "../../stores/settings";
+import { BackupSection } from "./BackupSection";
 import { DEFAULT_SETTINGS, FONT_PRESETS, PALETTES, resolveTheme, type PaletteId, type ThemeMode } from "../ssh/terminalSettings";
 
 const PREVIEW_LINES = [
@@ -163,6 +164,9 @@ export function SettingsDialog({ open, onClose }: { open: boolean; onClose: () =
           复制 / 粘贴：{isMac ? "⌘C / ⌘V" : "Ctrl+Shift+C / Ctrl+Shift+V，或 Ctrl+Insert / Shift+Insert"}；{isMac ? "⌃C" : "Ctrl+C"} 始终发送给服务器用于中断程序。
         </div>
       </div>
+
+      <h3 className="mt-4 mb-2 text-[12px] font-semibold text-muted">备份与恢复</h3>
+      <BackupSection />
 
       <h3 className="mt-4 mb-2 text-[12px] font-semibold text-muted">诊断</h3>
       <div className="ml-[104px] flex flex-col gap-1 text-[12px]">

@@ -241,3 +241,27 @@ export const importApi = {
   scan: (source: ImportSource, path: string | null) => invoke<ImportPreview>("import_scan", { source, path }),
   apply: (items: ImportItem[], groupId: string | null) => invoke<ImportResult>("import_apply", { items, groupId }),
 };
+
+// ---------- 备份 ----------
+
+export interface BackupSummary {
+  groups: number;
+  connections: number;
+  secrets: number;
+  createdAt: number;
+}
+
+export interface RestoreResult {
+  groupsCreated: number;
+  connectionsCreated: number;
+  connectionsUpdated: number;
+  skipped: number;
+  secretsRestored: number;
+}
+
+export const backupApi = {
+  export: (path: string, password: string) => invoke<BackupSummary>("backup_export", { path, password }),
+  inspect: (path: string, password: string) => invoke<BackupSummary>("backup_inspect", { path, password }),
+  restore: (path: string, password: string, conflict: "skip" | "overwrite") =>
+    invoke<RestoreResult>("backup_restore", { path, password, conflict }),
+};

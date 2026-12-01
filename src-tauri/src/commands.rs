@@ -142,3 +142,38 @@ pub async fn import_apply(
     let store = state.store()?;
     crate::importer::apply(&store, &items, group_id.as_deref())
 }
+
+/// 导出加密备份到指定路径
+#[tauri::command]
+pub async fn backup_export(
+    state: State<'_, AppState>,
+    path: String,
+    password: String,
+) -> AppResult<crate::backup::BackupSummary> {
+    let vault = state.vault()?;
+    let (text, summary) = {
+        let store = state.store()?;
+        crate::backup::export(&store, &vault, &password)?
+    };
+    std::fs::write(&path, text)?;
+    Ok(summary)
+}
+
+#[tauri::command]
+pub async fn backup_inspect(path: String, password: String) -> AppResult<crate::backup::BackupSummary> {
+    let text = std::fs::read_to_string(&path).map_err(|e| AppError::Invalid(format!("无法读取备份文件：{e}")))?;
+    crate::backup::inspect(&text, &password)
+}
+
+#[tauri::command]
+pub async fn backup_restore(
+    state: State<'_, AppState>,
+    path: String,
+    password: String,
+    conflict: crate::backup::Conflict,
+) -> AppResult<crate::backup::RestoreResult> {
+    let text = std::fs::read_to_string(&path).map_err(|e| AppError::Invalid(format!("无法读取备份文件：{e}")))?;
+    let vault = state.vault()?;
+    let store = state.store()?;
+    crate::backup::restore(&store, &vault, &text, &password, conflict)
+}

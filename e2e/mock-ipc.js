@@ -23,6 +23,8 @@
     transfers: [],
     cancelledTransfers: new Set(),
     importScans: [],
+    prompts: [],
+    opens: [],
     fs: {
       "/": [entry("home", "dir"), entry("etc", "dir"), entry("var", "dir")],
       "/home": [entry("mm5dps2", "dir")],
@@ -69,6 +71,7 @@
     new Promise((resolve) => {
       const pid = `p-${++promptSeq}`;
       pendingPrompts.set(pid, resolve);
+      db.prompts.push({ id: pid, sessionId, type: prompt.type, listeners: (listeners.get("ssh://prompt") ?? new Set()).size });
       emit("ssh://prompt", { id: pid, sessionId, prompt });
     });
 
@@ -166,6 +169,7 @@
 
     // ---- SSH ----
     ssh_open: ({ sessionId, target, output }) => {
+      db.opens.push(sessionId);
       runSession(sessionId, target, output);
     },
     ssh_write: ({ sessionId, data }) => {
@@ -293,6 +297,27 @@
         db.connections.push({ id: id(), groupId: groupId ?? null, kind: "ssh", name: it.name, host: it.host, port: it.port, username: it.username, env: "local", driverMode: "native", tunnelId: null, options: { auth: it.auth === "unknown" ? "password" : it.auth }, sort: 0, createdAt: now, updatedAt: now });
       }
       return { created: items.length, groupsCreated: new Set(items.flatMap((i) => i.folder)).size, unresolvedJumps: items.some((i) => i.name === "web") && !items.some((i) => i.name === "jump") ? ["web → jump"] : [] };
+    },
+    backup_export: ({ path, password }) => {
+      if (password.length < 6) return err("invalid", "参数无效：备份口令至少 6 个字符");
+      db.backup = { path, password, connections: db.connections.map((c) => ({ ...c })), groups: db.groups.map((g) => ({ ...g })) };
+      return { groups: db.groups.length, connections: db.connections.length, secrets: Object.values(db.secrets).reduce((n, m) => n + Object.keys(m).length, 0), createdAt: Date.now() };
+    },
+    backup_inspect: ({ password }) => {
+      if (!db.backup) return err("invalid", "这不是 Qimen 备份文件");
+      if (password !== db.backup.password) return err("auth_failed", "认证失败：口令错误，或备份文件已被改动");
+      return { groups: db.backup.groups.length, connections: db.backup.connections.length, secrets: 0, createdAt: Date.now() - 86400000 };
+    },
+    backup_restore: ({ password, conflict }) => {
+      if (password !== db.backup.password) return err("auth_failed", "认证失败：口令错误，或备份文件已被改动");
+      let created = 0, skipped = 0, updated = 0;
+      for (const c of db.backup.connections) {
+        const i = db.connections.findIndex((x) => x.id === c.id);
+        if (i < 0) { db.connections.push({ ...c }); created++; }
+        else if (conflict === "overwrite") { db.connections[i] = { ...c }; updated++; }
+        else skipped++;
+      }
+      return { groupsCreated: 0, connectionsCreated: created, connectionsUpdated: updated, skipped, secretsRestored: 0 };
     },
     app_paths: () => ({ dataDir: "/Users/test/Library/Application Support/com.qimen.app", logDir: "/Users/test/Library/Logs/com.qimen.app", configDb: "/Users/test/Library/Application Support/com.qimen.app/qimen.db" }),
 

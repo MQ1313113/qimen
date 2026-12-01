@@ -284,6 +284,53 @@ impl Store {
         Ok(())
     }
 
+    // ---------- 备份恢复：按原 ID 写入 ----------
+
+    pub fn insert_group_with_id(&self, g: &Group) -> AppResult<()> {
+        if let Some(p) = &g.parent_id {
+            self.ensure_group(p)?;
+        }
+        self.db.execute(
+            "INSERT INTO groups (id, parent_id, name, sort) VALUES (?1, ?2, ?3, ?4)",
+            params![g.id, g.parent_id, g.name, g.sort],
+        )?;
+        Ok(())
+    }
+
+    pub fn insert_connection_with_id(
+        &self,
+        id: &str,
+        input: &ConnectionInput,
+        sort: i64,
+        created_at: i64,
+    ) -> AppResult<()> {
+        input.validate()?;
+        // 分组不存在时放到根（备份里可能没带这个分组）
+        let group_id = match &input.group_id {
+            Some(g) if self.ensure_group(g).is_ok() => Some(g.clone()),
+            _ => None,
+        };
+        self.db.execute(
+            &format!("INSERT INTO connections ({CONN_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, ?10, ?11, ?12, ?13)"),
+            params![
+                id,
+                group_id,
+                input.kind.as_str(),
+                input.name.trim(),
+                input.host.trim(),
+                input.port,
+                input.username,
+                input.env.as_str(),
+                input.driver_mode.as_str(),
+                input.options.to_string(),
+                sort,
+                created_at,
+                now_ms(),
+            ],
+        )?;
+        Ok(())
+    }
+
     // ---------- 凭据 ----------
 
     pub fn secret_fields(&self, conn_id: &str) -> AppResult<Vec<SecretField>> {

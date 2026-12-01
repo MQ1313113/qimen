@@ -194,3 +194,41 @@ test("导入会话：读取预览、取消勾选、导入到分组", async ({ pa
   expect(applied.items.map((i) => i.name)).toEqual(["jump", "web"]);
   expect(applied.groupId).not.toBeNull();
 });
+
+test("备份：导出需口令一致；恢复校验口令，跳过已存在的连接", async ({ page }) => {
+  await page.getByTitle("新建连接").click();
+  let dlg = page.getByRole("dialog");
+  await dlg.getByPlaceholder("例如：生产-订单库").fill("bk-1");
+  await dlg.getByPlaceholder("IP 或域名").fill("b.local");
+  await dlg.getByRole("button", { name: "保存" }).click();
+  await expect(dlg).toBeHidden();
+
+  await page.getByRole("button", { name: "设置" }).click();
+  await page.getByRole("button", { name: "导出备份…" }).click();
+  dlg = page.getByRole("dialog", { name: "导出备份" });
+  await dlg.locator('input[type="password"]').nth(0).fill("secret-1");
+  await dlg.locator('input[type="password"]').nth(1).fill("secret-2");
+  await dlg.getByRole("button", { name: "选择位置并导出" }).click();
+  await expect(dlg.getByText("两次输入的口令不一致")).toBeVisible();
+  await dlg.locator('input[type="password"]').nth(1).fill("secret-1");
+  await dlg.getByRole("button", { name: "选择位置并导出" }).click();
+  await expect(dlg.getByText(/已导出 1 个连接/)).toBeVisible();
+  await expect(dlg.getByText(/qimen-backup-\d{8}-\d{4}\.qimen-backup/)).toBeVisible();
+  await dlg.getByRole("button", { name: "完成" }).click();
+
+  await page.getByRole("button", { name: "从备份恢复…" }).click();
+  dlg = page.getByRole("dialog", { name: "从备份恢复" });
+  await dlg.getByRole("button", { name: "浏览…" }).click();
+  await dlg.locator('input[type="password"]').fill("wrong");
+  await dlg.getByRole("button", { name: "校验" }).click();
+  await expect(dlg.getByText(/口令错误/)).toBeVisible();
+  await dlg.locator('input[type="password"]').fill("secret-1");
+  await dlg.getByRole("button", { name: "校验" }).click();
+  await expect(dlg.getByText(/1 个连接、0 个分组/)).toBeVisible();
+  await page.screenshot({ path: "e2e/shots/15-backup.png" });
+  await dlg.getByRole("button", { name: "恢复" }).click();
+  await expect(dlg.getByText(/跳过 1 个已存在的/)).toBeVisible();
+  await dlg.getByRole("button", { name: "完成" }).click();
+  await page.getByRole("dialog", { name: "设置" }).getByRole("button", { name: "完成" }).click();
+  await expect(page.getByRole("treeitem", { name: /bk-1/ })).toHaveCount(1);
+});

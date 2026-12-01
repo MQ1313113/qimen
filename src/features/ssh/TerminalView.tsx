@@ -33,6 +33,14 @@ const ANSI = {
 
 type Phase = "connecting" | "connected" | "closed";
 
+/** 焦点在终端以外的输入控件里（快速连接栏、搜索框、对话框…） */
+function userTypingElsewhere(): boolean {
+  const el = document.activeElement;
+  if (!(el instanceof HTMLElement)) return false;
+  if (el.closest(".xterm")) return false;
+  return el.matches("input, textarea, select, [contenteditable=true]") || !!el.closest("[role=dialog]");
+}
+
 const SFTP_OPEN_KEY = "qimen.sftp.open";
 const SFTP_WIDTH_KEY = "qimen.sftp.width";
 
@@ -375,12 +383,12 @@ export function TerminalView({
     // eslint-disable-next-line react-hooks/exhaustive-deps -- 终端只创建一次
   }, []);
 
-  // 切回标签 / 布局变化时重新适配尺寸；焦点窗格获得键盘焦点
+  // 切回标签 / 布局变化时重新适配尺寸；焦点窗格获得键盘焦点（用户正在别的输入框里打字时不抢）
   useEffect(() => {
     if (!active) return;
     requestAnimationFrame(() => {
       fitRef.current?.fit();
-      if (focused) termRef.current?.focus();
+      if (focused && !userTypingElsewhere()) termRef.current?.focus();
     });
   }, [active, focused]);
 
@@ -396,7 +404,11 @@ export function TerminalView({
   const hasPrompt = usePrompts((s) => s.queue.some((p) => p.sessionId.startsWith(`${tabId}:`)));
   const hadPrompt = useRef(false);
   useEffect(() => {
-    if (hadPrompt.current && !hasPrompt && focused) requestAnimationFrame(() => termRef.current?.focus());
+    if (hadPrompt.current && !hasPrompt && focused) {
+      requestAnimationFrame(() => {
+        if (!userTypingElsewhere()) termRef.current?.focus();
+      });
+    }
     hadPrompt.current = hasPrompt;
   }, [hasPrompt, focused]);
 
