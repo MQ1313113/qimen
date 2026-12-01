@@ -1,12 +1,15 @@
-import { ChevronDown, ChevronRight, ChevronRight as Caret, Loader2, Plus, RefreshCw, Save, Search, Terminal, Trash2, X } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import * as ContextMenu from "@radix-ui/react-context-menu";
+import { Braces, ChevronDown, ChevronRight, ChevronRight as Caret, Copy, Loader2, Plus, RefreshCw, Save, Search, ShieldAlert, Terminal, Trash2, X } from "lucide-react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
-import { Button, ConfirmDialog, PromptDialog, Select, TextInput } from "../../components/ui";
-import { errorMessage, redisApi, type Connection, type RedisInfo, type RedisKeyInfo, type RedisKeyValue } from "../../lib/ipc";
+import { Button, ConfirmDialog, Field, Modal, PromptDialog, Select, TextInput } from "../../components/ui";
+import { errorMessage, redisApi, type AppError, type Connection, type RedisInfo, type RedisKeyInfo, type RedisKeyValue, type RedisNewKind } from "../../lib/ipc";
 import { PromptHost } from "../ssh/PromptDialogs";
+import { completeCommand, describeCommand, type RedisCmd } from "./commands";
 
-/** 后端把 hash / zset 的平铺数组转成 [字段, 值] / [成员, 分数] 对 */
+/** 后端把 hash / zset 的平铺数组转成 [字段, 值] / [成员, 分数] 对；RESP3 下 hash 可能是对象 */
 function pairs(v: unknown): [string, string][] {
+  if (v && typeof v === "object" && !Array.isArray(v)) return Object.entries(v as Record<string, unknown>).map(([k, x]) => [k, String(x)]);
   const out: [string, string][] = [];
   if (!Array.isArray(v)) return out;
   for (let i = 0; i + 1 < v.length; i += 2) out.push([String(v[i]), String(v[i + 1])]);
@@ -19,6 +22,32 @@ function asList(v: unknown): string[] {
 
 function asText(v: unknown): string {
   return typeof v === "string" ? v : JSON.stringify(v, null, 2);
+}
+
+/** 字符串是不是 JSON（对象或数组）；是则返回格式化后的文本 */
+function prettyJson(s: string): string | null {
+  const t = s.trim();
+  if (!(t.startsWith("{") || t.startsWith("["))) return null;
+  try {
+    return JSON.stringify(JSON.parse(t), null, 2);
+  } catch {
+    return null;
+  }
+}
+
+function fmtBytes(n: number | null | undefined): string {
+  if (n == null) return "";
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / 1024 / 1024).toFixed(1)} MB`;
+}
+
+function fmtTtl(secs: number): string {
+  if (secs < 0) return "永久";
+  if (secs < 60) return `${secs}s`;
+  if (secs < 3600) return `${Math.floor(secs / 60)}m ${secs % 60}s`;
+  if (secs < 86400) return `${Math.floor(secs / 3600)}h ${Math.floor((secs % 3600) / 60)}m`;
+  return `${Math.floor(secs / 86400)}d ${Math.floor((secs % 86400) / 3600)}h`;
 }
 
 const KEYS_WIDTH_KEY = "qimen.redis.keysWidth";
@@ -34,6 +63,22 @@ const TYPE_LABEL: Record<string, string> = {
   stream: "Stream",
   none: "不存在",
 };
+
+const menuCls = "min-w-[160px] rounded-md border border-line bg-bg p-1 text-[12px] shadow-lg";
+const itemCls = "flex cursor-default items-center gap-2 rounded px-2 py-1 outline-none data-[highlighted]:bg-accent data-[highlighted]:text-white";
+
+function MenuItem({ children, onSelect, danger }: { children: ReactNode; onSelect: () => void; danger?: boolean }) {
+  return (
+    <ContextMenu.Item className={`${itemCls} ${danger ? "text-danger" : ""}`} onSelect={onSelect}>
+      {children}
+    </ContextMenu.Item>
+  );
+}
+
+async function copyText(t: string) {
+  const { writeText } = await import("@tauri-apps/plugin-clipboard-manager");
+  await writeText(t).catch(() => {});
+}
 
 export function RedisView({ conn, active }: { conn: Connection; active: boolean }) {
   const [status, setStatus] = useState<"connecting" | "ready" | "error">("connecting");
@@ -52,9 +97,16 @@ export function RedisView({ conn, active }: { conn: Connection; active: boolean 
   const [kv, setKv] = useState<RedisKeyValue | null>(null);
   const [draft, setDraft] = useState("");
   const [ttlDraft, setTtlDraft] = useState("");
+  /** 本地倒计时的 TTL（秒）；-1 永久 */
+  const [ttlLive, setTtlLive] = useState(-1);
+  const [memberFilter, setMemberFilter] = useState("");
   const [busy, setBusy] = useState(false);
   const [pending, setPending] = useState<{ type: "deleteKey" | "rename"; key: string } | null>(null);
   const [edit, setEdit] = useState<{ kind: "hash" | "list" | "zset"; a: string; b: number | string } | null>(null);
+  const [newKey, setNewKey] = useState<{ prefix: string } | null>(null);
+  const [bulk, setBulk] = useState<{ pattern: string; keys: string[]; more: boolean } | null>(null);
+  const [bulkPattern, setBulkPattern] = useState("");
+  const [confirmCmd, setConfirmCmd] = useState<string | null>(null);
 
   // 新增行的输入
   const [newHash, setNewHash] = useState<[string, string]>(["", ""]);
@@ -65,9 +117,11 @@ export function RedisView({ conn, active }: { conn: Connection; active: boolean 
   const [consoleOpen, setConsoleOpen] = useState(false);
   const [lines, setLines] = useState<{ input: string; output: string; failed?: boolean }[]>([]);
   const [cmd, setCmd] = useState("");
+  const [hintIdx, setHintIdx] = useState(0);
   const history = useRef<string[]>([]);
   const histIdx = useRef(-1);
   const consoleRef = useRef<HTMLDivElement>(null);
+  const cmdRef = useRef<HTMLInputElement>(null);
 
   const guard = useRef(0);
 
@@ -125,6 +179,24 @@ export function RedisView({ conn, active }: { conn: Connection; active: boolean 
     if (consoleRef.current) consoleRef.current.scrollTop = consoleRef.current.scrollHeight;
   }, [lines, consoleOpen]);
 
+  // TTL 本地倒计时：每秒减 1，到 0 时键已过期，刷新
+  useEffect(() => {
+    if (ttlLive < 0 || !sel) return;
+    const t = window.setInterval(() => {
+      setTtlLive((v) => {
+        if (v <= 1) {
+          window.clearInterval(t);
+          // 过期：重新读一次（会变成 none），并刷新列表
+          pickKey(sel).then(() => loadKeys(0));
+          return 0;
+        }
+        return v - 1;
+      });
+    }, 1000);
+    return () => window.clearInterval(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ttlLive >= 0, sel]);
+
   /** pat 显式传入：setApplied 之后同一轮事件里 state 还没更新，不能靠闭包 */
   async function loadKeys(from: number, pat: string = applied) {
     setScanning(true);
@@ -139,23 +211,28 @@ export function RedisView({ conn, active }: { conn: Connection; active: boolean 
     }
   }
 
-  async function pickKey(key: string) {
+  async function pickKey(key: string, filter: string = "") {
     setSel(key);
-    setKv(null);
-    setKeyInfo(null);
+    if (key !== sel) {
+      setKv(null);
+      setKeyInfo(null);
+      setMemberFilter("");
+      filter = "";
+    }
     try {
-      const [i, v] = await Promise.all([redisApi.keyInfo(conn.id, key), redisApi.keyValue(conn.id, key)]);
+      const [i, v] = await Promise.all([redisApi.keyInfo(conn.id, key), redisApi.keyValue(conn.id, key, filter || null)]);
       setKeyInfo(i);
       setKv(v);
-      setDraft(asText(v.value));
+      if (v.type === "string") setDraft(prettyJson(String(v.value ?? "")) ?? asText(v.value));
       setTtlDraft(v.ttl >= 0 ? String(v.ttl) : "");
+      setTtlLive(v.ttl);
     } catch (e) {
       setError(errorMessage(e));
     }
   }
 
   async function reloadKey() {
-    if (sel) await pickKey(sel);
+    if (sel) await pickKey(sel, memberFilter);
     await loadKeys(0);
   }
 
@@ -175,6 +252,8 @@ export function RedisView({ conn, active }: { conn: Connection; active: boolean 
 
   const groups = useMemo(() => buildTree(keys), [keys]);
   const dbs = Array.from({ length: 16 }, (_, i) => ({ value: String(i), label: `DB ${i}` }));
+  const draftJson = useMemo(() => prettyJson(draft), [draft]);
+  const draftIsJsonLike = draft.trim().startsWith("{") || draft.trim().startsWith("[");
 
   const toggleGroup = (path: string) =>
     setCollapsed((s) => {
@@ -184,63 +263,133 @@ export function RedisView({ conn, active }: { conn: Connection; active: boolean 
       return n;
     });
 
-  const runCommand = async () => {
+  const hints = useMemo(() => {
+    const first = cmd.trimStart();
+    if (!first || /\s/.test(first)) return [] as RedisCmd[];
+    return completeCommand(first);
+  }, [cmd]);
+  const syntax = useMemo(() => describeCommand(cmd), [cmd]);
+
+  const runCommand = async (confirmed = false) => {
     const line = cmd.trim();
     if (!line) return;
-    history.current.push(line);
-    histIdx.current = history.current.length;
-    setCmd("");
+    if (!confirmed) {
+      history.current.push(line);
+      histIdx.current = history.current.length;
+    }
     try {
-      const out = await redisApi.exec(conn.id, line);
+      const out = await redisApi.exec(conn.id, line, confirmed);
+      setCmd("");
       setLines((l) => [...l, { input: line, output: asText(out) }]);
       // 结构可能变了，刷新
       await loadKeys(0);
-      if (sel) await pickKey(sel);
+      if (sel) await pickKey(sel, memberFilter);
     } catch (e) {
+      if ((e as AppError)?.code === "needs_confirm") {
+        setConfirmCmd(line);
+        return;
+      }
+      setCmd("");
       setLines((l) => [...l, { input: line, output: errorMessage(e), failed: true }]);
     }
   };
 
-  const ttlText = kv && kv.ttl >= 0 ? `${kv.ttl}s` : "永久";
+  const acceptHint = (c: RedisCmd) => {
+    setCmd(c.name + " ");
+    setHintIdx(0);
+    cmdRef.current?.focus();
+  };
+
+  const openBulk = async (pat: string) => {
+    setError(null);
+    try {
+      const r = await redisApi.keysPreview(conn.id, pat);
+      setBulk({ pattern: pat, keys: r.keys, more: r.more });
+    } catch (e) {
+      setError(errorMessage(e));
+    }
+  };
 
   const renderNode = (n: Node, depth: number): React.ReactNode => {
     const hasChildren = n.children.length > 0;
     // 既是一个键、又有子节点的前缀（如 a 和 a:b 同时存在）
     const isLeaf = n.leaf !== undefined && !hasChildren;
     const open = !collapsed.has(n.path);
+    const row = (
+      <div
+        role="treeitem"
+        tabIndex={0}
+        className={`flex h-[24px] cursor-default items-center gap-1 pr-2 text-[12px] select-none hover:bg-hover ${
+          sel !== null && n.leaf === sel ? "bg-selected" : ""
+        }`}
+        style={{ paddingLeft: 8 + depth * 14 }}
+        aria-label={n.leaf ?? n.path}
+        onClick={() => {
+          if (isLeaf) pickKey(n.leaf!);
+          else if (n.leaf) pickKey(n.leaf);
+          else toggleGroup(n.path);
+        }}
+        title={n.leaf ?? n.path}
+      >
+        {hasChildren ? (
+          open ? (
+            <ChevronDown size={13} className="shrink-0 text-muted" />
+          ) : (
+            <ChevronRight size={13} className="shrink-0 text-muted" />
+          )
+        ) : (
+          <span className="w-[13px] shrink-0" />
+        )}
+        <span className={`truncate ${hasChildren ? "text-muted" : "font-mono"}`}>{n.name}</span>
+        {hasChildren && <span className="ml-auto text-[10px] text-muted">{countLeaves(n)}</span>}
+      </div>
+    );
     return (
       <div key={n.path}>
-        <div
-          role="treeitem"
-          tabIndex={0}
-          className={`flex h-[24px] cursor-default items-center gap-1 pr-2 text-[12px] select-none hover:bg-hover ${
-            sel !== null && n.leaf === sel ? "bg-selected" : ""
-          }`}
-          style={{ paddingLeft: 8 + depth * 14 }}
-          aria-label={n.leaf ?? n.path}
-          onClick={() => {
-            if (isLeaf) pickKey(n.leaf!);
-            else if (n.leaf) pickKey(n.leaf);
-            else toggleGroup(n.path);
-          }}
-          title={n.leaf ?? n.path}
-        >
-          {hasChildren ? (
-            open ? (
-              <ChevronDown size={13} className="shrink-0 text-muted" />
-            ) : (
-              <ChevronRight size={13} className="shrink-0 text-muted" />
-            )
-          ) : (
-            <span className="w-[13px] shrink-0" />
-          )}
-          <span className={`truncate ${hasChildren ? "text-muted" : "font-mono"}`}>{n.name}</span>
-          {hasChildren && <span className="ml-auto text-[10px] text-muted">{countLeaves(n)}</span>}
-        </div>
+        <ContextMenu.Root>
+          <ContextMenu.Trigger asChild>{row}</ContextMenu.Trigger>
+          <ContextMenu.Portal>
+            <ContextMenu.Content className={menuCls}>
+              {n.leaf !== undefined && (
+                <>
+                  <MenuItem onSelect={() => pickKey(n.leaf!)}>打开</MenuItem>
+                  <MenuItem onSelect={() => copyText(n.leaf!)}>
+                    <Copy size={12} /> 复制键名
+                  </MenuItem>
+                  <MenuItem onSelect={() => setPending({ type: "rename", key: n.leaf! })}>重命名…</MenuItem>
+                  <MenuItem onSelect={() => setPending({ type: "deleteKey", key: n.leaf! })} danger>
+                    删除键
+                  </MenuItem>
+                </>
+              )}
+              {hasChildren && (
+                <>
+                  {n.leaf !== undefined && <ContextMenu.Separator className="my-1 h-px bg-line" />}
+                  <MenuItem onSelect={() => copyText(n.path + ":")}>
+                    <Copy size={12} /> 复制前缀
+                  </MenuItem>
+                  <MenuItem onSelect={() => setNewKey({ prefix: n.path + ":" })}>
+                    <Plus size={12} /> 在此前缀下新建键…
+                  </MenuItem>
+                  <MenuItem onSelect={() => openBulk(n.path + ":*")} danger>
+                    <Trash2 size={12} /> 删除此前缀下全部键…
+                  </MenuItem>
+                </>
+              )}
+            </ContextMenu.Content>
+          </ContextMenu.Portal>
+        </ContextMenu.Root>
         {hasChildren && open && n.children.map((c) => renderNode(c, depth + 1))}
       </div>
     );
   };
+
+  const ttlText = kv ? fmtTtl(ttlLive) : "";
+  const protectedBadge = info?.protected && (
+    <span className="flex items-center gap-1 rounded bg-danger/15 px-1.5 py-0.5 text-[11px] text-danger" title="生产环境：清库 / 批量删除等危险操作需二次确认">
+      <ShieldAlert size={12} /> 生产保护
+    </span>
+  );
 
   return (
     <div className="flex h-full flex-col bg-bg">
@@ -248,13 +397,14 @@ export function RedisView({ conn, active }: { conn: Connection; active: boolean 
       <div className="flex h-[34px] shrink-0 items-center gap-2 border-b border-line px-2 text-[12px]">
         <span className={`h-2 w-2 rounded-full ${status === "ready" ? "bg-green-500" : status === "connecting" ? "animate-pulse bg-amber-500" : "bg-red-500"}`} />
         <span className="font-medium">{conn.name}</span>
-        <span className="text-muted">
+        <span className="truncate text-muted">
           {conn.host}
           {conn.port ? `:${conn.port}` : ""}
           {info?.version ? ` · Redis ${info.version}` : ""}
           {info ? ` · ${info.dbSize} keys` : ""}
           {info?.viaTunnel ? " · 经 SSH 隧道" : ""}
         </span>
+        {protectedBadge}
         <span className="flex-1" />
         <span className="flex items-center gap-1">
           DB
@@ -276,6 +426,27 @@ export function RedisView({ conn, active }: { conn: Connection; active: boolean 
             />
           </span>
         </span>
+        <button
+          className="rounded p-1 text-muted hover:bg-hover disabled:opacity-50"
+          title="新建键"
+          aria-label="新建键"
+          disabled={status !== "ready"}
+          onClick={() => setNewKey({ prefix: "" })}
+        >
+          <Plus size={14} />
+        </button>
+        <button
+          className="rounded p-1 text-muted hover:bg-hover disabled:opacity-50"
+          title="按模式批量删除"
+          aria-label="按模式批量删除"
+          disabled={status !== "ready"}
+          onClick={() => {
+            setBulkPattern(applied && applied !== "*" ? applied : "");
+            setBulk({ pattern: "", keys: [], more: false });
+          }}
+        >
+          <Trash2 size={14} />
+        </button>
         <button
           className={`rounded p-1 hover:bg-hover ${consoleOpen ? "text-accent" : "text-muted"}`}
           title="命令行"
@@ -335,20 +506,34 @@ export function RedisView({ conn, active }: { conn: Connection; active: boolean 
               <Search size={13} />
             </button>
           </div>
-          <div className="min-h-0 flex-1 overflow-auto py-1" role="tree" aria-label="Redis 键">
-            {status === "connecting" && <div className="px-3 py-2 text-[12px] text-muted">正在连接…</div>}
-            {status === "ready" && keys.length === 0 && !scanning && <div className="px-3 py-2 text-[12px] text-muted">没有匹配的键</div>}
-            {groups.map((g) => renderNode(g, 0))}
-            {cursor !== 0 && status === "ready" && (
-              <button
-                className="mt-1 w-full px-3 py-1 text-left text-[12px] text-accent hover:underline disabled:text-muted"
-                disabled={scanning}
-                onClick={() => loadKeys(cursor)}
-              >
-                {scanning ? "加载中…" : "加载更多…"}
-              </button>
-            )}
-          </div>
+          <ContextMenu.Root>
+            <ContextMenu.Trigger asChild>
+              <div className="min-h-0 flex-1 overflow-auto py-1" role="tree" aria-label="Redis 键">
+                {status === "connecting" && <div className="px-3 py-2 text-[12px] text-muted">正在连接…</div>}
+                {status === "ready" && keys.length === 0 && !scanning && <div className="px-3 py-2 text-[12px] text-muted">没有匹配的键</div>}
+                {groups.map((g) => renderNode(g, 0))}
+                {cursor !== 0 && status === "ready" && (
+                  <button
+                    className="mt-1 w-full px-3 py-1 text-left text-[12px] text-accent hover:underline disabled:text-muted"
+                    disabled={scanning}
+                    onClick={() => loadKeys(cursor)}
+                  >
+                    {scanning ? "加载中…" : "加载更多…"}
+                  </button>
+                )}
+              </div>
+            </ContextMenu.Trigger>
+            <ContextMenu.Portal>
+              <ContextMenu.Content className={menuCls}>
+                <MenuItem onSelect={() => setNewKey({ prefix: "" })}>
+                  <Plus size={12} /> 新建键…
+                </MenuItem>
+                <MenuItem onSelect={() => loadKeys(0)}>
+                  <RefreshCw size={12} /> 刷新
+                </MenuItem>
+              </ContextMenu.Content>
+            </ContextMenu.Portal>
+          </ContextMenu.Root>
           {scanning && cursor === 0 && (
             <div className="flex items-center gap-1 px-3 py-1 text-[11px] text-muted">
               <Loader2 size={12} className="animate-spin" /> 扫描中
@@ -371,18 +556,27 @@ export function RedisView({ conn, active }: { conn: Connection; active: boolean 
             {sel && (
               <>
                 <div className="mb-2 flex flex-wrap items-center gap-2 text-[12px]">
-                  <span className="selectable max-w-[60%] truncate font-mono font-semibold" title={sel}>
+                  <span className="selectable max-w-[50%] truncate font-mono font-semibold" title={sel}>
                     {sel}
                   </span>
+                  <button className="rounded p-0.5 text-muted hover:bg-hover" title="复制键名" aria-label="复制键名" onClick={() => copyText(sel)}>
+                    <Copy size={12} />
+                  </button>
                   {keyInfo && <span className="rounded bg-panel px-1.5 py-0.5 text-[11px] text-muted">{TYPE_LABEL[keyInfo.kind] ?? keyInfo.kind}</span>}
                   {keyInfo?.encoding && <span className="text-[11px] text-muted">{keyInfo.encoding}</span>}
-                  {keyInfo?.len != null && <span className="text-[11px] text-muted">{keyInfo.len} 项</span>}
+                  {keyInfo?.len != null && <span className="text-[11px] text-muted">{keyInfo.kind === "string" ? `${keyInfo.len} 字节` : `${keyInfo.len} 项`}</span>}
+                  {keyInfo?.memory != null && (
+                    <span className="text-[11px] text-muted" title="MEMORY USAGE">
+                      {fmtBytes(keyInfo.memory)}
+                    </span>
+                  )}
                   <span className="flex items-center gap-1 text-[11px] text-muted">
                     TTL
                     <input
                       value={ttlDraft}
                       onChange={(e) => setTtlDraft(e.target.value.replace(/[^\d]/g, ""))}
                       placeholder="永久"
+                      aria-label="TTL 秒"
                       className="h-5 w-16 rounded border border-line bg-bg px-1 text-[11px] outline-none focus:border-accent"
                     />
                     <Button
@@ -393,7 +587,9 @@ export function RedisView({ conn, active }: { conn: Connection; active: boolean 
                     >
                       保存
                     </Button>
-                    <span className="ml-1">{ttlText}</span>
+                    <span className={`ml-1 font-mono ${ttlLive >= 0 && ttlLive < 60 ? "text-danger" : ""}`} data-ttl-live>
+                      {ttlText}
+                    </span>
                   </span>
                   <span className="flex-1" />
                   <Button onClick={() => setPending({ type: "rename", key: sel })}>重命名</Button>
@@ -402,10 +598,49 @@ export function RedisView({ conn, active }: { conn: Connection; active: boolean 
                   </Button>
                 </div>
 
+                {kv && kv.type !== "string" && kv.type !== "none" && (
+                  <div className="mb-2 flex items-center gap-2 text-[11px]">
+                    <div className="relative w-64">
+                      <Search size={12} className="pointer-events-none absolute top-1/2 left-2 -translate-y-1/2 text-muted" />
+                      <input
+                        value={memberFilter}
+                        onChange={(e) => setMemberFilter(e.target.value)}
+                        onKeyDown={(e) => e.key === "Enter" && pickKey(sel, memberFilter)}
+                        placeholder={kv.type === "list" ? "按内容筛选（本地）" : "按字段 / 成员筛选，支持 *"}
+                        spellCheck={false}
+                        className="h-6 w-full rounded border border-line bg-bg pr-2 pl-6 font-mono text-[11px] outline-none focus:border-accent"
+                      />
+                    </div>
+                    {kv.truncated && (
+                      <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-700" data-truncated>
+                        共 {kv.total ?? "?"} 项，只显示前 {kv.type === "stream" ? 100 : 1000} 项，用筛选缩小范围
+                      </span>
+                    )}
+                    {!kv.truncated && kv.total != null && memberFilter && <span className="text-muted">共 {kv.total} 项</span>}
+                  </div>
+                )}
+
                 {!kv && <div className="text-[12px] text-muted">读取中…</div>}
                 {kv && kv.type === "none" && <div className="text-[12px] text-muted">键不存在（可能已被删除或过期）</div>}
                 {kv && kv.type === "string" && (
                   <div className="flex h-full min-h-[200px] flex-col gap-2">
+                    <div className="flex items-center gap-2 text-[11px]">
+                      {draftIsJsonLike && (
+                        <span className={`flex items-center gap-1 ${draftJson ? "text-green-600" : "text-danger"}`} data-json-state={draftJson ? "valid" : "invalid"}>
+                          <Braces size={12} /> {draftJson ? "JSON 有效" : "JSON 格式错误"}
+                        </span>
+                      )}
+                      {draftJson && draftJson !== draft && (
+                        <Button onClick={() => setDraft(draftJson)}>格式化</Button>
+                      )}
+                      {draftJson && (
+                        <Button onClick={() => setDraft(JSON.stringify(JSON.parse(draft)))}>压缩成一行</Button>
+                      )}
+                      <span className="flex-1" />
+                      <button className="rounded p-0.5 text-muted hover:bg-hover" title="复制值" aria-label="复制值" onClick={() => copyText(draft)}>
+                        <Copy size={12} />
+                      </button>
+                    </div>
                     <textarea
                       value={draft}
                       onChange={(e) => setDraft(e.target.value)}
@@ -433,6 +668,7 @@ export function RedisView({ conn, active }: { conn: Connection; active: boolean 
                     rows={pairs(kv.value)}
                     onEdit={(r) => setEdit({ kind: "hash", a: r[0], b: r[1] })}
                     onDelete={(r) => write(() => redisApi.hashDel(conn.id, sel, r[0]))}
+                    onCopy={(r) => copyText(r[1])}
                     add={
                       <>
                         <span className="w-40">
@@ -459,6 +695,7 @@ export function RedisView({ conn, active }: { conn: Connection; active: boolean 
                     rows={asList(kv.value).map((v, i) => [String(i), v])}
                     onEdit={(r) => setEdit({ kind: "list", a: r[1], b: Number(r[0]) })}
                     onDelete={(r) => write(() => redisApi.listRemove(conn.id, sel, Number(r[0])))}
+                    onCopy={(r) => copyText(r[1])}
                     add={
                       <>
                         <span className="flex-1">
@@ -485,6 +722,7 @@ export function RedisView({ conn, active }: { conn: Connection; active: boolean 
                     cols={["成员"]}
                     rows={asList(kv.value).map((v) => [v])}
                     onDelete={(r) => write(() => redisApi.setRemove(conn.id, sel, r[0]))}
+                    onCopy={(r) => copyText(r[0])}
                     add={
                       <>
                         <span className="flex-1">
@@ -506,6 +744,7 @@ export function RedisView({ conn, active }: { conn: Connection; active: boolean 
                     rows={pairs(kv.value)}
                     onEdit={(r) => setEdit({ kind: "zset", a: r[0], b: r[1] })}
                     onDelete={(r) => write(() => redisApi.zsetRemove(conn.id, sel, r[0]))}
+                    onCopy={(r) => copyText(r[0])}
                     add={
                       <>
                         <span className="flex-1">
@@ -534,7 +773,7 @@ export function RedisView({ conn, active }: { conn: Connection; active: boolean 
           </div>
 
           {consoleOpen && (
-            <div className="flex h-[180px] shrink-0 flex-col border-t border-line bg-panel">
+            <div className="flex h-[200px] shrink-0 flex-col border-t border-line bg-panel">
               <div ref={consoleRef} className="selectable min-h-0 flex-1 overflow-auto px-2 py-1 font-mono text-[12px]">
                 {lines.map((l, i) => (
                   <div key={i} className="mb-1">
@@ -543,27 +782,84 @@ export function RedisView({ conn, active }: { conn: Connection; active: boolean 
                   </div>
                 ))}
               </div>
+              {/* 语法提示 / 补全候选 */}
+              {(hints.length > 0 || syntax) && (
+                <div className="border-t border-line bg-bg px-2 py-1 text-[11px]" data-cmd-hints>
+                  {hints.length > 0 ? (
+                    <div className="flex flex-wrap gap-x-3 gap-y-0.5">
+                      {hints.map((h, i) => (
+                        <button
+                          key={h.name}
+                          className={`rounded px-1 font-mono ${i === hintIdx ? "bg-accent text-white" : "hover:bg-hover"}`}
+                          onMouseDown={(e) => e.preventDefault()}
+                          onClick={() => acceptHint(h)}
+                          title={h.summary}
+                        >
+                          {h.name}
+                          {h.danger && <span className="ml-1 text-[9px]">⚠</span>}
+                        </button>
+                      ))}
+                      <span className="text-muted">Tab 补全</span>
+                    </div>
+                  ) : (
+                    syntax && (
+                      <div className="truncate font-mono text-muted">
+                        <span className="text-fg">{syntax.name}</span> {syntax.args} <span className="ml-2 font-sans">{syntax.summary}</span>
+                      </div>
+                    )
+                  )}
+                </div>
+              )}
               <div className="flex items-center gap-1 border-t border-line px-2 py-1">
                 <Caret size={13} className="text-muted" />
                 <input
+                  ref={cmdRef}
                   value={cmd}
-                  onChange={(e) => setCmd(e.target.value)}
+                  onChange={(e) => {
+                    setCmd(e.target.value);
+                    setHintIdx(0);
+                  }}
                   onKeyDown={(e) => {
-                    if (e.key === "Enter") runCommand();
-                    if (e.key === "ArrowUp" && history.current.length) {
-                      histIdx.current = Math.max(0, histIdx.current - 1);
-                      setCmd(history.current[histIdx.current] ?? "");
+                    if (e.key === "Enter") {
+                      // 阻止默认：否则同一次按键的 keypress 会落到刚弹出的确认框按钮上，把它立刻关掉
+                      e.preventDefault();
+                      runCommand();
+                      return;
                     }
-                    if (e.key === "ArrowDown" && history.current.length) {
-                      histIdx.current = Math.min(history.current.length, histIdx.current + 1);
-                      setCmd(history.current[histIdx.current] ?? "");
+                    if (e.key === "Tab" && hints.length) {
+                      e.preventDefault();
+                      acceptHint(hints[hintIdx] ?? hints[0]);
+                      return;
+                    }
+                    if (e.key === "ArrowRight" && hints.length > 1 && e.altKey) {
+                      e.preventDefault();
+                      setHintIdx((i) => (i + 1) % hints.length);
+                      return;
+                    }
+                    if (e.key === "ArrowUp") {
+                      if (hints.length > 1) {
+                        e.preventDefault();
+                        setHintIdx((i) => (i - 1 + hints.length) % hints.length);
+                      } else if (history.current.length) {
+                        histIdx.current = Math.max(0, histIdx.current - 1);
+                        setCmd(history.current[histIdx.current] ?? "");
+                      }
+                    }
+                    if (e.key === "ArrowDown") {
+                      if (hints.length > 1) {
+                        e.preventDefault();
+                        setHintIdx((i) => (i + 1) % hints.length);
+                      } else if (history.current.length) {
+                        histIdx.current = Math.min(history.current.length, histIdx.current + 1);
+                        setCmd(history.current[histIdx.current] ?? "");
+                      }
                     }
                   }}
                   placeholder="输入 Redis 命令，如 GET user:1、SCAN 0 MATCH a* COUNT 100"
                   spellCheck={false}
                   className="h-6 flex-1 bg-transparent font-mono text-[12px] outline-none"
                 />
-                <Button disabled={status !== "ready"} onClick={runCommand}>
+                <Button disabled={status !== "ready"} onClick={() => runCommand()}>
                   执行
                 </Button>
               </div>
@@ -581,8 +877,10 @@ export function RedisView({ conn, active }: { conn: Connection; active: boolean 
           onClose={() => setPending(null)}
           onConfirm={async () => {
             await write(() => redisApi.keyDelete(conn.id, pending.key));
-            setSel(null);
-            setKv(null);
+            if (sel === pending.key) {
+              setSel(null);
+              setKv(null);
+            }
             setPending(null);
           }}
         />
@@ -597,7 +895,7 @@ export function RedisView({ conn, active }: { conn: Connection; active: boolean 
           onSubmit={async (n) => {
             const old = pending.key;
             await write(() => redisApi.keyRename(conn.id, old, n));
-            setSel(n);
+            if (sel === old) setSel(n);
             setPending(null);
           }}
         />
@@ -619,8 +917,199 @@ export function RedisView({ conn, active }: { conn: Connection; active: boolean 
           }}
         />
       )}
+      {newKey && (
+        <NewKeyDialog
+          prefix={newKey.prefix}
+          onClose={() => setNewKey(null)}
+          onCreate={async (key, kind, value, ttl) => {
+            await redisApi.keyCreate(conn.id, key, kind, value, ttl);
+            setNewKey(null);
+            await loadKeys(0);
+            await pickKey(key);
+          }}
+        />
+      )}
+      {bulk && (
+        <Modal
+          open
+          onOpenChange={(o) => !o && setBulk(null)}
+          title="按模式批量删除"
+          width={520}
+          footer={
+            <>
+              <Button onClick={() => setBulk(null)}>取消</Button>
+              <Button
+                variant="danger"
+                disabled={busy || bulk.keys.length === 0}
+                onClick={async () => {
+                  setBusy(true);
+                  try {
+                    const n = await redisApi.keysDelete(conn.id, bulk.keys);
+                    setBulk(null);
+                    if (sel && bulk.keys.includes(sel)) {
+                      setSel(null);
+                      setKv(null);
+                    }
+                    setLines((l) => [...l, { input: `# 批量删除 ${bulk.pattern}`, output: `已删除 ${n} 个键` }]);
+                    await loadKeys(0);
+                  } catch (e) {
+                    setError(errorMessage(e));
+                  } finally {
+                    setBusy(false);
+                  }
+                }}
+              >
+                删除这 {bulk.keys.length} 个键{bulk.more ? "（仅已列出的）" : ""}
+              </Button>
+            </>
+          }
+        >
+          <Field label="模式" hint="用 SCAN 匹配，不允许空或 *。先预览，确认无误再删除。">
+            <span className="flex gap-2">
+              <TextInput
+                value={bulkPattern}
+                onChange={(e) => setBulkPattern(e.target.value)}
+                onKeyDown={(e) => e.key === "Enter" && openBulk(bulkPattern)}
+                placeholder="如 session:* 或 cache:user:*"
+                autoFocus
+              />
+              <Button onClick={() => openBulk(bulkPattern)}>预览</Button>
+            </span>
+          </Field>
+          {bulk.pattern && (
+            <div className="text-[12px]">
+              <div className="mb-1 text-muted">
+                匹配 {bulk.keys.length} 个键{bulk.more ? "（超过 500，只列出前 500；删除后可再次预览继续）" : ""}
+                {info?.protected && <span className="ml-2 text-danger">生产环境，请仔细核对</span>}
+              </div>
+              <div className="selectable max-h-[240px] overflow-auto rounded border border-line bg-panel p-2 font-mono text-[11px]" data-bulk-list>
+                {bulk.keys.length === 0 ? <span className="text-muted">没有匹配的键</span> : bulk.keys.map((k) => <div key={k}>{k}</div>)}
+              </div>
+            </div>
+          )}
+        </Modal>
+      )}
+      {confirmCmd && (
+        <ConfirmDialog
+          open
+          title="生产环境：确认执行危险命令"
+          message={
+            <>
+              当前连接标记为<b>生产环境</b>。确定执行以下命令吗？
+              <pre className="mt-2 rounded bg-panel p-2 font-mono text-[12px]">{confirmCmd}</pre>
+            </>
+          }
+          confirmText="执行"
+          onClose={() => setConfirmCmd(null)}
+          onConfirm={async () => {
+            setConfirmCmd(null);
+            await runCommand(true);
+          }}
+        />
+      )}
       <PromptHost sessionPrefix={`redis-tunnel-${conn.id}`} visible={active} />
     </div>
+  );
+}
+
+/** 新建键：选类型、填值、可设 TTL */
+function NewKeyDialog(props: {
+  prefix: string;
+  onClose: () => void;
+  onCreate: (key: string, kind: RedisNewKind, value: unknown, ttl: number | null) => Promise<void>;
+}) {
+  const [key, setKey] = useState(props.prefix);
+  const [kind, setKind] = useState<RedisNewKind>("string");
+  const [text, setText] = useState("");
+  const [ttl, setTtl] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  const hint =
+    kind === "string"
+      ? "直接填值；JSON 会原样保存"
+      : kind === "hash"
+        ? "每行一个「字段 值」或「字段=值」，也可以粘贴 JSON 对象"
+        : kind === "zset"
+          ? "每行一个「成员 分数」，也可以粘贴 JSON 对象 {成员: 分数}"
+          : "每行一个元素，也可以粘贴 JSON 数组";
+
+  const parse = (): unknown => {
+    const t = text.trim();
+    if (kind === "string") return text;
+    if (t.startsWith("{") || t.startsWith("[")) return JSON.parse(t);
+    const lines = t.split("\n").map((l) => l.trim()).filter(Boolean);
+    if (kind === "list" || kind === "set") return lines;
+    const obj: Record<string, string> = {};
+    for (const l of lines) {
+      const m = l.match(/^(\S+?)\s*(?:=|\s)\s*(.*)$/);
+      if (!m) throw new Error(`「${l}」缺少值`);
+      obj[m[1]] = m[2];
+    }
+    return obj;
+  };
+
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setErr(null);
+    setBusy(true);
+    try {
+      const v = parse();
+      await props.onCreate(key.trim(), kind, v, ttl.trim() ? Number(ttl) : null);
+    } catch (ex) {
+      setErr(errorMessage(ex));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Modal
+      open
+      onOpenChange={(o) => !o && props.onClose()}
+      title="新建键"
+      width={480}
+      footer={
+        <>
+          {err && <span className="mr-auto self-center text-[12px] text-danger">{err}</span>}
+          <Button onClick={props.onClose}>取消</Button>
+          <Button variant="primary" type="submit" form="new-key-form" disabled={busy || !key.trim() || (kind !== "string" && !text.trim())}>
+            创建
+          </Button>
+        </>
+      }
+    >
+      <form id="new-key-form" onSubmit={submit}>
+        <Field label="键名">
+          <TextInput autoFocus value={key} onChange={(e) => setKey(e.target.value)} placeholder="如 user:1001" />
+        </Field>
+        <Field label="类型">
+          <Select
+            value={kind}
+            onChange={setKind}
+            options={[
+              { value: "string", label: "String" },
+              { value: "hash", label: "Hash" },
+              { value: "list", label: "List" },
+              { value: "set", label: "Set" },
+              { value: "zset", label: "ZSet" },
+            ]}
+          />
+        </Field>
+        <Field label="值" hint={hint}>
+          <textarea
+            value={text}
+            onChange={(e) => setText(e.target.value)}
+            spellCheck={false}
+            rows={6}
+            aria-label="值"
+            className="w-full resize-y rounded border border-line bg-bg p-2 font-mono text-[12px] outline-none focus:border-accent"
+          />
+        </Field>
+        <Field label="TTL（秒）" hint="留空永不过期">
+          <TextInput value={ttl} inputMode="numeric" onChange={(e) => setTtl(e.target.value.replace(/[^\d]/g, ""))} placeholder="永久" />
+        </Field>
+      </form>
+    </Modal>
   );
 }
 
@@ -630,6 +1119,7 @@ function Rows(props: {
   rows: string[][];
   onEdit?: (row: string[]) => void;
   onDelete: (row: string[]) => void;
+  onCopy?: (row: string[]) => void;
   add: React.ReactNode;
 }) {
   return (
@@ -648,7 +1138,9 @@ function Rows(props: {
           </thead>
           <tbody>
             {props.rows.map((r, i) => (
-              <tr key={i} className="border-t border-line">
+              <ContextMenu.Root key={i}>
+                <ContextMenu.Trigger asChild>
+              <tr className="border-t border-line">
                 {props.cols.map((_, j) => (
                   <td key={j} className="selectable max-w-[420px] truncate px-2 py-1 font-mono" title={r[j]}>
                     {r[j]}
@@ -665,6 +1157,21 @@ function Rows(props: {
                   </button>
                 </td>
               </tr>
+                </ContextMenu.Trigger>
+                <ContextMenu.Portal>
+                  <ContextMenu.Content className={menuCls}>
+                    {props.onCopy && (
+                      <MenuItem onSelect={() => props.onCopy!(r)}>
+                        <Copy size={12} /> 复制值
+                      </MenuItem>
+                    )}
+                    {props.onEdit && <MenuItem onSelect={() => props.onEdit!(r)}>修改…</MenuItem>}
+                    <MenuItem onSelect={() => props.onDelete(r)} danger>
+                      删除此项
+                    </MenuItem>
+                  </ContextMenu.Content>
+                </ContextMenu.Portal>
+              </ContextMenu.Root>
             ))}
             {props.rows.length === 0 && (
               <tr>

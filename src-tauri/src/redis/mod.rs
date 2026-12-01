@@ -35,7 +35,12 @@ pub struct Session {
     conn: AsyncMutex<Conn>,
     /// 经 SSH 隧道时持有租约；连接断开或会话关闭时自动释放
     _tunnel: Option<TunnelLease>,
+    /// 生产环境标记：危险命令（FLUSHALL / FLUSHDB / 批量删除等）需要前端明确确认
+    pub protected: bool,
 }
+
+/// 生产环境下必须经前端确认才能执行的命令（大小写不敏感）
+const DANGEROUS: &[&str] = &["FLUSHALL", "FLUSHDB", "DEBUG", "SHUTDOWN", "CONFIG", "SCRIPT", "SLAVEOF", "REPLICAOF", "MIGRATE", "SWAPDB"];
 
 #[derive(Default)]
 pub struct RedisManager {
@@ -83,6 +88,8 @@ pub struct RedisInfo {
     pub db_size: u64,
     pub db: i64,
     pub via_tunnel: bool,
+    /// 生产环境：危险操作需二次确认
+    pub protected: bool,
 }
 
 #[derive(Debug, Serialize, PartialEq)]
@@ -103,6 +110,8 @@ pub struct KeyInfo {
     pub encoding: Option<String>,
     /// 元素个数（string 为字节长度；不存在为 null）
     pub len: Option<i64>,
+    /// MEMORY USAGE 字节数（Redis 4+；不支持时为 null）
+    pub memory: Option<i64>,
 }
 
 fn redis_err(e: redis::RedisError) -> AppError {
@@ -148,7 +157,12 @@ pub struct RedisSpec {
 }
 
 /// 建立 Redis 会话。`tunnel` 不为空时实际连本地转发端口。
+#[cfg(test)]
 pub async fn open_session(spec: &RedisSpec, tunnel: Option<TunnelLease>) -> AppResult<(Session, RedisInfo)> {
+    open_session_with(spec, tunnel, false).await
+}
+
+pub async fn open_session_with(spec: &RedisSpec, tunnel: Option<TunnelLease>, protected: bool) -> AppResult<(Session, RedisInfo)> {
     let (host, port) = match &tunnel {
         Some(t) => ("127.0.0.1".to_string(), t.local_port),
         None => (spec.host.trim().to_string(), spec.port),
@@ -183,8 +197,8 @@ pub async fn open_session(spec: &RedisSpec, tunnel: Option<TunnelLease>) -> AppR
     let db_size = timed(async { cmd("DBSIZE").query_async::<u64>(&mut c1).await.map_err(redis_err) }).await.unwrap_or(0);
 
     let via_tunnel = tunnel.is_some();
-    let info = RedisInfo { version, db_size, db: spec.db, via_tunnel };
-    Ok((Session { conn: AsyncMutex::new(conn), _tunnel: tunnel }, info))
+    let info = RedisInfo { version, db_size, db: spec.db, via_tunnel, protected };
+    Ok((Session { conn: AsyncMutex::new(conn), _tunnel: tunnel, protected }, info))
 }
 
 /// 建立会话（已存在则替换）。密码只在内存里，不写日志。
@@ -239,7 +253,8 @@ pub async fn redis_connect(
         }
         None => None,
     };
-    let (session, info) = open_session(&spec, tunnel).await?;
+    let protected = c.env == crate::model::Env::Prod;
+    let (session, info) = open_session_with(&spec, tunnel, protected).await?;
     mgr.put(&conn_id, Arc::new(session))?;
     tracing::info!(conn = %conn_id, db = info.db, via_tunnel = info.via_tunnel, "Redis 连接就绪");
     Ok(info)
@@ -400,7 +415,12 @@ impl RedisManager {
                     "stream" => Some(cmd("XLEN").arg(&key).query_async(c).await.map_err(redis_err)?),
                     _ => None,
                 };
-                Ok(KeyInfo { kind, ttl, encoding, len })
+                let memory: Option<i64> = if kind == "none" {
+                    None
+                } else {
+                    cmd("MEMORY").arg("USAGE").arg(&key).arg("SAMPLES").arg(0).query_async::<Option<i64>>(c).await.ok().flatten()
+                };
+                Ok(KeyInfo { kind, ttl, encoding, len, memory })
             })
         })
         .await
@@ -408,43 +428,241 @@ impl RedisManager {
 
 
     /// 按类型读取完整值（大 key 只取前 VALUE_LIMIT 条）
-    pub async fn key_value(&self, conn_id: String, key: String) -> AppResult<J> {
+    /// 读取值。`filter` 非空时对 Hash / Set / ZSet 用 *SCAN MATCH 只取匹配的成员（List 在本地按子串过滤）。
+    /// 返回 `total`（元素总数）和 `truncated`（是否只取了前 VALUE_LIMIT 条）。
+    pub async fn key_value(&self, conn_id: String, key: String, filter: Option<String>) -> AppResult<J> {
+        let filter = filter.map(|f| f.trim().to_string()).filter(|f| !f.is_empty());
         with_conn(self, &conn_id, move |c| {
             Box::pin(async move {
-                let info = {
-                    let kind = as_str(cmd("TYPE").arg(&key).query_async::<Value>(c).await.map_err(redis_err)?);
-                    (kind, cmd("TTL").arg(&key).query_async::<i64>(c).await.map_err(redis_err)?)
+                let kind = as_str(cmd("TYPE").arg(&key).query_async::<Value>(c).await.map_err(redis_err)?);
+                let ttl = cmd("TTL").arg(&key).query_async::<i64>(c).await.map_err(redis_err)?;
+                let total: Option<i64> = match kind.as_str() {
+                    "list" => Some(cmd("LLEN").arg(&key).query_async(c).await.map_err(redis_err)?),
+                    "set" => Some(cmd("SCARD").arg(&key).query_async(c).await.map_err(redis_err)?),
+                    "zset" => Some(cmd("ZCARD").arg(&key).query_async(c).await.map_err(redis_err)?),
+                    "hash" => Some(cmd("HLEN").arg(&key).query_async(c).await.map_err(redis_err)?),
+                    "stream" => Some(cmd("XLEN").arg(&key).query_async(c).await.map_err(redis_err)?),
+                    _ => None,
                 };
-                let (kind, ttl) = info;
-                let v: Value = match kind.as_str() {
-                    "none" => Value::Nil,
-                    "string" => cmd("GET").arg(&key).query_async(c).await.map_err(redis_err)?,
-                    "hash" => cmd("HGETALL").arg(&key).query_async(c).await.map_err(redis_err)?,
-                    "list" => cmd("LRANGE").arg(&key).arg(0).arg((VALUE_LIMIT - 1) as i64).query_async(c).await.map_err(redis_err)?,
-                    "set" => {
-                        // SSCAN 循环取前 VALUE_LIMIT 个
-                        let mut out = Vec::new();
-                        let mut cur: u64 = 0;
-                        loop {
-                            let page: Value = cmd("SSCAN").arg(&key).arg(cur).arg("COUNT").arg(500).query_async(c).await.map_err(redis_err)?;
-                            let Value::Array(mut items) = page else { break };
-                            if items.len() != 2 { break }
-                            let members = items.pop().unwrap_or(Value::Array(vec![]));
-                            if let Value::Array(ms) = members { out.extend(ms) }
-                            cur = as_str(items.pop().unwrap_or(Value::Int(0))).parse().unwrap_or(0);
-                            if cur == 0 || out.len() >= VALUE_LIMIT { break }
+                // 用 SCAN 族取前 VALUE_LIMIT 条（可带 MATCH）
+                /// 收集到超过 `cap` 条就停（多出来的那部分用来判断是否截断）
+                async fn scan_collect(c: &mut Conn, scan: &str, key: &str, filter: Option<&str>, cap: usize) -> AppResult<Vec<Value>> {
+                    let mut out = Vec::new();
+                    let mut cur: u64 = 0;
+                    loop {
+                        let mut q = cmd(scan);
+                        q.arg(key).arg(cur);
+                        if let Some(f) = filter {
+                            q.arg("MATCH").arg(f);
                         }
-                        out.truncate(VALUE_LIMIT);
-                        Value::Array(out)
+                        q.arg("COUNT").arg(500);
+                        let page: Value = q.query_async(c).await.map_err(redis_err)?;
+                        let Value::Array(mut items) = page else { break };
+                        if items.len() != 2 {
+                            break;
+                        }
+                        let members = items.pop().unwrap_or(Value::Array(vec![]));
+                        if let Value::Array(ms) = members {
+                            out.extend(ms)
+                        }
+                        cur = as_str(items.pop().unwrap_or(Value::Int(0))).parse().unwrap_or(0);
+                        if cur == 0 || out.len() > cap {
+                            break;
+                        }
                     }
-                    "zset" => cmd("ZRANGE").arg(&key).arg(0).arg((VALUE_LIMIT - 1) as i64).arg("WITHSCORES").query_async(c).await.map_err(redis_err)?,
-                    "stream" => cmd("XRANGE").arg(&key).arg("-").arg("+").arg("COUNT").arg(100).query_async(c).await.map_err(redis_err)?,
-                    _ => Value::Nil,
+                    Ok(out)
+                }
+                let glob = filter.as_ref().map(|f| if f.contains('*') || f.contains('?') { f.clone() } else { format!("*{f}*") });
+                let (v, truncated): (Value, bool) = match kind.as_str() {
+                    "none" => (Value::Nil, false),
+                    "string" => (cmd("GET").arg(&key).query_async(c).await.map_err(redis_err)?, false),
+                    "hash" => {
+                        // HSCAN 返回 [字段, 值, 字段, 值…] 的平铺数组
+                        let mut flat = scan_collect(c, "HSCAN", &key, glob.as_deref(), VALUE_LIMIT * 2).await?;
+                        let tr = flat.len() > VALUE_LIMIT * 2;
+                        flat.truncate(VALUE_LIMIT * 2);
+                        (Value::Array(flat), tr)
+                    }
+                    "list" => {
+                        let all: Value = cmd("LRANGE").arg(&key).arg(0).arg((VALUE_LIMIT - 1) as i64).query_async(c).await.map_err(redis_err)?;
+                        let tr = total.unwrap_or(0) > VALUE_LIMIT as i64;
+                        match (&filter, all) {
+                            (Some(f), Value::Array(items)) => {
+                                let f = f.to_lowercase();
+                                let kept: Vec<Value> = items.into_iter().filter(|x| as_str(x.clone()).to_lowercase().contains(&f)).collect();
+                                (Value::Array(kept), tr)
+                            }
+                            (_, v) => (v, tr),
+                        }
+                    }
+                    "set" => {
+                        let mut out = scan_collect(c, "SSCAN", &key, glob.as_deref(), VALUE_LIMIT).await?;
+                        let tr = out.len() > VALUE_LIMIT;
+                        out.truncate(VALUE_LIMIT);
+                        (Value::Array(out), tr)
+                    }
+                    "zset" => {
+                        if glob.is_some() {
+                            // ZSCAN 返回 [成员, 分数…]
+                            let mut flat = scan_collect(c, "ZSCAN", &key, glob.as_deref(), VALUE_LIMIT * 2).await?;
+                            let tr = flat.len() > VALUE_LIMIT * 2;
+                            flat.truncate(VALUE_LIMIT * 2);
+                            (Value::Array(flat), tr)
+                        } else {
+                            let v: Value = cmd("ZRANGE").arg(&key).arg(0).arg((VALUE_LIMIT - 1) as i64).arg("WITHSCORES").query_async(c).await.map_err(redis_err)?;
+                            (v, total.unwrap_or(0) > VALUE_LIMIT as i64)
+                        }
+                    }
+                    "stream" => {
+                        let v: Value = cmd("XRANGE").arg(&key).arg("-").arg("+").arg("COUNT").arg(100).query_async(c).await.map_err(redis_err)?;
+                        (v, total.unwrap_or(0) > 100)
+                    }
+                    _ => (Value::Nil, false),
                 };
-                Ok(json!({ "type": kind, "ttl": ttl, "value": value_json(&v) }))
+                Ok(json!({ "type": kind, "ttl": ttl, "total": total, "truncated": truncated, "value": value_json(&v) }))
             })
         })
         .await
+    }
+
+    /// 新建键：按类型用一条命令写入；键已存在时拒绝（避免误覆盖）
+    pub async fn key_create(&self, conn_id: String, key: String, kind: String, value: J, ttl: Option<i64>) -> AppResult<()> {
+        if key.is_empty() {
+            return Err(AppError::Invalid("键名不能为空".into()));
+        }
+        with_conn(self, &conn_id, move |c| {
+            Box::pin(async move {
+                let exists: i64 = cmd("EXISTS").arg(&key).query_async(c).await.map_err(redis_err)?;
+                if exists > 0 {
+                    return Err(AppError::Invalid(format!("键「{key}」已存在")));
+                }
+                let text = |v: &J| v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string());
+                match kind.as_str() {
+                    "string" => {
+                        cmd("SET").arg(&key).arg(text(&value)).query_async::<()>(c).await.map_err(redis_err)?;
+                    }
+                    "hash" => {
+                        let obj = value.as_object().ok_or_else(|| AppError::Invalid("Hash 的值应为 {字段: 值}".into()))?;
+                        if obj.is_empty() {
+                            return Err(AppError::Invalid("Hash 至少要有一个字段".into()));
+                        }
+                        let mut q = cmd("HSET");
+                        q.arg(&key);
+                        for (k, v) in obj {
+                            q.arg(k).arg(text(v));
+                        }
+                        q.query_async::<()>(c).await.map_err(redis_err)?;
+                    }
+                    "list" | "set" => {
+                        let arr = value.as_array().ok_or_else(|| AppError::Invalid("List / Set 的值应为数组".into()))?;
+                        if arr.is_empty() {
+                            return Err(AppError::Invalid("至少要有一个元素".into()));
+                        }
+                        let mut q = cmd(if kind == "list" { "RPUSH" } else { "SADD" });
+                        q.arg(&key);
+                        for v in arr {
+                            q.arg(text(v));
+                        }
+                        q.query_async::<()>(c).await.map_err(redis_err)?;
+                    }
+                    "zset" => {
+                        let obj = value.as_object().ok_or_else(|| AppError::Invalid("ZSet 的值应为 {成员: 分数}".into()))?;
+                        if obj.is_empty() {
+                            return Err(AppError::Invalid("ZSet 至少要有一个成员".into()));
+                        }
+                        let mut q = cmd("ZADD");
+                        q.arg(&key);
+                        for (m, sc) in obj {
+                            let score = sc.as_f64().or_else(|| sc.as_str().and_then(|s| s.parse().ok()))
+                                .ok_or_else(|| AppError::Invalid(format!("成员「{m}」的分数不是数字")))?;
+                            q.arg(score).arg(m);
+                        }
+                        q.query_async::<()>(c).await.map_err(redis_err)?;
+                    }
+                    other => return Err(AppError::Invalid(format!("不支持新建 {other} 类型"))),
+                }
+                if let Some(secs) = ttl.filter(|s| *s > 0) {
+                    cmd("EXPIRE").arg(&key).arg(secs).query_async::<()>(c).await.map_err(redis_err)?;
+                }
+                Ok(())
+            })
+        })
+        .await
+    }
+
+    /// 按模式列出将被删除的键（预览，最多 `limit` 条）；返回 (键列表, 是否还有更多)
+    pub async fn keys_preview(&self, conn_id: String, pattern: String, limit: u32) -> AppResult<J> {
+        let pattern = pattern.trim().to_string();
+        if pattern.is_empty() || pattern == "*" {
+            return Err(AppError::Invalid("批量删除不允许用空模式或 *（请用 FLUSHDB 并确认）".into()));
+        }
+        let limit = limit.clamp(1, 10_000) as usize;
+        with_conn(self, &conn_id, move |c| {
+            Box::pin(async move {
+                let mut keys: Vec<String> = Vec::new();
+                let mut cur: u64 = 0;
+                let mut more = false;
+                loop {
+                    let v: Value = cmd("SCAN").arg(cur).arg("MATCH").arg(&pattern).arg("COUNT").arg(1000).query_async(c).await.map_err(redis_err)?;
+                    let Value::Array(mut items) = v else { break };
+                    if items.len() != 2 {
+                        break;
+                    }
+                    if let Value::Array(ks) = items.pop().unwrap_or(Value::Array(vec![])) {
+                        for k in ks {
+                            if keys.len() >= limit {
+                                more = true;
+                                break;
+                            }
+                            keys.push(as_str(k));
+                        }
+                    }
+                    cur = as_str(items.pop().unwrap_or(Value::Int(0))).parse().unwrap_or(0);
+                    if cur == 0 || more {
+                        break;
+                    }
+                }
+                Ok(json!({ "keys": keys, "more": more }))
+            })
+        })
+        .await
+    }
+
+    /// 删除一组键（用 UNLINK 异步释放，老版本回退 DEL）。前端需已让用户确认。
+    pub async fn keys_delete(&self, conn_id: String, keys: Vec<String>) -> AppResult<u64> {
+        if keys.is_empty() {
+            return Ok(0);
+        }
+        with_conn(self, &conn_id, move |c| {
+            Box::pin(async move {
+                let mut n = 0u64;
+                for chunk in keys.chunks(500) {
+                    let mut q = cmd("UNLINK");
+                    for k in chunk {
+                        q.arg(k);
+                    }
+                    let r: Result<u64, _> = q.query_async(c).await;
+                    n += match r {
+                        Ok(x) => x,
+                        Err(e) if e.to_string().to_lowercase().contains("unknown command") => {
+                            let mut d = cmd("DEL");
+                            for k in chunk {
+                                d.arg(k);
+                            }
+                            d.query_async::<u64>(c).await.map_err(redis_err)?
+                        }
+                        Err(e) => return Err(redis_err(e)),
+                    };
+                }
+                Ok(n)
+            })
+        })
+        .await
+    }
+
+    /// 某个连接是否为生产环境（危险命令需确认）
+    pub fn is_protected(&self, conn_id: &str) -> AppResult<bool> {
+        Ok(self.get(conn_id)?.protected)
     }
 
 
@@ -577,10 +795,14 @@ impl RedisManager {
 
 
     /// 命令行：执行用户输入的一行命令（支持引号，按 shell 规则拆分）
-    pub async fn exec(&self, conn_id: String, line: String) -> AppResult<J> {
+    pub async fn exec(&self, conn_id: String, line: String, confirmed: bool) -> AppResult<J> {
         let args = split_command(&line)?;
         if args.is_empty() {
             return Err(AppError::Invalid("命令不能为空".into()));
+        }
+        let name = args[0].to_ascii_uppercase();
+        if !confirmed && self.is_protected(&conn_id)? && DANGEROUS.contains(&name.as_str()) {
+            return Err(AppError::NeedsConfirm(format!("生产环境执行 {name} 需要确认")));
         }
         with_conn(self, &conn_id, move |c| {
             Box::pin(async move {
@@ -619,8 +841,23 @@ pub async fn redis_key_info(mgr: State<'_, RedisManager>, conn_id: String, key: 
     mgr.key_info(conn_id, key).await
 }
 #[tauri::command]
-pub async fn redis_key_value(mgr: State<'_, RedisManager>, conn_id: String, key: String) -> AppResult<J> {
-    mgr.key_value(conn_id, key).await
+pub async fn redis_key_value(mgr: State<'_, RedisManager>, conn_id: String, key: String, filter: Option<String>) -> AppResult<J> {
+    mgr.key_value(conn_id, key, filter).await
+}
+
+#[tauri::command]
+pub async fn redis_key_create(mgr: State<'_, RedisManager>, conn_id: String, key: String, kind: String, value: J, ttl: Option<i64>) -> AppResult<()> {
+    mgr.key_create(conn_id, key, kind, value, ttl).await
+}
+
+#[tauri::command]
+pub async fn redis_keys_preview(mgr: State<'_, RedisManager>, conn_id: String, pattern: String, limit: u32) -> AppResult<J> {
+    mgr.keys_preview(conn_id, pattern, limit).await
+}
+
+#[tauri::command]
+pub async fn redis_keys_delete(mgr: State<'_, RedisManager>, conn_id: String, keys: Vec<String>) -> AppResult<u64> {
+    mgr.keys_delete(conn_id, keys).await
 }
 #[tauri::command]
 pub async fn redis_key_delete(mgr: State<'_, RedisManager>, conn_id: String, key: String) -> AppResult<u64> {
@@ -675,8 +912,8 @@ pub async fn redis_zset_remove(mgr: State<'_, RedisManager>, conn_id: String, ke
     mgr.zset_remove(conn_id, key, member).await
 }
 #[tauri::command]
-pub async fn redis_exec(mgr: State<'_, RedisManager>, conn_id: String, line: String) -> AppResult<J> {
-    mgr.exec(conn_id, line).await
+pub async fn redis_exec(mgr: State<'_, RedisManager>, conn_id: String, line: String, confirmed: Option<bool>) -> AppResult<J> {
+    mgr.exec(conn_id, line, confirmed.unwrap_or(false)).await
 }
 
 /// 把一行命令拆成参数：支持单/双引号和反斜杠转义

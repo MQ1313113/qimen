@@ -344,9 +344,9 @@
       if (!c) return err("not_found", "连接不存在");
       if (c.host.includes("fail")) return err("ssh", "连接被拒绝（端口未开放或被防火墙拦截）");
       db.redisConnected = [...(db.redisConnected ?? []), connId];
-      db.redisDb ??= { 0: { "user:1": { type: "string", value: '{"name":"张三"}', ttl: -1 }, "user:2": { type: "string", value: "b", ttl: 120 }, "session:abc": { type: "hash", value: ["token", "t1", "uid", "1"], ttl: -1 }, "queue": { type: "list", value: ["a", "b", "c"], ttl: -1 }, "tags": { type: "set", value: ["x", "y"], ttl: -1 }, "rank": { type: "zset", value: ["p1", "10", "p2", "20"], ttl: -1 } }, 1: { "other": { type: "string", value: "1", ttl: -1 } } };
+      db.redisDb ??= { 0: { "big:h": { type: "hash", value: Array.from({ length: 40 }, (_, i) => [`field${i}`, String(i)]).flat(), ttl: -1 }, "user:1": { type: "string", value: '{"name":"张三"}', ttl: -1 }, "user:2": { type: "string", value: "b", ttl: 120 }, "session:abc": { type: "hash", value: ["token", "t1", "uid", "1"], ttl: -1 }, "queue": { type: "list", value: ["a", "b", "c"], ttl: -1 }, "tags": { type: "set", value: ["x", "y"], ttl: -1 }, "rank": { type: "zset", value: ["p1", "10", "p2", "20"], ttl: -1 } }, 1: { "other": { type: "string", value: "1", ttl: -1 } } };
       db.redisCur = 0;
-      return { version: "7.2.4", dbSize: Object.keys(db.redisDb[0]).length, db: 0, viaTunnel: !!c.tunnelId };
+      return { version: "7.2.4", dbSize: Object.keys(db.redisDb[0]).length, db: 0, viaTunnel: !!c.tunnelId, protected: c.env === "prod" };
     },
     redis_close: ({ connId }) => void (db.redisConnected = (db.redisConnected ?? []).filter((x) => x !== connId)),
     redis_select: ({ db: n }) => void (db.redisCur = n),
@@ -358,13 +358,45 @@
     },
     redis_key_info: ({ key }) => {
       const k = db.redisDb[db.redisCur]?.[key];
-      if (!k) return { kind: "none", ttl: -2, encoding: null, len: null };
+      if (!k) return { kind: "none", ttl: -2, encoding: null, len: null, memory: null };
       const len = k.type === "string" ? k.value.length : k.type === "hash" || k.type === "zset" ? k.value.length / 2 : k.value.length;
-      return { kind: k.type, ttl: k.ttl, encoding: k.type === "string" ? "embstr" : "listpack", len };
+      return { kind: k.type, ttl: k.ttl, encoding: k.type === "string" ? "embstr" : "listpack", len, memory: 64 + len * 16 };
     },
-    redis_key_value: ({ key }) => {
+    redis_key_value: ({ key, filter }) => {
       const k = db.redisDb[db.redisCur]?.[key];
-      return k ? { type: k.type, ttl: k.ttl, value: k.value } : { type: "none", ttl: -2, value: null };
+      if (!k) return { type: "none", ttl: -2, total: null, truncated: false, value: null };
+      const total = k.type === "string" ? null : k.type === "hash" || k.type === "zset" ? k.value.length / 2 : k.value.length;
+      let value = k.value;
+      if (filter && k.type !== "string") {
+        const f = filter.toLowerCase().replace(/\*/g, "");
+        if (k.type === "hash" || k.type === "zset") {
+          const out = [];
+          for (let i = 0; i + 1 < k.value.length; i += 2) if (String(k.value[i]).toLowerCase().includes(f)) out.push(k.value[i], k.value[i + 1]);
+          value = out;
+        } else value = k.value.filter((v) => String(v).toLowerCase().includes(f));
+      }
+      // 模拟大 key 截断：键名含 big 时报 total 超限
+      const truncated = key.includes("big");
+      return { type: k.type, ttl: k.ttl, total: truncated ? 5000 : total, truncated, value };
+    },
+    redis_key_create: ({ key, kind, value, ttl }) => {
+      const d = db.redisDb[db.redisCur];
+      if (d[key]) return err("invalid", `参数无效：键「${key}」已存在`);
+      const flat = (o) => Object.entries(o).flatMap(([k, v]) => [k, String(v)]);
+      d[key] = { type: kind, ttl: ttl ?? -1, value: kind === "string" ? String(value) : kind === "hash" || kind === "zset" ? flat(value) : value.map(String) };
+    },
+    redis_keys_preview: ({ pattern, limit }) => {
+      if (!pattern || pattern === "*") return err("invalid", "参数无效：批量删除不允许用空模式或 *");
+      const re = new RegExp("^" + pattern.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".") + "$");
+      const all = Object.keys(db.redisDb[db.redisCur] ?? {}).filter((k) => re.test(k));
+      return { keys: all.slice(0, limit), more: all.length > limit };
+    },
+    redis_keys_delete: ({ keys }) => {
+      db.redisBulkDeleted = keys;
+      const d = db.redisDb[db.redisCur];
+      let n = 0;
+      for (const k of keys) if (k in d) { delete d[k]; n++; }
+      return n;
     },
     redis_key_delete: ({ key }) => { const d = db.redisDb[db.redisCur]; const had = key in d; delete d[key]; return had ? 1 : 0; },
     redis_key_rename: ({ key, newKey }) => { const d = db.redisDb[db.redisCur]; d[newKey] = d[key]; delete d[key]; },
@@ -383,11 +415,15 @@
     redis_set_remove: ({ key, member }) => { const k = db.redisDb[db.redisCur][key]; k.value = k.value.filter((m) => m !== member); },
     redis_zset_add: ({ key, member, score }) => { const k = db.redisDb[db.redisCur][key] ??= { type: "zset", value: [], ttl: -1 }; const i = k.value.findIndex((v, j) => j % 2 === 0 && v === member); if (i >= 0) k.value[i + 1] = String(score); else k.value.push(member, String(score)); },
     redis_zset_remove: ({ key, member }) => { const k = db.redisDb[db.redisCur][key]; const i = k.value.findIndex((v, j) => j % 2 === 0 && v === member); if (i >= 0) k.value.splice(i, 2); },
-    redis_exec: ({ line }) => {
+    redis_exec: ({ connId, line, confirmed }) => {
       db.redisExec = [...(db.redisExec ?? []), line];
       const [c, ...a] = line.trim().split(/\s+/);
       const d = db.redisDb[db.redisCur];
+      const conn = db.connections.find((x) => x.id === connId);
+      const DANGER = ["FLUSHALL", "FLUSHDB", "DEBUG", "SHUTDOWN", "CONFIG", "SCRIPT"];
+      if (conn?.env === "prod" && !confirmed && DANGER.includes((c ?? "").toUpperCase())) return err("needs_confirm", `生产环境执行 ${c.toUpperCase()} 需要确认`);
       switch ((c ?? "").toUpperCase()) {
+        case "FLUSHDB": db.redisDb[db.redisCur] = {}; db.redisFlushed = (db.redisFlushed ?? 0) + 1; return "OK";
         case "PING": return "PONG";
         case "GET": return d[a[0]]?.value ?? null;
         case "SET": d[a[0]] = { type: "string", value: a.slice(1).join(" "), ttl: -1 }; return "OK";

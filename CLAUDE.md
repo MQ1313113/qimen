@@ -9,7 +9,7 @@
 - 交互参考：SSH 学 Xshell / MobaXterm；数据库和 Redis 学 Navicat / TablePlus。
 - 完整方案见 `docs/design.md`（当前 v0.3）。里程碑：M0 骨架 ✅ → M1 SSH ✅（终端 / 端口转发 / SFTP / 分屏 / rz-sz / 导入 / 备份 / 设置页）→ M2 Redis → M3 DB 第一批 → M4 DB 第二批 + JDBC 桥 → M5 打磨。
 - M1 收尾时用户点名补齐的功能已全部完成（2026-12-01）；M5 剩余：多会话命令广播、会话恢复、签名公证、自动更新。
-- M2 Redis：单机模式已可用（键树 / 类型化编辑 / 命令行 / 经 SSH 隧道，2026-12-01）。**集群、哨兵、TLS 自定义证书、值解码器（JSON/MsgPack 等）、批量删除、INFO 面板还没做**。
+- M2 Redis：单机模式已可用（键树 / 类型化编辑 / 命令行 / 经 SSH 隧道，2026-12-01）。第一批体验功能已补（新建键、JSON 格式化、右键菜单、TTL 倒计时、大 key 截断提示与字段筛选、按模式批量删除、命令行补全、生产保护、MEMORY USAGE）。**集群、哨兵、TLS 自定义证书、MsgPack 等解码器、INFO 面板、慢日志、Pub/Sub 还没做**。
 - 用户决定：SFTP「跟随终端目录」**不向 shell 注入命令**，只被动识别 OSC 7，另有「同步到终端目录」按钮（读服务器 `/proc`）。known_hosts：读系统文件、只写 Qimen 自己的文件。
 
 ## 技术栈
@@ -24,7 +24,7 @@
 export PATH=/opt/homebrew/opt/rustup/bin:$PATH
 npm run tauri dev          # 开发（DeskCode 服务面板里已注册为「Qimen 开发版」）
 npm run lint               # eslint + tsc
-npx playwright test        # 前端 UI 测试（WebKit + 模拟 IPC，需 1420 端口的 vite）
+npx playwright test        # 前端 UI 测试（WebKit + 模拟 IPC；自动起 1420 端口的 vite，并以 QIMEN_NO_WATCH=1 关闭文件监听）
 cd src-tauri && cargo test && cargo clippy --all-targets -- -D warnings
 cargo test -- --ignored keyring   # 真实钥匙串往返测试
 cargo test --lib ssh::itest -- --ignored --test-threads=1   # SSH/SFTP/rz-sz 集成测试：自动起本机 sshd（高位端口，不需 root）；rz/sz 用例需要 lrzsz
@@ -38,6 +38,7 @@ npm run build:mac          # macOS Universal .app + .dmg
 - DeskCode 服务面板有「测试 sshd」：`127.0.0.1:2222`，用户名为本机用户，私钥 `/tmp/qimen-sshd/client_key`，仅私钥登录。
 - Docker（colima）已安装但虚拟机镜像从 GitHub 下载反复超时，**尚未可用**。因此以下还没用真实服务器验证：密码登录、键盘交互/堡垒机、CentOS 6 / Dropbear、GBK 文件名的 Linux 服务器、`/proc` 目录同步、Windows 上的 Agent。
 - macOS APFS 不允许非 UTF-8 文件名，GBK 文件名的 SFTP 测试在 macOS 上会自动跳过。
+- **vite 启动卡死（端口一直不监听）**：本机曾出现 `open(~/Documents)` 在 node 进程里永久阻塞（TCC / 沙箱对 Documents 的访问仲裁挂住），vite 的 FSEvents 监听要打开所有父目录，于是整个启动卡在那里；`ls` 等其他进程正常。处理：Playwright 的 webServer 用 `QIMEN_NO_WATCH=1 npm run dev` 关闭监听（测试不需要 HMR）；开发时若 `npm run tauri dev` 一直「Waiting for your frontend dev server」，先删 `node_modules/.vite/lock`，仍不行就重启 DeskCode / 重新登录让 TCC 状态复位。
 
 ## 代码约定
 
@@ -57,4 +58,6 @@ npm run build:mac          # macOS Universal .app + .dmg
 - 备份文件 `.qimen-backup`：Argon2id（19MB/2 轮）+ AES-256-GCM，信封字段做 AAD；恢复按原 ID 合并。
 - rz/sz：`ssh/zmodem.rs` 的 `Detector` 在输出写入终端前识别 `**\x18B00/01`；集成测试依赖 `brew install lrzsz`，缺失时自动跳过。
 - Redis：`redis/mod.rs` 里业务逻辑是 `impl RedisManager` 的方法，`#[tauri::command]` 只是薄封装（集成测试直接调方法）。一个连接一个会话，命令串行（SELECT 会改共享连接的状态）。密码只在内存，不进日志。经隧道时用 `TunnelManager::forward` 开本地端口，隧道的提问会话 ID 为 `redis-tunnel-<connId>`，前端 `RedisView` 用同前缀的 `PromptHost` 显示。
+- Redis 生产保护：连接 env=prod 时会话 `protected=true`，`DANGEROUS` 列表里的命令（FLUSHALL/FLUSHDB/CONFIG/DEBUG…）未带 `confirmed=true` 执行会返回 `AppError::NeedsConfirm`（code `needs_confirm`），前端弹确认后重发。批量删除走 `keys_preview` + `keys_delete`（UNLINK，老版本回退 DEL），拒绝空模式和 `*`。
+- Redis 命令行：补全表在 `src/features/redis/commands.ts`（`completeCommand` / `describeCommand`）；输入框 Enter 必须 `preventDefault`，否则 keypress 会落到刚弹出的确认框按钮上把它立刻关掉。
 - 非 SSH 的标签视图（如 `RedisView`）在 `TabArea` 里切换标签时只隐藏不卸载，避免反复重连。

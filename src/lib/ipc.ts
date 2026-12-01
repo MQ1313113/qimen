@@ -288,6 +288,8 @@ export interface RedisInfo {
   dbSize: number;
   db: number;
   viaTunnel: boolean;
+  /** 生产环境：危险操作需二次确认 */
+  protected: boolean;
 }
 
 export interface RedisScanPage {
@@ -302,14 +304,22 @@ export interface RedisKeyInfo {
   ttl: number;
   encoding: string | null;
   len: number | null;
+  /** MEMORY USAGE 字节数；不支持时为 null */
+  memory: number | null;
 }
 
 export interface RedisKeyValue {
   type: string;
   ttl: number;
-  /** 后端按类型返回：string 为字符串；hash 为 [字段, 值, …]；list/set 为数组；zset 为 [成员, 分数, …]；stream 为嵌套数组 */
+  /** 元素总数（string 为 null） */
+  total: number | null;
+  /** 只取了前 1000 条 */
+  truncated: boolean;
+  /** 后端按类型返回：string 为字符串；hash 为 [字段, 值, …] 或 {字段: 值}；list/set 为数组；zset 为 [成员, 分数, …]；stream 为嵌套数组 */
   value: unknown;
 }
+
+export type RedisNewKind = "string" | "hash" | "list" | "set" | "zset";
 
 export const redisApi = {
   connect: (connId: string) => invoke<RedisInfo>("redis_connect", { connId }),
@@ -319,7 +329,13 @@ export const redisApi = {
   scan: (connId: string, cursor: number, pattern: string, count = 500) =>
     invoke<RedisScanPage>("redis_scan", { connId, cursor, pattern, count }),
   keyInfo: (connId: string, key: string) => invoke<RedisKeyInfo>("redis_key_info", { connId, key }),
-  keyValue: (connId: string, key: string) => invoke<RedisKeyValue>("redis_key_value", { connId, key }),
+  keyValue: (connId: string, key: string, filter: string | null = null) =>
+    invoke<RedisKeyValue>("redis_key_value", { connId, key, filter }),
+  keyCreate: (connId: string, key: string, kind: RedisNewKind, value: unknown, ttl: number | null) =>
+    invoke<void>("redis_key_create", { connId, key, kind, value, ttl }),
+  keysPreview: (connId: string, pattern: string, limit = 500) =>
+    invoke<{ keys: string[]; more: boolean }>("redis_keys_preview", { connId, pattern, limit }),
+  keysDelete: (connId: string, keys: string[]) => invoke<number>("redis_keys_delete", { connId, keys }),
   keyDelete: (connId: string, key: string) => invoke<number>("redis_key_delete", { connId, key }),
   keyRename: (connId: string, key: string, newKey: string) => invoke<void>("redis_key_rename", { connId, key, newKey }),
   keyExpire: (connId: string, key: string, ttl: number | null) => invoke<void>("redis_key_expire", { connId, key, ttl }),
@@ -338,5 +354,5 @@ export const redisApi = {
   zsetAdd: (connId: string, key: string, member: string, score: number) =>
     invoke<void>("redis_zset_add", { connId, key, member, score }),
   zsetRemove: (connId: string, key: string, member: string) => invoke<void>("redis_zset_remove", { connId, key, member }),
-  exec: (connId: string, line: string) => invoke<unknown>("redis_exec", { connId, line }),
+  exec: (connId: string, line: string, confirmed = false) => invoke<unknown>("redis_exec", { connId, line, confirmed }),
 };

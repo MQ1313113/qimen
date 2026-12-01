@@ -74,7 +74,7 @@ async fn direct_connect_and_all_types() {
 
     // String + TTL
     m.string_set(id.clone(), "s:1".into(), "你好 world".into(), Some(100)).await.unwrap();
-    let v = m.key_value(id.clone(), "s:1".into()).await.unwrap();
+    let v = m.key_value(id.clone(), "s:1".into(), None).await.unwrap();
     assert_eq!(v["type"], "string");
     assert_eq!(v["value"], "你好 world");
     assert!(v["ttl"].as_i64().unwrap() > 0 && v["ttl"].as_i64().unwrap() <= 100);
@@ -84,7 +84,7 @@ async fn direct_connect_and_all_types() {
     // Hash
     m.hash_set(id.clone(), "h:1".into(), "f1".into(), "v1".into()).await.unwrap();
     m.hash_set(id.clone(), "h:1".into(), "f2".into(), "v2".into()).await.unwrap();
-    let v = m.key_value(id.clone(), "h:1".into()).await.unwrap();
+    let v = m.key_value(id.clone(), "h:1".into(), None).await.unwrap();
     assert_eq!(v["type"], "hash");
     // HGETALL 在 RESP2 下是平铺数组，RESP3 下是 map：两种都接受
     let flat = v["value"].as_array().map(|a| a.len()).unwrap_or(0);
@@ -100,17 +100,17 @@ async fn direct_connect_and_all_types() {
     m.list_push(id.clone(), "l:1".into(), "z".into(), true).await.unwrap();
     m.list_set(id.clone(), "l:1".into(), 1, "A".into()).await.unwrap();
     m.list_remove(id.clone(), "l:1".into(), 0).await.unwrap();
-    let v = m.key_value(id.clone(), "l:1".into()).await.unwrap();
+    let v = m.key_value(id.clone(), "l:1".into(), None).await.unwrap();
     assert_eq!(v["value"], json!(["A", "b", "c"]));
 
     // Set / ZSet
     m.set_add(id.clone(), "set:1".into(), "m1".into()).await.unwrap();
     m.set_add(id.clone(), "set:1".into(), "m2".into()).await.unwrap();
     m.set_remove(id.clone(), "set:1".into(), "m1".into()).await.unwrap();
-    assert_eq!(m.key_value(id.clone(), "set:1".into()).await.unwrap()["value"], json!(["m2"]));
+    assert_eq!(m.key_value(id.clone(), "set:1".into(), None).await.unwrap()["value"], json!(["m2"]));
     m.zset_add(id.clone(), "z:1".into(), "p1".into(), 1.5).await.unwrap();
     m.zset_add(id.clone(), "z:1".into(), "p2".into(), 0.5).await.unwrap();
-    let v = m.key_value(id.clone(), "z:1".into()).await.unwrap();
+    let v = m.key_value(id.clone(), "z:1".into(), None).await.unwrap();
     assert_eq!(v["type"], "zset");
     let s = v["value"].to_string();
     assert!(s.contains("p2") && s.contains("p1"), "{s}");
@@ -131,13 +131,73 @@ async fn direct_connect_and_all_types() {
     assert!(m.dbsize(id.clone()).await.unwrap() >= 4);
 
     // 命令行：引号、二进制、错误
-    let r = m.exec(id.clone(), "SET q \"a b\"".into()).await.unwrap();
+    let r = m.exec(id.clone(), "SET q \"a b\"".into(), false).await.unwrap();
     assert_eq!(r, "OK");
-    assert_eq!(m.exec(id.clone(), "GET q".into()).await.unwrap(), "a b");
-    let e = m.exec(id.clone(), "NOSUCHCMD".into()).await.unwrap_err();
+    assert_eq!(m.exec(id.clone(), "GET q".into(), false).await.unwrap(), "a b");
+    let e = m.exec(id.clone(), "NOSUCHCMD".into(), false).await.unwrap_err();
     assert!(matches!(e, AppError::Redis(ref s) if s.to_lowercase().contains("unknown")), "{e}");
     // 不存在的会话
     assert!(matches!(m.dbsize("nope".into()).await, Err(AppError::NotFound(_))));
+
+    // 内存占用（Redis 4+）
+    assert!(m.key_info(id.clone(), "h:1".into()).await.unwrap().memory.unwrap_or(0) > 0);
+
+    // 新建键：各类型；已存在拒绝
+    m.key_create(id.clone(), "n:s".into(), "string".into(), json!("v"), Some(60)).await.unwrap();
+    m.key_create(id.clone(), "n:h".into(), "hash".into(), json!({"a": "1", "b": 2}), None).await.unwrap();
+    m.key_create(id.clone(), "n:l".into(), "list".into(), json!(["x", "y"]), None).await.unwrap();
+    m.key_create(id.clone(), "n:set".into(), "set".into(), json!(["x"]), None).await.unwrap();
+    m.key_create(id.clone(), "n:z".into(), "zset".into(), json!({"p": 1.5, "q": "2"}), None).await.unwrap();
+    assert_eq!(m.key_info(id.clone(), "n:h".into()).await.unwrap().len, Some(2));
+    assert_eq!(m.key_info(id.clone(), "n:z".into()).await.unwrap().len, Some(2));
+    assert!(m.key_info(id.clone(), "n:s".into()).await.unwrap().ttl > 0);
+    assert!(matches!(m.key_create(id.clone(), "n:s".into(), "string".into(), json!("v"), None).await, Err(AppError::Invalid(_))));
+    assert!(matches!(m.key_create(id.clone(), "n:bad".into(), "zset".into(), json!({"p": "x"}), None).await, Err(AppError::Invalid(_))));
+
+    // 大 key：total / truncated / 字段过滤
+    for i in 0..1500 {
+        m.hash_set(id.clone(), "big:h".into(), format!("field{i}"), i.to_string()).await.unwrap();
+    }
+    let v = m.key_value(id.clone(), "big:h".into(), None).await.unwrap();
+    assert_eq!(v["total"], 1500);
+    assert_eq!(v["truncated"], true);
+    let v = m.key_value(id.clone(), "big:h".into(), Some("field99*".into())).await.unwrap();
+    // field99, field990..field999 共 11 个
+    let n = v["value"].as_array().map(|a| a.len() / 2).or_else(|| v["value"].as_object().map(|o| o.len())).unwrap();
+    assert_eq!(n, 11, "{v}");
+    let v = m.key_value(id.clone(), "l:1".into(), Some("B".into())).await.unwrap();
+    assert_eq!(v["value"], json!(["b"]));
+
+    // 批量删除：预览 + 删除；空模式 / * 拒绝
+    let p = m.keys_preview(id.clone(), "n:*".into(), 100).await.unwrap();
+    assert_eq!(p["keys"].as_array().unwrap().len(), 5);
+    assert_eq!(p["more"], false);
+    let p2 = m.keys_preview(id.clone(), "n:*".into(), 2).await.unwrap();
+    assert_eq!((p2["keys"].as_array().unwrap().len(), p2["more"].as_bool()), (2, Some(true)));
+    assert!(matches!(m.keys_preview(id.clone(), "*".into(), 10).await, Err(AppError::Invalid(_))));
+    let keys: Vec<String> = p["keys"].as_array().unwrap().iter().map(|k| k.as_str().unwrap().to_string()).collect();
+    assert_eq!(m.keys_delete(id.clone(), keys).await.unwrap(), 5);
+    assert_eq!(m.keys_preview(id.clone(), "n:*".into(), 100).await.unwrap()["keys"].as_array().unwrap().len(), 0);
+}
+
+#[tokio::test]
+#[ignore]
+async fn production_guard_blocks_dangerous_commands_until_confirmed() {
+    let srv = redis_server(None);
+    let (session, info) = super::open_session_with(&spec(srv.port, None), None, true).await.unwrap();
+    assert!(info.protected);
+    let (m, id) = manager_with(session).await;
+    let e = m.exec(id.clone(), "FLUSHDB".into(), false).await.unwrap_err();
+    assert!(matches!(e, AppError::NeedsConfirm(_)), "{e}");
+    // 普通命令不受影响
+    assert_eq!(m.exec(id.clone(), "PING".into(), false).await.unwrap(), "PONG");
+    // 确认后可执行
+    assert_eq!(m.exec(id.clone(), "flushdb".into(), true).await.unwrap(), "OK");
+    // 非生产连接不拦
+    let (s2, _) = open_session(&spec(srv.port, None), None).await.unwrap();
+    let m2 = RedisManager::new();
+    m2.put("x", Arc::new(s2)).unwrap();
+    assert_eq!(m2.exec("x".into(), "FLUSHDB".into(), false).await.unwrap(), "OK");
 }
 
 #[tokio::test]
@@ -178,7 +238,7 @@ async fn via_ssh_tunnel() {
     assert!(info.via_tunnel);
     mgr.put("r", Arc::new(session)).unwrap();
     mgr.string_set("r".into(), "t".into(), "via-tunnel".into(), None).await.unwrap();
-    assert_eq!(mgr.key_value("r".into(), "t".into()).await.unwrap()["value"], "via-tunnel");
+    assert_eq!(mgr.key_value("r".into(), "t".into(), None).await.unwrap()["value"], "via-tunnel");
     // 共享连接在用
     assert_eq!(mgr.tunnels.active().await.len(), 1);
     mgr.close("r".into()).await.unwrap();

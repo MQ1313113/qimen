@@ -43,6 +43,10 @@ pub enum AppError {
 
     #[error("已取消")]
     Cancelled,
+
+    /// 危险操作需要用户二次确认（前端据 code 弹确认框，确认后带 confirmed=true 重发）
+    #[error("{0}")]
+    NeedsConfirm(String),
 }
 
 impl AppError {
@@ -61,6 +65,7 @@ impl AppError {
             AppError::HostKeyRejected => "host_key_rejected",
             AppError::Timeout(_) => "timeout",
             AppError::Cancelled => "cancelled",
+            AppError::NeedsConfirm(_) => "needs_confirm",
         }
     }
 }

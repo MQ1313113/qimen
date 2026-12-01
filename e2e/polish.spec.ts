@@ -407,23 +407,23 @@ test("Redis 浏览器：连接、键树、各类型查看与编辑、切库、�
   await item("user").click(); // 展开
   await item("user:1").click();
 
-  // String：显示、修改保存
+  // String：JSON 值自动格式化显示；修改后保存
   await expect(page.getByText("String", { exact: true })).toBeVisible();
   const ta = page.locator("textarea");
-  await expect(ta).toHaveValue('{"name":"张三"}');
+  await expect(ta).toHaveValue('{\n  "name": "张三"\n}');
   await ta.fill('{"name":"李四"}');
   await page.getByRole("button", { name: /保存/ }).last().click();
   await item("user:2").click();
-  await expect(page.getByText("120s")).toBeVisible();
+  await expect(page.locator("[data-ttl-live]")).toHaveText(/^(2m 0s|1m 59s)$/);
   await item("user:1").click();
-  await expect(ta).toHaveValue('{"name":"李四"}');
+  await expect(ta).toHaveValue('{\n  "name": "李四"\n}');
 
   // Hash：行、添加、删除字段
   await item("session:abc").click();
   await expect(page.getByText("Hash", { exact: true })).toBeVisible();
   await expect(page.getByRole("cell", { name: "token" })).toBeVisible();
-  await page.getByPlaceholder("字段").fill("ip");
-  await page.getByPlaceholder("值").fill("1.1.1.1");
+  await page.getByPlaceholder("字段", { exact: true }).fill("ip");
+  await page.getByPlaceholder("值", { exact: true }).fill("1.1.1.1");
   await page.getByRole("button", { name: /添加/ }).click();
   await expect(page.getByRole("cell", { name: "ip" })).toBeVisible();
   await page.getByRole("row", { name: /^uid/ }).getByTitle("删除此项").click();
@@ -468,6 +468,16 @@ test("Redis 浏览器：连接、键树、各类型查看与编辑、切库、�
   await input.press("Enter");
   await expect(page.getByText(/unknown command/)).toBeVisible();
   await page.screenshot({ path: "e2e/shots/15-redis.png" });
+
+  // 命令行补全：输 HG 列出候选，Tab 接受第一个；完整命令显示语法提示
+  await input.fill("HG");
+  const hints = page.locator("[data-cmd-hints]");
+  await expect(hints.getByRole("button", { name: /^HGET$/ })).toBeVisible();
+  await expect(hints.getByRole("button", { name: /^HGETALL$/ })).toBeVisible();
+  await input.press("Tab");
+  await expect(input).toHaveValue("HGET ");
+  await expect(hints).toContainText("key field");
+  await input.fill("");
 
   const m = await page.evaluate(() => (window as unknown as { __QIMEN_MOCK__: { redisConnected: string[]; redisExec: string[] } }).__QIMEN_MOCK__);
   expect(m.redisConnected).toHaveLength(1);
@@ -543,4 +553,121 @@ test("标签栏：标签多时按比例缩窄，不出现横向滚动", async ({
   const title = await first.locator("span.truncate").evaluate((e) => ({ w: e.getBoundingClientRect().width }));
   expect(title.w).toBeGreaterThan(40);
   await page.screenshot({ path: "e2e/shots/16-many-tabs.png" });
+});
+
+test("Redis 进阶：JSON 格式化、新建键、大 key 提示与筛选、右键菜单、批量删除、TTL 倒计时", async ({ page }) => {
+  await page.getByTitle("新建连接").click();
+  const dlg = page.getByRole("dialog");
+  await dlg.locator("select").first().selectOption("redis");
+  await dlg.getByPlaceholder("例如：生产-订单库").fill("cache");
+  await dlg.getByPlaceholder("IP 或域名").fill("r.local");
+  await dlg.getByRole("button", { name: "保存" }).click();
+  await expect(dlg).toBeHidden();
+  await page.getByRole("treeitem", { name: /cache/ }).dblclick();
+  const tree = page.getByRole("tree", { name: "Redis 键" });
+  const item = (name: string) => tree.getByRole("treeitem", { name, exact: true });
+
+  // JSON 字符串自动格式化显示，提示「JSON 有效」；改坏后提示格式错误；压缩成一行
+  await item("user:1").click();
+  const ta = page.locator("textarea");
+  await expect(ta).toHaveValue('{\n  "name": "张三"\n}');
+  await expect(page.locator("[data-json-state=valid]")).toBeVisible();
+  await page.getByRole("button", { name: "压缩成一行" }).click();
+  await expect(ta).toHaveValue('{"name":"张三"}');
+  await ta.fill('{"name":');
+  await expect(page.locator("[data-json-state=invalid]")).toBeVisible();
+  // 内存占用显示
+  await expect(page.getByTitle("MEMORY USAGE")).toBeVisible();
+
+  // TTL 倒计时：user:2 为 120s，等 1 秒多应变小
+  await item("user:2").click();
+  const live = page.locator("[data-ttl-live]");
+  await expect(live).toHaveText("2m 0s");
+  await expect(live).toHaveText("1m 59s", { timeout: 3000 });
+
+  // 大 key：截断提示 + 字段筛选
+  await item("big:h").click();
+  await expect(page.locator("[data-truncated]")).toContainText("共 5000 项，只显示前 1000 项");
+  await page.getByPlaceholder("按字段 / 成员筛选，支持 *").fill("field3");
+  await page.keyboard.press("Enter");
+  await expect(page.getByRole("cell", { name: "field3", exact: true })).toBeVisible();
+  await expect(page.getByRole("cell", { name: "field30", exact: true })).toBeVisible();
+  await expect(page.getByRole("cell", { name: "field1", exact: true })).toHaveCount(0);
+
+  // 新建键（Hash，按行填）
+  await page.getByRole("button", { name: "新建键" }).click();
+  const nk = page.getByRole("dialog", { name: "新建键" });
+  await nk.getByPlaceholder("如 user:1001").fill("user:3");
+  await nk.locator("select").selectOption("hash");
+  await nk.getByLabel("值").fill("name 王五\nage=30");
+  await nk.getByPlaceholder("永久").fill("600");
+  await nk.getByRole("button", { name: "创建" }).click();
+  await expect(nk).toBeHidden();
+  await expect(item("user:3")).toBeVisible();
+  await expect(page.getByRole("cell", { name: "王五" })).toBeVisible();
+  await expect(page.getByRole("cell", { name: "30", exact: true })).toBeVisible();
+  // 重名拒绝
+  await page.getByRole("button", { name: "新建键" }).click();
+  await nk.getByPlaceholder("如 user:1001").fill("user:3");
+  await nk.getByLabel("值").fill("x");
+  await nk.getByRole("button", { name: "创建" }).click();
+  await expect(nk.getByText(/已存在/)).toBeVisible();
+  await nk.getByRole("button", { name: "取消" }).click();
+
+  // 键树右键：前缀分组上「删除此前缀下全部键」→ 批量删除预览
+  await item("user").click({ button: "right" });
+  await page.getByRole("menuitem", { name: /删除此前缀下全部键/ }).click();
+  const bulk = page.getByRole("dialog", { name: "按模式批量删除" });
+  await expect(bulk.getByText(/匹配 3 个键/)).toBeVisible();
+  await expect(bulk.locator("[data-bulk-list]")).toContainText("user:1");
+  await expect(bulk.locator("[data-bulk-list]")).toContainText("user:3");
+  await bulk.getByRole("button", { name: /删除这 3 个键/ }).click();
+  await expect(bulk).toBeHidden();
+  await expect(item("user")).toHaveCount(0);
+  await expect(item("queue")).toBeVisible();
+  const m = await page.evaluate(() => (window as unknown as { __QIMEN_MOCK__: { redisBulkDeleted: string[] } }).__QIMEN_MOCK__);
+  expect(m.redisBulkDeleted.sort()).toEqual(["user:1", "user:2", "user:3"]);
+
+  // 批量删除拒绝 *
+  await page.getByRole("button", { name: "按模式批量删除" }).click();
+  await bulk.getByPlaceholder(/如 session/).fill("*");
+  await bulk.getByRole("button", { name: "预览" }).click();
+  await expect(page.getByText(/不允许用空模式或 \*/)).toBeVisible();
+  await bulk.getByRole("button", { name: "取消" }).click();
+
+  // 键右键菜单：删除键
+  await item("tags").click({ button: "right" });
+  await page.getByRole("menuitem", { name: "删除键" }).click();
+  await page.getByRole("dialog", { name: "删除键" }).getByRole("button", { name: "删除" }).click();
+  await expect(item("tags")).toHaveCount(0);
+});
+
+test("Redis 生产保护：危险命令先确认再执行", async ({ page }) => {
+  await page.getByTitle("新建连接").click();
+  const dlg = page.getByRole("dialog");
+  await dlg.locator("select").first().selectOption("redis");
+  await dlg.getByPlaceholder("例如：生产-订单库").fill("prod-cache");
+  await dlg.getByPlaceholder("IP 或域名").fill("r.local");
+  await dlg.getByLabel("环境").selectOption("prod");
+  await dlg.getByRole("button", { name: "保存" }).click();
+  await expect(dlg).toBeHidden();
+  await page.getByRole("treeitem", { name: /prod-cache/ }).dblclick();
+  await expect(page.getByText("生产保护")).toBeVisible();
+  await page.getByTitle("命令行").click();
+  const input = page.getByPlaceholder(/输入 Redis 命令/);
+  await input.fill("FLUSHDB");
+  await input.press("Enter");
+  const confirm = page.getByRole("dialog", { name: /确认执行危险命令/ });
+  await expect(confirm).toContainText("FLUSHDB");
+  // 取消：不执行
+  await confirm.getByRole("button", { name: "取消" }).click();
+  let m = await page.evaluate(() => (window as unknown as { __QIMEN_MOCK__: { redisFlushed?: number } }).__QIMEN_MOCK__);
+  expect(m.redisFlushed ?? 0).toBe(0);
+  // 再来一次并确认
+  await input.press("Enter");
+  await confirm.getByRole("button", { name: "执行" }).click();
+  await expect(page.getByText("OK", { exact: true })).toBeVisible();
+  m = await page.evaluate(() => (window as unknown as { __QIMEN_MOCK__: { redisFlushed?: number } }).__QIMEN_MOCK__);
+  expect(m.redisFlushed).toBe(1);
+  await expect(page.getByRole("tree", { name: "Redis 键" })).toContainText("没有匹配的键");
 });
