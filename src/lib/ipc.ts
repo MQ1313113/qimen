@@ -1,5 +1,5 @@
 // 与 src-tauri/src/model.rs、commands.rs 一一对应的类型化 IPC 封装。
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 
 export type ConnectionKind =
   | "ssh"
@@ -78,4 +78,66 @@ export const api = {
   /** value 为 null 表示清除已保存的值 */
   setSecret: (connId: string, field: SecretField, value: string | null) =>
     invoke<void>("set_secret", { connId, field, value }),
+};
+
+// ---------- SSH ----------
+
+export type OpenTarget =
+  | { type: "saved"; connId: string }
+  | { type: "adhoc"; host: string; port: number | null; username: string };
+
+export type CloseReason = "exited" | "disconnected" | "closed" | "failed";
+
+export type SessionEvent =
+  | { type: "progress"; message: string }
+  | { type: "connected"; route: string; banner: string | null }
+  | { type: "closed"; reason: CloseReason; message: string };
+
+export interface KiPrompt {
+  text: string;
+  echo: boolean;
+}
+
+export type Prompt =
+  | {
+      type: "hostKey";
+      host: string;
+      port: number;
+      algorithm: string;
+      fingerprint: string;
+      status: "unknown" | "changed" | "revoked";
+      oldFingerprint: string | null;
+    }
+  | { type: "password"; host: string; username: string; retry: boolean }
+  | { type: "passphrase"; keyPath: string; retry: boolean }
+  | {
+      type: "keyboardInteractive";
+      host: string;
+      username: string;
+      name: string;
+      instructions: string;
+      prompts: KiPrompt[];
+    };
+
+export interface PromptEvent {
+  id: string;
+  sessionId: string;
+  prompt: Prompt;
+}
+
+export type Answer =
+  | { type: "accept"; save: boolean }
+  | { type: "text"; value: string; remember: boolean }
+  | { type: "texts"; values: string[] }
+  | { type: "cancel" };
+
+export const sshApi = {
+  /** output 收到的是服务器输出（已转为 UTF-8）的原始字节 */
+  open: (sessionId: string, target: OpenTarget, cols: number, rows: number, output: Channel<ArrayBuffer>) =>
+    invoke<void>("ssh_open", { sessionId, target, cols, rows, output }),
+  write: (sessionId: string, data: string) => invoke<void>("ssh_write", { sessionId, data }),
+  resize: (sessionId: string, cols: number, rows: number) => invoke<void>("ssh_resize", { sessionId, cols, rows }),
+  ack: (sessionId: string, bytes: number) => invoke<void>("ssh_ack", { sessionId, bytes }),
+  close: (sessionId: string) => invoke<void>("ssh_close", { sessionId }),
+  answer: (promptId: string, answer: Answer) => invoke<boolean>("ssh_answer", { promptId, answer }),
 };

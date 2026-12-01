@@ -4,7 +4,7 @@ import { ConnectionDialog } from "./features/connections/ConnectionDialog";
 import { ConnectionTree } from "./features/connections/ConnectionTree";
 import { QuickOpen } from "./features/connections/QuickOpen";
 import { TabArea } from "./features/tabs/TabArea";
-import { useShortcuts } from "./lib/shortcuts";
+import { inTerminal, useShortcuts } from "./lib/shortcuts";
 import { useConnections } from "./stores/connections";
 import { useTabs } from "./stores/tabs";
 
@@ -31,8 +31,11 @@ export default function App() {
   useShortcuts({
     "mod+k": () => setQuickOpen(true),
     "mod+n": () => setNewConn(true),
-    "mod+f": () => searchRef.current?.focus(),
-    "mod+w": () => tabs.activeId && tabs.close(tabs.activeId),
+    "mod+f": () => {
+      if (inTerminal()) window.dispatchEvent(new Event("qimen:terminal-find"));
+      else searchRef.current?.focus();
+    },
+    "mod+w": () => tabs.activeId && tabs.requestClose(tabs.activeId),
     "ctrl+tab": () => tabs.cycle(1),
     "ctrl+shift+tab": () => tabs.cycle(-1),
     ...Object.fromEntries(Array.from({ length: 9 }, (_, i) => [`mod+${i + 1}`, () => tabs.activateIndex(i)])),

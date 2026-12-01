@@ -313,7 +313,6 @@ impl Store {
     }
 
     /// 解密读取（只在 Rust 内部使用，不暴露为前端命令）。
-    #[allow(dead_code)] // M1 起由 SSH / DB / Redis 连接使用
     pub fn get_secret(&self, vault: &Vault, conn_id: &str, field: SecretField) -> AppResult<Option<Zeroizing<String>>> {
         let row: Option<(Vec<u8>, Vec<u8>)> = self
             .db

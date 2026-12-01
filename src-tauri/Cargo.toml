@@ -26,12 +26,28 @@ aes-gcm = "0.11.1"
 thiserror = "2.0.21"
 tracing = "0.1.44"
 tracing-appender = "0.2.5"
-zeroize = "1.9.2"
+zeroize = { version = "1.9.2", features = ["serde"] }
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 uuid = { version = "1.29.3", features = ["v4"] }
 keyring = "4"
 rusqlite = { version = "0.43.0", features = ["bundled"] }
 tauri-plugin-dialog = "~2.8"
+russh = { version = "0.65", default-features = false, features = ["flate2", "ring", "rsa", "des", "dsa"] }
+russh-sftp = "4"
+encoding_rs = "0.8.44"
+tokio = { version = "1.54.1", features = ["net", "io-util", "sync", "time", "macros", "rt"] }
+base64 = "0.23.1"
+sha2 = "0.11.2"
+hmac = "0.13.0"
+sha1 = "0.11.0"
+pkcs5 = { version = "0.8", features = ["sha1-insecure", "3des"] }
+pkcs8 = { version = "0.11", features = ["encryption", "pem", "std"] }
+sec1 = { version = "0.8", features = ["der"] }
+p256 = { version = "0.14", features = ["pkcs8", "pem"] }
+p384 = { version = "0.14", features = ["pkcs8", "pem"] }
+p521 = { version = "0.14", features = ["pkcs8", "pem"] }
+tauri-plugin-clipboard-manager = "~2.5"
+tauri-plugin-opener = "~2.7"
 
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration

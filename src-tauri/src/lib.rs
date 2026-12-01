@@ -24,6 +24,8 @@ pub fn run() {
     let builder = builder.menu(macos_menu);
     builder
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_clipboard_manager::init())
+        .plugin(tauri_plugin_opener::init())
         .setup(|app| {
             let paths = app.path();
             logging::init(&paths.app_log_dir()?);
@@ -31,6 +33,8 @@ pub fn run() {
             tracing::info!(version = env!("CARGO_PKG_VERSION"), ?db_path, "Qimen 启动");
             let store = Store::open(&db_path)?;
             app.manage(AppState::new(store, Box::new(KeyringSource::new(KEYRING_SERVICE))));
+            let known_hosts = paths.app_data_dir()?.join("known_hosts");
+            app.manage(ssh::SshManager::new(app.handle().clone(), known_hosts));
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -44,6 +48,12 @@ pub fn run() {
             commands::move_connection,
             commands::delete_connection,
             commands::set_secret,
+            ssh::manager::ssh_open,
+            ssh::manager::ssh_write,
+            ssh::manager::ssh_resize,
+            ssh::manager::ssh_ack,
+            ssh::manager::ssh_close,
+            ssh::manager::ssh_answer,
         ])
         .run(tauri::generate_context!())
         .expect("Qimen 启动失败");

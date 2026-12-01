@@ -21,7 +21,7 @@ impl AppState {
         Self { store: Mutex::new(store), key_source, vault: Mutex::new(None) }
     }
 
-    fn store(&self) -> AppResult<MutexGuard<'_, Store>> {
+    pub fn store(&self) -> AppResult<MutexGuard<'_, Store>> {
         self.store.lock().map_err(|_| AppError::Internal("配置库锁已损坏".into()))
     }
 

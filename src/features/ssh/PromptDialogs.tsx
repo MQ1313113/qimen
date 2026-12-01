@@ -1,0 +1,220 @@
+import { ShieldAlert, ShieldQuestion } from "lucide-react";
+import { useState } from "react";
+
+import { Button, Checkbox, Field, Modal, TextInput } from "../../components/ui";
+import type { Answer, PromptEvent } from "../../lib/ipc";
+import { usePrompts } from "../../stores/prompts";
+
+/** 显示属于某个标签（会话 ID 以 tabId: 开头）的第一个待回答提问。标签不可见时不显示。 */
+export function PromptHost({ sessionPrefix, visible }: { sessionPrefix: string; visible: boolean }) {
+  const current = usePrompts((s) => s.queue.find((p) => p.sessionId.startsWith(sessionPrefix)));
+  const answer = usePrompts((s) => s.answer);
+  if (!current || !visible) return null;
+  // key 保证切换到下一个提问时表单状态重置
+  return <PromptDialog key={current.id} event={current} onAnswer={(a) => answer(current.id, a)} />;
+}
+
+function PromptDialog({ event, onAnswer }: { event: PromptEvent; onAnswer: (a: Answer) => void }) {
+  const p = event.prompt;
+  const cancel = () => onAnswer({ type: "cancel" });
+  switch (p.type) {
+    case "hostKey":
+      return <HostKeyDialog prompt={p} onAnswer={onAnswer} />;
+    case "password":
+      return (
+        <SecretDialog
+          title={p.retry ? "密码错误，请重新输入" : "输入密码"}
+          subtitle={`${p.username}@${p.host}`}
+          label="密码"
+          rememberLabel="记住密码（加密保存）"
+          error={p.retry}
+          onCancel={cancel}
+          onSubmit={(value, remember) => onAnswer({ type: "text", value, remember })}
+        />
+      );
+    case "passphrase":
+      return (
+        <SecretDialog
+          title={p.retry ? "口令错误，请重新输入" : "私钥已加密，请输入口令"}
+          subtitle={p.keyPath}
+          label="私钥口令"
+          rememberLabel="记住口令（加密保存）"
+          error={p.retry}
+          onCancel={cancel}
+          onSubmit={(value, remember) => onAnswer({ type: "text", value, remember })}
+        />
+      );
+    case "keyboardInteractive":
+      return <InteractiveDialog prompt={p} onAnswer={onAnswer} />;
+  }
+}
+
+function HostKeyDialog({
+  prompt: p,
+  onAnswer,
+}: {
+  prompt: Extract<PromptEvent["prompt"], { type: "hostKey" }>;
+  onAnswer: (a: Answer) => void;
+}) {
+  const changed = p.status === "changed";
+  const hostLabel = p.port === 22 ? p.host : `${p.host}:${p.port}`;
+  return (
+    <Modal
+      open
+      onOpenChange={(o) => !o && onAnswer({ type: "cancel" })}
+      title={changed ? "警告：服务器指纹已变化" : "首次连接，请确认服务器指纹"}
+      width={520}
+      footer={
+        changed ? (
+          <>
+            <Button variant="primary" onClick={() => onAnswer({ type: "cancel" })}>
+              断开（推荐）
+            </Button>
+            <Button variant="danger" onClick={() => onAnswer({ type: "accept", save: true })}>
+              我确认服务器已重装，更新指纹
+            </Button>
+          </>
+        ) : (
+          <>
+            <Button onClick={() => onAnswer({ type: "cancel" })}>取消</Button>
+            <Button onClick={() => onAnswer({ type: "accept", save: false })}>仅本次接受</Button>
+            <Button variant="primary" onClick={() => onAnswer({ type: "accept", save: true })}>
+              接受并保存
+            </Button>
+          </>
+        )
+      }
+    >
+      <div className="flex gap-3 text-[12px] leading-relaxed">
+        {changed ? (
+          <ShieldAlert className="mt-0.5 shrink-0 text-danger" size={28} />
+        ) : (
+          <ShieldQuestion className="mt-0.5 shrink-0 text-accent" size={28} />
+        )}
+        <div className="min-w-0 flex-1">
+          {changed ? (
+            <p className="mb-2 text-danger">
+              {hostLabel} 的主机密钥与上次保存的不一致。可能是服务器重装了系统，也可能有人正在拦截你的连接（中间人攻击）。
+              如果不确定，请先联系服务器管理员核对指纹。
+            </p>
+          ) : (
+            <p className="mb-2">
+              这是第一次连接 {hostLabel}。如果你能向管理员核对指纹，请确认一致后再接受。
+            </p>
+          )}
+          <table className="selectable w-full">
+            <tbody>
+              <tr>
+                <td className="w-16 py-0.5 align-top text-muted">类型</td>
+                <td className="py-0.5 font-mono">{p.algorithm}</td>
+              </tr>
+              <tr>
+                <td className="py-0.5 align-top text-muted">{changed ? "新指纹" : "指纹"}</td>
+                <td className="py-0.5 font-mono break-all">{p.fingerprint}</td>
+              </tr>
+              {changed && p.oldFingerprint && (
+                <tr>
+                  <td className="py-0.5 align-top text-muted">原指纹</td>
+                  <td className="py-0.5 font-mono break-all">{p.oldFingerprint}</td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </Modal>
+  );
+}
+
+function SecretDialog(props: {
+  title: string;
+  subtitle: string;
+  label: string;
+  rememberLabel: string;
+  error: boolean;
+  onCancel: () => void;
+  onSubmit: (value: string, remember: boolean) => void;
+}) {
+  const [value, setValue] = useState("");
+  const [remember, setRemember] = useState(false);
+  return (
+    <Modal
+      open
+      onOpenChange={(o) => !o && props.onCancel()}
+      title={props.title}
+      width={420}
+      footer={
+        <>
+          <Button onClick={props.onCancel}>取消</Button>
+          <Button variant="primary" type="submit" form="secret-form">
+            登录
+          </Button>
+        </>
+      }
+    >
+      <form
+        id="secret-form"
+        onSubmit={(e) => {
+          e.preventDefault();
+          props.onSubmit(value, remember);
+        }}
+      >
+        <div className={`mb-3 text-[12px] break-all ${props.error ? "text-danger" : "text-muted"}`}>{props.subtitle}</div>
+        <Field label={props.label}>
+          <TextInput type="password" autoFocus autoComplete="off" value={value} onChange={(e) => setValue(e.target.value)} />
+          <Checkbox label={props.rememberLabel} checked={remember} onChange={setRemember} />
+        </Field>
+      </form>
+    </Modal>
+  );
+}
+
+function InteractiveDialog({
+  prompt: p,
+  onAnswer,
+}: {
+  prompt: Extract<PromptEvent["prompt"], { type: "keyboardInteractive" }>;
+  onAnswer: (a: Answer) => void;
+}) {
+  const [values, setValues] = useState<string[]>(() => p.prompts.map(() => ""));
+  return (
+    <Modal
+      open
+      onOpenChange={(o) => !o && onAnswer({ type: "cancel" })}
+      title={p.name || "服务器要求验证"}
+      width={440}
+      footer={
+        <>
+          <Button onClick={() => onAnswer({ type: "cancel" })}>取消</Button>
+          <Button variant="primary" type="submit" form="ki-form">
+            提交
+          </Button>
+        </>
+      }
+    >
+      <form
+        id="ki-form"
+        onSubmit={(e) => {
+          e.preventDefault();
+          onAnswer({ type: "texts", values });
+        }}
+      >
+        <div className="mb-3 text-[12px] text-muted">
+          {p.username}@{p.host}
+        </div>
+        {p.instructions && <div className="selectable mb-3 text-[12px] whitespace-pre-wrap">{p.instructions}</div>}
+        {p.prompts.map((q, i) => (
+          <Field key={i} label={q.text.replace(/[:：]\s*$/, "") || "输入"}>
+            <TextInput
+              autoFocus={i === 0}
+              type={q.echo ? "text" : "password"}
+              autoComplete="off"
+              value={values[i]}
+              onChange={(e) => setValues((v) => v.map((x, j) => (j === i ? e.target.value : x)))}
+            />
+          </Field>
+        ))}
+      </form>
+    </Modal>
+  );
+}

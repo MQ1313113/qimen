@@ -23,6 +23,22 @@ pub enum AppError {
 
     #[error("内部错误：{0}")]
     Internal(String),
+
+    /// SSH 连接 / 通道错误（已转成中文说明）
+    #[error("{0}")]
+    Ssh(String),
+
+    #[error("认证失败：{0}")]
+    AuthFailed(String),
+
+    #[error("已拒绝服务器的主机指纹，连接已中止")]
+    HostKeyRejected,
+
+    #[error("操作超时：{0}")]
+    Timeout(String),
+
+    #[error("已取消")]
+    Cancelled,
 }
 
 impl AppError {
@@ -35,6 +51,11 @@ impl AppError {
             AppError::NotFound(_) => "not_found",
             AppError::Invalid(_) => "invalid",
             AppError::Internal(_) => "internal",
+            AppError::Ssh(_) => "ssh",
+            AppError::AuthFailed(_) => "auth_failed",
+            AppError::HostKeyRejected => "host_key_rejected",
+            AppError::Timeout(_) => "timeout",
+            AppError::Cancelled => "cancelled",
         }
     }
 }
@@ -52,6 +73,59 @@ impl Serialize for AppError {
 impl From<keyring::Error> for AppError {
     fn from(e: keyring::Error) -> Self {
         AppError::Keyring(e.to_string())
+    }
+}
+
+impl From<russh::Error> for AppError {
+    fn from(e: russh::Error) -> Self {
+        use russh::Error as E;
+        let msg = match &e {
+            E::NoCommonAlgo { kind, .. } => {
+                format!("无法与服务器协商 {kind:?} 算法（服务器过旧或限制了算法），请把服务器的 sshd 日志发给开发者")
+            }
+            E::KeepaliveTimeout => "心跳超时，网络可能已中断".into(),
+            E::ConnectionTimeout | E::InactivityTimeout => "连接超时".into(),
+            E::HUP | E::Disconnect => "服务器已断开连接".into(),
+            E::Version => "对方不是 SSH 服务（版本握手失败），请检查端口".into(),
+            E::Kex | E::KexInit => "密钥交换失败".into(),
+            E::WrongServerSig => "服务器签名校验失败".into(),
+            E::DecryptionError | E::PacketAuth => "数据包校验失败，网络或中间设备可能篡改了数据".into(),
+            E::ChannelOpenFailure(f) => format!("服务器拒绝打开通道（{f:?}）"),
+            E::RequestDenied => "服务器拒绝了该请求".into(),
+            E::IO(io) => return io_to_app(io),
+            other => format!("SSH 错误：{other}"),
+        };
+        AppError::Ssh(msg)
+    }
+}
+
+/// 网络层错误转成用户能看懂的说明
+pub fn io_to_app(e: &std::io::Error) -> AppError {
+    use std::io::ErrorKind as K;
+    let msg = match e.kind() {
+        K::ConnectionRefused => "连接被拒绝（端口未开放或被防火墙拦截）".into(),
+        K::TimedOut => "连接超时（主机不可达或被防火墙丢包）".into(),
+        K::ConnectionReset | K::ConnectionAborted | K::BrokenPipe | K::UnexpectedEof => "连接被对方中断".into(),
+        K::HostUnreachable | K::NetworkUnreachable => "网络不可达".into(),
+        K::AddrNotAvailable => "地址不可用".into(),
+        _ => format!("网络错误：{e}"),
+    };
+    AppError::Ssh(msg)
+}
+
+impl From<russh::keys::Error> for AppError {
+    fn from(e: russh::keys::Error) -> Self {
+        use russh::keys::Error as E;
+        match e {
+            E::KeyIsEncrypted => AppError::AuthFailed("私钥已加密，需要口令".into()),
+            E::CouldNotReadKey | E::KeyIsCorrupt => {
+                AppError::AuthFailed("私钥文件无法解析（格式不支持或口令错误）".into())
+            }
+            E::UnsupportedKeyType { key_type_string, .. } => {
+                AppError::AuthFailed(format!("不支持的私钥类型：{key_type_string}"))
+            }
+            other => AppError::AuthFailed(format!("私钥错误：{other}")),
+        }
     }
 }
 

@@ -1,54 +1,62 @@
 import { X } from "lucide-react";
 
-import { KindIcon } from "../../components/ui";
-import type { Connection, ConnectionKind } from "../../lib/ipc";
+import { ConfirmDialog, KindIcon } from "../../components/ui";
+import type { Connection, ConnectionKind, OpenTarget } from "../../lib/ipc";
 import { DRIVER_LABEL, ENV_CLASS, ENV_LABEL, KINDS } from "../../lib/kinds";
 import { formatShortcut } from "../../lib/shortcuts";
 import { useConnections } from "../../stores/connections";
-import { useTabs } from "../../stores/tabs";
+import { useTabs, type Tab } from "../../stores/tabs";
+import { TerminalView } from "../ssh/TerminalView";
 
 /** 各类型在哪个里程碑实现（占位页提示用） */
 function milestone(kind: ConnectionKind): string {
-  if (kind === "ssh") return "M1：SSH 终端 + SFTP";
   if (kind === "redis") return "M2：Redis 浏览器";
   if (["mysql", "postgres", "sqlite", "sql_server", "kingbase"].includes(kind)) return "M3：数据库客户端（第一批）";
   return "M4：数据库客户端（第二批 / JDBC 桥）";
 }
 
 export function TabArea() {
-  const { tabs, activeId, activate, close } = useTabs();
+  const { tabs, activeId, activate, requestClose, confirmCloseId, cancelClose, close } = useTabs();
   const connections = useConnections((s) => s.connections);
   const byId = new Map(connections.map((c) => [c.id, c]));
-  const active = tabs.find((t) => t.id === activeId);
-  const activeConn = active ? byId.get(active.connId) : undefined;
 
   if (tabs.length === 0) return <Welcome />;
+
+  const titleOf = (t: Tab) => {
+    const c = t.connId ? byId.get(t.connId) : undefined;
+    if (c) return c.name;
+    if (t.adhoc) return `${t.adhoc.username ? t.adhoc.username + "@" : ""}${t.adhoc.host}`;
+    return "（已删除）";
+  };
 
   return (
     <div className="flex h-full flex-col">
       <div className="flex h-[34px] shrink-0 items-end overflow-x-auto border-b border-line bg-panel" role="tablist">
         {tabs.map((t) => {
-          const c = byId.get(t.connId);
+          const c = t.connId ? byId.get(t.connId) : undefined;
+          const kind: ConnectionKind | undefined = c?.kind ?? (t.adhoc ? "ssh" : undefined);
           const isActive = t.id === activeId;
+          const env = c?.env ?? "local";
           return (
             <div
               key={t.id}
               role="tab"
               aria-selected={isActive}
               onMouseDown={(e) => e.button === 0 && activate(t.id)}
-              onAuxClick={(e) => e.button === 1 && close(t.id)}
+              onAuxClick={(e) => e.button === 1 && requestClose(t.id)}
               className={`group relative flex h-[30px] max-w-[220px] min-w-[120px] shrink-0 items-center gap-1.5 border-r border-line px-2.5 text-[12px] ${
                 isActive ? "bg-bg" : "text-muted hover:bg-hover"
               }`}
-              title={c?.name}
+              title={titleOf(t)}
             >
-              {c && <span className={`absolute top-0 right-0 left-0 h-[2px] ${isActive && c.env === "local" ? "bg-accent" : ENV_CLASS[c.env]}`} />}
-              {c && <KindIcon kind={c.kind} size={14} />}
-              <span className="truncate">{c?.name ?? "（已删除）"}</span>
+              <span className={`absolute top-0 right-0 left-0 h-[2px] ${isActive && env === "local" ? "bg-accent" : ENV_CLASS[env]}`} />
+              {kind && <KindIcon kind={kind} size={14} />}
+              <span className="truncate">{titleOf(t)}</span>
+              {kind === "ssh" && <StatusDot status={t.status} />}
               <button
                 className={`ml-auto rounded p-0.5 hover:bg-hover ${isActive ? "" : "opacity-0 group-hover:opacity-100"}`}
                 onMouseDown={(e) => e.stopPropagation()}
-                onClick={() => close(t.id)}
+                onClick={() => requestClose(t.id)}
                 aria-label="关闭标签"
               >
                 <X size={12} />
@@ -57,9 +65,47 @@ export function TabArea() {
           );
         })}
       </div>
-      <div className="min-h-0 flex-1 overflow-auto">{activeConn && <Placeholder conn={activeConn} />}</div>
+      <div className="relative min-h-0 flex-1">
+        {tabs.map((t) => {
+          const c = t.connId ? byId.get(t.connId) : undefined;
+          const isActive = t.id === activeId;
+          // SSH 标签切走时只隐藏不卸载，保持会话和终端内容
+          const isSsh = c?.kind === "ssh" || (!t.connId && t.adhoc);
+          if (isSsh) {
+            const target: OpenTarget = t.adhoc ?? { type: "saved", connId: t.connId! };
+            return (
+              <div key={t.id} className="absolute inset-0" style={{ visibility: isActive ? "visible" : "hidden" }}>
+                <TerminalView tabId={t.id} target={target} active={isActive} title={titleOf(t)} />
+              </div>
+            );
+          }
+          if (!isActive || !c) return null;
+          return (
+            <div key={t.id} className="absolute inset-0 overflow-auto">
+              <Placeholder conn={c} />
+            </div>
+          );
+        })}
+      </div>
+      <ConfirmDialog
+        open={confirmCloseId !== null}
+        title="关闭会话"
+        message="该标签的 SSH 会话仍处于连接状态，关闭后会话将断开。确定关闭吗？"
+        confirmText="关闭"
+        onClose={cancelClose}
+        onConfirm={async () => {
+          if (confirmCloseId) close(confirmCloseId);
+        }}
+      />
     </div>
   );
+}
+
+function StatusDot({ status }: { status: Tab["status"] }) {
+  const cls =
+    status === "connected" ? "bg-green-500" : status === "connecting" ? "animate-pulse bg-amber-500" : "bg-gray-400";
+  const label = status === "connected" ? "已连接" : status === "connecting" ? "连接中" : "未连接";
+  return <span className={`inline-block h-1.5 w-1.5 shrink-0 rounded-full ${cls}`} title={label} />;
 }
 
 function Placeholder({ conn }: { conn: Connection }) {
@@ -101,7 +147,7 @@ function Welcome() {
   const tips: [string, string][] = [
     [formatShortcut("mod+k"), "快速打开连接"],
     [formatShortcut("mod+n"), "新建连接"],
-    [formatShortcut("mod+f"), "搜索连接树"],
+    [formatShortcut("mod+f"), "搜索连接树 / 终端内查找"],
     [formatShortcut("mod+w"), "关闭标签"],
     [formatShortcut("mod+1"), "切换到第 1–9 个标签"],
   ];

@@ -224,6 +224,18 @@ export function ConnectionDialog({ target, onClose }: { target: ConnectionDialog
                 options={ENCODINGS.map((e) => ({ value: e, label: e }))}
               />
             </Field>
+            <Field label="心跳间隔" hint="定期发送心跳，防止防火墙断开空闲连接；连续 3 次无响应判定断线">
+              <Select
+                value={String(opt("keepaliveSecs", 30))}
+                onChange={(v) => setOpt("keepaliveSecs", Number(v))}
+                options={[
+                  { value: "15", label: "15 秒" },
+                  { value: "30", label: "30 秒（推荐）" },
+                  { value: "60", label: "60 秒" },
+                  { value: "0", label: "关闭" },
+                ]}
+              />
+            </Field>
           </>
         );
       }

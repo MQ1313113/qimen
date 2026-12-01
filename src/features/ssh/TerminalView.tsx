@@ -1,0 +1,345 @@
+import { Channel } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import { FitAddon } from "@xterm/addon-fit";
+import { SearchAddon } from "@xterm/addon-search";
+import { Unicode11Addon } from "@xterm/addon-unicode11";
+import { WebLinksAddon } from "@xterm/addon-web-links";
+import { WebglAddon } from "@xterm/addon-webgl";
+import { Terminal } from "@xterm/xterm";
+import "@xterm/xterm/css/xterm.css";
+import { ChevronDown, ChevronUp, RotateCw, Search, X } from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
+
+import { errorMessage, sshApi, type OpenTarget, type SessionEvent } from "../../lib/ipc";
+import { formatShortcut, isMac } from "../../lib/shortcuts";
+import { usePrompts } from "../../stores/prompts";
+import { useTabs } from "../../stores/tabs";
+import { PromptHost } from "./PromptDialogs";
+import { currentTheme, loadSettings } from "./terminalSettings";
+
+const ANSI = {
+  dim: (s: string) => `\x1b[2m${s}\x1b[0m`,
+  red: (s: string) => `\x1b[31m${s}\x1b[0m`,
+  yellow: (s: string) => `\x1b[33m${s}\x1b[0m`,
+};
+
+type Phase = "connecting" | "connected" | "closed";
+
+async function readClipboard(): Promise<string> {
+  const { readText } = await import("@tauri-apps/plugin-clipboard-manager");
+  return (await readText().catch(() => "")) ?? "";
+}
+
+async function writeClipboard(text: string) {
+  const { writeText } = await import("@tauri-apps/plugin-clipboard-manager");
+  await writeText(text).catch(() => {});
+}
+
+/**
+ * 一个 SSH 会话标签。终端实例在标签存活期间一直保留（切换标签只是隐藏），
+ * 断线后按回车在同一个终端里重连，保留之前的输出。
+ */
+export function TerminalView({
+  tabId,
+  target,
+  active,
+  title,
+}: {
+  tabId: string;
+  target: OpenTarget;
+  active: boolean;
+  title: string;
+}) {
+  const hostRef = useRef<HTMLDivElement>(null);
+  const termRef = useRef<Terminal | null>(null);
+  const fitRef = useRef<FitAddon | null>(null);
+  const searchRef = useRef<SearchAddon | null>(null);
+  const phaseRef = useRef<Phase>("connecting");
+  /** 每次（重新）连接用新的会话 ID，旧会话迟到的事件不会串到新会话 */
+  const sessionRef = useRef<string>("");
+  const [phase, setPhase] = useState<Phase>("connecting");
+  const [route, setRoute] = useState<string>("");
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchText, setSearchText] = useState("");
+  const setStatus = useTabs((s) => s.setStatus);
+  const targetRef = useRef(target);
+
+  const updatePhase = useCallback(
+    (p: Phase) => {
+      phaseRef.current = p;
+      setPhase(p);
+      setStatus(tabId, p === "connected" ? "connected" : p === "connecting" ? "connecting" : "closed");
+    },
+    [setStatus, tabId],
+  );
+
+  /** 建立（或重新建立）SSH 会话 */
+  const connect = useCallback(async () => {
+    const term = termRef.current;
+    if (!term) return;
+    const sessionId = `${tabId}:${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+    if (sessionRef.current) usePrompts.getState().dropSession(sessionRef.current);
+    sessionRef.current = sessionId;
+    updatePhase("connecting");
+
+    const unlisten = await listen<SessionEvent>(`ssh://session/${sessionId}`, (e) => {
+      if (sessionRef.current !== sessionId) return;
+      const ev = e.payload;
+      if (ev.type === "progress") {
+        term.write(ANSI.dim(ev.message) + "\r\n");
+      } else if (ev.type === "connected") {
+        setRoute(ev.route);
+        if (ev.banner) term.write(ev.banner.replace(/\r?\n/g, "\r\n"));
+        updatePhase("connected");
+      } else if (ev.type === "closed") {
+        unlisten();
+        if (ev.reason === "closed") return;
+        const color = ev.reason === "exited" ? ANSI.yellow : ANSI.red;
+        term.write(`\r\n${color(ev.message)}  ${ANSI.dim("· 按回车重新连接")}\r\n`);
+        updatePhase("closed");
+      }
+    });
+
+    const output = new Channel<ArrayBuffer>();
+    output.onmessage = (buf) => {
+      if (sessionRef.current !== sessionId) return;
+      const bytes = new Uint8Array(buf);
+      // 渲染完成后确认，后端据此做背压
+      term.write(bytes, () => {
+        sshApi.ack(sessionId, bytes.byteLength).catch(() => {});
+      });
+    };
+
+    try {
+      await sshApi.open(sessionId, targetRef.current, term.cols, term.rows, output);
+    } catch (e) {
+      unlisten();
+      term.write(`\r\n${ANSI.red(errorMessage(e))}  ${ANSI.dim("· 按回车重试")}\r\n`);
+      updatePhase("closed");
+    }
+  }, [tabId, updatePhase]);
+
+  // 创建终端（只执行一次）
+  useEffect(() => {
+    const el = hostRef.current;
+    if (!el) return;
+    const settings = loadSettings();
+    const term = new Terminal({
+      fontFamily: settings.fontFamily,
+      fontSize: settings.fontSize,
+      scrollback: settings.scrollback,
+      cursorBlink: settings.cursorBlink,
+      theme: currentTheme(),
+      allowProposedApi: true,
+      macOptionIsMeta: true,
+      rightClickSelectsWord: !settings.rightClickPaste,
+      drawBoldTextInBrightColors: true,
+    });
+    const fit = new FitAddon();
+    const search = new SearchAddon();
+    term.loadAddon(fit);
+    term.loadAddon(search);
+    term.loadAddon(new Unicode11Addon());
+    term.unicode.activeVersion = "11";
+    term.loadAddon(
+      new WebLinksAddon((ev, uri) => {
+        // 与常见终端一致：按住 ⌘/Ctrl 点击才打开链接，避免误触
+        if (!(isMac ? ev.metaKey : ev.ctrlKey)) return;
+        import("@tauri-apps/plugin-opener").then(({ openUrl }) => openUrl(uri)).catch(() => {});
+      }),
+    );
+    term.open(el);
+    // WebGL 渲染更快；不可用或上下文丢失时退回默认渲染
+    try {
+      const webgl = new WebglAddon();
+      webgl.onContextLoss(() => webgl.dispose());
+      term.loadAddon(webgl);
+    } catch {
+      // 默认 DOM 渲染
+    }
+    termRef.current = term;
+    fitRef.current = fit;
+    // 供 UI 测试读取终端文字（WebGL 渲染到画布，DOM 里没有文字）
+    if (import.meta.env.DEV) {
+      (el as HTMLDivElement & { readText?: () => string }).readText = () => {
+        const b = term.buffer.active;
+        const lines: string[] = [];
+        for (let i = 0; i < b.length; i++) lines.push(b.getLine(i)?.translateToString(true) ?? "");
+        return lines.join("\n");
+      };
+    }
+    searchRef.current = search;
+    fit.fit();
+
+    term.onData((data) => {
+      if (phaseRef.current === "connected") {
+        sshApi.write(sessionRef.current, data).catch(() => {});
+      } else if (phaseRef.current === "closed" && (data === "\r" || data === "\n")) {
+        term.write("\r\n");
+        connect();
+      }
+    });
+    term.onBinary((data) => {
+      if (phaseRef.current === "connected") sshApi.write(sessionRef.current, data).catch(() => {});
+    });
+    term.onResize(({ cols, rows }) => {
+      if (phaseRef.current === "connected") sshApi.resize(sessionRef.current, cols, rows).catch(() => {});
+    });
+    term.onSelectionChange(() => {
+      if (loadSettings().copyOnSelect && term.hasSelection()) writeClipboard(term.getSelection());
+    });
+
+    // 复制粘贴快捷键：macOS ⌘C/⌘V；Windows Ctrl+Shift+C/V、Ctrl+Insert/Shift+Insert。
+    // 普通 Ctrl+C 照常发给服务器（中断程序）。
+    term.attachCustomKeyEventHandler((e) => {
+      if (e.type !== "keydown") return true;
+      const k = e.code;
+      const copy = isMac ? e.metaKey && k === "KeyC" : (e.ctrlKey && e.shiftKey && k === "KeyC") || (e.ctrlKey && k === "Insert");
+      const paste = isMac ? e.metaKey && k === "KeyV" : (e.ctrlKey && e.shiftKey && k === "KeyV") || (e.shiftKey && k === "Insert");
+      if (copy) {
+        if (term.hasSelection()) writeClipboard(term.getSelection());
+        e.preventDefault();
+        return false;
+      }
+      if (paste) {
+        readClipboard().then((t) => t && term.paste(t));
+        e.preventDefault();
+        return false;
+      }
+      // macOS ⌘ 组合键都不发给 shell（交给应用快捷键）
+      if (isMac && e.metaKey) return false;
+      return true;
+    });
+
+    const onContext = (e: MouseEvent) => {
+      if (!loadSettings().rightClickPaste) return;
+      e.preventDefault();
+      readClipboard().then((t) => t && term.paste(t));
+    };
+    el.addEventListener("contextmenu", onContext);
+
+    const ro = new ResizeObserver(() => {
+      // 隐藏的标签尺寸为 0，不调整
+      if (el.offsetWidth > 0 && el.offsetHeight > 0) fit.fit();
+    });
+    ro.observe(el);
+
+    const media = window.matchMedia("(prefers-color-scheme: dark)");
+    const onScheme = () => (term.options.theme = currentTheme());
+    media.addEventListener("change", onScheme);
+
+    connect();
+
+    return () => {
+      media.removeEventListener("change", onScheme);
+      el.removeEventListener("contextmenu", onContext);
+      ro.disconnect();
+      const sid = sessionRef.current;
+      sessionRef.current = "";
+      if (sid) {
+        sshApi.close(sid).catch(() => {});
+        // 关闭时还在等待回答的提问一并丢弃（后端会因会话中止而不再等待）
+        usePrompts.getState().dropSession(sid);
+      }
+      term.dispose();
+      termRef.current = null;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- 终端只创建一次
+  }, []);
+
+  // 切回标签时重新适配尺寸并聚焦
+  useEffect(() => {
+    if (!active) return;
+    requestAnimationFrame(() => {
+      fitRef.current?.fit();
+      termRef.current?.focus();
+    });
+  }, [active]);
+
+  const doSearch = (dir: 1 | -1) => {
+    const s = searchRef.current;
+    if (!s || !searchText) return;
+    const opts = { caseSensitive: false, decorations: { matchOverviewRuler: "#888", activeMatchColorOverviewRuler: "#f80" } };
+    if (dir === 1) s.findNext(searchText, opts);
+    else s.findPrevious(searchText, opts);
+  };
+
+  // App 在焦点位于终端时把「查找」快捷键转发为这个事件
+  useEffect(() => {
+    if (!active) return;
+    const open = () => setSearchOpen(true);
+    window.addEventListener("qimen:terminal-find", open);
+    return () => window.removeEventListener("qimen:terminal-find", open);
+  }, [active]);
+
+  return (
+    <div className="flex h-full flex-col">
+      <div className="flex h-7 shrink-0 items-center gap-3 border-b border-line bg-panel px-3 text-[11px] text-muted">
+        <span className="flex items-center gap-1.5">
+          <span
+            className={`inline-block h-2 w-2 rounded-full ${
+              phase === "connected" ? "bg-green-500" : phase === "connecting" ? "animate-pulse bg-amber-500" : "bg-gray-400"
+            }`}
+          />
+          {phase === "connected" ? "已连接" : phase === "connecting" ? "连接中…" : "未连接"}
+        </span>
+        {route && route.includes("→") && <span title="连接路径">{route}</span>}
+        <span className="ml-auto flex items-center gap-1">
+          {phase === "closed" && (
+            <button className="flex items-center gap-1 rounded px-1.5 py-0.5 hover:bg-hover" onClick={() => connect()}>
+              <RotateCw size={12} /> 重新连接
+            </button>
+          )}
+          <button
+            className="rounded p-1 hover:bg-hover"
+            title={`查找（${formatShortcut("mod+f", true)}）`}
+            onClick={() => setSearchOpen((v) => !v)}
+          >
+            <Search size={13} />
+          </button>
+        </span>
+      </div>
+      {searchOpen && (
+        <div className="flex h-8 shrink-0 items-center gap-1 border-b border-line bg-panel px-2">
+          <input
+            autoFocus
+            value={searchText}
+            spellCheck={false}
+            onChange={(e) => setSearchText(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") doSearch(e.shiftKey ? -1 : 1);
+              if (e.key === "Escape") {
+                setSearchOpen(false);
+                searchRef.current?.clearDecorations();
+                termRef.current?.focus();
+              }
+            }}
+            placeholder="在终端输出中查找"
+            className="h-6 w-56 rounded border border-line bg-bg px-2 text-[12px] outline-none focus:border-accent"
+          />
+          <button className="rounded p-1 hover:bg-hover" onClick={() => doSearch(-1)} title="上一个（Shift+回车）">
+            <ChevronUp size={14} />
+          </button>
+          <button className="rounded p-1 hover:bg-hover" onClick={() => doSearch(1)} title="下一个（回车）">
+            <ChevronDown size={14} />
+          </button>
+          <button
+            className="rounded p-1 hover:bg-hover"
+            onClick={() => {
+              setSearchOpen(false);
+              searchRef.current?.clearDecorations();
+              termRef.current?.focus();
+            }}
+            title="关闭"
+          >
+            <X size={14} />
+          </button>
+        </div>
+      )}
+      <div className="relative min-h-0 flex-1" style={{ background: currentTheme().background }}>
+        <div ref={hostRef} className="absolute inset-0 m-1" aria-label={`${title} 终端`} />
+      </div>
+      <PromptHost sessionPrefix={`${tabId}:`} visible={active} />
+    </div>
+  );
+}

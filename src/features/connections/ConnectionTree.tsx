@@ -7,6 +7,7 @@ import type { Connection, ConnectionKind, Group } from "../../lib/ipc";
 import { ENV_CLASS, ENV_LABEL, KINDS } from "../../lib/kinds";
 import { useConnections } from "../../stores/connections";
 import { useTabs } from "../../stores/tabs";
+import { QuickConnectBar } from "../ssh/QuickConnectBar";
 import { ConnectionDialog, type ConnectionDialogTarget } from "./ConnectionDialog";
 
 type Dialog =
@@ -197,6 +198,7 @@ export function ConnectionTree({ searchRef }: { searchRef: React.RefObject<HTMLI
 
   return (
     <div className="flex h-full flex-col bg-panel">
+      <QuickConnectBar />
       <div className="flex items-center gap-1 border-b border-line px-2 py-1.5">
         <div className="relative flex-1">
           <Search size={13} className="pointer-events-none absolute top-1/2 left-2 -translate-y-1/2 text-muted" />

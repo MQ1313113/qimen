@@ -1,0 +1,275 @@
+//! 会话管理与前端命令：打开 / 输入 / 调整大小 / 关闭 / 背压确认 / 回答提示。
+
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+
+use serde::Deserialize;
+use tauri::ipc::{Channel as IpcChannel, InvokeResponseBody};
+use tauri::{AppHandle, Emitter, Manager, State};
+use tokio::sync::mpsc;
+use zeroize::Zeroizing;
+
+use super::client::{self, AuthSpec, ConnectCtx, HopSpec, Link, SecretSaver};
+use super::known_hosts::KnownHosts;
+use super::prompt::{Answer, UiAsker};
+use super::session::{self, CloseReason, Flow, Input, PtyOptions, SessionEvent};
+use crate::commands::AppState;
+use crate::error::{AppError, AppResult};
+use crate::model::{Connection, ConnectionKind, SecretField};
+
+/// 跳板链最大层数（防止配置错误导致无限递归）
+const MAX_HOPS: usize = 8;
+const DEFAULT_KEEPALIVE_SECS: u64 = 30;
+
+struct SessionHandle {
+    input: mpsc::Sender<Input>,
+    flow: Arc<Flow>,
+    link: Arc<Mutex<Option<Arc<Link>>>>,
+    abort: tokio::task::AbortHandle,
+}
+
+pub struct SshManager {
+    sessions: Mutex<HashMap<String, SessionHandle>>,
+    pub asker: Arc<UiAsker>,
+    pub known_hosts: Arc<KnownHosts>,
+}
+
+impl SshManager {
+    pub fn new(app: AppHandle, known_hosts_file: std::path::PathBuf) -> Self {
+        Self {
+            sessions: Default::default(),
+            asker: Arc::new(UiAsker::new(app)),
+            known_hosts: Arc::new(KnownHosts::new(known_hosts_file)),
+        }
+    }
+
+    fn with<T>(&self, id: &str, f: impl FnOnce(&SessionHandle) -> T) -> AppResult<T> {
+        let s = self.sessions.lock().map_err(|_| AppError::Internal("会话表锁已损坏".into()))?;
+        s.get(id).map(f).ok_or_else(|| AppError::NotFound(format!("会话 {id}")))
+    }
+
+    fn remove(&self, id: &str) {
+        if let Ok(mut s) = self.sessions.lock() {
+            s.remove(id);
+        }
+    }
+
+    /// 已连接会话的连接链（SFTP、同步目录复用）
+    #[allow(dead_code)] // C 步骤（SFTP）使用
+    pub fn link(&self, id: &str) -> AppResult<Arc<Link>> {
+        self.with(id, |h| h.link.lock().ok().and_then(|l| l.clone()))?
+            .ok_or_else(|| AppError::Ssh("会话尚未连接".into()))
+    }
+}
+
+fn opt_str(c: &Connection, key: &str) -> String {
+    c.options.get(key).and_then(|v| v.as_str()).unwrap_or_default().to_string()
+}
+
+/// 已保存连接 → 一跳的连接参数（按需解密凭据）
+fn hop_from_connection(state: &AppState, c: &Connection) -> AppResult<HopSpec> {
+    if c.kind != ConnectionKind::Ssh {
+        return Err(AppError::Invalid(format!("「{}」不是 SSH 连接", c.name)));
+    }
+    let secret = |f: SecretField| -> AppResult<Option<Zeroizing<String>>> {
+        if !c.saved_secrets.contains(&f) {
+            return Ok(None);
+        }
+        let vault = state.vault()?;
+        state.store()?.get_secret(&vault, &c.id, f)
+    };
+    let auth = match opt_str(c, "auth").as_str() {
+        "key" => AuthSpec::Key { path: opt_str(c, "privateKeyPath"), passphrase: secret(SecretField::Passphrase)? },
+        "agent" => AuthSpec::Agent,
+        "interactive" => AuthSpec::Interactive { saved_password: secret(SecretField::Password)? },
+        _ => AuthSpec::Password { saved: secret(SecretField::Password)? },
+    };
+    let keepalive = c.options.get("keepaliveSecs").and_then(|v| v.as_u64()).unwrap_or(DEFAULT_KEEPALIVE_SECS);
+    Ok(HopSpec {
+        conn_id: Some(c.id.clone()),
+        name: c.name.clone(),
+        host: c.host.clone(),
+        port: c.port.unwrap_or(22),
+        username: if c.username.is_empty() { "root".into() } else { c.username.clone() },
+        auth,
+        keepalive_secs: keepalive,
+    })
+}
+
+/// 沿 tunnel_id 向上解析出完整跳板链（第一跳在前，目标在最后）
+pub fn resolve_chain(state: &AppState, conn_id: &str) -> AppResult<Vec<HopSpec>> {
+    let mut chain = Vec::new();
+    let mut seen = HashSet::new();
+    let mut next = Some(conn_id.to_string());
+    while let Some(id) = next {
+        if !seen.insert(id.clone()) {
+            return Err(AppError::Invalid("跳板机设置成环（A 经由 B、B 又经由 A），请检查连接设置".into()));
+        }
+        if chain.len() >= MAX_HOPS {
+            return Err(AppError::Invalid(format!("跳板层数超过 {MAX_HOPS} 层")));
+        }
+        let c = state.store()?.get_connection(&id)?;
+        next = c.tunnel_id.clone();
+        chain.push(hop_from_connection(state, &c)?);
+    }
+    chain.reverse();
+    Ok(chain)
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum OpenTarget {
+    Saved {
+        conn_id: String,
+    },
+    /// 快速连接（不保存）：密码在连接时询问
+    Adhoc {
+        host: String,
+        port: Option<u16>,
+        username: String,
+    },
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn ssh_open(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    ssh: State<'_, SshManager>,
+    session_id: String,
+    target: OpenTarget,
+    cols: u32,
+    rows: u32,
+    output: IpcChannel<InvokeResponseBody>,
+) -> AppResult<()> {
+    let (hops, encoding) = match &target {
+        OpenTarget::Saved { conn_id } => {
+            let hops = resolve_chain(&state, conn_id)?;
+            let c = state.store()?.get_connection(conn_id)?;
+            let enc = opt_str(&c, "encoding");
+            (hops, if enc.is_empty() { "UTF-8".to_string() } else { enc })
+        }
+        OpenTarget::Adhoc { host, port, username } => {
+            if host.trim().is_empty() {
+                return Err(AppError::Invalid("主机不能为空".into()));
+            }
+            let hop = HopSpec {
+                conn_id: None,
+                name: host.clone(),
+                host: host.trim().to_string(),
+                port: port.unwrap_or(22),
+                username: if username.is_empty() { "root".into() } else { username.clone() },
+                auth: AuthSpec::Password { saved: None },
+                keepalive_secs: DEFAULT_KEEPALIVE_SECS,
+            };
+            (vec![hop], "UTF-8".to_string())
+        }
+    };
+
+    let event_name = format!("ssh://session/{session_id}");
+    let emitter = app.clone();
+    let events: Arc<dyn Fn(SessionEvent) + Send + Sync> = Arc::new(move |e| {
+        let _ = emitter.emit(&event_name, e);
+    });
+    let saver_app = app.clone();
+    let save_secret: SecretSaver = Arc::new(move |conn_id, field, value| {
+        let st = saver_app.state::<AppState>();
+        let r = st.vault().and_then(|v| st.store()?.set_secret(&v, conn_id, field, value));
+        if let Err(e) = r {
+            tracing::warn!("保存凭据失败：{e}");
+        }
+    });
+    let progress_events = events.clone();
+    let ctx = ConnectCtx {
+        session_id: session_id.clone(),
+        known_hosts: ssh.known_hosts.clone(),
+        asker: ssh.asker.clone(),
+        save_secret: Some(save_secret),
+        progress: Arc::new(move |m| progress_events(SessionEvent::Progress { message: m })),
+    };
+
+    let (tx, rx) = mpsc::channel(256);
+    let flow = Arc::new(Flow::default());
+    let link_slot: Arc<Mutex<Option<Arc<Link>>>> = Default::default();
+    let opts = PtyOptions { cols, rows, encoding, session_tag: session_id.clone() };
+
+    // 内层任务做实际工作；外层任务等待它结束并汇报结果。
+    // 内层 panic 或被中止（用户在连接阶段关闭标签）都只影响本会话。
+    let inner = tokio::spawn({
+        let (events, flow, link_slot) = (events.clone(), flow.clone(), link_slot.clone());
+        async move {
+            let link = match client::connect_chain(&hops, &ctx).await {
+                Ok(l) => Arc::new(l),
+                Err(e) => return (CloseReason::Failed, e.to_string()),
+            };
+            if let Ok(mut s) = link_slot.lock() {
+                *s = Some(link.clone());
+            }
+            let r = session::run_shell(link.clone(), opts, output, events, flow, rx).await;
+            link.disconnect().await;
+            r
+        }
+    });
+    let abort = inner.abort_handle();
+    tokio::spawn({
+        let (events, app, sid) = (events.clone(), app.clone(), session_id.clone());
+        async move {
+            let (reason, message) = match inner.await {
+                Ok(r) => r,
+                Err(e) if e.is_cancelled() => (CloseReason::Closed, "已取消".to_string()),
+                Err(e) => {
+                    tracing::error!(session = %sid, "会话任务异常：{e}");
+                    (CloseReason::Failed, "内部错误，会话已结束（详情见日志）".to_string())
+                }
+            };
+            tracing::info!(session = %sid, ?reason, "SSH 会话结束：{message}");
+            events(SessionEvent::Closed { reason, message });
+            app.state::<SshManager>().remove(&sid);
+        }
+    });
+
+    let handle = SessionHandle { input: tx, flow, link: link_slot, abort };
+    ssh.sessions.lock().map_err(|_| AppError::Internal("会话表锁已损坏".into()))?.insert(session_id, handle);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn ssh_write(ssh: State<'_, SshManager>, session_id: String, data: String) -> AppResult<()> {
+    let tx = ssh.with(&session_id, |h| h.input.clone())?;
+    tx.send(Input::Data(data.into_bytes())).await.map_err(|_| AppError::Ssh("会话已结束".into()))
+}
+
+#[tauri::command]
+pub async fn ssh_resize(ssh: State<'_, SshManager>, session_id: String, cols: u32, rows: u32) -> AppResult<()> {
+    let tx = ssh.with(&session_id, |h| h.input.clone())?;
+    let _ = tx.try_send(Input::Resize { cols, rows });
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn ssh_ack(ssh: State<'_, SshManager>, session_id: String, bytes: u64) -> AppResult<()> {
+    // 会话已结束时静默忽略
+    let _ = ssh.with(&session_id, |h| h.flow.ack(bytes));
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn ssh_close(ssh: State<'_, SshManager>, session_id: String) -> AppResult<()> {
+    let Ok((tx, connected, abort)) = ssh
+        .with(&session_id, |h| (h.input.clone(), h.link.lock().map(|l| l.is_some()).unwrap_or(false), h.abort.clone()))
+    else {
+        return Ok(());
+    };
+    if connected {
+        let _ = tx.send(Input::Close).await;
+    } else {
+        // 还在连接 / 等待用户输入：直接中止
+        abort.abort();
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn ssh_answer(ssh: State<'_, SshManager>, prompt_id: String, answer: Answer) -> AppResult<bool> {
+    Ok(ssh.asker.answer(&prompt_id, answer))
+}

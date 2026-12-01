@@ -34,7 +34,9 @@ test("新建分组和 SSH 连接（含私钥文件选择），打开标签", asy
   await expect(row).toBeVisible();
   await row.dblclick();
   await expect(page.getByRole("tab", { name: /web-01/ })).toBeVisible();
-  await expect(page.getByText("M1：SSH 终端 + SFTP")).toBeVisible();
+  // SSH 标签直接进入终端并开始连接（mock 中首次连接会询问指纹）
+  await expect(page.getByRole("dialog", { name: "首次连接，请确认服务器指纹" })).toBeVisible();
+  await page.getByRole("button", { name: "取消" }).click();
   await page.screenshot({ path: "e2e/shots/3-tab.png" });
 
   const conn = await page.evaluate(() => (window as unknown as { __QIMEN_MOCK__: MockDb }).__QIMEN_MOCK__.connections[0]);
