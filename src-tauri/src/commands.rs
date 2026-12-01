@@ -105,3 +105,25 @@ pub async fn set_secret(
         None => state.store()?.clear_secret(&conn_id, field),
     }
 }
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppPaths {
+    pub data_dir: String,
+    pub log_dir: String,
+    pub config_db: String,
+}
+
+/// 应用数据 / 日志位置（设置页里「打开日志文件夹」等用）
+#[tauri::command]
+pub async fn app_paths(app: tauri::AppHandle) -> AppResult<AppPaths> {
+    use tauri::Manager;
+    let p = app.path();
+    let data = p.app_data_dir().map_err(|e| AppError::Internal(e.to_string()))?;
+    let log = p.app_log_dir().map_err(|e| AppError::Internal(e.to_string()))?;
+    Ok(AppPaths {
+        config_db: data.join("qimen.db").to_string_lossy().into_owned(),
+        data_dir: data.to_string_lossy().into_owned(),
+        log_dir: log.to_string_lossy().into_owned(),
+    })
+}

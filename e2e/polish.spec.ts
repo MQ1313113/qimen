@@ -1,0 +1,106 @@
+import { expect, test, type Page } from "@playwright/test";
+import path from "node:path";
+
+type MockDb = { dropLatest: () => void; sessionIds: string[]; connections: { name: string; host: string; port: number; username: string; options: Record<string, unknown> }[]; revealed?: string };
+const mock = (page: Page) => page.evaluate(() => (window as unknown as { __QIMEN_MOCK__: MockDb }).__QIMEN_MOCK__);
+
+const termText = (page: Page) =>
+  page.evaluate(() => {
+    const els = [...document.querySelectorAll<HTMLElement & { readText?: () => string }>("[aria-label$=' 终端']")];
+    return els.map((e) => e.readText?.() ?? "").join("\n");
+  });
+
+test.beforeEach(async ({ page }) => {
+  await page.addInitScript({ path: path.join(import.meta.dirname, "mock-ipc.js") });
+  await page.goto("/");
+});
+
+async function quickConnect(page: Page, host: string) {
+  await page.getByPlaceholder("快速连接：user@host:port").fill(host);
+  await page.keyboard.press("Enter");
+  await page.getByRole("button", { name: "接受并保存" }).click();
+  await expect(page.getByText("已连接", { exact: true })).toBeVisible();
+}
+
+test("设置：改字号立即生效并持久化；恢复默认；打开日志文件夹", async ({ page }) => {
+  await quickConnect(page, "s.local");
+  const fontSize = () =>
+    page.evaluate(() => (document.querySelector("[aria-label$=' 终端']") as HTMLElement & { readOptions?: () => { fontSize: number } }).readOptions?.().fontSize);
+  const before = await fontSize();
+  await page.getByRole("button", { name: "设置" }).click();
+  const dlg = page.getByRole("dialog", { name: "设置" });
+  await dlg.getByLabel("字号").fill("20");
+  await expect.poll(fontSize).toBe(20);
+  expect(before).not.toBe(20);
+  await dlg.getByLabel("选中文字后自动复制到剪贴板（Xshell / MobaXterm 习惯）").check();
+  await dlg.getByRole("button", { name: "打开日志文件夹" }).click();
+  await expect.poll(async () => (await mock(page)).revealed).toContain("Logs");
+  await page.screenshot({ path: "e2e/shots/12-settings.png" });
+  await dlg.getByRole("button", { name: "完成" }).click();
+
+  // 持久化
+  await page.reload();
+  expect(JSON.parse(await page.evaluate(() => localStorage.getItem("qimen.terminal") ?? "{}"))).toMatchObject({ fontSize: 20, copyOnSelect: true });
+  await page.getByRole("button", { name: "设置" }).click();
+  await page.getByRole("button", { name: "恢复默认" }).click();
+  await expect(page.getByRole("dialog", { name: "设置" }).getByLabel("字号")).not.toHaveValue("20");
+});
+
+test("快速连接可保存为正式连接，标签随之关联", async ({ page }) => {
+  await quickConnect(page, "deploy@10.1.2.3:2200");
+  await page.getByRole("button", { name: "保存为连接" }).click();
+  const dlg = page.getByRole("dialog", { name: "新建连接" });
+  await expect(dlg.getByPlaceholder("IP 或域名")).toHaveValue("10.1.2.3");
+  await expect(dlg.locator('input[value="2200"]')).toBeVisible();
+  await dlg.getByPlaceholder("例如：生产-订单库").fill("部署机");
+  await dlg.getByRole("button", { name: "保存" }).click();
+  await expect(dlg).toBeHidden();
+  await expect(page.getByRole("tab", { name: /部署机/ })).toBeVisible();
+  await expect(page.getByRole("treeitem", { name: /部署机/ })).toBeVisible();
+  await expect(page.getByRole("button", { name: "保存为连接" })).toHaveCount(0);
+  const c = (await mock(page)).connections[0];
+  expect(c).toMatchObject({ host: "10.1.2.3", port: 2200, username: "deploy" });
+});
+
+test("自动重连：开启时断线后倒计时重连，按键可取消；关闭时只提示", async ({ page }) => {
+  // 新建一个开启自动重连的连接
+  await page.getByTitle("新建连接").click();
+  const dlg = page.getByRole("dialog");
+  await dlg.getByPlaceholder("例如：生产-订单库").fill("auto");
+  await dlg.getByPlaceholder("IP 或域名").fill("auto.local");
+  await dlg.getByLabel(/网络断开后自动重连/).check();
+  await dlg.getByRole("button", { name: "保存" }).click();
+  await page.getByRole("treeitem", { name: /auto/ }).dblclick();
+  await page.getByRole("button", { name: "接受并保存" }).click();
+  await expect(page.getByText("已连接", { exact: true })).toBeVisible();
+
+  await page.evaluate(() => (window as unknown as { __QIMEN_MOCK__: MockDb }).__QIMEN_MOCK__.dropLatest());
+  await expect.poll(() => termText(page)).toContain("2 秒后自动重连");
+  await expect(page.getByRole("button", { name: /立即重连（\d+s）/ })).toBeVisible();
+  await expect(page.getByText("已连接", { exact: true })).toBeVisible({ timeout: 5000 });
+  const ids = (await mock(page)).sessionIds;
+  expect(ids.length).toBe(2);
+
+  // 再断一次（第二次退避 4 秒），按键取消
+  await page.evaluate(() => (window as unknown as { __QIMEN_MOCK__: MockDb }).__QIMEN_MOCK__.dropLatest());
+  await expect.poll(() => termText(page)).toContain("秒后自动重连");
+  await page.locator(".xterm").last().click();
+  await page.keyboard.press("x");
+  await expect.poll(() => termText(page)).toContain("已取消自动重连");
+  await page.waitForTimeout(1500);
+  await expect(page.getByText("未连接", { exact: true })).toBeVisible();
+
+  // 未开启自动重连的临时连接：只提示按回车
+  await quickConnect(page, "manual.local");
+  await page.evaluate(() => (window as unknown as { __QIMEN_MOCK__: MockDb }).__QIMEN_MOCK__.dropLatest());
+  await expect.poll(() => termText(page)).toContain("按回车重新连接");
+  await expect.poll(() => termText(page)).not.toContain("manual.local\n2 秒后");
+});
+
+test("SFTP 列表显示权限列", async ({ page }) => {
+  await quickConnect(page, "p.local");
+  await page.getByRole("button", { name: "显示文件面板（SFTP）" }).click();
+  const box = page.getByRole("listbox", { name: "远程文件" });
+  await expect(box.getByText("drwxr-xr-x").first()).toBeVisible();
+  await expect(box.getByText("-rw-r--r--").first()).toBeVisible();
+});

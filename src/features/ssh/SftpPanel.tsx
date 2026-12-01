@@ -346,7 +346,7 @@ export function SftpPanel({ sessionId, connected, shellCwd, onClose }: SftpPanel
                     role="option"
                     aria-selected={selected.has(entry.path)}
                     title={`${entry.path}${entry.linkTarget ? " → " + entry.linkTarget : ""}\n${formatMode(entry.mode)}  ${entry.owner ?? ""}:${entry.group ?? ""}`}
-                    className={`grid h-[24px] cursor-default grid-cols-[16px_1fr_60px_84px] items-center gap-1.5 px-2 ${
+                    className={`grid h-[24px] cursor-default grid-cols-[16px_1fr_60px_84px_76px] items-center gap-1.5 px-2 ${
                       selected.has(entry.path) ? "bg-selected" : "hover:bg-hover"
                     }`}
                     onClick={(e) => onRowClick(e, entry, i)}
@@ -363,6 +363,10 @@ export function SftpPanel({ sessionId, connected, shellCwd, onClose }: SftpPanel
                     <span className="selectable truncate">{entry.name}</span>
                     <span className="text-right font-mono text-[11px] text-muted">{entry.kind === "file" || (entry.kind === "symlink" && !entry.linkIsDir) ? formatSize(entry.size) : ""}</span>
                     <span className="text-right font-mono text-[11px] text-muted">{formatTime(entry.mtime)}</span>
+                    <span className="font-mono text-[11px] text-muted" title={`${entry.mode.toString(8).padStart(4, "0")}  ${entry.owner ?? ""}:${entry.group ?? ""}`}>
+                      {entry.kind === "dir" ? "d" : entry.kind === "symlink" ? "l" : "-"}
+                      {formatMode(entry.mode)}
+                    </span>
                   </div>
                 </ContextMenu.Trigger>
                 <ContextMenu.Portal>

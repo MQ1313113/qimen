@@ -1,10 +1,12 @@
+import { Settings } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 
 import { ConnectionDialog } from "./features/connections/ConnectionDialog";
 import { ConnectionTree } from "./features/connections/ConnectionTree";
 import { QuickOpen } from "./features/connections/QuickOpen";
+import { SettingsDialog } from "./features/settings/SettingsDialog";
 import { TabArea } from "./features/tabs/TabArea";
-import { inTerminal, useShortcuts } from "./lib/shortcuts";
+import { formatShortcut, inTerminal, useShortcuts } from "./lib/shortcuts";
 import { useConnections } from "./stores/connections";
 import { useTabs } from "./stores/tabs";
 
@@ -15,6 +17,7 @@ export default function App() {
   const tabs = useTabs();
   const [quickOpen, setQuickOpen] = useState(false);
   const [newConn, setNewConn] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
   const searchRef = useRef<HTMLInputElement>(null);
   const [sidebar, setSidebar] = useState(() => Number(localStorage.getItem(SIDEBAR_KEY)) || 260);
 
@@ -31,6 +34,7 @@ export default function App() {
   useShortcuts({
     "mod+k": () => setQuickOpen(true),
     "mod+n": () => setNewConn(true),
+    "mod+,": () => setSettingsOpen(true),
     "mod+f": () => {
       if (inTerminal()) window.dispatchEvent(new Event("qimen:terminal-find"));
       else searchRef.current?.focus();
@@ -78,7 +82,16 @@ export default function App() {
             {toast}
           </span>
         )}
+        <button
+          className={`${toast ? "" : "ml-auto"} rounded p-0.5 hover:bg-hover hover:text-fg`}
+          title={`设置（${formatShortcut("mod+,")}）`}
+          aria-label="设置"
+          onClick={() => setSettingsOpen(true)}
+        >
+          <Settings size={13} />
+        </button>
       </footer>
+      <SettingsDialog open={settingsOpen} onClose={() => setSettingsOpen(false)} />
 
       <QuickOpen open={quickOpen} onClose={() => setQuickOpen(false)} />
       {newConn && (

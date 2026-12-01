@@ -108,6 +108,7 @@
       }
     }
     sessions.set(sessionId, { output });
+    db.sessionIds.push(sessionId);
     const conn = target.type === "saved" ? db.connections.find((c) => c.id === target.connId) : null;
     const fw = conn?.options?.forwards ?? [];
     if (fw.length)
@@ -261,7 +262,10 @@
     },
     ssh_detect_cwd: () => db.detectCwd ?? null,
 
+    app_paths: () => ({ dataDir: "/Users/test/Library/Application Support/com.qimen.app", logDir: "/Users/test/Library/Logs/com.qimen.app", configDb: "/Users/test/Library/Application Support/com.qimen.app/qimen.db" }),
+
     // ---- 插件 ----
+    "plugin:opener|reveal_item_in_dir": ({ paths }) => void (db.revealed = paths[0]),
     "plugin:path|resolve_directory": ({ directory }) => (directory === 7 ? "/Users/test/Downloads" : "/Users/test"),
     "plugin:dialog|save": ({ options }) => `/Users/test/Downloads/${(options?.defaultPath ?? "file").split("/").pop()}`,
     "plugin:path|join": ({ paths }) => paths.join("/").replace(/\/+/g, "/"),
@@ -274,6 +278,13 @@
     "plugin:event|unlisten": ({ event, eventId }) => void listeners.get(event)?.delete(eventId),
     "plugin:clipboard-manager|read_text": () => db.clipboard ?? "",
     "plugin:clipboard-manager|write_text": ({ text }) => void (db.clipboard = text),
+  };
+  // 测试用：模拟网络断开（最近一个会话）
+  db.sessionIds = [];
+  db.dropLatest = () => {
+    const sid = db.sessionIds[db.sessionIds.length - 1];
+    sessions.delete(sid);
+    emit(`ssh://session/${sid}`, { type: "closed", reason: "disconnected", message: "连接已断开" });
   };
   window.__QIMEN_MOCK__ = db;
   window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener: () => {} };

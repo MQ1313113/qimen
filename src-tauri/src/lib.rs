@@ -48,6 +48,7 @@ pub fn run() {
             commands::move_connection,
             commands::delete_connection,
             commands::set_secret,
+            commands::app_paths,
             ssh::manager::ssh_open,
             ssh::manager::ssh_write,
             ssh::manager::ssh_resize,

@@ -78,6 +78,7 @@ export const api = {
   /** value 为 null 表示清除已保存的值 */
   setSecret: (connId: string, field: SecretField, value: string | null) =>
     invoke<void>("set_secret", { connId, field, value }),
+  appPaths: () => invoke<{ dataDir: string; logDir: string; configDb: string }>("app_paths"),
 };
 
 // ---------- SSH ----------

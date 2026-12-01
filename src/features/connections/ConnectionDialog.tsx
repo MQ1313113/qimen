@@ -23,6 +23,10 @@ export interface ConnectionDialogTarget {
   editing: Connection | null;
   kind: ConnectionKind;
   groupId: string | null;
+  /** 新建时预填（如把快速连接保存为正式连接） */
+  prefill?: Partial<Pick<ConnectionInput, "name" | "host" | "port" | "username">>;
+  /** 保存成功后的回调 */
+  onSaved?: (conn: Connection) => void;
 }
 
 /** 分组按层级展开成带缩进的下拉选项 */
@@ -44,12 +48,12 @@ export function ConnectionDialog({ target, onClose }: { target: ConnectionDialog
 
   const [kind, setKind] = useState<ConnectionKind>(editing?.kind ?? target.kind);
   const meta = KINDS[kind];
-  const [name, setName] = useState(editing?.name ?? "");
+  const [name, setName] = useState(editing?.name ?? target.prefill?.name ?? "");
   const [groupId, setGroupId] = useState(editing?.groupId ?? target.groupId ?? "");
   const [env, setEnv] = useState<Env>(editing?.env ?? "local");
-  const [host, setHost] = useState(editing?.host ?? "");
-  const [port, setPort] = useState(editing?.port?.toString() ?? "");
-  const [username, setUsername] = useState(editing?.username ?? (kind === "ssh" ? "root" : ""));
+  const [host, setHost] = useState(editing?.host ?? target.prefill?.host ?? "");
+  const [port, setPort] = useState(editing?.port?.toString() ?? target.prefill?.port?.toString() ?? "");
+  const [username, setUsername] = useState(editing?.username ?? target.prefill?.username ?? (kind === "ssh" ? "root" : ""));
   const [driverMode, setDriverMode] = useState<DriverMode>(editing?.driverMode ?? meta.drivers[0]);
   const [tunnelId, setTunnelId] = useState(editing?.tunnelId ?? "");
   const [options, setOptions] = useState<Options>(editing?.options ?? {});
@@ -115,7 +119,8 @@ export function ConnectionDialog({ target, onClose }: { target: ConnectionDialog
     }
     setBusy(true);
     try {
-      await saveConnection(editing?.id ?? null, input, changes);
+      const saved = await saveConnection(editing?.id ?? null, input, changes);
+      target.onSaved?.(saved);
       onClose();
     } catch (err) {
       setError(String((err as { message?: string })?.message ?? err));
@@ -241,6 +246,13 @@ export function ConnectionDialog({ target, onClose }: { target: ConnectionDialog
                 value={opt("encoding", "UTF-8")}
                 onChange={(v) => setOpt("encoding", v)}
                 options={ENCODINGS.map((e) => ({ value: e, label: e }))}
+              />
+            </Field>
+            <Field label="断线处理">
+              <Checkbox
+                label="网络断开后自动重连（登录失败或主动退出不会重连）"
+                checked={opt("autoReconnect", false)}
+                onChange={(v) => setOpt("autoReconnect", v)}
               />
             </Field>
             <Field label="心跳间隔" hint="定期发送心跳，防止防火墙断开空闲连接；连续 3 次无响应判定断线">

@@ -1,45 +1,53 @@
-// 终端外观与行为设置（M1 存在 localStorage，M5 移到设置页）。
+// 终端外观与行为设置：默认值、配色方案。设置本身由 stores/settings.ts 保存并分发。
 import type { ITheme } from "@xterm/xterm";
 
 import { isMac } from "../../lib/shortcuts";
 
+export type ThemeMode = "system" | "light" | "dark";
+export type PaletteId = "default" | "solarized" | "dracula" | "oneDark";
+
 export interface TerminalSettings {
   fontFamily: string;
   fontSize: number;
+  lineHeight: number;
   scrollback: number;
+  cursorStyle: "block" | "underline" | "bar";
+  cursorBlink: boolean;
   /** 选中即复制（Xshell / MobaXterm 用户习惯） */
   copyOnSelect: boolean;
-  /** 右键粘贴；关闭时右键显示菜单 */
+  /** 右键粘贴；关闭时右键选词 */
   rightClickPaste: boolean;
-  cursorBlink: boolean;
+  /** 关闭已连接的标签前确认 */
+  confirmClose: boolean;
+  themeMode: ThemeMode;
+  palette: PaletteId;
 }
 
-const KEY = "qimen.terminal";
+export const FONT_PRESETS = isMac
+  ? ['"SF Mono", Menlo, Monaco, "PingFang SC", monospace', 'Menlo, "PingFang SC", monospace', '"JetBrains Mono", Menlo, "PingFang SC", monospace', '"Fira Code", Menlo, "PingFang SC", monospace']
+  : ['"Cascadia Mono", Consolas, "Microsoft YaHei UI", monospace', 'Consolas, "Microsoft YaHei UI", monospace', '"JetBrains Mono", Consolas, "Microsoft YaHei UI", monospace', '"Fira Code", Consolas, "Microsoft YaHei UI", monospace'];
 
 export const DEFAULT_SETTINGS: TerminalSettings = {
-  fontFamily: isMac
-    ? '"SF Mono", Menlo, Monaco, "PingFang SC", monospace'
-    : '"Cascadia Mono", Consolas, "Microsoft YaHei UI", monospace',
+  fontFamily: FONT_PRESETS[0],
   fontSize: isMac ? 13 : 14,
+  lineHeight: 1.0,
   scrollback: 10000,
+  cursorStyle: "block",
+  cursorBlink: true,
   copyOnSelect: false,
   rightClickPaste: false,
-  cursorBlink: true,
+  confirmClose: true,
+  themeMode: "system",
+  palette: "default",
 };
 
-export function loadSettings(): TerminalSettings {
-  try {
-    return { ...DEFAULT_SETTINGS, ...JSON.parse(localStorage.getItem(KEY) ?? "{}") };
-  } catch {
-    return DEFAULT_SETTINGS;
-  }
+interface Palette {
+  label: string;
+  light: ITheme;
+  dark: ITheme;
 }
 
-export function saveSettings(s: TerminalSettings) {
-  localStorage.setItem(KEY, JSON.stringify(s));
-}
-
-const dark: ITheme = {
+const defaultDark: ITheme = {
   background: "#1e1e21",
   foreground: "#d8d8dc",
   cursor: "#d8d8dc",
@@ -63,7 +71,7 @@ const dark: ITheme = {
   brightWhite: "#ffffff",
 };
 
-const light: ITheme = {
+const defaultLight: ITheme = {
   background: "#ffffff",
   foreground: "#1c1c1f",
   cursor: "#1c1c1f",
@@ -87,6 +95,91 @@ const light: ITheme = {
   brightWhite: "#ffffff",
 };
 
-export function currentTheme(): ITheme {
-  return window.matchMedia("(prefers-color-scheme: dark)").matches ? dark : light;
+const solarizedBase = {
+  black: "#073642",
+  red: "#dc322f",
+  green: "#859900",
+  yellow: "#b58900",
+  blue: "#268bd2",
+  magenta: "#d33682",
+  cyan: "#2aa198",
+  white: "#eee8d5",
+  brightBlack: "#586e75",
+  brightRed: "#cb4b16",
+  brightGreen: "#586e75",
+  brightYellow: "#657b83",
+  brightBlue: "#839496",
+  brightMagenta: "#6c71c4",
+  brightCyan: "#93a1a1",
+  brightWhite: "#fdf6e3",
+};
+
+const dracula: ITheme = {
+  background: "#282a36",
+  foreground: "#f8f8f2",
+  cursor: "#f8f8f2",
+  cursorAccent: "#282a36",
+  selectionBackground: "#44475a",
+  black: "#21222c",
+  red: "#ff5555",
+  green: "#50fa7b",
+  yellow: "#f1fa8c",
+  blue: "#bd93f9",
+  magenta: "#ff79c6",
+  cyan: "#8be9fd",
+  white: "#f8f8f2",
+  brightBlack: "#6272a4",
+  brightRed: "#ff6e6e",
+  brightGreen: "#69ff94",
+  brightYellow: "#ffffa5",
+  brightBlue: "#d6acff",
+  brightMagenta: "#ff92df",
+  brightCyan: "#a4ffff",
+  brightWhite: "#ffffff",
+};
+
+const oneDark: ITheme = {
+  background: "#282c34",
+  foreground: "#abb2bf",
+  cursor: "#528bff",
+  cursorAccent: "#282c34",
+  selectionBackground: "#3e4451",
+  black: "#282c34",
+  red: "#e06c75",
+  green: "#98c379",
+  yellow: "#e5c07b",
+  blue: "#61afef",
+  magenta: "#c678dd",
+  cyan: "#56b6c2",
+  white: "#abb2bf",
+  brightBlack: "#5c6370",
+  brightRed: "#e06c75",
+  brightGreen: "#98c379",
+  brightYellow: "#d19a66",
+  brightBlue: "#61afef",
+  brightMagenta: "#c678dd",
+  brightCyan: "#56b6c2",
+  brightWhite: "#ffffff",
+};
+
+export const PALETTES: Record<PaletteId, Palette> = {
+  default: { label: "默认", light: defaultLight, dark: defaultDark },
+  solarized: {
+    label: "Solarized",
+    light: { ...solarizedBase, background: "#fdf6e3", foreground: "#657b83", cursor: "#657b83", cursorAccent: "#fdf6e3", selectionBackground: "#eee8d5" },
+    dark: { ...solarizedBase, background: "#002b36", foreground: "#839496", cursor: "#839496", cursorAccent: "#002b36", selectionBackground: "#073642" },
+  },
+  // 单一深色方案：浅色模式下也用它
+  dracula: { label: "Dracula", light: dracula, dark: dracula },
+  oneDark: { label: "One Dark", light: oneDark, dark: oneDark },
+};
+
+export function systemPrefersDark(): boolean {
+  return window.matchMedia("(prefers-color-scheme: dark)").matches;
+}
+
+export function resolveTheme(s: Pick<TerminalSettings, "themeMode" | "palette">): ITheme {
+  const dark = s.themeMode === "dark" || (s.themeMode === "system" && systemPrefersDark());
+  const p = PALETTES[s.palette] ?? PALETTES.default;
+  return dark ? p.dark : p.light;
 }

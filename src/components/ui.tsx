@@ -143,11 +143,12 @@ export function Select<T extends string>(props: {
 }
 
 export function Checkbox(props: { checked: boolean; onChange: (v: boolean) => void; label: string }) {
+  // label 元素：点文字也能切换，且辅助技术 / 测试能按文字找到它
   return (
-    <span className="flex h-7 items-center gap-1.5 text-[12px]">
+    <label className="flex h-7 items-center gap-1.5 text-[12px]">
       <input type="checkbox" checked={props.checked} onChange={(e) => props.onChange(e.target.checked)} />
       {props.label}
-    </span>
+    </label>
   );
 }
 

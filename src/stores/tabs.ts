@@ -1,6 +1,7 @@
 import { create } from "zustand";
 
 import type { OpenTarget } from "../lib/ipc";
+import { useSettings } from "./settings";
 
 /** 标签上显示的会话状态 */
 export type TabStatus = "idle" | "connecting" | "connected" | "closed";
@@ -89,7 +90,7 @@ export const useTabs = create<TabsState>((set, get) => ({
   confirmCloseId: null,
   requestClose: (id) => {
     const t = get().tabs.find((x) => x.id === id);
-    if (t?.status === "connected") set({ confirmCloseId: id });
+    if (t?.status === "connected" && useSettings.getState().terminal.confirmClose) set({ confirmCloseId: id });
     else get().close(id);
   },
   cancelClose: () => set({ confirmCloseId: null }),

@@ -21,6 +21,7 @@
           "url": "https://*"
         }
       ]
-    }
+    },
+    "opener:allow-reveal-item-in-dir"
   ]
 }

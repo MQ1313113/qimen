@@ -7,17 +7,23 @@ import { WebLinksAddon } from "@xterm/addon-web-links";
 import { WebglAddon } from "@xterm/addon-webgl";
 import { Terminal } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
-import { ChevronDown, ChevronUp, FolderTree, RotateCw, Search, X } from "lucide-react";
+import { BookmarkPlus, ChevronDown, ChevronUp, FolderTree, RotateCw, Search, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import { errorMessage, sshApi, type ForwardStatus, type OpenTarget, type SessionEvent } from "../../lib/ipc";
 import { formatShortcut, isMac } from "../../lib/shortcuts";
+import { useConnections } from "../../stores/connections";
 import { usePrompts } from "../../stores/prompts";
+import { getSettings, useSettings } from "../../stores/settings";
 import { useTabs } from "../../stores/tabs";
 import { useTransfers } from "../../stores/transfers";
+import { ConnectionDialog } from "../connections/ConnectionDialog";
 import { PromptHost } from "./PromptDialogs";
 import { SftpPanel } from "./SftpPanel";
-import { currentTheme, loadSettings } from "./terminalSettings";
+import { resolveTheme } from "./terminalSettings";
+
+/** 自动重连的退避：2s、4s、8s … 最长 30s */
+const RECONNECT_DELAYS = [2, 4, 8, 15, 30];
 
 const ANSI = {
   dim: (s: string) => `\x1b[2m${s}\x1b[0m`,
@@ -72,8 +78,35 @@ export function TerminalView({
   const [sessionId, setSessionId] = useState("");
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchText, setSearchText] = useState("");
+  const [saveDialog, setSaveDialog] = useState(false);
+  /** 自动重连倒计时（秒）；null 表示没有在倒计时 */
+  const [countdown, setCountdown] = useState<number | null>(null);
+  const reconnectAttempt = useRef(0);
+  const countdownTimer = useRef<number | null>(null);
   const setStatus = useTabs((s) => s.setStatus);
+  const bindConnection = useTabs((s) => s.bindConnection);
   const targetRef = useRef(target);
+  useEffect(() => {
+    targetRef.current = target;
+  }, [target]);
+  const settings = useSettings((s) => s.terminal);
+  const theme = resolveTheme(settings);
+  // 已保存连接的「自动重连」开关
+  const autoReconnect = useConnections((s) =>
+    target.type === "saved" ? !!s.connections.find((c) => c.id === target.connId)?.options.autoReconnect : false,
+  );
+  const autoReconnectRef = useRef(autoReconnect);
+  useEffect(() => {
+    autoReconnectRef.current = autoReconnect;
+  }, [autoReconnect]);
+
+  const cancelCountdown = useCallback(() => {
+    if (countdownTimer.current !== null) {
+      window.clearInterval(countdownTimer.current);
+      countdownTimer.current = null;
+    }
+    setCountdown(null);
+  }, []);
 
   const updatePhase = useCallback(
     (p: Phase) => {
@@ -84,10 +117,32 @@ export function TerminalView({
     [setStatus, tabId],
   );
 
+  /** connect 在下面定义；倒计时结束时通过 ref 调用，避免两者互相依赖 */
+  const connectRef = useRef<() => void>(() => {});
+
+  const scheduleReconnect = useCallback(
+    (seconds: number) => {
+      cancelCountdown();
+      let left = seconds;
+      setCountdown(left);
+      countdownTimer.current = window.setInterval(() => {
+        left -= 1;
+        if (left <= 0) {
+          cancelCountdown();
+          connectRef.current();
+        } else {
+          setCountdown(left);
+        }
+      }, 1000);
+    },
+    [cancelCountdown],
+  );
+
   /** 建立（或重新建立）SSH 会话 */
   const connect = useCallback(async () => {
     const term = termRef.current;
     if (!term) return;
+    cancelCountdown();
     const sessionId = `${tabId}:${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
     if (sessionRef.current) usePrompts.getState().dropSession(sessionRef.current);
     sessionRef.current = sessionId;
@@ -105,6 +160,7 @@ export function TerminalView({
         for (const f of ev.items.filter((x) => x.error)) term.write(ANSI.red(`端口转发 ${f.label} 未启动：${f.error}`) + "\r\n");
       } else if (ev.type === "connected") {
         setRoute(ev.route);
+        reconnectAttempt.current = 0;
         if (ev.banner) term.write(ev.banner.replace(/\r?\n/g, "\r\n"));
         updatePhase("connected");
       } else if (ev.type === "closed") {
@@ -113,8 +169,16 @@ export function TerminalView({
         useTransfers.getState().cancelSession(sessionId);
         if (ev.reason === "closed") return;
         const color = ev.reason === "exited" ? ANSI.yellow : ANSI.red;
-        term.write(`\r\n${color(ev.message)}  ${ANSI.dim("· 按回车重新连接")}\r\n`);
         updatePhase("closed");
+        // 只有网络断开才自动重连：用户 exit、登录失败都不重连
+        if (ev.reason === "disconnected" && autoReconnectRef.current) {
+          const delay = RECONNECT_DELAYS[Math.min(reconnectAttempt.current, RECONNECT_DELAYS.length - 1)];
+          reconnectAttempt.current += 1;
+          term.write(`\r\n${color(ev.message)}  ${ANSI.dim(`· ${delay} 秒后自动重连（按任意键取消）`)}\r\n`);
+          scheduleReconnect(delay);
+        } else {
+          term.write(`\r\n${color(ev.message)}  ${ANSI.dim("· 按回车重新连接")}\r\n`);
+        }
       }
     });
 
@@ -135,19 +199,41 @@ export function TerminalView({
       term.write(`\r\n${ANSI.red(errorMessage(e))}  ${ANSI.dim("· 按回车重试")}\r\n`);
       updatePhase("closed");
     }
-  }, [tabId, updatePhase]);
+  }, [tabId, updatePhase, cancelCountdown, scheduleReconnect]);
+
+  useEffect(() => {
+    connectRef.current = connect;
+  }, [connect]);
+
+  // 设置变化时实时应用到终端
+  useEffect(() => {
+    const term = termRef.current;
+    if (!term) return;
+    term.options.fontFamily = settings.fontFamily;
+    term.options.fontSize = settings.fontSize;
+    term.options.lineHeight = settings.lineHeight;
+    term.options.scrollback = settings.scrollback;
+    term.options.cursorStyle = settings.cursorStyle;
+    term.options.cursorBlink = settings.cursorBlink;
+    term.options.rightClickSelectsWord = !settings.rightClickPaste;
+    term.options.theme = theme;
+    if (active) requestAnimationFrame(() => fitRef.current?.fit());
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- theme 由 settings 派生
+  }, [settings, active]);
 
   // 创建终端（只执行一次）
   useEffect(() => {
     const el = hostRef.current;
     if (!el) return;
-    const settings = loadSettings();
+    const settings = getSettings();
     const term = new Terminal({
       fontFamily: settings.fontFamily,
       fontSize: settings.fontSize,
+      lineHeight: settings.lineHeight,
       scrollback: settings.scrollback,
+      cursorStyle: settings.cursorStyle,
       cursorBlink: settings.cursorBlink,
-      theme: currentTheme(),
+      theme: resolveTheme(settings),
       allowProposedApi: true,
       macOptionIsMeta: true,
       rightClickSelectsWord: !settings.rightClickPaste,
@@ -179,6 +265,7 @@ export function TerminalView({
     fitRef.current = fit;
     // 供 UI 测试读取终端文字（WebGL 渲染到画布，DOM 里没有文字）
     if (import.meta.env.DEV) {
+      (el as HTMLDivElement & { readOptions?: () => unknown }).readOptions = () => ({ ...term.options });
       (el as HTMLDivElement & { readText?: () => string }).readText = () => {
         const b = term.buffer.active;
         const lines: string[] = [];
@@ -192,9 +279,15 @@ export function TerminalView({
     term.onData((data) => {
       if (phaseRef.current === "connected") {
         sshApi.write(sessionRef.current, data).catch(() => {});
-      } else if (phaseRef.current === "closed" && (data === "\r" || data === "\n")) {
-        term.write("\r\n");
-        connect();
+      } else if (phaseRef.current === "closed") {
+        if (countdownTimer.current !== null) {
+          // 倒计时中按任意键：取消自动重连，改为手动
+          cancelCountdown();
+          term.write(ANSI.dim("已取消自动重连 · 按回车重新连接") + "\r\n");
+        } else if (data === "\r" || data === "\n") {
+          term.write("\r\n");
+          connectRef.current();
+        }
       }
     });
     term.onBinary((data) => {
@@ -210,7 +303,7 @@ export function TerminalView({
       return true;
     });
     term.onSelectionChange(() => {
-      if (loadSettings().copyOnSelect && term.hasSelection()) writeClipboard(term.getSelection());
+      if (getSettings().copyOnSelect && term.hasSelection()) writeClipboard(term.getSelection());
     });
 
     // 复制粘贴快捷键：macOS ⌘C/⌘V；Windows Ctrl+Shift+C/V、Ctrl+Insert/Shift+Insert。
@@ -236,7 +329,7 @@ export function TerminalView({
     });
 
     const onContext = (e: MouseEvent) => {
-      if (!loadSettings().rightClickPaste) return;
+      if (!getSettings().rightClickPaste) return;
       e.preventDefault();
       readClipboard().then((t) => t && term.paste(t));
     };
@@ -249,12 +342,13 @@ export function TerminalView({
     ro.observe(el);
 
     const media = window.matchMedia("(prefers-color-scheme: dark)");
-    const onScheme = () => (term.options.theme = currentTheme());
+    const onScheme = () => (term.options.theme = resolveTheme(getSettings()));
     media.addEventListener("change", onScheme);
 
     connect();
 
     return () => {
+      cancelCountdown();
       media.removeEventListener("change", onScheme);
       el.removeEventListener("contextmenu", onContext);
       ro.disconnect();
@@ -334,9 +428,18 @@ export function TerminalView({
           >
             <FolderTree size={13} />
           </button>
+          {target.type === "adhoc" && (
+            <button
+              className="flex items-center gap-1 rounded px-1.5 py-0.5 hover:bg-hover"
+              title="把这个临时连接保存到连接树"
+              onClick={() => setSaveDialog(true)}
+            >
+              <BookmarkPlus size={12} /> 保存为连接
+            </button>
+          )}
           {phase === "closed" && (
             <button className="flex items-center gap-1 rounded px-1.5 py-0.5 hover:bg-hover" onClick={() => connect()}>
-              <RotateCw size={12} /> 重新连接
+              <RotateCw size={12} /> {countdown !== null ? `立即重连（${countdown}s）` : "重新连接"}
             </button>
           )}
           <button
@@ -421,11 +524,28 @@ export function TerminalView({
             />
           </>
         )}
-        <div className="relative min-h-0 min-w-0 flex-1" style={{ background: currentTheme().background }}>
+        <div className="relative min-h-0 min-w-0 flex-1" style={{ background: theme.background }}>
           <div ref={hostRef} className="absolute inset-0 m-1" aria-label={`${title} 终端`} />
         </div>
       </div>
       <PromptHost sessionPrefix={`${tabId}:`} visible={active} />
+      {saveDialog && target.type === "adhoc" && (
+        <ConnectionDialog
+          target={{
+            editing: null,
+            kind: "ssh",
+            groupId: null,
+            prefill: {
+              name: `${target.username ? target.username + "@" : ""}${target.host}`,
+              host: target.host,
+              port: target.port,
+              username: target.username,
+            },
+            onSaved: (conn) => bindConnection(tabId, conn.id),
+          }}
+          onClose={() => setSaveDialog(false)}
+        />
+      )}
     </div>
   );
 }
