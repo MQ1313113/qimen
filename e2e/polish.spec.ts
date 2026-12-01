@@ -104,3 +104,40 @@ test("SFTP 列表显示权限列", async ({ page }) => {
   await expect(box.getByText("drwxr-xr-x").first()).toBeVisible();
   await expect(box.getByText("-rw-r--r--").first()).toBeVisible();
 });
+
+test("分屏：⌘D 左右分屏复用连接，焦点切换，关闭窗格回到单窗格", async ({ page }) => {
+  await quickConnect(page, "split.local");
+  await page.locator(".xterm").click();
+  await page.keyboard.press("Meta+d");
+  await expect(page.locator("[data-pane-id]")).toHaveCount(2);
+  // 新窗格自动连接，同一台主机，不再问指纹（已保存）
+  await expect(page.getByText("已连接", { exact: true })).toHaveCount(2);
+  await expect(page.getByRole("tab", { name: /split\.local（2）/ })).toBeVisible();
+  await expect(page.locator("[data-pane-id][data-focused]")).toHaveCount(1);
+
+  await page.keyboard.press("Meta+Shift+d");
+  await expect(page.locator("[data-pane-id]")).toHaveCount(3);
+  await expect(page.getByRole("separator")).toHaveCount(2);
+  await page.screenshot({ path: "e2e/shots/13-split.png" });
+
+  // ⌘] 切换焦点
+  const focusedBefore = await page.locator("[data-pane-id][data-focused]").getAttribute("data-pane-id");
+  await page.keyboard.press("Meta+]");
+  const focusedAfter = await page.locator("[data-pane-id][data-focused]").getAttribute("data-pane-id");
+  expect(focusedAfter).not.toBe(focusedBefore);
+
+  // 关闭窗格不能让兄弟窗格重连（会话 ID 数不变）
+  const sessionsBefore = (await mock(page)).sessionIds.length;
+  // ⌘W 只关当前窗格；最后一个窗格时关标签（已连接要确认）
+  await page.keyboard.press("Meta+w");
+  await expect(page.locator("[data-pane-id]")).toHaveCount(2);
+  await page.getByRole("button", { name: "关闭此窗格" }).first().click();
+  await expect(page.locator("[data-pane-id]")).toHaveCount(1);
+  await expect(page.getByRole("button", { name: "关闭此窗格" })).toHaveCount(0);
+  await expect(page.getByRole("tab", { name: /split\.local（/ })).toHaveCount(0);
+  await expect(page.getByRole("tab", { name: /split\.local/ })).toBeVisible();
+  expect((await mock(page)).sessionIds.length).toBe(sessionsBefore);
+  await expect(page.getByText("已连接", { exact: true })).toHaveCount(1);
+  await page.keyboard.press("Meta+w");
+  await expect(page.getByRole("dialog", { name: "关闭会话" })).toBeVisible();
+});

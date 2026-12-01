@@ -7,7 +7,7 @@ import { WebLinksAddon } from "@xterm/addon-web-links";
 import { WebglAddon } from "@xterm/addon-webgl";
 import { Terminal } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
-import { BookmarkPlus, ChevronDown, ChevronUp, FolderTree, RotateCw, Search, X } from "lucide-react";
+import { BookmarkPlus, ChevronDown, ChevronUp, Columns2, FolderTree, RotateCw, Rows2, Search, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import { errorMessage, sshApi, type ForwardStatus, type OpenTarget, type SessionEvent } from "../../lib/ipc";
@@ -54,12 +54,22 @@ export function TerminalView({
   tabId,
   target,
   active,
+  focused = active,
   title,
+  onSplit,
+  onClosePane,
 }: {
+  /** 窗格 ID（也用作会话 ID 前缀） */
   tabId: string;
   target: OpenTarget;
+  /** 所在标签是否可见 */
   active: boolean;
+  /** 是否为当前焦点窗格 */
+  focused?: boolean;
   title: string;
+  onSplit?: (dir: "row" | "col") => void;
+  /** 有多个窗格时提供：关闭本窗格 */
+  onClosePane?: () => void;
 }) {
   const hostRef = useRef<HTMLDivElement>(null);
   const termRef = useRef<Terminal | null>(null);
@@ -365,14 +375,14 @@ export function TerminalView({
     // eslint-disable-next-line react-hooks/exhaustive-deps -- 终端只创建一次
   }, []);
 
-  // 切回标签时重新适配尺寸并聚焦
+  // 切回标签 / 布局变化时重新适配尺寸；焦点窗格获得键盘焦点
   useEffect(() => {
     if (!active) return;
     requestAnimationFrame(() => {
       fitRef.current?.fit();
-      termRef.current?.focus();
+      if (focused) termRef.current?.focus();
     });
-  }, [active]);
+  }, [active, focused]);
 
   const doSearch = (dir: 1 | -1) => {
     const s = searchRef.current;
@@ -382,13 +392,13 @@ export function TerminalView({
     else s.findPrevious(searchText, opts);
   };
 
-  // App 在焦点位于终端时把「查找」快捷键转发为这个事件
+  // App 在焦点位于终端时把「查找」快捷键转发为这个事件（只有焦点窗格响应）
   useEffect(() => {
-    if (!active) return;
+    if (!focused) return;
     const open = () => setSearchOpen(true);
     window.addEventListener("qimen:terminal-find", open);
     return () => window.removeEventListener("qimen:terminal-find", open);
-  }, [active]);
+  }, [focused]);
 
   return (
     <div className="flex h-full flex-col">
@@ -415,6 +425,21 @@ export function TerminalView({
           </span>
         ))}
         <span className="ml-auto flex items-center gap-1">
+          {onSplit && (
+            <>
+              <button className="rounded p-1 hover:bg-hover" title={`左右分屏（${formatShortcut("mod+d", true)}）`} onClick={() => onSplit("row")}>
+                <Columns2 size={13} />
+              </button>
+              <button className="rounded p-1 hover:bg-hover" title={`上下分屏（${formatShortcut("mod+shift+d", true)}）`} onClick={() => onSplit("col")}>
+                <Rows2 size={13} />
+              </button>
+            </>
+          )}
+          {onClosePane && (
+            <button className="rounded p-1 hover:bg-hover" title="关闭此窗格" aria-label="关闭此窗格" onClick={onClosePane}>
+              <X size={13} />
+            </button>
+          )}
           <button
             className={`rounded p-1 hover:bg-hover ${sftpOpen ? "text-accent" : ""}`}
             title={sftpOpen ? "隐藏文件面板" : "显示文件面板（SFTP）"}

@@ -1,12 +1,12 @@
 import { X } from "lucide-react";
 
 import { ConfirmDialog, KindIcon } from "../../components/ui";
-import type { Connection, ConnectionKind, OpenTarget } from "../../lib/ipc";
+import type { Connection, ConnectionKind } from "../../lib/ipc";
 import { DRIVER_LABEL, ENV_CLASS, ENV_LABEL, KINDS } from "../../lib/kinds";
 import { formatShortcut } from "../../lib/shortcuts";
 import { useConnections } from "../../stores/connections";
-import { useTabs, type Tab } from "../../stores/tabs";
-import { TerminalView } from "../ssh/TerminalView";
+import { tabStatus, useTabs, type Tab } from "../../stores/tabs";
+import { PaneTree } from "./PaneTree";
 
 /** 各类型在哪个里程碑实现（占位页提示用） */
 function milestone(kind: ConnectionKind): string {
@@ -22,11 +22,15 @@ export function TabArea() {
 
   if (tabs.length === 0) return <Welcome />;
 
-  const titleOf = (t: Tab) => {
-    const c = t.connId ? byId.get(t.connId) : undefined;
+  const titleOf = (connId: string | null, adhoc?: Tab["adhoc"]) => {
+    const c = connId ? byId.get(connId) : undefined;
     if (c) return c.name;
-    if (t.adhoc) return `${t.adhoc.username ? t.adhoc.username + "@" : ""}${t.adhoc.host}`;
+    if (adhoc) return `${adhoc.username ? adhoc.username + "@" : ""}${adhoc.host}`;
     return "（已删除）";
+  };
+  const tabTitle = (t: Tab) => {
+    const n = Object.keys(t.panes).length;
+    return titleOf(t.connId, t.adhoc) + (n > 1 ? `（${n}）` : "");
   };
 
   return (
@@ -47,12 +51,12 @@ export function TabArea() {
               className={`group relative flex h-[30px] max-w-[220px] min-w-[120px] shrink-0 items-center gap-1.5 border-r border-line px-2.5 text-[12px] ${
                 isActive ? "bg-bg" : "text-muted hover:bg-hover"
               }`}
-              title={titleOf(t)}
+              title={tabTitle(t)}
             >
               <span className={`absolute top-0 right-0 left-0 h-[2px] ${isActive && env === "local" ? "bg-accent" : ENV_CLASS[env]}`} />
               {kind && <KindIcon kind={kind} size={14} />}
-              <span className="truncate">{titleOf(t)}</span>
-              {kind === "ssh" && <StatusDot status={t.status} />}
+              <span className="truncate">{tabTitle(t)}</span>
+              {kind === "ssh" && <StatusDot status={tabStatus(t)} />}
               <button
                 className={`ml-auto rounded p-0.5 hover:bg-hover ${isActive ? "" : "opacity-0 group-hover:opacity-100"}`}
                 onMouseDown={(e) => e.stopPropagation()}
@@ -72,10 +76,9 @@ export function TabArea() {
           // SSH 标签切走时只隐藏不卸载，保持会话和终端内容
           const isSsh = c?.kind === "ssh" || (!t.connId && t.adhoc);
           if (isSsh) {
-            const target: OpenTarget = t.adhoc ?? { type: "saved", connId: t.connId! };
             return (
               <div key={t.id} className="absolute inset-0" style={{ visibility: isActive ? "visible" : "hidden" }}>
-                <TerminalView tabId={t.id} target={target} active={isActive} title={titleOf(t)} />
+                <PaneTree tab={t} active={isActive} titleOf={titleOf} />
               </div>
             );
           }
@@ -101,7 +104,7 @@ export function TabArea() {
   );
 }
 
-function StatusDot({ status }: { status: Tab["status"] }) {
+function StatusDot({ status }: { status: ReturnType<typeof tabStatus> }) {
   const cls =
     status === "connected" ? "bg-green-500" : status === "connecting" ? "animate-pulse bg-amber-500" : "bg-gray-400";
   const label = status === "connected" ? "已连接" : status === "connecting" ? "连接中" : "未连接";
@@ -148,7 +151,9 @@ function Welcome() {
     [formatShortcut("mod+k"), "快速打开连接"],
     [formatShortcut("mod+n"), "新建连接"],
     [formatShortcut("mod+f"), "搜索连接树 / 终端内查找"],
-    [formatShortcut("mod+w"), "关闭标签"],
+    [formatShortcut("mod+w"), "关闭标签 / 窗格"],
+    [formatShortcut("mod+d") + " / " + formatShortcut("mod+shift+d"), "左右 / 上下分屏"],
+    [formatShortcut("mod+]"), "切换到下一个窗格"],
     [formatShortcut("mod+1"), "切换到第 1–9 个标签"],
   ];
   return (

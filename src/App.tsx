@@ -39,7 +39,23 @@ export default function App() {
       if (inTerminal()) window.dispatchEvent(new Event("qimen:terminal-find"));
       else searchRef.current?.focus();
     },
-    "mod+w": () => tabs.activeId && tabs.requestClose(tabs.activeId),
+    "mod+w": () => {
+      const t = tabs.tabs.find((x) => x.id === tabs.activeId);
+      if (!t) return;
+      // 多窗格时只关当前窗格；单窗格关整个标签（已连接会确认）
+      if (Object.keys(t.panes).length > 1) tabs.closePane(t.focusedPane);
+      else tabs.requestClose(t.id);
+    },
+    "mod+d": () => {
+      const t = tabs.tabs.find((x) => x.id === tabs.activeId);
+      if (t) tabs.splitPane(t.focusedPane, "row");
+    },
+    "mod+shift+d": () => {
+      const t = tabs.tabs.find((x) => x.id === tabs.activeId);
+      if (t) tabs.splitPane(t.focusedPane, "col");
+    },
+    "mod+]": () => tabs.cycleFocus(1),
+    "mod+[": () => tabs.cycleFocus(-1),
     "ctrl+tab": () => tabs.cycle(1),
     "ctrl+shift+tab": () => tabs.cycle(-1),
     ...Object.fromEntries(Array.from({ length: 9 }, (_, i) => [`mod+${i + 1}`, () => tabs.activateIndex(i)])),
