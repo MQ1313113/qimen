@@ -132,7 +132,9 @@ export type Prompt =
       name: string;
       instructions: string;
       prompts: KiPrompt[];
-    };
+    }
+  | { type: "zmodemReceive"; fileName: string; size: number; defaultDir: string }
+  | { type: "zmodemSend" };
 
 export interface PromptEvent {
   id: string;

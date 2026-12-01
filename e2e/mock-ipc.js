@@ -182,6 +182,17 @@
           return;
         }
         if (line.startsWith("echo ")) out += line.slice(5) + "\r\n";
+        if (line.startsWith("sz ") || line === "rz") {
+          // 模拟 ZMODEM：询问保存位置 / 文件，然后在终端里打印完成
+          const prompt = line === "rz" ? { type: "zmodemSend" } : { type: "zmodemReceive", fileName: line.slice(3), size: 2048, defaultDir: "/Users/test/Downloads" };
+          ask(sessionId, prompt).then((a) => {
+            db.answers.push(a);
+            const text = a.type === "cancel" ? "传输已取消\r\n" : line === "rz" ? `发送完成：${a.values.length} 个文件\r\n` : `接收完成 → ${a.value}\r\n`;
+            pushChannel(s.output, bytes(text + "root:~# "));
+          });
+          pushChannel(s.output, bytes(out));
+          return;
+        }
         pushChannel(s.output, bytes(out + "root:~# "));
       } else {
         pushChannel(s.output, bytes(data));
@@ -269,7 +280,8 @@
     "plugin:path|resolve_directory": ({ directory }) => (directory === 7 ? "/Users/test/Downloads" : "/Users/test"),
     "plugin:dialog|save": ({ options }) => `/Users/test/Downloads/${(options?.defaultPath ?? "file").split("/").pop()}`,
     "plugin:path|join": ({ paths }) => paths.join("/").replace(/\/+/g, "/"),
-    "plugin:dialog|open": () => "/Users/test/.ssh/id_ed25519",
+    "plugin:dialog|open": ({ options }) =>
+      options?.directory ? "/Users/test/Downloads" : options?.multiple ? ["/Users/test/.ssh/id_ed25519", "/Users/test/b.txt"] : "/Users/test/.ssh/id_ed25519",
     "plugin:event|listen": ({ event, handler }) => {
       if (!listeners.has(event)) listeners.set(event, new Set());
       listeners.get(event).add(handler);

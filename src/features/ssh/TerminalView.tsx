@@ -392,6 +392,14 @@ export function TerminalView({
     else s.findPrevious(searchText, opts);
   };
 
+  // 弹框（指纹 / 密码 / rz/sz 文件选择）关闭后把键盘焦点还给终端
+  const hasPrompt = usePrompts((s) => s.queue.some((p) => p.sessionId.startsWith(`${tabId}:`)));
+  const hadPrompt = useRef(false);
+  useEffect(() => {
+    if (hadPrompt.current && !hasPrompt && focused) requestAnimationFrame(() => termRef.current?.focus());
+    hadPrompt.current = hasPrompt;
+  }, [hasPrompt, focused]);
+
   // App 在焦点位于终端时把「查找」快捷键转发为这个事件（只有焦点窗格响应）
   useEffect(() => {
     if (!focused) return;

@@ -54,6 +54,14 @@ pub enum Prompt {
         instructions: String,
         prompts: Vec<KiPrompt>,
     },
+    /// 远端执行了 sz：询问保存目录（回答 Text = 目录路径）
+    ZmodemReceive {
+        file_name: String,
+        size: u64,
+        default_dir: String,
+    },
+    /// 远端执行了 rz：询问要发送的文件（回答 Texts = 本地路径列表）
+    ZmodemSend,
 }
 
 #[derive(Deserialize)]

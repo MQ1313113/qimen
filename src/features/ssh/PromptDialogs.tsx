@@ -1,5 +1,5 @@
 import { ShieldAlert, ShieldQuestion } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { Button, Checkbox, Field, Modal, TextInput } from "../../components/ui";
 import type { Answer, PromptEvent } from "../../lib/ipc";
@@ -46,7 +46,58 @@ function PromptDialog({ event, onAnswer }: { event: PromptEvent; onAnswer: (a: A
       );
     case "keyboardInteractive":
       return <InteractiveDialog prompt={p} onAnswer={onAnswer} />;
+    case "zmodemReceive":
+      return <ZmodemPicker key={event.id} mode="receive" fileName={p.fileName} size={p.size} defaultDir={p.defaultDir} onAnswer={onAnswer} />;
+    case "zmodemSend":
+      return <ZmodemPicker key={event.id} mode="send" onAnswer={onAnswer} />;
   }
+}
+
+/** 服务器执行了 sz / rz：直接弹系统文件框选择保存目录 / 要发送的文件 */
+function ZmodemPicker(props: {
+  mode: "receive" | "send";
+  fileName?: string;
+  size?: number;
+  defaultDir?: string;
+  onAnswer: (a: Answer) => void;
+}) {
+  const { mode, fileName, size, defaultDir, onAnswer } = props;
+  const asked = useRef(false);
+  useEffect(() => {
+    if (asked.current) return;
+    asked.current = true;
+    (async () => {
+      const { open } = await import("@tauri-apps/plugin-dialog");
+      if (mode === "receive") {
+        const dir = await open({ directory: true, multiple: false, defaultPath: defaultDir, title: `保存 ${fileName ?? ""} 到…` }).catch(() => null);
+        onAnswer(typeof dir === "string" ? { type: "text", value: dir, remember: false } : { type: "cancel" });
+      } else {
+        const files = await open({ directory: false, multiple: true, title: "选择要发送到服务器的文件" }).catch(() => null);
+        const list = Array.isArray(files) ? files : files ? [files] : [];
+        onAnswer(list.length ? { type: "texts", values: list } : { type: "cancel" });
+      }
+    })();
+  }, [mode, fileName, defaultDir, onAnswer]);
+  return (
+    <Modal open onOpenChange={() => {}} title={mode === "receive" ? "服务器正在发送文件（sz）" : "服务器正在等待接收文件（rz）"} width={400}>
+      <div className="text-[12px] leading-relaxed">
+        {mode === "receive" ? (
+          <>
+            {fileName}（{formatBytes(size ?? 0)}）<br />
+            请在弹出的窗口中选择保存位置。取消则中止传输。
+          </>
+        ) : (
+          <>请在弹出的窗口中选择要发送的文件（可多选）。取消则中止传输。</>
+        )}
+      </div>
+    </Modal>
+  );
+}
+
+function formatBytes(n: number): string {
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / 1024 / 1024).toFixed(1)} MB`;
 }
 
 function HostKeyDialog({

@@ -17,7 +17,7 @@ use zeroize::Zeroizing;
 use super::client::{AuthSpec, ConnectCtx, HopSpec, connect_chain};
 use super::known_hosts::KnownHosts;
 use super::prompt::testing::ScriptedAsker;
-use super::prompt::{Answer, Prompt};
+use super::prompt::{Answer, Asker, Prompt};
 use super::session::{CloseReason, Flow, Input, PtyOptions, run_shell};
 
 fn keys_dir() -> PathBuf {
@@ -138,6 +138,17 @@ fn accept(save: bool) -> Answer {
 
 /// 打开 shell，依次发送命令，收集全部输出直到会话结束。ack=false 时模拟前端不确认（测背压）。
 async fn shell(hops: &[HopSpec], ctx: &ConnectCtx, encoding: &str, script: &str) -> (CloseReason, String, Vec<u8>) {
+    shell_with(hops, ctx, encoding, script, ctx.asker.clone(), std::env::temp_dir()).await
+}
+
+async fn shell_with(
+    hops: &[HopSpec],
+    ctx: &ConnectCtx,
+    encoding: &str,
+    script: &str,
+    asker: Arc<dyn Asker>,
+    download_dir: PathBuf,
+) -> (CloseReason, String, Vec<u8>) {
     let link = Arc::new(connect_chain(hops, ctx).await.expect("连接失败"));
     let out = Arc::new(Mutex::new(Vec::<u8>::new()));
     let flow = Arc::new(Flow::default());
@@ -162,11 +173,17 @@ async fn shell(hops: &[HopSpec], ctx: &ConnectCtx, encoding: &str, script: &str)
             let _ = tx.send(Input::Data(p)).await;
         }
     });
-    let opts = PtyOptions { cols: 120, rows: 40, encoding: encoding.into(), session_tag: "itest".into() };
-    let (reason, msg) =
-        tokio::time::timeout(Duration::from_secs(60), run_shell(link.clone(), opts, chan, Arc::new(|_| {}), flow, rx))
-            .await
-            .expect("会话超时");
+    let opts =
+        PtyOptions { cols: 120, rows: 40, encoding: encoding.into(), session_tag: "itest".into(), download_dir, asker };
+    let (reason, msg) = match tokio::time::timeout(
+        Duration::from_secs(60),
+        run_shell(link.clone(), opts, chan, Arc::new(|_| {}), flow, rx),
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err(_) => panic!("会话超时；已收到的输出：\n{}", String::from_utf8_lossy(&out.lock().unwrap())),
+    };
     link.disconnect().await;
     let bytes = out.lock().unwrap().clone();
     (reason, msg, bytes)
@@ -791,4 +808,88 @@ async fn detect_cwd_without_proc_returns_none() {
         assert_eq!(r, None);
     }
     assert!(sftp::detect_cwd(&link, sftp::Names::new("UTF-8"), "bad;rm -rf /").await.is_err());
+}
+
+// ---------------- rz / sz ----------------
+
+fn has_lrzsz() -> bool {
+    Command::new("sz").arg("--version").output().is_ok_and(|o| o.status.success())
+}
+
+#[tokio::test]
+#[ignore]
+async fn zmodem_sz_receive() {
+    if !has_lrzsz() {
+        eprintln!("跳过：未安装 lrzsz（brew install lrzsz）");
+        return;
+    }
+    let s = sshd("", "ed25519");
+    let e = env();
+    let c = ctx(&e, Arc::new(ScriptedAsker::new(vec![accept(false)])));
+    let src_dir = tempfile::tempdir().unwrap();
+    let dst_dir = tempfile::tempdir().unwrap();
+    let f1 = src_dir.path().join("报表 2026.bin");
+    let f2 = src_dir.path().join("small.txt");
+    write_pattern(&f1, 3 * 1024 * 1024 + 77);
+    std::fs::write(&f2, b"hello zmodem").unwrap();
+    // 保存目录由"用户"选择
+    let asker = Arc::new(ScriptedAsker::new(vec![Answer::Text {
+        value: Zeroizing::new(dst_dir.path().to_string_lossy().into_owned()),
+        remember: false,
+    }]));
+    let h = [hop("srv", s.port, key_auth("ed25519_plain", None))];
+    let script = format!("sz '{}' '{}'; echo SZ_EXIT=$?; exit\n", f1.display(), f2.display());
+    let (_, _, out) = shell_with(&h, &c, "UTF-8", &script, asker.clone(), std::env::temp_dir()).await;
+    let text = String::from_utf8_lossy(&out);
+    assert!(text.contains("接收完成：2 个文件"), "{text}");
+    assert!(text.contains("SZ_EXIT=0"), "{text}");
+    assert_eq!(sha256(&f1), sha256(&dst_dir.path().join("报表 2026.bin")));
+    assert_eq!(std::fs::read(dst_dir.path().join("small.txt")).unwrap(), b"hello zmodem");
+    assert!(
+        matches!(asker.asked.lock().unwrap()[0], Prompt::ZmodemReceive { ref file_name, .. } if file_name == "报表 2026.bin")
+    );
+    // 协议字节不应泄漏到终端
+    assert!(!text.contains("**\x18B"), "终端里不应出现 ZMODEM 原始帧");
+}
+
+#[tokio::test]
+#[ignore]
+async fn zmodem_rz_send_and_cancel() {
+    if !has_lrzsz() {
+        eprintln!("跳过：未安装 lrzsz");
+        return;
+    }
+    let s = sshd("", "ed25519");
+    let e = env();
+    let c = ctx(&e, Arc::new(ScriptedAsker::new(vec![accept(false)])));
+    let local = tempfile::tempdir().unwrap();
+    let remote = tempfile::tempdir().unwrap();
+    let f1 = local.path().join("upload-1.bin");
+    let f2 = local.path().join("upload-2.txt");
+    write_pattern(&f1, 2 * 1024 * 1024 + 5);
+    std::fs::write(&f2, b"second").unwrap();
+    let asker = Arc::new(ScriptedAsker::new(vec![
+        Answer::Texts {
+            values: vec![
+                Zeroizing::new(f1.to_string_lossy().into_owned()),
+                Zeroizing::new(f2.to_string_lossy().into_owned()),
+            ],
+        },
+        // 第二次 rz：用户取消
+        Answer::Cancel,
+    ]));
+    let h = [hop("srv", s.port, key_auth("ed25519_plain", None))];
+    let script = format!(
+        "cd '{}' && rz -y; echo RZ_EXIT=$?; rz; echo RZ2_EXIT=$?; echo STILL_ALIVE; exit\n",
+        remote.path().display()
+    );
+    let (_, _, out) = shell_with(&h, &c, "UTF-8", &script, asker, std::env::temp_dir()).await;
+    let text = String::from_utf8_lossy(&out);
+    assert!(text.contains("发送完成：2 个文件"), "{text}");
+    assert!(text.contains("RZ_EXIT=0"), "{text}");
+    assert_eq!(sha256(&f1), sha256(&remote.path().join("upload-1.bin")));
+    assert_eq!(std::fs::read(remote.path().join("upload-2.txt")).unwrap(), b"second");
+    // 取消后 rz 退出，shell 继续可用
+    assert!(text.contains("已取消"), "{text}");
+    assert!(text.contains("STILL_ALIVE"), "{text}");
 }

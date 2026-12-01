@@ -1,7 +1,13 @@
 import { expect, test, type Page } from "@playwright/test";
 import path from "node:path";
 
-type MockDb = { dropLatest: () => void; sessionIds: string[]; connections: { name: string; host: string; port: number; username: string; options: Record<string, unknown> }[]; revealed?: string };
+type MockDb = {
+  dropLatest: () => void;
+  sessionIds: string[];
+  connections: { name: string; host: string; port: number; username: string; options: Record<string, unknown> }[];
+  revealed?: string;
+  answers: { type: string; value?: string; values?: string[]; remember?: boolean }[];
+};
 const mock = (page: Page) => page.evaluate(() => (window as unknown as { __QIMEN_MOCK__: MockDb }).__QIMEN_MOCK__);
 
 const termText = (page: Page) =>
@@ -140,4 +146,23 @@ test("分屏：⌘D 左右分屏复用连接，焦点切换，关闭窗格回到
   await expect(page.getByText("已连接", { exact: true })).toHaveCount(1);
   await page.keyboard.press("Meta+w");
   await expect(page.getByRole("dialog", { name: "关闭会话" })).toBeVisible();
+});
+
+test("rz/sz：服务器 sz 时弹出保存位置选择，rz 时弹出文件选择", async ({ page }) => {
+  await quickConnect(page, "z.local");
+  await page.locator(".xterm").click();
+  await page.keyboard.type("sz report.pdf");
+  await page.keyboard.press("Enter");
+  // 模拟的系统文件框立即返回，所以提示框一闪而过；只验证结果
+  await expect.poll(() => termText(page)).toContain("接收完成 → /Users/test/Downloads");
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+
+  await page.keyboard.type("rz");
+  await page.keyboard.press("Enter");
+  await expect.poll(() => termText(page)).toContain("发送完成：2 个文件");
+  const answers = (await mock(page)).answers.filter((a) => a.type !== "cancel" && a.type !== "accept");
+  expect(answers).toEqual([
+    { type: "text", value: "/Users/test/Downloads", remember: false },
+    { type: "texts", values: ["/Users/test/.ssh/id_ed25519", "/Users/test/b.txt"] },
+  ]);
 });

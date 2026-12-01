@@ -222,7 +222,15 @@ pub async fn ssh_open(
     let (tx, rx) = mpsc::channel(256);
     let flow = Arc::new(Flow::default());
     let link_slot: Arc<Mutex<Option<Arc<Link>>>> = Default::default();
-    let opts = PtyOptions { cols, rows, encoding: encoding.clone(), session_tag: session_id.clone() };
+    let download_dir = app.path().download_dir().unwrap_or_else(|_| std::env::temp_dir());
+    let opts = PtyOptions {
+        cols,
+        rows,
+        encoding: encoding.clone(),
+        session_tag: session_id.clone(),
+        download_dir,
+        asker: ssh.asker.clone(),
+    };
 
     // 内层任务做实际工作；外层任务等待它结束并汇报结果。
     // 内层 panic 或被中止（用户在连接阶段关闭标签）都只影响本会话。

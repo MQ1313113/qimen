@@ -11,6 +11,8 @@ use tauri::ipc::{Channel as IpcChannel, InvokeResponseBody};
 use tokio::sync::{Notify, mpsc};
 
 use super::client::Link;
+use super::prompt::Asker;
+use super::zmodem::{self, Detected, Detector, Mode, Note};
 
 /// 合并输出的时间窗口和大小上限：既不逐包发送（IPC 开销大），也不让用户感觉有延迟
 const FLUSH_INTERVAL: Duration = Duration::from_millis(16);
@@ -137,8 +139,55 @@ pub struct PtyOptions {
     pub cols: u32,
     pub rows: u32,
     pub encoding: String,
-    /// 会话标记，供「同步终端目录」在服务器上找到对应的 shell
+    /// 会话标记（= 会话 ID），供「同步终端目录」在服务器上找到对应的 shell，也用于弹框归属
     pub session_tag: String,
+    /// rz/sz 接收文件的默认目录
+    pub download_dir: std::path::PathBuf,
+    /// 询问用户（rz/sz 的保存位置 / 文件选择）
+    pub asker: Arc<dyn Asker>,
+}
+
+/// 把 shell 通道包装成 ZMODEM 引擎需要的收发接口
+struct ShellWire<'a> {
+    reader: &'a mut russh::ChannelReadHalf,
+    writer: &'a russh::ChannelWriteHalf<russh::client::Msg>,
+    output: &'a IpcChannel<InvokeResponseBody>,
+    /// 连接是否在传输中断开
+    eof: bool,
+}
+
+impl zmodem::Wire for ShellWire<'_> {
+    async fn send(&mut self, bytes: &[u8]) -> crate::error::AppResult<()> {
+        self.writer
+            .data_bytes(bytes.to_vec())
+            .await
+            .map_err(|_| crate::error::AppError::Ssh("发送失败，连接已断开".into()))
+    }
+
+    async fn recv(&mut self, timeout: Duration) -> Option<Vec<u8>> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            match tokio::time::timeout_at(deadline, self.reader.wait()).await {
+                Err(_) => return Some(Vec::new()),
+                Ok(Some(ChannelMsg::Data { data })) | Ok(Some(ChannelMsg::ExtendedData { data, .. })) => {
+                    return Some(data.to_vec());
+                }
+                Ok(Some(ChannelMsg::Eof)) | Ok(Some(ChannelMsg::Close)) | Ok(None) => {
+                    self.eof = true;
+                    return None;
+                }
+                Ok(Some(_)) => {}
+            }
+        }
+    }
+
+    fn note(&mut self, n: Note) {
+        let text = match n {
+            Note::Line(l) => format!("\r\x1b[2K\x1b[36m{l}\x1b[0m\r\n"),
+            Note::Progress(l) => format!("\r\x1b[2K\x1b[36m{l}\x1b[0m"),
+        };
+        let _ = self.output.send(InvokeResponseBody::Raw(text.into_bytes()));
+    }
 }
 
 /// 运行一个交互式 shell，直到退出或断线。返回结束原因和说明。
@@ -165,6 +214,7 @@ pub async fn run_shell(
     events(SessionEvent::Connected { route: link.route(), banner: link.banner.clone() });
 
     let (mut reader, writer) = channel.split();
+    let mut detector = Detector::default();
     let mut codec_in = Codec::new(&opts.encoding);
     let mut codec_out = Codec::new(&opts.encoding);
     let mut pending: Vec<u8> = Vec::with_capacity(FLUSH_BYTES);
@@ -208,7 +258,29 @@ pub async fn run_shell(
             _ = flow.wait_capacity(), if flow.inflight.load(Ordering::Acquire) >= HIGH_WATER => {},
             msg = reader.wait(), if flow.inflight.load(Ordering::Acquire) < HIGH_WATER => match msg {
                 Some(ChannelMsg::Data { data }) | Some(ChannelMsg::ExtendedData { data, .. }) => {
-                    codec_in.decode(&data, &mut pending);
+                    match detector.feed(&data) {
+                        Ok(text) => codec_in.decode(&text, &mut pending),
+                        Err(Detected { mode, before, rest }) => {
+                            // 进入 rz/sz 传输：先把标记前的输出和进度提示刷给终端
+                            codec_in.decode(&before, &mut pending);
+                            pending.extend_from_slice(b"\r\n");
+                            flush(&mut pending);
+                            let mut wire = ShellWire { reader: &mut reader, writer: &writer, output: &output, eof: false };
+                            let outcome = match mode {
+                                Mode::Receive => zmodem::receive(&mut wire, &rest, opts.asker.as_ref(), &opts.session_tag, &opts.download_dir).await,
+                                Mode::Send => zmodem::send(&mut wire, &rest, opts.asker.as_ref(), &opts.session_tag).await,
+                            };
+                            let eof = wire.eof;
+                            let color = if outcome.ok { "\x1b[32m" } else { "\x1b[31m" };
+                            pending.extend_from_slice(format!("\r\x1b[2K{color}{}\x1b[0m\r\n", outcome.message).as_bytes());
+                            tracing::info!(session = %opts.session_tag, ?mode, ok = outcome.ok, files = outcome.files, bytes = outcome.bytes, "ZMODEM：{}", outcome.message);
+                            if eof {
+                                flush(&mut pending);
+                                break (CloseReason::Disconnected, "连接已断开".to_string());
+                            }
+                            detector = Detector::default();
+                        }
+                    }
                     if pending.len() >= FLUSH_BYTES && !flush(&mut pending) {
                         break (CloseReason::Closed, "终端已关闭".to_string());
                     }
@@ -219,6 +291,7 @@ pub async fn run_shell(
                     break (CloseReason::Exited, format!("shell 被信号 {signal_name:?} 终止"));
                 }
                 Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => {
+                    codec_in.decode(&detector.drain(), &mut pending);
                     flush(&mut pending);
                     break match exit_status {
                         Some(0) => (CloseReason::Exited, "会话已结束".to_string()),
