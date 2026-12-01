@@ -21,6 +21,10 @@ function asText(v: unknown): string {
   return typeof v === "string" ? v : JSON.stringify(v, null, 2);
 }
 
+const KEYS_WIDTH_KEY = "qimen.redis.keysWidth";
+const KEYS_MIN = 200;
+const KEYS_MAX = 720;
+
 const TYPE_LABEL: Record<string, string> = {
   string: "String",
   hash: "Hash",
@@ -66,6 +70,31 @@ export function RedisView({ conn, active }: { conn: Connection; active: boolean 
   const consoleRef = useRef<HTMLDivElement>(null);
 
   const guard = useRef(0);
+
+  // 左侧键栏宽度：可拖拽，记在本地
+  const [keysWidth, setKeysWidth] = useState(() => {
+    const n = Number(localStorage.getItem(KEYS_WIDTH_KEY));
+    return n >= KEYS_MIN && n <= KEYS_MAX ? n : 340;
+  });
+  const startResize = (e: React.MouseEvent) => {
+    e.preventDefault();
+    const startX = e.clientX;
+    const startW = keysWidth;
+    let w = startW;
+    const onMove = (ev: MouseEvent) => {
+      w = Math.min(KEYS_MAX, Math.max(KEYS_MIN, startW + ev.clientX - startX));
+      setKeysWidth(w);
+    };
+    const onUp = () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+      document.body.style.cursor = "";
+      localStorage.setItem(KEYS_WIDTH_KEY, String(w));
+    };
+    document.body.style.cursor = "col-resize";
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  };
 
   useEffect(() => {
     const gen = ++guard.current;
@@ -277,7 +306,7 @@ export function RedisView({ conn, active }: { conn: Connection; active: boolean 
 
       <div className="flex min-h-0 flex-1">
         {/* 左侧 key 树 */}
-        <div className="flex w-[280px] shrink-0 flex-col border-r border-line bg-panel">
+        <div className="flex shrink-0 flex-col bg-panel" style={{ width: keysWidth }}>
           <div className="flex items-center gap-1 border-b border-line px-2 py-1.5">
             <div className="relative flex-1">
               <Search size={13} className="pointer-events-none absolute top-1/2 left-2 -translate-y-1/2 text-muted" />
@@ -326,6 +355,14 @@ export function RedisView({ conn, active }: { conn: Connection; active: boolean 
             </div>
           )}
         </div>
+
+        <div
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="调整键栏宽度"
+          className="w-1 shrink-0 cursor-col-resize border-r border-line hover:bg-accent/40"
+          onMouseDown={startResize}
+        />
 
         {/* 右侧值 */}
         <div className="flex min-w-0 flex-1 flex-col">

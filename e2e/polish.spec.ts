@@ -436,3 +436,35 @@ test("Redis 浏览器：连接、键树、各类型查看与编辑、切库、�
   const m2 = await page.evaluate(() => (window as unknown as { __QIMEN_MOCK__: { redisConnected: string[] } }).__QIMEN_MOCK__);
   expect(m2.redisConnected).toHaveLength(0);
 });
+
+test("Redis 键栏：拖拽分隔条调宽并记住", async ({ page }) => {
+  await page.getByTitle("新建连接").click();
+  const dlg = page.getByRole("dialog");
+  await dlg.locator("select").first().selectOption("redis");
+  await dlg.getByPlaceholder("例如：生产-订单库").fill("cache");
+  await dlg.getByPlaceholder("IP 或域名").fill("r.local");
+  await dlg.getByRole("button", { name: "保存" }).click();
+  await expect(dlg).toBeHidden();
+  await page.getByRole("treeitem", { name: /cache/ }).dblclick();
+  const tree = page.getByRole("tree", { name: "Redis 键" });
+  await expect(tree).toBeVisible();
+  const before = (await tree.boundingBox())!.width;
+  expect(before).toBeGreaterThanOrEqual(300);
+
+  const sep = page.getByRole("separator", { name: "调整键栏宽度" });
+  const b = (await sep.boundingBox())!;
+  await page.mouse.move(b.x + 1, b.y + 100);
+  await page.mouse.down();
+  await page.mouse.move(b.x + 161, b.y + 100, { steps: 8 });
+  await page.mouse.up();
+  const after = (await tree.boundingBox())!.width;
+  expect(Math.round(after - before)).toBe(160);
+  expect(await page.evaluate(() => localStorage.getItem("qimen.redis.keysWidth"))).toBe(String(Math.round(after)));
+
+  // 关掉再打开（视图重新挂载、重读本地存储）后保持
+  await page.getByRole("tab").getByLabel("关闭标签").click();
+  await expect(page.getByText("QIMEN")).toBeVisible();
+  await page.getByRole("treeitem", { name: /cache/ }).dblclick();
+  const again = (await page.getByRole("tree", { name: "Redis 键" }).boundingBox())!.width;
+  expect(Math.round(again)).toBe(Math.round(after));
+});
