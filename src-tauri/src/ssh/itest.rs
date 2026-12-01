@@ -65,7 +65,8 @@ fn sshd(extra: &str, host_key_type: &str) -> Sshd {
             // sshd 以第一次出现的配置为准，所以覆盖项放在最前面
             "{extra}\nPort {port}\nListenAddress 127.0.0.1\nHostKey {}\nPidFile {}\nAuthorizedKeysFile {}\n\
              StrictModes no\nUsePAM no\nPasswordAuthentication no\nKbdInteractiveAuthentication no\n\
-             PubkeyAuthentication yes\nAllowTcpForwarding yes\nAcceptEnv LANG LC_*\nLogLevel QUIET\n",
+             PubkeyAuthentication yes\nAllowTcpForwarding yes\nAcceptEnv LANG LC_*\nLogLevel QUIET\n\
+             Subsystem sftp internal-sftp\n",
             hk.display(),
             dir.path().join("pid").display(),
             ak.display()
@@ -521,4 +522,273 @@ async fn shared_link_pool() {
     let d = pool.forward("conn-1", "127.0.0.1", echo, connect).await.unwrap();
     assert_eq!(logins.load(Ordering::SeqCst), 2);
     assert_eq!(roundtrip(d.local_port, b"D").await, b"D");
+}
+
+// ---------------- SFTP ----------------
+
+use super::client::Link;
+use crate::ssh::sftp::{self, Direction, OnExists, TransferEvent, TransferRequest};
+
+fn sha256(path: &std::path::Path) -> String {
+    use sha2::Digest;
+    let mut h = sha2::Sha256::new();
+    h.update(std::fs::read(path).unwrap());
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn write_pattern(path: &std::path::Path, len: usize) {
+    let data: Vec<u8> = (0..len as u32).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8).collect();
+    std::fs::write(path, data).unwrap();
+}
+
+async fn sftp_link() -> (Sshd, Env, Arc<Link>) {
+    let s = sshd("", "ed25519");
+    let e = env();
+    let c = ctx(&e, Arc::new(ScriptedAsker::new(vec![accept(false)])));
+    let link = Arc::new(connect_chain(&[hop("srv", s.port, key_auth("ed25519_plain", None))], &c).await.unwrap());
+    (s, e, link)
+}
+
+/// 收集传输事件
+fn progress_channel() -> (IpcChannel<TransferEvent>, Arc<Mutex<Vec<TransferEvent>>>) {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let ev = events.clone();
+    let ch = IpcChannel::new(move |body| {
+        if let InvokeResponseBody::Json(j) = body {
+            // 事件以 JSON 送出；这里反序列化回来便于断言
+            let v: serde_json::Value = serde_json::from_str(&j).unwrap();
+            ev.lock().unwrap().push(serde_json::from_value(v).unwrap());
+        }
+        Ok(())
+    });
+    (ch, events)
+}
+
+async fn transfer(
+    h: &Arc<sftp::SftpHandle>,
+    dir: Direction,
+    local: &std::path::Path,
+    remote: &str,
+    on_exists: OnExists,
+) -> Vec<TransferEvent> {
+    let (ch, events) = progress_channel();
+    let req = TransferRequest { direction: dir, local: local.to_path_buf(), remote: remote.to_string(), on_exists };
+    tokio::time::timeout(Duration::from_secs(120), sftp::run_transfer(h.clone(), req, ch)).await.expect("传输超时");
+    events.lock().unwrap().clone()
+}
+
+fn last_done(events: &[TransferEvent]) -> (u64, u64, u64) {
+    match events.last() {
+        Some(TransferEvent::Done { transferred, files_done, files_skipped }) => {
+            (*transferred, *files_done, *files_skipped)
+        }
+        other => panic!("传输未成功结束：{other:?}"),
+    }
+}
+
+#[tokio::test]
+#[ignore]
+async fn sftp_browse_and_file_ops() {
+    let (_s, _e, link) = sftp_link().await;
+    let h = Arc::new(sftp::open(&link, "UTF-8").await.unwrap());
+    let home = sftp::home(&h).await.unwrap();
+    assert!(home.starts_with('/'));
+
+    let root = tempfile::tempdir().unwrap();
+    let base = root.path().to_string_lossy().into_owned();
+    std::fs::write(root.path().join("a.txt"), b"hello").unwrap();
+    std::fs::create_dir(root.path().join("sub")).unwrap();
+    std::fs::write(root.path().join("sub/inner.log"), b"x").unwrap();
+    std::os::unix::fs::symlink("sub", root.path().join("link-to-sub")).unwrap();
+    std::os::unix::fs::symlink("a.txt", root.path().join("link-to-file")).unwrap();
+
+    let listing = sftp::list(&h, &base).await.unwrap();
+    let find = |n: &str| listing.entries.iter().find(|e| e.name == n).unwrap_or_else(|| panic!("缺少 {n}")).clone();
+    assert_eq!(find("a.txt").kind, "file");
+    assert_eq!(find("a.txt").size, 5);
+    assert!(find("a.txt").mtime.is_some());
+    assert_eq!(find("sub").kind, "dir");
+    let l = find("link-to-sub");
+    assert_eq!((l.kind, l.link_is_dir, l.link_target.as_deref()), ("symlink", true, Some("sub")));
+    assert!(!find("link-to-file").link_is_dir);
+    // macOS 的 /var 是 /private/var 的链接：条目路径以规范化后的目录为前缀
+    assert!(listing.entries.iter().all(|e| e.path.starts_with(&listing.path)), "{listing:?}");
+
+    // 相对路径 / `..` 会被规范化
+    let up = sftp::list(&h, &format!("{base}/sub/..")).await.unwrap();
+    assert_eq!(up.path, listing.path);
+
+    sftp::mkdir(&h, &format!("{base}/newdir")).await.unwrap();
+    assert!(root.path().join("newdir").is_dir());
+    sftp::rename(&h, &format!("{base}/a.txt"), &format!("{base}/newdir/b.txt")).await.unwrap();
+    assert!(root.path().join("newdir/b.txt").exists());
+    sftp::chmod(&h, &format!("{base}/newdir/b.txt"), 0o600).await.unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(std::fs::metadata(root.path().join("newdir/b.txt")).unwrap().permissions().mode() & 0o777, 0o600);
+
+    // 递归删除：含子目录和符号链接（只删链接，不动目标）
+    std::fs::create_dir_all(root.path().join("sub/deep/deeper")).unwrap();
+    std::fs::write(root.path().join("sub/deep/deeper/f"), b"1").unwrap();
+    std::os::unix::fs::symlink(root.path().join("newdir"), root.path().join("sub/link-out")).unwrap();
+    sftp::remove(&h, &format!("{base}/sub")).await.unwrap();
+    assert!(!root.path().join("sub").exists());
+    assert!(root.path().join("newdir/b.txt").exists(), "符号链接目标不应被删除");
+
+    let err = sftp::list(&h, &format!("{base}/nope")).await.err().unwrap();
+    assert!(err.to_string().contains("不存在"), "{err}");
+    let err = sftp::remove(&h, "/etc/hosts").await.err().unwrap();
+    assert!(err.to_string().contains("权限"), "{err}");
+}
+
+#[tokio::test]
+#[ignore]
+async fn sftp_transfer_roundtrip_resume_and_policies() {
+    let (_s, _e, link) = sftp_link().await;
+    let h = Arc::new(sftp::open(&link, "UTF-8").await.unwrap());
+    let local = tempfile::tempdir().unwrap();
+    let remote = tempfile::tempdir().unwrap();
+    let rbase = remote.path().to_string_lossy().into_owned();
+
+    // 上传 5MB → 下载 → 校验
+    let src = local.path().join("big.bin");
+    write_pattern(&src, 5 * 1024 * 1024 + 123);
+    let ev = transfer(&h, Direction::Upload, &src, &format!("{rbase}/big.bin"), OnExists::Overwrite).await;
+    assert!(
+        matches!(ev[0], TransferEvent::Start { total_bytes, total_files: 1 } if total_bytes == 5 * 1024 * 1024 + 123)
+    );
+    assert!(ev.iter().any(|e| matches!(e, TransferEvent::Progress { .. })), "应有进度事件");
+    assert_eq!(last_done(&ev), (5 * 1024 * 1024 + 123, 1, 0));
+    assert_eq!(sha256(&src), sha256(&remote.path().join("big.bin")));
+
+    let dst = local.path().join("down.bin");
+    let ev = transfer(&h, Direction::Download, &dst, &format!("{rbase}/big.bin"), OnExists::Overwrite).await;
+    assert_eq!(last_done(&ev).1, 1);
+    assert_eq!(sha256(&src), sha256(&dst));
+
+    // 下载续传：本地只剩前 1MB
+    let partial = std::fs::read(&dst).unwrap()[..1024 * 1024].to_vec();
+    std::fs::write(&dst, &partial).unwrap();
+    let ev = transfer(&h, Direction::Download, &dst, &format!("{rbase}/big.bin"), OnExists::Resume).await;
+    assert_eq!(last_done(&ev).1, 1);
+    assert_eq!(sha256(&src), sha256(&dst), "续传后内容应完整一致");
+
+    // 上传续传：远端只剩前 2MB
+    let rfile = remote.path().join("big.bin");
+    let partial = std::fs::read(&rfile).unwrap()[..2 * 1024 * 1024].to_vec();
+    std::fs::write(&rfile, &partial).unwrap();
+    let ev = transfer(&h, Direction::Upload, &src, &format!("{rbase}/big.bin"), OnExists::Resume).await;
+    assert_eq!(last_done(&ev).1, 1);
+    assert_eq!(sha256(&src), sha256(&rfile));
+
+    // 已完整：Resume 跳过；Skip 跳过；Rename 生成 "(1)"
+    assert_eq!(
+        last_done(&transfer(&h, Direction::Upload, &src, &format!("{rbase}/big.bin"), OnExists::Resume).await).2,
+        1
+    );
+    assert_eq!(
+        last_done(&transfer(&h, Direction::Upload, &src, &format!("{rbase}/big.bin"), OnExists::Skip).await).2,
+        1
+    );
+    transfer(&h, Direction::Upload, &src, &format!("{rbase}/big.bin"), OnExists::Rename).await;
+    assert!(remote.path().join("big (1).bin").exists());
+    transfer(&h, Direction::Download, &dst, &format!("{rbase}/big.bin"), OnExists::Rename).await;
+    assert!(local.path().join("down (1).bin").exists());
+
+    // 目录上传 / 下载保持结构
+    let tree = local.path().join("tree");
+    std::fs::create_dir_all(tree.join("x/y")).unwrap();
+    std::fs::write(tree.join("root.txt"), b"r").unwrap();
+    std::fs::write(tree.join("x/y/leaf.txt"), b"leaf").unwrap();
+    std::fs::write(tree.join("x/中文 文件.txt"), "中文".as_bytes()).unwrap();
+    let ev = transfer(&h, Direction::Upload, &tree, &format!("{rbase}/tree"), OnExists::Overwrite).await;
+    assert_eq!(last_done(&ev).1, 3);
+    assert_eq!(std::fs::read(remote.path().join("tree/x/y/leaf.txt")).unwrap(), b"leaf");
+    assert_eq!(std::fs::read_to_string(remote.path().join("tree/x/中文 文件.txt")).unwrap(), "中文");
+    let back = local.path().join("tree-back");
+    let ev = transfer(&h, Direction::Download, &back, &format!("{rbase}/tree"), OnExists::Overwrite).await;
+    assert_eq!(last_done(&ev).1, 3);
+    assert_eq!(std::fs::read(back.join("x/y/leaf.txt")).unwrap(), b"leaf");
+
+    // 远端不存在：错误事件
+    let ev = transfer(&h, Direction::Download, &dst, &format!("{rbase}/missing"), OnExists::Overwrite).await;
+    assert!(
+        matches!(ev.last(), Some(TransferEvent::Error { message, .. }) if message.contains("不存在")),
+        "{:?}",
+        ev.last()
+    );
+}
+
+#[tokio::test]
+#[ignore]
+async fn sftp_cancel_mid_transfer() {
+    let (_s, _e, link) = sftp_link().await;
+    let h = Arc::new(sftp::open(&link, "UTF-8").await.unwrap());
+    let local = tempfile::tempdir().unwrap();
+    let remote = tempfile::tempdir().unwrap();
+    let src = local.path().join("huge.bin");
+    write_pattern(&src, 40 * 1024 * 1024);
+    let (ch, events) = progress_channel();
+    let req = TransferRequest {
+        direction: Direction::Upload,
+        local: src.clone(),
+        remote: format!("{}/huge.bin", remote.path().display()),
+        on_exists: OnExists::Overwrite,
+    };
+    let task = tokio::spawn(sftp::run_transfer(h.clone(), req, ch));
+    // 等到有进度再取消
+    for _ in 0..200 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        if events.lock().unwrap().iter().any(|e| matches!(e, TransferEvent::Progress { .. })) {
+            break;
+        }
+    }
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    let len = std::fs::metadata(remote.path().join("huge.bin")).map(|m| m.len()).unwrap_or(0);
+    assert!(len < 40 * 1024 * 1024, "取消后不应传完");
+    // 取消后 SFTP 会话仍可用
+    sftp::home(&h).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore]
+async fn sftp_gbk_filenames() {
+    use std::os::unix::ffi::OsStrExt;
+    let (_s, _e, link) = sftp_link().await;
+    let h = Arc::new(sftp::open(&link, "GBK").await.unwrap());
+    let remote = tempfile::tempdir().unwrap();
+    // 服务器上一个 GBK 编码文件名的文件（模拟老的 GBK 系统）
+    let (gbk, _, _) = encoding_rs::GBK.encode("报表.txt");
+    let raw_name = std::ffi::OsStr::from_bytes(&gbk);
+    if let Err(e) = std::fs::write(remote.path().join(raw_name), b"gbk") {
+        // macOS（APFS）不允许非 UTF-8 文件名，这条只能在 Linux 服务器上跑；编码往返由 names_roundtrip_gbk 单元测试覆盖
+        eprintln!("跳过：本机文件系统不支持 GBK 文件名（{e}）");
+        return;
+    }
+
+    let listing = sftp::list(&h, &remote.path().to_string_lossy()).await.unwrap();
+    let e = listing.entries.iter().find(|e| e.name == "报表.txt").expect("GBK 文件名应被正确解码");
+    // 用解码后的路径操作，底层按 GBK 编回去
+    let local = tempfile::tempdir().unwrap();
+    let dst = local.path().join("out.txt");
+    let ev = transfer(&h, Direction::Download, &dst, &e.path, OnExists::Overwrite).await;
+    assert_eq!(last_done(&ev).1, 1);
+    assert_eq!(std::fs::read(&dst).unwrap(), b"gbk");
+    sftp::rename(&h, &e.path, &format!("{}/月报.txt", remote.path().display())).await.unwrap();
+    let (gbk2, _, _) = encoding_rs::GBK.encode("月报.txt");
+    assert!(remote.path().join(std::ffi::OsStr::from_bytes(&gbk2)).exists(), "重命名应以 GBK 写入");
+}
+
+#[tokio::test]
+#[ignore]
+async fn detect_cwd_without_proc_returns_none() {
+    // macOS 没有 /proc：应返回 None 而不是报错（Linux 路径由 pick_cwd 单元测试覆盖）
+    let (_s, _e, link) = sftp_link().await;
+    let r = sftp::detect_cwd(&link, sftp::Names::new("UTF-8"), "itest").await.unwrap();
+    if std::path::Path::new("/proc/self").exists() {
+        eprintln!("Linux 上的结果：{r:?}");
+    } else {
+        assert_eq!(r, None);
+    }
+    assert!(sftp::detect_cwd(&link, sftp::Names::new("UTF-8"), "bad;rm -rf /").await.is_err());
 }

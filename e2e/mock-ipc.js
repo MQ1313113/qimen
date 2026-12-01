@@ -1,6 +1,43 @@
 // 浏览器内模拟 Tauri 后端（与 src-tauri/src/commands.rs、ssh/manager.rs 行为对齐），供 Playwright 在 WebKit 中测试前端。
 (() => {
-  const db = { groups: [], connections: [], secrets: {}, sshWrites: [], answers: [], closed: [] };
+  const now = Math.floor(Date.now() / 1000);
+  const entry = (name, kind, size = 0, extra = {}) => ({
+    name,
+    kind,
+    size,
+    mtime: now - 3600,
+    mode: kind === "dir" ? 0o755 : 0o644,
+    owner: "root",
+    group: "root",
+    linkTarget: null,
+    linkIsDir: false,
+    ...extra,
+  });
+  const db = {
+    groups: [],
+    connections: [],
+    secrets: {},
+    sshWrites: [],
+    answers: [],
+    closed: [],
+    transfers: [],
+    cancelledTransfers: new Set(),
+    fs: {
+      "/": [entry("home", "dir"), entry("etc", "dir"), entry("var", "dir")],
+      "/home": [entry("mm5dps2", "dir")],
+      "/home/u": [
+        entry("app", "dir"),
+        entry(".bashrc", "file", 3771),
+        entry("报表.xlsx", "file", 1048576),
+        entry("notes.txt", "file", 42),
+        entry("link-logs", "symlink", 0, { linkTarget: "/var/log", linkIsDir: true }),
+      ],
+      "/home/u/app": [entry("server.py", "file", 2048)],
+      "/etc": [entry("hosts", "file", 220)],
+      "/var": [entry("log", "dir")],
+      "/var/log": [entry("syslog", "file", 999999)],
+    },
+  };
   let n = 0;
   const id = () => `id-${++n}`;
   const err = (code, message) => Promise.reject({ code, message });
@@ -162,8 +199,71 @@
       return !!r;
     },
 
+    // ---- SFTP（内存文件树）----
+    sftp_home: () => "/home/u",
+    sftp_list: ({ path }) => {
+      const p = path.replace(/\/+$/, "") || "/";
+      let norm = p.endsWith("/..") ? p.split("/").slice(0, -2).join("/") || "/" : p;
+      // 与真实后端一致：路径会被规范化，符号链接解析为目标
+      const dir = norm.slice(0, norm.lastIndexOf("/")) || "/";
+      const leaf = db.fs[dir]?.find((e) => e.name === norm.slice(norm.lastIndexOf("/") + 1));
+      if (leaf?.linkTarget) norm = leaf.linkTarget;
+      if (!db.fs[norm]) return err("ssh", "文件或目录不存在");
+      return {
+        path: norm,
+        entries: db.fs[norm].map((e) => ({ ...e, path: `${norm === "/" ? "" : norm}/${e.name}` })),
+      };
+    },
+    sftp_mkdir: ({ path }) => {
+      const dir = path.slice(0, path.lastIndexOf("/")) || "/";
+      const name = path.slice(path.lastIndexOf("/") + 1);
+      db.fs[dir].push(entry(name, "dir"));
+      db.fs[path] = [];
+    },
+    sftp_rename: ({ from, to }) => {
+      const dir = from.slice(0, from.lastIndexOf("/")) || "/";
+      const e = db.fs[dir].find((x) => x.name === from.slice(from.lastIndexOf("/") + 1));
+      e.name = to.slice(to.lastIndexOf("/") + 1);
+    },
+    sftp_remove: ({ path }) => {
+      const dir = path.slice(0, path.lastIndexOf("/")) || "/";
+      db.fs[dir] = db.fs[dir].filter((x) => x.name !== path.slice(path.lastIndexOf("/") + 1));
+      delete db.fs[path];
+    },
+    sftp_chmod: ({ path, mode }) => {
+      const dir = path.slice(0, path.lastIndexOf("/")) || "/";
+      db.fs[dir].find((x) => x.name === path.slice(path.lastIndexOf("/") + 1)).mode = mode;
+    },
+    sftp_transfer: ({ transferId, direction, local, remote, progress }) => {
+      db.transfers.push({ transferId, direction, local, remote });
+      const total = 3 * 1024 * 1024;
+      pushChannel(progress, { type: "start", totalBytes: total, totalFiles: 1 });
+      let sent = 0;
+      const tick = () => {
+        if (db.cancelledTransfers.has(transferId)) return pushChannel(progress, { type: "cancelled", transferred: sent });
+        sent = Math.min(total, sent + total / 4);
+        if (sent < total) {
+          pushChannel(progress, { type: "progress", transferred: sent, totalBytes: total, current: remote, filesDone: 0 });
+          setTimeout(tick, 40);
+        } else {
+          if (direction === "upload") {
+            const dir = remote.slice(0, remote.lastIndexOf("/")) || "/";
+            db.fs[dir]?.push(entry(remote.slice(remote.lastIndexOf("/") + 1), "file", total));
+          }
+          pushChannel(progress, { type: "done", transferred: total, filesDone: 1, filesSkipped: 0 });
+        }
+      };
+      setTimeout(tick, 40);
+    },
+    sftp_cancel: ({ transferId }) => {
+      db.cancelledTransfers.add(transferId);
+      return true;
+    },
+    ssh_detect_cwd: () => db.detectCwd ?? null,
+
     // ---- 插件 ----
-    "plugin:path|resolve_directory": () => "/Users/test",
+    "plugin:path|resolve_directory": ({ directory }) => (directory === 7 ? "/Users/test/Downloads" : "/Users/test"),
+    "plugin:dialog|save": ({ options }) => `/Users/test/Downloads/${(options?.defaultPath ?? "file").split("/").pop()}`,
     "plugin:path|join": ({ paths }) => paths.join("/").replace(/\/+/g, "/"),
     "plugin:dialog|open": () => "/Users/test/.ssh/id_ed25519",
     "plugin:event|listen": ({ event, handler }) => {

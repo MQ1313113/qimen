@@ -54,6 +54,15 @@ pub fn run() {
             ssh::manager::ssh_ack,
             ssh::manager::ssh_close,
             ssh::manager::ssh_answer,
+            ssh::manager::ssh_detect_cwd,
+            ssh::manager::sftp_home,
+            ssh::manager::sftp_list,
+            ssh::manager::sftp_mkdir,
+            ssh::manager::sftp_rename,
+            ssh::manager::sftp_remove,
+            ssh::manager::sftp_chmod,
+            ssh::manager::sftp_transfer,
+            ssh::manager::sftp_cancel,
         ])
         .run(tauri::generate_context!())
         .expect("Qimen 启动失败");

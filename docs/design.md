@@ -161,7 +161,7 @@
 | 阶段 | 内容 | 产出 |
 |---|---|---|
 | M0 骨架 | Tauri 工程、连接树、凭据存储、SQLite 配置库、标签页框架；**CI 出双平台安装包** | 两个平台都能装的空壳，从第一天验证跨平台 |
-| M1 SSH | 终端、密钥/agent、跳板机、端口转发、SFTP 跟随目录 | 可替代 Xshell 日常使用 |
+| M1 SSH ✅ | 终端、四种认证、主机指纹、多级跳板、旧算法兼容、编码、背压、端口转发、共享连接池、SFTP（队列 / 续传 / 递归 / GBK 文件名 / 被动跟随目录） | 2026-12-01 完成；rz/sz、广播、会话导入留在 M5 |
 | M2 Redis | 浏览/编辑/命令行，支持走 SSH 隧道 | 可替代 Navicat Redis 日常使用 |
 | M3 DB 第一批 | MySQL、PostgreSQL、SQLite、SQL Server、人大金仓 | 日常查询可用 |
 | M4 DB 第二批 | ClickHouse、MongoDB、**JDBC 桥** + Oracle、达梦、自定义 JDBC、内置/JDBC 切换 | 数据库全覆盖 |

@@ -33,7 +33,8 @@ keyring = "4"
 rusqlite = { version = "0.43.0", features = ["bundled"] }
 tauri-plugin-dialog = "~2.8"
 russh = { version = "0.65", default-features = false, features = ["flate2", "ring", "rsa", "des", "dsa"] }
-russh-sftp = "4"
+# raw-string：路径按原始字节传输，GBK 等非 UTF-8 文件名才能正确处理
+russh-sftp = { version = "4", features = ["raw-string"] }
 encoding_rs = "0.8.44"
 tokio = { version = "1.54.1", features = ["net", "io-util", "sync", "time", "macros", "rt"] }
 base64 = "0.23.1"

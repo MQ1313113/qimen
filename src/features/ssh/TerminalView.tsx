@@ -7,14 +7,16 @@ import { WebLinksAddon } from "@xterm/addon-web-links";
 import { WebglAddon } from "@xterm/addon-webgl";
 import { Terminal } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
-import { ChevronDown, ChevronUp, RotateCw, Search, X } from "lucide-react";
+import { ChevronDown, ChevronUp, FolderTree, RotateCw, Search, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import { errorMessage, sshApi, type ForwardStatus, type OpenTarget, type SessionEvent } from "../../lib/ipc";
 import { formatShortcut, isMac } from "../../lib/shortcuts";
 import { usePrompts } from "../../stores/prompts";
 import { useTabs } from "../../stores/tabs";
+import { useTransfers } from "../../stores/transfers";
 import { PromptHost } from "./PromptDialogs";
+import { SftpPanel } from "./SftpPanel";
 import { currentTheme, loadSettings } from "./terminalSettings";
 
 const ANSI = {
@@ -24,6 +26,9 @@ const ANSI = {
 };
 
 type Phase = "connecting" | "connected" | "closed";
+
+const SFTP_OPEN_KEY = "qimen.sftp.open";
+const SFTP_WIDTH_KEY = "qimen.sftp.width";
 
 async function readClipboard(): Promise<string> {
   const { readText } = await import("@tauri-apps/plugin-clipboard-manager");
@@ -60,6 +65,11 @@ export function TerminalView({
   const [phase, setPhase] = useState<Phase>("connecting");
   const [route, setRoute] = useState<string>("");
   const [forwards, setForwards] = useState<ForwardStatus[]>([]);
+  const [sftpOpen, setSftpOpen] = useState(() => localStorage.getItem(SFTP_OPEN_KEY) === "1");
+  const [sftpWidth, setSftpWidth] = useState(() => Number(localStorage.getItem(SFTP_WIDTH_KEY)) || 300);
+  /** shell 通过 OSC 7 上报的当前目录 */
+  const [shellCwd, setShellCwd] = useState<string | null>(null);
+  const [sessionId, setSessionId] = useState("");
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchText, setSearchText] = useState("");
   const setStatus = useTabs((s) => s.setStatus);
@@ -81,6 +91,8 @@ export function TerminalView({
     const sessionId = `${tabId}:${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
     if (sessionRef.current) usePrompts.getState().dropSession(sessionRef.current);
     sessionRef.current = sessionId;
+    setSessionId(sessionId);
+    setShellCwd(null);
     updatePhase("connecting");
 
     const unlisten = await listen<SessionEvent>(`ssh://session/${sessionId}`, (e) => {
@@ -98,6 +110,7 @@ export function TerminalView({
       } else if (ev.type === "closed") {
         unlisten();
         setForwards([]);
+        useTransfers.getState().cancelSession(sessionId);
         if (ev.reason === "closed") return;
         const color = ev.reason === "exited" ? ANSI.yellow : ANSI.red;
         term.write(`\r\n${color(ev.message)}  ${ANSI.dim("· 按回车重新连接")}\r\n`);
@@ -189,6 +202,12 @@ export function TerminalView({
     });
     term.onResize(({ cols, rows }) => {
       if (phaseRef.current === "connected") sshApi.resize(sessionRef.current, cols, rows).catch(() => {});
+    });
+    // 被动识别 shell 上报的当前目录（OSC 7: file://host/path），供文件面板跟随；不往 shell 发任何东西
+    term.parser.registerOscHandler(7, (data) => {
+      const m = /^file:\/\/[^/]*(\/.*)$/.exec(data);
+      if (m) setShellCwd(decodeURIComponent(m[1]));
+      return true;
     });
     term.onSelectionChange(() => {
       if (loadSettings().copyOnSelect && term.hasSelection()) writeClipboard(term.getSelection());
@@ -302,6 +321,19 @@ export function TerminalView({
           </span>
         ))}
         <span className="ml-auto flex items-center gap-1">
+          <button
+            className={`rounded p-1 hover:bg-hover ${sftpOpen ? "text-accent" : ""}`}
+            title={sftpOpen ? "隐藏文件面板" : "显示文件面板（SFTP）"}
+            aria-pressed={sftpOpen}
+            onClick={() =>
+              setSftpOpen((v) => {
+                localStorage.setItem(SFTP_OPEN_KEY, v ? "0" : "1");
+                return !v;
+              })
+            }
+          >
+            <FolderTree size={13} />
+          </button>
           {phase === "closed" && (
             <button className="flex items-center gap-1 rounded px-1.5 py-0.5 hover:bg-hover" onClick={() => connect()}>
               <RotateCw size={12} /> 重新连接
@@ -353,8 +385,45 @@ export function TerminalView({
           </button>
         </div>
       )}
-      <div className="relative min-h-0 flex-1" style={{ background: currentTheme().background }}>
-        <div ref={hostRef} className="absolute inset-0 m-1" aria-label={`${title} 终端`} />
+      <div className="flex min-h-0 flex-1">
+        {sftpOpen && (
+          <>
+            <div style={{ width: sftpWidth }} className="shrink-0">
+              <SftpPanel
+                sessionId={sessionId}
+                connected={phase === "connected"}
+                shellCwd={shellCwd}
+                onClose={() => {
+                  setSftpOpen(false);
+                  localStorage.setItem(SFTP_OPEN_KEY, "0");
+                }}
+              />
+            </div>
+            <div
+              className="w-1 shrink-0 cursor-col-resize hover:bg-accent/40"
+              onMouseDown={(e) => {
+                e.preventDefault();
+                const startX = e.clientX;
+                const startW = sftpWidth;
+                let w = startW;
+                const onMove = (ev: MouseEvent) => {
+                  w = Math.min(640, Math.max(200, startW + ev.clientX - startX));
+                  setSftpWidth(w);
+                };
+                const onUp = () => {
+                  window.removeEventListener("mousemove", onMove);
+                  window.removeEventListener("mouseup", onUp);
+                  localStorage.setItem(SFTP_WIDTH_KEY, String(w));
+                };
+                window.addEventListener("mousemove", onMove);
+                window.addEventListener("mouseup", onUp);
+              }}
+            />
+          </>
+        )}
+        <div className="relative min-h-0 min-w-0 flex-1" style={{ background: currentTheme().background }}>
+          <div ref={hostRef} className="absolute inset-0 m-1" aria-label={`${title} 终端`} />
+        </div>
       </div>
       <PromptHost sessionPrefix={`${tabId}:`} visible={active} />
     </div>

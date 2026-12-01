@@ -13,6 +13,7 @@ use super::client::{self, AuthSpec, ConnectCtx, HopSpec, Link, SecretSaver};
 use super::known_hosts::KnownHosts;
 use super::prompt::{Answer, UiAsker};
 use super::session::{self, CloseReason, Flow, Input, PtyOptions, SessionEvent};
+use super::sftp;
 use crate::commands::AppState;
 use crate::error::{AppError, AppResult};
 use crate::model::{Connection, ConnectionKind, SecretField};
@@ -27,12 +28,16 @@ struct SessionHandle {
     flow: Arc<Flow>,
     link: Arc<Mutex<Option<Arc<Link>>>>,
     abort: tokio::task::AbortHandle,
+    encoding: String,
+    /// 首次使用时打开，之后复用；会话结束随 handle 一起丢弃
+    sftp: Arc<tokio::sync::Mutex<Option<Arc<sftp::SftpHandle>>>>,
 }
 
 pub struct SshManager {
     sessions: Mutex<HashMap<String, SessionHandle>>,
     pub asker: Arc<UiAsker>,
     pub known_hosts: Arc<KnownHosts>,
+    transfers: sftp::Transfers,
 }
 
 impl SshManager {
@@ -41,6 +46,7 @@ impl SshManager {
             sessions: Default::default(),
             asker: Arc::new(UiAsker::new(app)),
             known_hosts: Arc::new(KnownHosts::new(known_hosts_file)),
+            transfers: Default::default(),
         }
     }
 
@@ -56,10 +62,25 @@ impl SshManager {
     }
 
     /// 已连接会话的连接链（SFTP、同步目录复用）
-    #[allow(dead_code)] // C 步骤（SFTP）使用
     pub fn link(&self, id: &str) -> AppResult<Arc<Link>> {
         self.with(id, |h| h.link.lock().ok().and_then(|l| l.clone()))?
             .ok_or_else(|| AppError::Ssh("会话尚未连接".into()))
+    }
+
+    /// 取得（必要时打开）会话的 SFTP；SFTP 通道断了会重新打开
+    async fn sftp(&self, id: &str) -> AppResult<Arc<sftp::SftpHandle>> {
+        let (slot, encoding) = self.with(id, |h| (h.sftp.clone(), h.encoding.clone()))?;
+        let link = self.link(id)?;
+        let mut guard = slot.lock().await;
+        if let Some(h) = guard.as_ref()
+            && !link.is_closed()
+            && h.session.canonicalize(".").await.is_ok()
+        {
+            return Ok(h.clone());
+        }
+        let h = Arc::new(sftp::open(&link, &encoding).await?);
+        *guard = Some(h.clone());
+        Ok(h)
     }
 }
 
@@ -201,7 +222,7 @@ pub async fn ssh_open(
     let (tx, rx) = mpsc::channel(256);
     let flow = Arc::new(Flow::default());
     let link_slot: Arc<Mutex<Option<Arc<Link>>>> = Default::default();
-    let opts = PtyOptions { cols, rows, encoding, session_tag: session_id.clone() };
+    let opts = PtyOptions { cols, rows, encoding: encoding.clone(), session_tag: session_id.clone() };
 
     // 内层任务做实际工作；外层任务等待它结束并汇报结果。
     // 内层 panic 或被中止（用户在连接阶段关闭标签）都只影响本会话。
@@ -249,7 +270,7 @@ pub async fn ssh_open(
         }
     });
 
-    let handle = SessionHandle { input: tx, flow, link: link_slot, abort };
+    let handle = SessionHandle { input: tx, flow, link: link_slot, abort, encoding, sftp: Default::default() };
     ssh.sessions.lock().map_err(|_| AppError::Internal("会话表锁已损坏".into()))?.insert(session_id, handle);
     Ok(())
 }
@@ -293,4 +314,85 @@ pub async fn ssh_close(ssh: State<'_, SshManager>, session_id: String) -> AppRes
 #[tauri::command]
 pub async fn ssh_answer(ssh: State<'_, SshManager>, prompt_id: String, answer: Answer) -> AppResult<bool> {
     Ok(ssh.asker.answer(&prompt_id, answer))
+}
+
+// ---------------- SFTP ----------------
+
+#[tauri::command]
+pub async fn sftp_home(ssh: State<'_, SshManager>, session_id: String) -> AppResult<String> {
+    let h = ssh.sftp(&session_id).await?;
+    sftp::home(&h).await
+}
+
+#[tauri::command]
+pub async fn sftp_list(ssh: State<'_, SshManager>, session_id: String, path: String) -> AppResult<sftp::Listing> {
+    let h = ssh.sftp(&session_id).await?;
+    sftp::list(&h, &path).await
+}
+
+#[tauri::command]
+pub async fn sftp_mkdir(ssh: State<'_, SshManager>, session_id: String, path: String) -> AppResult<()> {
+    let h = ssh.sftp(&session_id).await?;
+    sftp::mkdir(&h, &path).await
+}
+
+#[tauri::command]
+pub async fn sftp_rename(ssh: State<'_, SshManager>, session_id: String, from: String, to: String) -> AppResult<()> {
+    let h = ssh.sftp(&session_id).await?;
+    sftp::rename(&h, &from, &to).await
+}
+
+#[tauri::command]
+pub async fn sftp_remove(ssh: State<'_, SshManager>, session_id: String, path: String) -> AppResult<()> {
+    let h = ssh.sftp(&session_id).await?;
+    sftp::remove(&h, &path).await
+}
+
+#[tauri::command]
+pub async fn sftp_chmod(ssh: State<'_, SshManager>, session_id: String, path: String, mode: u32) -> AppResult<()> {
+    let h = ssh.sftp(&session_id).await?;
+    sftp::chmod(&h, &path, mode).await
+}
+
+/// 启动一次传输；进度经 `progress` 推送。返回后立即开始，用 `transfer_id` 取消。
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn sftp_transfer(
+    app: AppHandle,
+    ssh: State<'_, SshManager>,
+    session_id: String,
+    transfer_id: String,
+    direction: sftp::Direction,
+    local: String,
+    remote: String,
+    on_exists: sftp::OnExists,
+    progress: IpcChannel<sftp::TransferEvent>,
+) -> AppResult<()> {
+    let h = ssh.sftp(&session_id).await?;
+    let req = sftp::TransferRequest { direction, local: std::path::PathBuf::from(local), remote, on_exists };
+    let ch = progress.clone();
+    let task = tokio::spawn(async move { sftp::run_transfer(h, req, ch).await });
+    ssh.transfers.insert(transfer_id.clone(), task.abort_handle());
+    tokio::spawn(async move {
+        if let Err(e) = task.await
+            && e.is_cancelled()
+        {
+            let _ = progress.send(sftp::TransferEvent::Cancelled { transferred: 0 });
+        }
+        app.state::<SshManager>().transfers.remove(&transfer_id);
+    });
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn sftp_cancel(ssh: State<'_, SshManager>, transfer_id: String) -> AppResult<bool> {
+    Ok(ssh.transfers.cancel(&transfer_id))
+}
+
+/// 查询终端 shell 当前所在目录（不注入命令；仅 Linux 有效）
+#[tauri::command]
+pub async fn ssh_detect_cwd(ssh: State<'_, SshManager>, session_id: String) -> AppResult<Option<String>> {
+    let link = ssh.link(&session_id)?;
+    let encoding = ssh.with(&session_id, |h| h.encoding.clone())?;
+    sftp::detect_cwd(&link, sftp::Names::new(&encoding), &session_id).await
 }

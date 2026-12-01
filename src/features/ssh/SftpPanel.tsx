@@ -1,0 +1,623 @@
+import * as ContextMenu from "@radix-ui/react-context-menu";
+import {
+  ArrowUp,
+  Crosshair,
+  File as FileIcon,
+  FileSymlink,
+  Folder,
+  FolderPlus,
+  Home,
+  Link2,
+  RefreshCw,
+  Upload,
+  X,
+} from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+
+import { Button, ConfirmDialog, Field, Modal, PromptDialog, TextInput } from "../../components/ui";
+import { errorMessage, sftpApi, type OnExists, type SftpEntry } from "../../lib/ipc";
+import { useTransfers, type Transfer } from "../../stores/transfers";
+
+const menuCls = "min-w-[160px] rounded-md border border-line bg-bg p-1 text-[12px] shadow-lg";
+const itemCls =
+  "flex cursor-default items-center gap-2 rounded px-2 py-1 outline-none data-[highlighted]:bg-accent data-[highlighted]:text-white";
+
+const ON_EXISTS: { value: OnExists; label: string }[] = [
+  { value: "resume", label: "续传（已完整则跳过）" },
+  { value: "overwrite", label: "覆盖" },
+  { value: "skip", label: "跳过" },
+  { value: "rename", label: "自动改名" },
+];
+const ON_EXISTS_KEY = "qimen.sftp.onExists";
+
+export function formatSize(n: number): string {
+  if (n < 1024) return `${n} B`;
+  const units = ["KB", "MB", "GB", "TB"];
+  let v = n / 1024;
+  let i = 0;
+  while (v >= 1024 && i < units.length - 1) {
+    v /= 1024;
+    i++;
+  }
+  return `${v < 10 ? v.toFixed(1) : Math.round(v)} ${units[i]}`;
+}
+
+function formatTime(ts: number | null): string {
+  if (!ts) return "";
+  const d = new Date(ts * 1000);
+  const pad = (x: number) => String(x).padStart(2, "0");
+  const sameYear = d.getFullYear() === new Date().getFullYear();
+  return `${sameYear ? "" : d.getFullYear() + "-"}${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+export function formatMode(mode: number): string {
+  const bits = "rwxrwxrwx";
+  let s = "";
+  for (let i = 0; i < 9; i++) s += mode & (1 << (8 - i)) ? bits[i] : "-";
+  return s;
+}
+
+function parentOf(p: string): string {
+  if (p === "/" || !p) return "/";
+  const i = p.replace(/\/+$/, "").lastIndexOf("/");
+  return i <= 0 ? "/" : p.slice(0, i);
+}
+
+function joinPath(dir: string, name: string): string {
+  return dir.endsWith("/") ? dir + name : `${dir}/${name}`;
+}
+
+function baseName(p: string): string {
+  return p.replace(/[\\/]+$/, "").split(/[\\/]/).pop() ?? p;
+}
+
+export interface SftpPanelProps {
+  sessionId: string;
+  connected: boolean;
+  /** 终端上报的当前目录（OSC 7）；跟随开启时切换到这里 */
+  shellCwd: string | null;
+  onClose: () => void;
+}
+
+type Dialog =
+  | { type: "mkdir" }
+  | { type: "rename"; entry: SftpEntry }
+  | { type: "delete"; entries: SftpEntry[] }
+  | { type: "chmod"; entry: SftpEntry };
+
+export function SftpPanel({ sessionId, connected, shellCwd, onClose }: SftpPanelProps) {
+  const [path, setPath] = useState<string>("");
+  const [pathInput, setPathInput] = useState("");
+  const [entries, setEntries] = useState<SftpEntry[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [follow, setFollow] = useState(() => localStorage.getItem("qimen.sftp.follow") !== "0");
+  const [showHidden, setShowHidden] = useState(() => localStorage.getItem("qimen.sftp.hidden") === "1");
+  const [onExists, setOnExists] = useState<OnExists>(() => (localStorage.getItem(ON_EXISTS_KEY) as OnExists) || "resume");
+  const [dialog, setDialog] = useState<Dialog | null>(null);
+  const [dropActive, setDropActive] = useState(false);
+  const [syncing, setSyncing] = useState(false);
+  const listRef = useRef<HTMLDivElement>(null);
+  const rootRef = useRef<HTMLDivElement>(null);
+  // 选择器必须返回稳定引用（filter 每次都是新数组会导致无限重渲染），所以先取全部再 useMemo
+  const allTransfers = useTransfers((s) => s.items);
+  const transfers = useMemo(() => allTransfers.filter((t) => t.sessionId === sessionId), [allTransfers, sessionId]);
+  const { enqueue, cancel, remove, clearFinished, onFinished } = useTransfers();
+
+  const load = useCallback(
+    async (p: string) => {
+      setLoading(true);
+      setError(null);
+      try {
+        const l = await sftpApi.list(sessionId, p);
+        setPath(l.path);
+        setPathInput(l.path);
+        setEntries(l.entries);
+        setSelected(new Set());
+        listRef.current?.scrollTo(0, 0);
+      } catch (e) {
+        setError(errorMessage(e));
+      } finally {
+        setLoading(false);
+      }
+    },
+    [sessionId],
+  );
+
+  // 连接后进入主目录
+  useEffect(() => {
+    if (!connected) return;
+    let alive = true;
+    sftpApi
+      .home(sessionId)
+      .then((h) => {
+        if (alive) load(h);
+      })
+      .catch((e) => {
+        if (alive) setError(errorMessage(e));
+      });
+    return () => {
+      alive = false;
+    };
+  }, [connected, sessionId, load]);
+
+  // 跟随终端目录（shell 上报的目录变化属于外部事件，在回调里加载）
+  const pathRef = useRef(path);
+  useEffect(() => {
+    pathRef.current = path;
+  }, [path]);
+  useEffect(() => {
+    if (!follow || !shellCwd || !connected || shellCwd === pathRef.current) return;
+    const id = setTimeout(() => load(shellCwd), 0);
+    return () => clearTimeout(id);
+  }, [shellCwd, follow, connected, load]);
+
+  const uploadPaths = useCallback(
+    (paths: string[]) => {
+      for (const p of paths)
+        enqueue({ sessionId, direction: "upload", local: p, remote: joinPath(pathRef.current, baseName(p)), onExists });
+    },
+    [enqueue, sessionId, onExists],
+  );
+
+  // 传输结束后刷新当前目录
+  useEffect(
+    () =>
+      onFinished((t) => {
+        if (t.sessionId === sessionId && t.status === "done" && t.direction === "upload") load(path);
+      }),
+    [onFinished, sessionId, load, path],
+  );
+
+  // 从 Finder / 资源管理器拖入文件：Tauri 提供物理坐标，换算后判断是否落在本面板内
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    let cancelled = false;
+    import("@tauri-apps/api/webview")
+      .then(({ getCurrentWebview }) =>
+        getCurrentWebview().onDragDropEvent((e) => {
+          const over = (pos: { x: number; y: number }) => {
+            const el = document.elementFromPoint(pos.x / window.devicePixelRatio, pos.y / window.devicePixelRatio);
+            return !!el && !!rootRef.current?.contains(el);
+          };
+          if (e.payload.type === "leave") setDropActive(false);
+          else if (e.payload.type === "enter" || e.payload.type === "over") setDropActive(over(e.payload.position));
+          else if (e.payload.type === "drop") {
+            setDropActive(false);
+            if (over(e.payload.position) && connected) uploadPaths(e.payload.paths);
+          }
+        }),
+      )
+      .then((u) => (cancelled ? u() : (unlisten = u)))
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, [connected, uploadPaths]);
+
+  const pickUpload = async (directory: boolean) => {
+    const { open } = await import("@tauri-apps/plugin-dialog");
+    const r = await open({ multiple: true, directory, title: directory ? "选择要上传的文件夹" : "选择要上传的文件" }).catch(() => null);
+    if (!r) return;
+    uploadPaths(Array.isArray(r) ? r : [r]);
+  };
+
+  const download = async (items: SftpEntry[]) => {
+    const dlg = await import("@tauri-apps/plugin-dialog");
+    const pathApi = await import("@tauri-apps/api/path");
+    const downloads = await pathApi.downloadDir().catch(() => undefined);
+    if (items.length === 1 && items[0].kind === "file") {
+      const target = await dlg
+        .save({ title: "保存到", defaultPath: downloads ? await pathApi.join(downloads, items[0].name) : items[0].name })
+        .catch(() => null);
+      // 系统保存框已确认覆盖
+      if (target) enqueue({ sessionId, direction: "download", local: target, remote: items[0].path, onExists: "overwrite" });
+      return;
+    }
+    const dir = await dlg.open({ directory: true, multiple: false, title: "下载到文件夹", defaultPath: downloads }).catch(() => null);
+    if (typeof dir !== "string") return;
+    for (const it of items) enqueue({ sessionId, direction: "download", local: await pathApi.join(dir, it.name), remote: it.path, onExists });
+  };
+
+  const syncToShell = async () => {
+    setSyncing(true);
+    try {
+      const cwd = await sftpApi.detectCwd(sessionId);
+      if (cwd) await load(cwd);
+      else setError("无法获取终端目录（仅支持 Linux 服务器，且需与登录用户相同），请手动输入路径");
+    } catch (e) {
+      setError(errorMessage(e));
+    } finally {
+      setSyncing(false);
+    }
+  };
+
+  const visible = useMemo(() => {
+    const list = showHidden ? entries : entries.filter((e) => !e.name.startsWith("."));
+    return [...list].sort((a, b) => {
+      const da = a.kind === "dir" || a.linkIsDir ? 0 : 1;
+      const db = b.kind === "dir" || b.linkIsDir ? 0 : 1;
+      return da - db || a.name.localeCompare(b.name, "zh-Hans-CN", { numeric: true, sensitivity: "base" });
+    });
+  }, [entries, showHidden]);
+
+  const selectedEntries = visible.filter((e) => selected.has(e.path));
+
+  const onRowClick = (e: React.MouseEvent, entry: SftpEntry, index: number) => {
+    const mod = e.metaKey || e.ctrlKey;
+    setSelected((prev) => {
+      const next = new Set(mod ? prev : []);
+      if (e.shiftKey && prev.size) {
+        const anchorIdx = visible.findIndex((x) => prev.has(x.path));
+        const [a, b] = [Math.min(anchorIdx, index), Math.max(anchorIdx, index)];
+        for (let i = a; i <= b; i++) next.add(visible[i].path);
+      } else if (mod && prev.has(entry.path)) next.delete(entry.path);
+      else next.add(entry.path);
+      return next;
+    });
+  };
+
+  const enter = (entry: SftpEntry) => {
+    if (entry.kind === "dir" || entry.linkIsDir) load(entry.path);
+    else download([entry]);
+  };
+
+  const copyPath = async (p: string) => {
+    const { writeText } = await import("@tauri-apps/plugin-clipboard-manager");
+    await writeText(p).catch(() => {});
+  };
+
+  const toolbarBtn = "rounded p-1 text-muted hover:bg-hover disabled:opacity-40";
+
+  return (
+    <div ref={rootRef} className={`relative flex h-full flex-col border-r border-line bg-panel text-[12px] ${dropActive ? "ring-2 ring-accent ring-inset" : ""}`}>
+      <div className="flex h-7 shrink-0 items-center gap-0.5 border-b border-line px-1">
+        <button className={toolbarBtn} title="上一级" disabled={!connected || path === "/"} onClick={() => load(parentOf(path))}>
+          <ArrowUp size={14} />
+        </button>
+        <button className={toolbarBtn} title="主目录" disabled={!connected} onClick={() => sftpApi.home(sessionId).then(load).catch((e) => setError(errorMessage(e)))}>
+          <Home size={14} />
+        </button>
+        <button className={toolbarBtn} title="刷新" disabled={!connected} onClick={() => load(path)}>
+          <RefreshCw size={14} className={loading ? "animate-spin" : ""} />
+        </button>
+        <button className={toolbarBtn} title="新建文件夹" disabled={!connected} onClick={() => setDialog({ type: "mkdir" })}>
+          <FolderPlus size={14} />
+        </button>
+        <button className={toolbarBtn} title="上传文件…（也可直接拖入）" disabled={!connected} onClick={() => pickUpload(false)}>
+          <Upload size={14} />
+        </button>
+        <button
+          className={`${toolbarBtn} ${follow ? "text-accent" : ""}`}
+          title={follow ? "正在跟随终端目录（点击关闭）" : "跟随终端目录：shell 上报目录时自动切换（点击开启）"}
+          onClick={() =>
+            setFollow((v) => {
+              localStorage.setItem("qimen.sftp.follow", v ? "0" : "1");
+              return !v;
+            })
+          }
+        >
+          <Link2 size={14} />
+        </button>
+        <button className={toolbarBtn} title="同步到终端当前目录（不向终端发送任何命令）" disabled={!connected || syncing} onClick={syncToShell}>
+          <Crosshair size={14} className={syncing ? "animate-pulse" : ""} />
+        </button>
+        <span className="flex-1" />
+        <button className={toolbarBtn} title="关闭文件面板" onClick={onClose}>
+          <X size={14} />
+        </button>
+      </div>
+
+      <form
+        className="flex shrink-0 border-b border-line px-1 py-1"
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (pathInput.trim()) load(pathInput.trim());
+        }}
+      >
+        <input
+          value={pathInput}
+          onChange={(e) => setPathInput(e.target.value)}
+          spellCheck={false}
+          disabled={!connected}
+          placeholder={connected ? "/path" : "连接后可用"}
+          className="selectable h-6 w-full rounded border border-line bg-bg px-2 font-mono text-[11px] outline-none focus:border-accent"
+        />
+      </form>
+
+      <ContextMenu.Root>
+        <ContextMenu.Trigger asChild>
+          <div
+            ref={listRef}
+            className="min-h-0 flex-1 overflow-auto"
+            role="listbox"
+            aria-multiselectable
+            aria-label="远程文件"
+            onClick={(e) => e.target === e.currentTarget && setSelected(new Set())}
+          >
+            {error && <div className="px-2 py-2 text-danger">{error}</div>}
+            {!error && connected && !loading && visible.length === 0 && <div className="px-2 py-3 text-center text-muted">空目录</div>}
+            {visible.map((entry, i) => (
+              <ContextMenu.Root key={entry.path}>
+                <ContextMenu.Trigger asChild>
+                  <div
+                    role="option"
+                    aria-selected={selected.has(entry.path)}
+                    title={`${entry.path}${entry.linkTarget ? " → " + entry.linkTarget : ""}\n${formatMode(entry.mode)}  ${entry.owner ?? ""}:${entry.group ?? ""}`}
+                    className={`grid h-[24px] cursor-default grid-cols-[16px_1fr_60px_84px] items-center gap-1.5 px-2 ${
+                      selected.has(entry.path) ? "bg-selected" : "hover:bg-hover"
+                    }`}
+                    onClick={(e) => onRowClick(e, entry, i)}
+                    onDoubleClick={() => enter(entry)}
+                    onContextMenu={() => !selected.has(entry.path) && setSelected(new Set([entry.path]))}
+                  >
+                    {entry.kind === "dir" || entry.linkIsDir ? (
+                      <Folder size={14} className="text-amber-500" />
+                    ) : entry.kind === "symlink" ? (
+                      <FileSymlink size={14} className="text-muted" />
+                    ) : (
+                      <FileIcon size={14} className="text-muted" />
+                    )}
+                    <span className="selectable truncate">{entry.name}</span>
+                    <span className="text-right font-mono text-[11px] text-muted">{entry.kind === "file" || (entry.kind === "symlink" && !entry.linkIsDir) ? formatSize(entry.size) : ""}</span>
+                    <span className="text-right font-mono text-[11px] text-muted">{formatTime(entry.mtime)}</span>
+                  </div>
+                </ContextMenu.Trigger>
+                <ContextMenu.Portal>
+                  <ContextMenu.Content className={menuCls}>
+                    <Item onSelect={() => download(selectedEntries.length ? selectedEntries : [entry])}>下载{selectedEntries.length > 1 ? `（${selectedEntries.length} 项）` : ""}</Item>
+                    {(entry.kind === "dir" || entry.linkIsDir) && <Item onSelect={() => load(entry.path)}>打开</Item>}
+                    <ContextMenu.Separator className="my-1 h-px bg-line" />
+                    <Item onSelect={() => setDialog({ type: "rename", entry })}>重命名…</Item>
+                    <Item onSelect={() => setDialog({ type: "chmod", entry })}>权限…</Item>
+                    <Item onSelect={() => copyPath(entry.path)}>复制路径</Item>
+                    <ContextMenu.Separator className="my-1 h-px bg-line" />
+                    <Item danger onSelect={() => setDialog({ type: "delete", entries: selectedEntries.length ? selectedEntries : [entry] })}>
+                      删除{selectedEntries.length > 1 ? `（${selectedEntries.length} 项）` : ""}
+                    </Item>
+                  </ContextMenu.Content>
+                </ContextMenu.Portal>
+              </ContextMenu.Root>
+            ))}
+          </div>
+        </ContextMenu.Trigger>
+        <ContextMenu.Portal>
+          <ContextMenu.Content className={menuCls}>
+            <Item onSelect={() => pickUpload(false)}>上传文件…</Item>
+            <Item onSelect={() => pickUpload(true)}>上传文件夹…</Item>
+            <Item onSelect={() => setDialog({ type: "mkdir" })}>新建文件夹…</Item>
+            <ContextMenu.Separator className="my-1 h-px bg-line" />
+            <Item onSelect={() => load(path)}>刷新</Item>
+            <ContextMenu.CheckboxItem
+              className={itemCls}
+              checked={showHidden}
+              onCheckedChange={(v) => {
+                setShowHidden(!!v);
+                localStorage.setItem("qimen.sftp.hidden", v ? "1" : "0");
+              }}
+            >
+              <ContextMenu.ItemIndicator>✓</ContextMenu.ItemIndicator>
+              显示隐藏文件
+            </ContextMenu.CheckboxItem>
+          </ContextMenu.Content>
+        </ContextMenu.Portal>
+      </ContextMenu.Root>
+
+      <div className="flex h-6 shrink-0 items-center gap-1 border-t border-line px-2 text-[11px] text-muted">
+        <span className="truncate">{selected.size ? `已选 ${selected.size} 项` : `${visible.length} 项`}</span>
+        <span className="flex-1" />
+        <span title="上传 / 下载时，目标已存在的处理方式">已存在：</span>
+        <select
+          className="h-5 rounded border border-line bg-bg px-1 text-[11px] outline-none"
+          value={onExists}
+          onChange={(e) => {
+            setOnExists(e.target.value as OnExists);
+            localStorage.setItem(ON_EXISTS_KEY, e.target.value);
+          }}
+          aria-label="已存在时"
+        >
+          {ON_EXISTS.map((o) => (
+            <option key={o.value} value={o.value}>
+              {o.label}
+            </option>
+          ))}
+        </select>
+      </div>
+
+      {transfers.length > 0 && (
+        <TransferList items={transfers} onCancel={cancel} onRemove={remove} onClear={() => clearFinished(sessionId)} />
+      )}
+
+      {dropActive && (
+        <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-accent/10 text-[13px] font-medium text-accent">
+          松开即上传到 {path}
+        </div>
+      )}
+
+      {dialog?.type === "mkdir" && (
+        <PromptDialog open title="新建文件夹" label="名称" onClose={() => setDialog(null)} onSubmit={(n) => sftpApi.mkdir(sessionId, joinPath(path, n)).then(() => load(path)).catch(rethrow(setError))} />
+      )}
+      {dialog?.type === "rename" && (
+        <PromptDialog
+          open
+          title="重命名"
+          label="新名称"
+          initial={dialog.entry.name}
+          onClose={() => setDialog(null)}
+          onSubmit={(n) => sftpApi.rename(sessionId, dialog.entry.path, joinPath(parentOf(dialog.entry.path), n)).then(() => load(path)).catch(rethrow(setError))}
+        />
+      )}
+      {dialog?.type === "delete" && (
+        <ConfirmDialog
+          open
+          title="删除"
+          message={
+            <>
+              确定删除以下 {dialog.entries.length} 项吗？文件夹会连同其中所有内容一起删除，<b>无法恢复</b>。
+              <ul className="selectable mt-2 max-h-40 list-disc overflow-auto pl-5 font-mono text-[11px]">
+                {dialog.entries.map((e) => (
+                  <li key={e.path}>{e.name}</li>
+                ))}
+              </ul>
+            </>
+          }
+          onClose={() => setDialog(null)}
+          onConfirm={async () => {
+            for (const e of dialog.entries) await sftpApi.remove(sessionId, e.path).catch(rethrow(setError));
+            await load(path);
+          }}
+        />
+      )}
+      {dialog?.type === "chmod" && <ChmodDialog entry={dialog.entry} onClose={() => setDialog(null)} onSubmit={(m) => sftpApi.chmod(sessionId, dialog.entry.path, m).then(() => load(path)).catch(rethrow(setError))} />}
+    </div>
+  );
+}
+
+/** 把错误显示到面板，并继续抛出让对话框保持打开 */
+function rethrow(setError: (s: string) => void) {
+  return (e: unknown) => {
+    setError(errorMessage(e));
+    throw e;
+  };
+}
+
+function Item({ children, onSelect, danger }: { children: ReactNode; onSelect: () => void; danger?: boolean }) {
+  return (
+    <ContextMenu.Item className={`${itemCls} ${danger ? "text-danger" : ""}`} onSelect={onSelect}>
+      {children}
+    </ContextMenu.Item>
+  );
+}
+
+function ChmodDialog({ entry, onClose, onSubmit }: { entry: SftpEntry; onClose: () => void; onSubmit: (mode: number) => Promise<void> }) {
+  const [mode, setMode] = useState(entry.mode & 0o777);
+  const [text, setText] = useState((entry.mode & 0o777).toString(8).padStart(3, "0"));
+  const [busy, setBusy] = useState(false);
+  const bit = (i: number) => !!(mode & (1 << i));
+  const toggle = (i: number) => {
+    const m = mode ^ (1 << i);
+    setMode(m);
+    setText(m.toString(8).padStart(3, "0"));
+  };
+  return (
+    <Modal
+      open
+      onOpenChange={(o) => !o && onClose()}
+      title={`权限 · ${entry.name}`}
+      width={360}
+      footer={
+        <>
+          <Button onClick={onClose}>取消</Button>
+          <Button
+            variant="primary"
+            disabled={busy}
+            onClick={async () => {
+              setBusy(true);
+              try {
+                await onSubmit(mode);
+                onClose();
+              } catch {
+                // 面板已显示错误
+              } finally {
+                setBusy(false);
+              }
+            }}
+          >
+            应用
+          </Button>
+        </>
+      }
+    >
+      <table className="mb-3 w-full text-center text-[12px]">
+        <thead>
+          <tr className="text-muted">
+            <th />
+            <th>读</th>
+            <th>写</th>
+            <th>执行</th>
+          </tr>
+        </thead>
+        <tbody>
+          {["所有者", "用户组", "其他"].map((who, r) => (
+            <tr key={who}>
+              <td className="py-1 text-left text-muted">{who}</td>
+              {[2, 1, 0].map((c) => {
+                const i = (2 - r) * 3 + c;
+                return (
+                  <td key={c}>
+                    <input type="checkbox" checked={bit(i)} onChange={() => toggle(i)} aria-label={`${who}${["执行", "写", "读"][c]}`} />
+                  </td>
+                );
+              })}
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      <Field label="八进制">
+        <TextInput
+          value={text}
+          onChange={(e) => {
+            const v = e.target.value.replace(/[^0-7]/g, "").slice(0, 3);
+            setText(v);
+            if (v.length === 3) setMode(parseInt(v, 8));
+          }}
+        />
+      </Field>
+      <div className="font-mono text-[12px] text-muted">{formatMode(mode)}</div>
+    </Modal>
+  );
+}
+
+function TransferList({ items, onCancel, onRemove, onClear }: { items: Transfer[]; onCancel: (id: string) => void; onRemove: (id: string) => void; onClear: () => void }) {
+  const active = items.filter((t) => t.status === "queued" || t.status === "running").length;
+  return (
+    <div className="max-h-[40%] shrink-0 overflow-auto border-t border-line bg-bg" aria-label="传输队列">
+      <div className="flex h-6 items-center px-2 text-[11px] text-muted">
+        <span>传输 {active ? `· ${active} 进行中` : "完成"}</span>
+        <span className="flex-1" />
+        <button className="hover:text-fg" onClick={onClear}>
+          清除已完成
+        </button>
+      </div>
+      {[...items].reverse().map((t) => {
+        const pct = t.total ? Math.min(100, (t.transferred / t.total) * 100) : 0;
+        const name = baseName(t.direction === "upload" ? t.local : t.remote);
+        return (
+          <div key={t.id} className="px-2 py-1 text-[11px]" role="listitem">
+            <div className="flex items-center gap-1">
+              <span className="text-muted">{t.direction === "upload" ? "↑" : "↓"}</span>
+              <span className="truncate" title={`${t.local} ↔ ${t.remote}`}>
+                {name}
+              </span>
+              <span className="ml-auto shrink-0 text-muted">
+                {t.status === "running" && `${formatSize(t.transferred)} / ${formatSize(t.total)}${t.speed ? ` · ${formatSize(t.speed)}/s` : ""}`}
+                {t.status === "queued" && "排队中"}
+                {t.status === "done" && `完成${t.filesSkipped ? `（跳过 ${t.filesSkipped}）` : ""}`}
+                {t.status === "cancelled" && "已取消"}
+                {t.status === "error" && <span className="text-danger">失败</span>}
+              </span>
+              {t.status === "running" || t.status === "queued" ? (
+                <button className="rounded p-0.5 hover:bg-hover" title="取消" onClick={() => onCancel(t.id)}>
+                  <X size={12} />
+                </button>
+              ) : (
+                <button className="rounded p-0.5 hover:bg-hover" title="移除" onClick={() => onRemove(t.id)}>
+                  <X size={12} />
+                </button>
+              )}
+            </div>
+            {(t.status === "running" || t.status === "queued") && (
+              <div className="mt-0.5 h-1 w-full overflow-hidden rounded bg-line">
+                <div className="h-full bg-accent transition-[width]" style={{ width: `${pct}%` }} />
+              </div>
+            )}
+            {t.status === "error" && <div className="selectable text-danger">{t.error}</div>}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+

@@ -7,7 +7,8 @@
 - 同时出 **macOS（Universal）和 Windows** 安装包；Windows 包由用户在自己的 Windows 电脑上打（`docs/build-windows.md`），不用 CI。
 - 用户要求：技术和功能实现都要「**最好、最兼容、最稳定**」。选型时优先兼容老服务端、优先稳定版本。
 - 交互参考：SSH 学 Xshell / MobaXterm；数据库和 Redis 学 Navicat / TablePlus。
-- 完整方案见 `docs/design.md`（当前 v0.3）。里程碑：M0 骨架 ✅ → M1 SSH → M2 Redis → M3 DB 第一批 → M4 DB 第二批 + JDBC 桥 → M5 打磨。
+- 完整方案见 `docs/design.md`（当前 v0.3）。里程碑：M0 骨架 ✅ → M1 SSH ✅（终端 / 端口转发 / SFTP）→ M2 Redis → M3 DB 第一批 → M4 DB 第二批 + JDBC 桥 → M5 打磨。
+- 用户决定：SFTP「跟随终端目录」**不向 shell 注入命令**，只被动识别 OSC 7，另有「同步到终端目录」按钮（读服务器 `/proc`）。known_hosts：读系统文件、只写 Qimen 自己的文件。
 
 ## 技术栈
 
@@ -24,8 +25,16 @@ npm run lint               # eslint + tsc
 npx playwright test        # 前端 UI 测试（WebKit + 模拟 IPC，需 1420 端口的 vite）
 cd src-tauri && cargo test && cargo clippy --all-targets -- -D warnings
 cargo test -- --ignored keyring   # 真实钥匙串往返测试
+cargo test --lib ssh::itest -- --ignored --test-threads=1   # SSH/SFTP 集成测试：自动起本机 sshd（高位端口，不需 root）
 npm run build:mac          # macOS Universal .app + .dmg
 ```
+
+## 测试环境
+
+- 集成测试用 `/usr/sbin/sshd` 以当前用户起临时实例，密钥由 `src/ssh/testkeys.rs` 运行时生成（**仓库里不放任何私钥**）。
+- DeskCode 服务面板有「测试 sshd」：`127.0.0.1:2222`，用户名为本机用户，私钥 `/tmp/qimen-sshd/client_key`，仅私钥登录。
+- Docker（colima）已安装但虚拟机镜像从 GitHub 下载反复超时，**尚未可用**。因此以下还没用真实服务器验证：密码登录、键盘交互/堡垒机、CentOS 6 / Dropbear、GBK 文件名的 Linux 服务器、`/proc` 目录同步、Windows 上的 Agent。
+- macOS APFS 不允许非 UTF-8 文件名，GBK 文件名的 SFTP 测试在 macOS 上会自动跳过。
 
 ## 代码约定
 
@@ -34,4 +43,8 @@ npm run build:mac          # macOS Universal .app + .dmg
 - 后端错误统一 `AppError`（序列化为 `{code, message}`，message 直接给用户看，用中文）。
 - 日志不得包含密码；连接串先过 `logging::redact_url`。
 - 新增 IPC 命令时同步改 `src/lib/ipc.ts` 和 `e2e/mock-ipc.js`。
-- 快捷键用 `useShortcuts`，`mod` = macOS ⌘ / Windows Ctrl。
+- 快捷键用 `useShortcuts`，`mod` = macOS ⌘ / Windows Ctrl；焦点在终端时 Windows 自动要求加 Shift（把 Ctrl+字母留给 shell）。
+- zustand 选择器必须返回稳定引用（不要在选择器里 `filter`/`map`），否则无限重渲染。
+- Tauri 前后端版本必须一致：Rust `tauri ~2.12` + 插件 `~2.x`，npm 精确版本；加插件后用 `cargo tree`/`npm ls` 核对。
+- russh：加密后端用 `ring`（不用 aws-lc-rs，Windows 不需装 CMake/NASM）；russh-sftp 开 `raw-string`（路径按字节，GBK 文件名才正确）。
+- 私钥：`ssh::client::decode_key` 先交给 russh，失败再经 `keyfix` 把显式曲线参数的 ECDSA PKCS#8 转标准格式。

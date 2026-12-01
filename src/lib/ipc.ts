@@ -155,3 +155,54 @@ export const sshApi = {
   close: (sessionId: string) => invoke<void>("ssh_close", { sessionId }),
   answer: (promptId: string, answer: Answer) => invoke<boolean>("ssh_answer", { promptId, answer }),
 };
+
+// ---------- SFTP ----------
+
+export interface SftpEntry {
+  name: string;
+  path: string;
+  kind: "dir" | "file" | "symlink" | "other";
+  size: number;
+  mtime: number | null;
+  mode: number;
+  owner: string | null;
+  group: string | null;
+  linkTarget: string | null;
+  linkIsDir: boolean;
+}
+
+export interface SftpListing {
+  path: string;
+  entries: SftpEntry[];
+}
+
+export type TransferDirection = "upload" | "download";
+export type OnExists = "overwrite" | "skip" | "rename" | "resume";
+
+export type TransferEvent =
+  | { type: "start"; totalBytes: number; totalFiles: number }
+  | { type: "progress"; transferred: number; totalBytes: number; current: string; filesDone: number }
+  | { type: "done"; transferred: number; filesDone: number; filesSkipped: number }
+  | { type: "error"; message: string; transferred: number }
+  | { type: "cancelled"; transferred: number };
+
+export const sftpApi = {
+  home: (sessionId: string) => invoke<string>("sftp_home", { sessionId }),
+  list: (sessionId: string, path: string) => invoke<SftpListing>("sftp_list", { sessionId, path }),
+  mkdir: (sessionId: string, path: string) => invoke<void>("sftp_mkdir", { sessionId, path }),
+  rename: (sessionId: string, from: string, to: string) => invoke<void>("sftp_rename", { sessionId, from, to }),
+  remove: (sessionId: string, path: string) => invoke<void>("sftp_remove", { sessionId, path }),
+  chmod: (sessionId: string, path: string, mode: number) => invoke<void>("sftp_chmod", { sessionId, path, mode }),
+  transfer: (
+    sessionId: string,
+    transferId: string,
+    direction: TransferDirection,
+    local: string,
+    remote: string,
+    onExists: OnExists,
+    progress: Channel<TransferEvent>,
+  ) => invoke<void>("sftp_transfer", { sessionId, transferId, direction, local, remote, onExists, progress }),
+  cancel: (transferId: string) => invoke<boolean>("sftp_cancel", { transferId }),
+  /** 查询终端 shell 当前目录；不支持时返回 null */
+  detectCwd: (sessionId: string) => invoke<string | null>("ssh_detect_cwd", { sessionId }),
+};
