@@ -58,7 +58,7 @@ export function Button(props: {
       form={props.form}
       disabled={props.disabled}
       onClick={props.onClick}
-      className={`h-7 shrink-0 rounded px-3 text-[12px] whitespace-nowrap disabled:opacity-50 ${cls}`}
+      className={`inline-flex h-7 shrink-0 items-center justify-center gap-1 rounded px-3 text-[12px] whitespace-nowrap disabled:opacity-50 ${cls}`}
     >
       {props.children}
     </button>
