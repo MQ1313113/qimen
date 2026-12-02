@@ -128,6 +128,15 @@ pub fn classify(stmt: &str) -> Class {
         "SELECT" | "SHOW" | "DESC" | "DESCRIBE" | "EXPLAIN" | "WITH" | "USE" | "SET" | "HELP" | "VALUES" | "TABLE" | "EXISTS" | "CHECK" => {
             Class::ReadOnly
         }
+        // SQL Server：sp_help / sp_columns 这类系统存储过程只读；其他 EXEC 当写操作
+        "EXEC" | "EXECUTE" => {
+            let proc_name = words.get(1).cloned().unwrap_or_default();
+            if proc_name.starts_with("SP_HELP") || proc_name.starts_with("SP_COLUMNS") || proc_name.starts_with("SP_TABLES") || proc_name == "SP_WHO" || proc_name == "SP_WHO2" {
+                Class::ReadOnly
+            } else {
+                Class::Write
+            }
+        }
         "DROP" => Class::Dangerous(format!("DROP {}", words.get(1).cloned().unwrap_or_default())),
         "TRUNCATE" => Class::Dangerous("TRUNCATE 会清空整张表".into()),
         "SHUTDOWN" | "FLUSH" | "RESET" | "PURGE" | "KILL" => Class::Dangerous(format!("{first} 影响整个服务器")),
@@ -190,5 +199,7 @@ mod tests {
         assert!(matches!(classify("ALTER TABLE t DROP COLUMN c"), Class::Dangerous(_)));
         assert_eq!(classify("ALTER TABLE t ADD COLUMN c INT"), Class::Write);
         assert!(matches!(classify("FLUSH TABLES"), Class::Dangerous(_)));
+        assert_eq!(classify("EXEC sp_help 't'"), Class::ReadOnly);
+        assert_eq!(classify("exec dbo.do_something 1"), Class::Write);
     }
 }

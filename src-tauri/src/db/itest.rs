@@ -191,7 +191,7 @@ fn spec(kind: ConnectionKind, port: u16, user: &str, password: Option<&str>, dat
 async fn session(spec: &DbSpec, protected: bool, read_only: bool) -> (DbManager, String) {
     let driver = open_driver(spec, "127.0.0.1", spec.port).await.unwrap();
     let mgr = DbManager::new();
-    let initial_schema = if matches!(spec.kind, ConnectionKind::Postgres | ConnectionKind::Kingbase | ConnectionKind::Sqlite) { None } else { spec.database.clone() };
+    let initial_schema = if matches!(spec.kind, ConnectionKind::Postgres | ConnectionKind::Kingbase | ConnectionKind::Sqlite | ConnectionKind::SqlServer) { None } else { spec.database.clone() };
     mgr.put("c", Arc::new(Session::new(driver, None, protected, read_only, initial_schema))).unwrap();
     (mgr, "c".to_string())
 }
@@ -804,4 +804,176 @@ async fn postgres_end_to_end() {
     assert!(matches!(p.query(pid.clone(), "DELETE FROM app.items".into(), None, false).await.unwrap_err(), AppError::NeedsConfirm(_)));
     assert_eq!(p.query(pid.clone(), "DELETE FROM app.items WHERE id = 3".into(), None, false).await.unwrap()[0].affected, Some(1));
     phase!("done");
+}
+
+/// SQL Server 没法像 mysqld 那样本机起临时实例（macOS 上只能跑 Docker 镜像）。
+/// 用环境变量指定现成的服务器：`QIMEN_MSSQL=host,port,user,password[,database]`，没设就跳过。
+/// 例：`QIMEN_MSSQL=127.0.0.1,1433,sa,YourStrong!Passw0rd cargo test --lib db::itest::mssql -- --ignored --nocapture`
+fn mssql_spec() -> Option<DbSpec> {
+    let v = std::env::var("QIMEN_MSSQL").ok()?;
+    let parts: Vec<&str> = v.split(',').collect();
+    if parts.len() < 4 {
+        eprintln!("QIMEN_MSSQL 格式应为 host,port,user,password[,database]");
+        return None;
+    }
+    let mut spec = spec(ConnectionKind::SqlServer, parts[1].parse().ok()?, parts[2], Some(parts[3]), parts.get(4).copied().filter(|d| !d.is_empty()));
+    spec.host = parts[0].to_string();
+    Some(spec)
+}
+
+#[tokio::test]
+#[ignore]
+async fn mssql_end_to_end() {
+    let Some(spec) = mssql_spec() else {
+        eprintln!("未设置 QIMEN_MSSQL，跳过 SQL Server 集成测试");
+        return;
+    };
+    let driver = open_driver(&spec, &spec.host, spec.port).await.unwrap();
+    let m = DbManager::new();
+    m.put("c", Arc::new(Session::new(driver, None, false, false, None))).unwrap();
+    let id = "c".to_string();
+    let info = m.server_info(&id).await.unwrap();
+    assert!(info.product.contains("SQL"), "{info:?}");
+    assert_eq!(info.current_schema.as_deref(), Some("dbo"), "{info:?}");
+
+    // 临时 schema，测完删掉
+    let _ = m.query(id.clone(), "DROP TABLE IF EXISTS qimen_t.items; DROP SCHEMA IF EXISTS qimen_t".into(), None, true).await;
+    let r = m.query(id.clone(), "CREATE SCHEMA qimen_t".into(), None, false).await.unwrap();
+    assert!(r[0].error.is_none(), "{r:?}");
+    let setup = r#"
+        CREATE TABLE qimen_t.items (
+            id INT IDENTITY(1,1) PRIMARY KEY,
+            name NVARCHAR(50) NOT NULL,
+            price DECIMAL(10,2),
+            big BIGINT,
+            ok BIT,
+            raw VARBINARY(16),
+            d DATE, t TIME(3), dt DATETIME, dt2 DATETIME2(7), dto DATETIMEOFFSET(2), sdt SMALLDATETIME,
+            u UNIQUEIDENTIFIER DEFAULT NEWID(),
+            x XML,
+            note NVARCHAR(MAX)
+        );
+        CREATE INDEX idx_name ON qimen_t.items (name);
+        INSERT INTO qimen_t.items (name, price, big, ok, raw, d, t, dt, dt2, dto, sdt, x, note) VALUES
+          (N'苹果', 1.50, 9007199254740993, 1, 0xDEADBEEF, '2024-01-02', '13:14:15.123', '2024-01-02 13:14:15.997', '2024-01-02 13:14:15.1234567', '2024-01-02 13:14:15.12 +08:00', '2024-01-02 13:14', '<a>1</a>', NULL),
+          (N'banana', 0.25, -1, 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, N'it''s'),
+          (N'cherry', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, N'x')
+    "#;
+    let r = m.query(id.clone(), setup.into(), None, false).await.unwrap();
+    for set in &r {
+        assert!(set.error.is_none(), "{set:?}");
+    }
+    assert_eq!(r.last().unwrap().affected, Some(3));
+
+    // 元数据
+    let schemas = m.schemas(id.clone()).await.unwrap();
+    assert!(schemas.iter().any(|s| s.name == "qimen_t" && !s.is_system));
+    assert!(schemas.iter().any(|s| s.name == "sys" && s.is_system));
+    let tables = m.tables(id.clone(), "qimen_t".into()).await.unwrap();
+    assert_eq!(tables.len(), 1);
+    assert_eq!((tables[0].name.as_str(), tables[0].kind.as_str()), ("items", "table"));
+    let cols = m.columns(id.clone(), "qimen_t".into(), "items".into()).await.unwrap();
+    let by = |n: &str| cols.iter().find(|c| c.name == n).unwrap_or_else(|| panic!("缺列 {n}: {cols:?}"));
+    assert_eq!(by("id").key.as_deref(), Some("PRI"));
+    assert_eq!(by("id").extra.as_deref(), Some("identity"));
+    assert_eq!(by("name").type_name, "nvarchar(50)");
+    assert_eq!(by("name").key.as_deref(), Some("MUL"));
+    assert_eq!(by("price").type_name, "decimal(10,2)");
+    assert_eq!(by("note").type_name, "nvarchar(max)");
+    assert_eq!(by("dt2").type_name, "datetime2(7)");
+    assert!(by("u").default.as_deref().is_some_and(|d| d.to_ascii_lowercase().contains("newid")));
+    let idx = m.indexes(id.clone(), "qimen_t".into(), "items".into()).await.unwrap();
+    assert!(idx.iter().any(|i| i.kind == "primary" && i.columns == ["id"]), "{idx:?}");
+    assert!(idx.iter().any(|i| i.name == "idx_name" && !i.unique && i.columns == ["name"]), "{idx:?}");
+    let ddl = m.ddl(id.clone(), "qimen_t".into(), "items".into()).await.unwrap();
+    assert!(ddl.contains("CREATE TABLE [qimen_t].[items]") && ddl.contains("IDENTITY") && ddl.contains("idx_name"), "{ddl}");
+
+    // 值类型
+    let sets = m.query(id.clone(), "SELECT * FROM qimen_t.items ORDER BY id".into(), None, false).await.unwrap();
+    let set = &sets[0];
+    let col = |n: &str| set.columns.iter().position(|c| c.name == n).unwrap();
+    let r0 = &set.rows[0];
+    assert_eq!(r0[col("name")], json!("苹果"));
+    assert_eq!(r0[col("price")], json!("1.50"));
+    assert_eq!(r0[col("big")], json!("9007199254740993"));
+    assert_eq!(r0[col("ok")], json!(true));
+    assert_eq!(r0[col("raw")], json!({ "$hex": "deadbeef" }));
+    assert_eq!(r0[col("d")], json!("2024-01-02"));
+    assert_eq!(r0[col("t")], json!("13:14:15.123"));
+    assert_eq!(r0[col("dt")], json!("2024-01-02 13:14:15.997"));
+    assert_eq!(r0[col("dt2")], json!("2024-01-02 13:14:15.1234567"));
+    assert_eq!(r0[col("dto")], json!("2024-01-02 13:14:15.12 +08:00"));
+    assert_eq!(r0[col("sdt")], json!("2024-01-02 13:14:00"));
+    assert!(r0[col("u")].as_str().is_some_and(|s| s.len() == 36));
+    assert_eq!(r0[col("x")], json!("<a>1</a>"));
+    assert_eq!(set.rows[1][col("note")], json!("it's"));
+    assert_eq!(set.rows[1][col("price")], json!("0.25"));
+    assert_eq!(set.rows[2][col("price")], json!(null));
+    assert!(set.columns[col("price")].numeric && !set.columns[col("name")].numeric);
+
+    // 分页 / 排序 / 筛选
+    let page = m.table_rows(id.clone(), "qimen_t".into(), "items".into(), Some(Sort { column: "name".into(), desc: true }), vec![], 2, 0, true).await.unwrap();
+    assert_eq!((page.total, page.set.rows.len(), page.set.truncated), (Some(3), 2, true));
+    assert!(page.sql.contains("ORDER BY [name] DESC OFFSET 0 ROWS FETCH NEXT 3 ROWS ONLY"), "{}", page.sql);
+    let filtered = m
+        .table_rows(
+            id.clone(),
+            "qimen_t".into(),
+            "items".into(),
+            None,
+            vec![
+                Filter { column: "price".into(), op: ">=".into(), value: Some("1".into()) },
+                Filter { column: "name".into(), op: "like".into(), value: Some("%果%".into()) },
+            ],
+            100,
+            0,
+            true,
+        )
+        .await
+        .unwrap();
+    assert_eq!((filtered.set.rows.len(), filtered.total), (1, Some(1)));
+
+    // 多语句出错 / 截断 / affected / 多结果集只取第一个
+    let sets = m.query(id.clone(), "SELECT 1 AS a; SELECT * FROM qimen_t.nope; SELECT 3".into(), None, false).await.unwrap();
+    assert_eq!(sets.len(), 2);
+    assert_eq!(sets[0].rows[0][0], json!(1));
+    assert!(sets[1].error.as_deref().is_some_and(|e| e.contains("208")), "{sets:?}");
+    let sets = m.query(id.clone(), "SELECT TOP 100000 ROW_NUMBER() OVER (ORDER BY a.object_id) AS n FROM sys.all_columns a CROSS JOIN sys.all_columns b".into(), Some(5), false).await.unwrap();
+    assert!(sets[0].truncated && sets[0].rows.len() == 5, "{:?}", sets[0]);
+    assert_eq!(m.query(id.clone(), "UPDATE qimen_t.items SET note = N'x' WHERE id IN (1,2)".into(), None, false).await.unwrap()[0].affected, Some(2));
+    let sets = m.query(id.clone(), "EXEC sp_help 'qimen_t.items'".into(), None, false).await.unwrap();
+    assert!(sets[0].error.is_none() && !sets[0].columns.is_empty(), "{:?}", sets[0]);
+    // 截断后连接仍可用
+    assert_eq!(m.query(id.clone(), "SELECT 42".into(), None, false).await.unwrap()[0].rows[0][0], json!(42));
+
+    // 取消：WAITFOR 20 秒，中途 KILL
+    let m = Arc::new(m);
+    let (m2, id2) = (m.clone(), id.clone());
+    let h = tokio::spawn(async move { m2.query(id2, "WAITFOR DELAY '00:00:20'; SELECT 1".into(), None, false).await });
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    assert!(m.cancel(id.clone()).await.unwrap());
+    let sets = tokio::time::timeout(Duration::from_secs(8), h).await.expect("取消后应很快返回").unwrap().unwrap();
+    assert!(sets[0].error.as_deref().is_some_and(|e| e.contains("已取消")), "{sets:?}");
+    // 取消后自动重连，连接仍可用
+    assert_eq!(m.query(id.clone(), "SELECT 43".into(), None, false).await.unwrap()[0].rows[0][0], json!(43));
+
+    // 认证失败 / 库不存在
+    let mut bad = spec.clone();
+    bad.password = Some(zeroize::Zeroizing::new("wrong-password".into()));
+    let e = open_driver(&bad, &bad.host, bad.port).await.err().unwrap();
+    assert!(matches!(e, AppError::AuthFailed(_)), "{e}");
+    let mut nodb = spec.clone();
+    nodb.database = Some("qimen_nope_db".into());
+    let e = open_driver(&nodb, &nodb.host, nodb.port).await.err().unwrap();
+    assert!(e.to_string().contains("数据库不存在") || e.to_string().contains("4060"), "{e}");
+
+    // 只读 / 生产保护
+    let (ro, rid) = session(&spec, false, true).await;
+    assert!(matches!(ro.query(rid.clone(), "CREATE TABLE qimen_t.x (a int)".into(), None, false).await.unwrap_err(), AppError::Invalid(ref s) if s.contains("只读")));
+    let (p, pid) = session(&spec, true, false).await;
+    assert!(matches!(p.query(pid.clone(), "DROP TABLE qimen_t.items".into(), None, false).await.unwrap_err(), AppError::NeedsConfirm(_)));
+    assert!(matches!(p.query(pid.clone(), "DELETE FROM qimen_t.items".into(), None, false).await.unwrap_err(), AppError::NeedsConfirm(_)));
+    assert_eq!(p.query(pid.clone(), "DELETE FROM qimen_t.items WHERE id = 3".into(), None, false).await.unwrap()[0].affected, Some(1));
+
+    let _ = m.query(id.clone(), "DROP TABLE qimen_t.items; DROP SCHEMA qimen_t".into(), None, true).await;
 }

@@ -10,7 +10,7 @@
 - 完整方案见 `docs/design.md`（当前 v0.5）。里程碑：M0 骨架 ✅ → M1 SSH ✅（终端 / 端口转发 / SFTP / 分屏 / rz-sz / 导入 / 备份 / 设置页）→ M2 Redis → M3 DB 第一批 → M4 DB 第二批 + JDBC 桥 → M5 打磨。
 - M1 收尾时用户点名补齐的功能已全部完成（2026-12-01）；M5 剩余：多会话命令广播、会话恢复、签名公证、自动更新。
 - M2 Redis：单机模式已可用（键树 / 类型化编辑 / 命令行 / 经 SSH 隧道，2026-12-01）。第一批体验功能已补（新建键、JSON 格式化、右键菜单、TTL 倒计时、大 key 截断提示与字段筛选、按模式批量删除、命令行补全、生产保护、MEMORY USAGE）。**集群、哨兵、TLS 自定义证书、MsgPack 等解码器、INFO 面板、慢日志、Pub/Sub 还没做**。
-- M3 数据库第一批进行中（2026-12-02）：框架 + **MySQL / MariaDB、ClickHouse、PostgreSQL / 人大金仓、SQLite 已可用**（对象树、数据网格排序 / 分页 / 筛选、结构页、SQL 编辑器 CodeMirror 6、多结果集、取消、历史、只读模式、生产保护）。PostgreSQL 走 PG 协议（PKG 驱动 + rustls），一个连接绑定一个库，「库」列表展示的是该库下的 schema；DDL 由系统目录拼出（PG 没有 SHOW CREATE TABLE）。**SQL Server 还没接**；行内编辑、表设计器、导入导出留后。
+- M3 数据库第一批代码已收齐（2026-12-02）：框架 + **MySQL / MariaDB、ClickHouse、PostgreSQL / 人大金仓、SQLite、SQL Server 已可用**（对象树、数据网格排序 / 分页 / 筛选、结构页、SQL 编辑器 CodeMirror 6、多结果集、取消、历史、只读模式、生产保护）。PostgreSQL 走 PG 协议（PKG 驱动 + rustls），一个连接绑定一个库，「库」列表展示的是该库下的 schema；DDL 由系统目录拼出（PG 没有 SHOW CREATE TABLE）。SQL Server 走 TDS 协议（tiberius + 系统 TLS 库），**还没在真实 SQL Server 上跑过集成测试**（本机无 Docker，测试用 `QIMEN_MSSQL=host,port,user,password[,db]` 指向现成服务器）；行内编辑、表设计器、导入导出留后。
 - **M3.5 部署编排（已定方案，待 M3 收完后开工）**：用户有五套集群部署脚本在 `../服务器底座脚本构建/`（ClickHouse、EMQX、MQ×3、Redis、MySQL）。方案是「部署包 + 通用引擎」（见 `docs/design.md` §5.5）：控制机侧逻辑用 Rust 重做（Windows 可用、复用 russh / 凭据库 / 跳板），节点侧 bash 脚本与模板原样保留并**在节点上渲染**；后续新增产品只写 `pack.toml` + 节点脚本，不改 Rust。首批包顺序 ClickHouse → EMQX / MQ → Redis → MySQL。**前置：需要真实 Linux 测试节点**（本机 Docker 不可用）。用户决定：先收完 M3（PostgreSQL、SQLite、SQL Server）再做。
 - 侧栏树（连接树、Redis 键树、数据库对象树）**默认全部收起**，每个树的工具条上有一键「展开全部 / 收起全部」；新建连接、移入分组、新建键后自动展开对应路径；按模式过滤时 Redis 键树自动全展开。
 - 「环境」简化为连接设置里的**「生产环境（危险操作需二次确认）」勾选框**：勾上 = env `prod`（标红 + 生产保护），不勾 = `local`。`test` 只作为旧数据 / 导入保留值，按普通处理，界面不再出现三选一下拉。
@@ -29,7 +29,7 @@ export PATH=/opt/homebrew/opt/rustup/bin:$PATH
 npm run tauri dev          # 开发（DeskCode 服务面板里已注册为「Qimen 开发版」）
 npm run lint               # eslint + tsc
 npx playwright test        # 前端 UI 测试（WebKit + 模拟 IPC；复用 1420 端口已有的 vite，没有则以 QIMEN_NO_WATCH=1 自己起一个）
-cargo test --lib db::itest -- --ignored --test-threads=1    # 数据库集成测试：自动起临时 mysqld / clickhouse / postgresql（brew install mysql clickhouse postgresql@17）
+cargo test --lib db::itest -- --ignored --test-threads=1    # 数据库集成测试：自动起临时 mysqld / clickhouse / postgresql（brew install mysql clickhouse postgresql@17）；SQL Server 用 QIMEN_MSSQL=host,port,user,password[,db] 指向现成实例，没设就跳过
 cd src-tauri && cargo test && cargo clippy --all-targets -- -D warnings
 cargo test -- --ignored keyring   # 真实钥匙串往返测试
 cargo test --lib ssh::itest -- --ignored --test-threads=1   # SSH/SFTP/rz-sz 集成测试：自动起本机 sshd（高位端口，不需 root）；rz/sz 用例需要 lrzsz
@@ -87,3 +87,16 @@ npm run build:mac          # macOS Universal .app + .dmg
 - 集成测试用 `randomblob(1000000)` 让每行生成慢下来，确保 1500ms 内能拦截；CTE 生成行太快，默认 500 行限制在取消前就完成了。
 - `column_decltype` 特性必须启用，否则 `Statement::columns()` 迭代器不可用。
 - `Connection` 是 `!Sync`（内有 RefCell），所有同步调用包在 `spawn_blocking` 里，连接用 `Arc<Mutex<Connection>>` 跨任务共享。
+
+## SQL Server 驱动补充说明
+
+- `db/mssql.rs`，tiberius 0.13，features `tds73, tds80, native-tls, winauth, sql-browser-tokio`，**不用 rustls**：老 SQL Server（2008 / 2012 未打补丁）只支持 TLS 1.0/1.1，rustls 连不上；系统库（macOS Security.framework / Windows SChannel）能连。也避免 tokio-rustls 默认拉进 aws-lc-rs。`cargo tree -i aws-lc-rs` 必须为空。
+- TLS 选项：disable → `NotSupported`；prefer → `On`，服务端不支持加密时**回落明文重连**；require / verify → `Required`；只有 verify 校验证书（自签证书是 SQL Server 的常态）。
+- `host\实例名` 写法走 SQL Browser（UDP 1434）找端口；用户名含 `\` 在 Windows 上走集成认证（SSPI），macOS 上退回 SQL 登录。
+- 一个 `Client` 同时只能跑一个请求，`cancel_query` 又要独占借用，所以**取消 = 另开连接 `KILL <spid>`**（spid 连接时记下）。KILL 会结束整个会话：execute 收到断线后把 `dead` 置位并返回 `Cancelled`，下次 execute 自动重连。
+- TDS 结果流不能半途丢（丢了连接就脏），截断后把剩余行读完再返回；多结果集只取第一个，其余读掉。`simple_query` 不回传 DONE 行数，DML 的 affected 再查一次 `@@ROWCOUNT`。
+- 日期类型不引 chrono，自己换算：`datetime` 自 1900-01-01 按 1/300 秒；`date / datetime2 / datetimeoffset` 自 0001-01-01，小数位按列 scale；decimal 走整数 + scale 拼字符串，不经 f64。
+- 分页：2012+（major ≥ 11）用 `OFFSET … FETCH`，没排序时 `ORDER BY (SELECT NULL)`；更老的回退 `ROW_NUMBER()` 包一层。
+- 字符串字面量加 `N` 前缀（`N'…'`），否则 varchar 列里的中文会变问号。
+- `guard.rs`：`EXEC sp_help* / sp_columns* / sp_tables* / sp_who` 算只读，其他 `EXEC` 当写操作。
+- 「库」列表展示的是 schema（dbo 等）；一个连接绑定一个 database，切库要改连接设置。

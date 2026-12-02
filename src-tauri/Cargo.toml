@@ -60,6 +60,11 @@ futures-util = { version = "0.3", default-features = false, features = ["std"] }
 regex = "1"
 tokio-postgres = { version = "0.7", default-features = false, features = ["runtime"] }
 tokio-postgres-rustls = "0.14"
+# SQL Server：TDS 协议纯 Rust 实现。TLS 用系统库（macOS Security.framework / Windows SChannel）：
+# 不用 rustls 是因为老 SQL Server（2008/2012 未打补丁）只支持 TLS 1.0/1.1，rustls 不支持；
+# 也避免 tokio-rustls 默认拉进 aws-lc-rs（Windows 打包要装 CMake/NASM）。winauth 只在 Windows 生效（集成认证）。
+tiberius = { version = "0.13", default-features = false, features = ["tds73", "tds80", "native-tls", "winauth", "sql-browser-tokio"] }
+tokio-util = { version = "0.7", features = ["compat"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pki-types = "1"
 webpki-roots = "1"

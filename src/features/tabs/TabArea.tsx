@@ -10,12 +10,11 @@ import { DbView } from "../db/DbView";
 import { RedisView } from "../redis/RedisView";
 
 /** 已有内置驱动的数据库类型 */
-const DB_KINDS: ConnectionKind[] = ["mysql", "click_house", "postgres", "kingbase", "sqlite"];
+const DB_KINDS: ConnectionKind[] = ["mysql", "click_house", "postgres", "kingbase", "sqlite", "sql_server"];
 import { PaneLayer } from "./PaneTree";
 
 /** 各类型在哪个里程碑实现（占位页提示用） */
-function milestone(kind: ConnectionKind): string {
-  if (kind === "sql_server") return "M3：数据库客户端（第一批）";
+function milestone(): string {
   return "M4：数据库客户端（第二批 / JDBC 桥）";
 }
 
@@ -167,7 +166,7 @@ function Placeholder({ conn }: { conn: Connection }) {
             ))}
           </tbody>
         </table>
-        <div className="mt-4 rounded bg-panel px-3 py-2 text-[12px] text-muted">该类型的连接功能将在 {milestone(conn.kind)} 实现。</div>
+        <div className="mt-4 rounded bg-panel px-3 py-2 text-[12px] text-muted">该类型的连接功能将在 {milestone()} 实现。</div>
       </div>
     </div>
   );

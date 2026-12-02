@@ -26,6 +26,7 @@ pub mod guard;
 pub mod mysql;
 pub mod pg;
 pub mod sqlite;
+pub mod mssql;
 
 #[cfg(all(test, unix))]
 mod itest;
@@ -227,6 +228,8 @@ pub enum Driver {
     /// PostgreSQL 与人大金仓（PG 协议）
     Pg(Box<pg::PgDriver>),
     Sqlite(Box<sqlite::SqliteDriver>),
+    /// SQL Server / Azure SQL（TDS 协议）
+    Mssql(Box<mssql::MssqlDriver>),
 }
 
 macro_rules! dispatch {
@@ -236,6 +239,7 @@ macro_rules! dispatch {
             Driver::ClickHouse($d) => $e,
             Driver::Pg($d) => $e,
             Driver::Sqlite($d) => $e,
+            Driver::Mssql($d) => $e,
         }
     };
 }
@@ -301,6 +305,7 @@ pub struct DbManager {
 }
 
 /// 连接参数（命令层从配置库解出；集成测试直接构造）
+#[derive(Clone)]
 pub struct DbSpec {
     pub kind: ConnectionKind,
     pub host: String,
@@ -323,6 +328,7 @@ pub async fn open_driver(spec: &DbSpec, host: &str, port: u16) -> AppResult<Driv
                 let path = spec.database.as_deref().filter(|p| !p.trim().is_empty()).ok_or_else(|| AppError::Invalid("SQLite 数据库文件路径不能为空".into()))?;
                 Ok(Driver::Sqlite(Box::new(sqlite::SqliteDriver::connect(path, false).await?)))
             }
+            ConnectionKind::SqlServer => Ok(Driver::Mssql(Box::new(mssql::MssqlDriver::connect(spec, host, port).await?))),
             other => Err(AppError::Invalid(format!("{} 的内置驱动将在后续版本提供", other.as_str()))),
         }
     };
@@ -558,7 +564,7 @@ pub async fn db_connect(
     conn_id: String,
 ) -> AppResult<ServerInfo> {
     let c = state.store()?.get_connection(&conn_id)?;
-    if !matches!(c.kind, ConnectionKind::Mysql | ConnectionKind::ClickHouse | ConnectionKind::Postgres | ConnectionKind::Kingbase | ConnectionKind::Sqlite) {
+    if !matches!(c.kind, ConnectionKind::Mysql | ConnectionKind::ClickHouse | ConnectionKind::Postgres | ConnectionKind::Kingbase | ConnectionKind::Sqlite | ConnectionKind::SqlServer) {
         return Err(AppError::Invalid(format!("{} 的内置驱动将在后续版本提供", c.kind.as_str())));
     }
     if c.host.trim().is_empty() && c.kind != ConnectionKind::Sqlite {
@@ -575,6 +581,7 @@ pub async fn db_connect(
         ConnectionKind::ClickHouse => 8123,
         ConnectionKind::Postgres => 5432,
         ConnectionKind::Kingbase => 54321,
+        ConnectionKind::SqlServer => 1433,
         _ => 0,
     };
     let database = if c.kind == ConnectionKind::Sqlite {
@@ -617,7 +624,7 @@ pub async fn db_connect(
     let protected = c.env == Env::Prod;
     let read_only = c.options.get("readOnly").and_then(|v| v.as_bool()).unwrap_or(false);
     // PostgreSQL / Kingbase 一个连接绑定一个库，「当前 schema」由 ping 返回（通常 public），不能用库名
-    let initial_schema = if matches!(c.kind, ConnectionKind::Postgres | ConnectionKind::Kingbase | ConnectionKind::Sqlite) { None } else { database };
+    let initial_schema = if matches!(c.kind, ConnectionKind::Postgres | ConnectionKind::Kingbase | ConnectionKind::Sqlite | ConnectionKind::SqlServer) { None } else { database };
     mgr.put(&conn_id, Arc::new(Session::new(driver, tunnel, protected, read_only, initial_schema)))?;
     let info = mgr.server_info(&conn_id).await?;
     tracing::info!(conn = %conn_id, product = %info.product, version = %info.version, via_tunnel = info.via_tunnel, "数据库连接就绪");

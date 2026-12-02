@@ -323,8 +323,22 @@ export function ConnectionDialog({ target, onClose }: { target: ConnectionDialog
       case "sql":
         return (
           <>
-            {hostPort}
-            {usernameField()}
+            {kind === "sql_server" ? (
+              <Field label="主机" hint="命名实例写成 主机\\实例名（端口留空，经 SQL Browser 自动发现）；Windows 认证把用户名写成 域\\用户（仅 Windows 版可用）">
+                <span className="grid grid-cols-[1fr_88px] gap-2">
+                  <TextInput value={host} onChange={(e) => setHost(e.target.value)} placeholder="IP、域名 或 主机\\实例名" autoFocus={!!editing} />
+                  <TextInput
+                    value={port}
+                    inputMode="numeric"
+                    onChange={(e) => setPort(e.target.value.replace(/\D/g, ""))}
+                    placeholder={meta.defaultPort?.toString() ?? "端口"}
+                  />
+                </span>
+              </Field>
+            ) : (
+              hostPort
+            )}
+            {usernameField("用户名", kind === "sql_server" ? "sa" : "")}
             {secretField("password", "密码")}
             {kind === "oracle" ? (
               <Field label="服务名 / SID">
