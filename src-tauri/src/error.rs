@@ -32,6 +32,10 @@ pub enum AppError {
     #[error("{0}")]
     Redis(String),
 
+    /// 数据库服务器返回的 SQL 错误（原文，前端直接展示）
+    #[error("{0}")]
+    Sql(String),
+
     #[error("认证失败：{0}")]
     AuthFailed(String),
 
@@ -61,6 +65,7 @@ impl AppError {
             AppError::Internal(_) => "internal",
             AppError::Ssh(_) => "ssh",
             AppError::Redis(_) => "redis",
+            AppError::Sql(_) => "sql",
             AppError::AuthFailed(_) => "auth_failed",
             AppError::HostKeyRejected => "host_key_rejected",
             AppError::Timeout(_) => "timeout",

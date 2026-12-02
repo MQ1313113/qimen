@@ -376,6 +376,58 @@ impl Store {
     }
 }
 
+/// 数据库查询历史（M3）
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueryHistoryItem {
+    pub id: i64,
+    pub sql: String,
+    pub ok: bool,
+    pub elapsed_ms: i64,
+    pub rows: Option<i64>,
+    pub created_at: i64,
+}
+
+impl Store {
+    pub fn add_query_history(&self, conn_id: &str, sql: &str, ok: bool, elapsed_ms: i64, rows: Option<i64>) -> AppResult<()> {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
+        self.db.execute(
+            "INSERT INTO query_history (conn_id, sql, ok, elapsed_ms, rows, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![conn_id, sql, ok as i64, elapsed_ms, rows, now],
+        )?;
+        // 每个连接最多留 500 条
+        self.db.execute(
+            "DELETE FROM query_history WHERE conn_id = ?1 AND id NOT IN (SELECT id FROM query_history WHERE conn_id = ?1 ORDER BY id DESC LIMIT 500)",
+            params![conn_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_query_history(&self, conn_id: &str, limit: i64) -> AppResult<Vec<QueryHistoryItem>> {
+        let mut st = self.db.prepare(
+            "SELECT id, sql, ok, elapsed_ms, rows, created_at FROM query_history WHERE conn_id = ?1 ORDER BY id DESC LIMIT ?2",
+        )?;
+        let rows = st
+            .query_map(params![conn_id, limit.clamp(1, 500)], |r| {
+                Ok(QueryHistoryItem {
+                    id: r.get(0)?,
+                    sql: r.get(1)?,
+                    ok: r.get::<_, i64>(2)? != 0,
+                    elapsed_ms: r.get(3)?,
+                    rows: r.get(4)?,
+                    created_at: r.get(5)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn clear_query_history(&self, conn_id: &str) -> AppResult<()> {
+        self.db.execute("DELETE FROM query_history WHERE conn_id = ?1", params![conn_id])?;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,5 +1,6 @@
-# Qimen 设计方案 v0.3
+# Qimen 设计方案 v0.4
 
+> v0.4（2026-12-02）：M3 数据库客户端详细设计（§5.3.1）；按用户实际连接分布把 ClickHouse 提前到第一批。
 > v0.3（2026-11-30）：按「最好、最兼容、最稳定」复审。修正达梦/Oracle 驱动在 macOS 不可行的问题，引入 JDBC 桥；补充老服务器兼容、凭据主密钥、稳定性与测试策略。
 
 > 跨平台「连接工作台」：SSH 终端 + 数据库客户端 + Redis 客户端，三合一，统一管理连接、凭据和隧道。
@@ -120,6 +121,55 @@
 | P1 | 生产库危险语句二次确认（无 WHERE 的 UPDATE/DELETE、DROP、TRUNCATE） |
 | P2 | 结构对比、数据对比 |
 
+#### 5.3.1 M3 详细设计（2026-12-02）
+
+**范围与顺序**：框架 + MySQL → ClickHouse → PostgreSQL（人大金仓复用）→ SQLite → SQL Server。每种库一个提交，带真实服务端集成测试（本机 Homebrew 的 mysqld / clickhouse，随机端口、临时数据目录，测试结束销毁）。第一批不做行内编辑、表设计器、导入导出。
+
+**驱动（全部纯 Rust，Windows 不需装任何东西）**
+
+| 库 | crate | 说明 |
+|---|---|---|
+| MySQL / MariaDB | `mysql_async`（rustls-ring） | 文本协议 `Value` 枚举，动态类型直接转字符串；支持 mysql_native_password / caching_sha2 / sha256，老到 5.1 |
+| ClickHouse | HTTP 接口（`reqwest` rustls） | `FORMAT JSONCompactEachRowWithNamesAndTypes`，一行一行流式解析；8123 端口，兼容所有版本 |
+| PostgreSQL / 金仓 | `tokio-postgres` + rustls | 用 simple_query 文本模式拿字符串，RowDescription 拿列类型 |
+| SQLite | `rusqlite`（已有） | 本地文件 |
+| SQL Server | `tiberius` | TDS 7.x，2008 起 |
+
+**后端抽象（`src-tauri/src/db/`）**
+
+```rust
+#[async_trait]
+trait Driver: Send + Sync {
+    async fn ping(&self) -> AppResult<ServerInfo>;            // 版本、当前库
+    async fn schemas(&self) -> AppResult<Vec<Schema>>;        // MySQL：database；PG：database + schema；CH：database
+    async fn tables(&self, schema: &str) -> AppResult<Vec<TableInfo>>;   // 名称、类型（表/视图）、行数估计、大小、引擎、注释
+    async fn columns(&self, schema: &str, table: &str) -> AppResult<Vec<ColumnInfo>>;
+    async fn indexes(&self, schema, table) -> AppResult<Vec<IndexInfo>>;
+    async fn ddl(&self, schema, table) -> AppResult<String>;  // SHOW CREATE TABLE 等
+    async fn query(&self, sql: &str, limit: usize, cancel: CancelToken) -> AppResult<QueryResult>;
+    fn dialect(&self) -> &dyn Dialect;
+}
+trait Dialect { fn quote_ident(&str) -> String; fn page_sql(base, order, limit, offset) -> String; fn count_sql(..); fn explain_sql(..); fn keywords() -> &[&str]; }
+```
+
+- `QueryResult { columns: Vec<Column{name, type_name, nullable}>, rows: Vec<Vec<Cell>>, truncated: bool, affected: Option<u64>, elapsed_ms, more_results }`。`Cell` 是 JSON：null / 字符串 / 数字 / 布尔；二进制转十六进制；日期时间按服务端文本原样。
+- 每个连接一个 `DbSession`（驱动 + 可选隧道租约 + protected 标记），`DbManager` 管会话，与 Redis 同构；命令层是薄封装，业务逻辑在 `impl DbManager`，集成测试直接调。
+- **结果分页**：`query` 默认最多取 `limit` 行（默认 500），多出一行即标记 `truncated`；表数据网格走 `page_sql` 做服务端分页（LIMIT/OFFSET 或 TOP/FETCH），排序和筛选拼进 SQL（标识符经 `quote_ident`，值走参数或方言转义）。
+- **取消**：每个查询有 token；MySQL 用另一条连接 `KILL QUERY`，ClickHouse 带 `query_id` 后 `KILL QUERY WHERE query_id=`，PG 用 `cancel_token`。
+- **多语句**：前端按分号拆分（忽略字符串 / 注释里的分号），逐条执行，每条一个结果集。
+- **生产保护**：复用 `AppError::NeedsConfirm`。拦截规则：`DROP / TRUNCATE / ALTER ... DROP`、无 WHERE 的 `UPDATE / DELETE`、`FLUSH / SHUTDOWN`。规则在 Rust 里做（`db/guard.rs`），前端只负责确认后带 `confirmed=true` 重发。
+- **只读模式**：连接选项 `readOnly`，开启时只放行 SELECT / SHOW / DESCRIBE / EXPLAIN / WITH。
+
+**前端（`src/features/db/`）**
+
+- `DbView`：左侧对象树（库 → 表 / 视图，可搜索，显示行数估计），右侧多个内部标签：**数据** / **结构** / **查询**。
+- 数据网格：虚拟滚动（只渲染可见行），列宽拖拽，点表头排序（服务端），顶部筛选栏（列 + 运算符 + 值，拼 WHERE），分页条（每页 500，显示总数来自 `count_sql`，大表允许「跳过计数」）。单元格双击弹出完整值（长文本 / JSON 格式化）。复制：单元格、整行（TSV）、选区为 CSV / JSON / INSERT。
+- 结构页：字段表（名、类型、可空、默认、注释、键）、索引表、DDL 只读（可复制）。
+- 查询页：CodeMirror 6 + `@codemirror/lang-sql`（按库选方言），补全来自对象树元数据（表名、字段名）+ 关键字；⌘↵ 执行当前语句 / 选中；多结果集用结果标签切换；底部显示耗时、行数、截断提示；错误定位到行。执行计划：`EXPLAIN` 按钮，结果同网格展示。查询历史存 SQLite（`query_history` 表，按连接）。
+- 危险语句确认框、只读提示、「经 SSH 隧道」标记、生产保护徽标与 Redis 一致。
+
+**测试**：Rust 集成测试起临时 mysqld（`--initialize-insecure`，约 1s）和 clickhouse server（约 6s），覆盖连接 / 元数据 / 分页 / 取消 / 类型转换（NULL、二进制、日期、JSON、超大整数）/ 生产保护；Playwright 用 mock 覆盖树、网格排序分页、编辑器执行与多结果集、确认框。
+
 ### 5.4 Redis 客户端（Navicat Redis 风格）
 | 优先级 | 功能 |
 |---|---|
@@ -162,9 +212,9 @@
 |---|---|---|
 | M0 骨架 | Tauri 工程、连接树、凭据存储、SQLite 配置库、标签页框架；**CI 出双平台安装包** | 两个平台都能装的空壳，从第一天验证跨平台 |
 | M1 SSH ✅ | 终端、四种认证、主机指纹、多级跳板、旧算法兼容、编码、背压、端口转发、共享连接池、SFTP（队列 / 续传 / 递归 / GBK 文件名 / 被动跟随目录）、自动重连、分屏、设置页、rz/sz、导入 ssh config / Xshell / MobaXterm、加密备份 | 2026-12-01 完成；多会话广播、会话恢复留在 M5 |
-| M2 Redis | 浏览/编辑/命令行，支持走 SSH 隧道 | 可替代 Navicat Redis 日常使用 |
-| M3 DB 第一批 | MySQL、PostgreSQL、SQLite、SQL Server、人大金仓 | 日常查询可用 |
-| M4 DB 第二批 | ClickHouse、MongoDB、**JDBC 桥** + Oracle、达梦、自定义 JDBC、内置/JDBC 切换 | 数据库全覆盖 |
+| M2 Redis ✅ | 浏览/编辑/命令行，支持走 SSH 隧道；新建键、JSON、右键、TTL 倒计时、大 key 筛选、批量删除、补全、生产保护 | 2026-12-01 完成；集群 / 哨兵 / INFO 面板留后 |
+| M3 DB 第一批 | **MySQL / MariaDB、ClickHouse** 先行（用户现有连接最多），然后 PostgreSQL（含人大金仓）、SQLite、SQL Server | 日常查询可用 |
+| M4 DB 第二批 | MongoDB、**JDBC 桥** + Oracle、达梦、自定义 JDBC、内置/JDBC 切换 | 数据库全覆盖 |
 | M5 打磨 | 表设计器、导入导出、会话导入、rz/sz、签名公证、自动更新 | 1.0 |
 
 ## 9. 目录结构（预设）

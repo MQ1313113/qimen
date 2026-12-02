@@ -38,6 +38,7 @@ pub fn run() {
             let known_hosts = paths.app_data_dir()?.join("known_hosts");
             app.manage(ssh::SshManager::new(app.handle().clone(), known_hosts));
             app.manage(redis::RedisManager::new());
+            app.manage(db::DbManager::new());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -96,6 +97,18 @@ pub fn run() {
             redis::redis_zset_add,
             redis::redis_zset_remove,
             redis::redis_exec,
+            db::db_connect,
+            db::db_close,
+            db::db_schemas,
+            db::db_tables,
+            db::db_columns,
+            db::db_indexes,
+            db::db_ddl,
+            db::db_query,
+            db::db_table_rows,
+            db::db_cancel,
+            db::db_history,
+            db::db_history_clear,
         ])
         .run(tauri::generate_context!())
         .expect("Qimen 启动失败");

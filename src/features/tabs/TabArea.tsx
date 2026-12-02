@@ -6,12 +6,16 @@ import { DRIVER_LABEL, ENV_CLASS, ENV_LABEL, KINDS } from "../../lib/kinds";
 import { formatShortcut } from "../../lib/shortcuts";
 import { useConnections } from "../../stores/connections";
 import { tabStatus, useTabs, type Tab } from "../../stores/tabs";
+import { DbView } from "../db/DbView";
 import { RedisView } from "../redis/RedisView";
+
+/** 已有内置驱动的数据库类型 */
+const DB_KINDS: ConnectionKind[] = ["mysql", "click_house"];
 import { PaneLayer } from "./PaneTree";
 
 /** 各类型在哪个里程碑实现（占位页提示用） */
 function milestone(kind: ConnectionKind): string {
-  if (["mysql", "postgres", "sqlite", "sql_server", "kingbase"].includes(kind)) return "M3：数据库客户端（第一批）";
+  if (["postgres", "sqlite", "sql_server", "kingbase"].includes(kind)) return "M3：数据库客户端（第一批）";
   return "M4：数据库客户端（第二批 / JDBC 桥）";
 }
 
@@ -95,6 +99,13 @@ export function TabArea() {
             return (
               <div key={t.id} className="absolute inset-0 bg-bg" style={{ visibility: active ? "visible" : "hidden" }}>
                 <RedisView conn={c} active={active} />
+              </div>
+            );
+          }
+          if (DB_KINDS.includes(c.kind)) {
+            return (
+              <div key={t.id} className="absolute inset-0 bg-bg" style={{ visibility: active ? "visible" : "hidden" }}>
+                <DbView conn={c} active={active} />
               </div>
             );
           }

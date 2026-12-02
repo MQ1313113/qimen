@@ -40,6 +40,19 @@ const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (conn_id, field)
     );
     "#,
+    // v2：数据库查询历史
+    r#"
+    CREATE TABLE query_history (
+        id         INTEGER PRIMARY KEY AUTOINCREMENT,
+        conn_id    TEXT NOT NULL,
+        sql        TEXT NOT NULL,
+        ok         INTEGER NOT NULL,
+        elapsed_ms INTEGER NOT NULL,
+        rows       INTEGER,
+        created_at INTEGER NOT NULL
+    );
+    CREATE INDEX idx_query_history_conn ON query_history(conn_id, id DESC);
+    "#,
 ];
 
 pub const LATEST: i64 = MIGRATIONS.len() as i64;

@@ -352,6 +352,9 @@ export function ConnectionDialog({ target, onClose }: { target: ConnectionDialog
               </Field>
             )}
             {tlsField}
+            <Field label="安全" hint="只读模式下只允许 SELECT / SHOW / EXPLAIN 等查询语句">
+              <Checkbox label="只读模式（禁止写操作）" checked={opt("readOnly", false)} onChange={(v) => setOpt("readOnly", v)} />
+            </Field>
             {tunnelField}
           </>
         );

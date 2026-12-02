@@ -432,6 +432,119 @@
         default: return err("redis", `ERR unknown command '${c}'`);
       }
     },
+    // ---- 数据库（内存模拟：两个库、若干表）----
+    db_connect: ({ connId }) => {
+      const c = db.connections.find((x) => x.id === connId);
+      if (!c) return err("not_found", "连接不存在");
+      if (c.host.includes("fail")) return err("ssh", "连接被拒绝（端口未开放或被防火墙拦截）");
+      db.dbConnected = [...(db.dbConnected ?? []), connId];
+      db.dbHistory ??= {};
+      if (!db.sql) {
+        const users = Array.from({ length: 1234 }, (_, i) => [i + 1, `user${i + 1}`, i % 3 === 0 ? null : `u${i + 1}@example.com`, (i * 37) % 100, i % 2 === 0 ? "2024-01-0" + ((i % 9) + 1) + " 10:00:00" : "2023-12-31 23:59:59"]);
+        db.sql = {
+          shop: {
+            users: { kind: "table", engine: "InnoDB", comment: "用户表", columns: [
+              { name: "id", typeName: "int unsigned", nullable: false, default: null, key: "PRI", extra: "auto_increment", comment: null, numeric: true },
+              { name: "name", typeName: "varchar(64)", nullable: false, default: null, key: "MUL", extra: null, comment: "名称", numeric: false },
+              { name: "email", typeName: "varchar(128)", nullable: true, default: null, key: "UNI", extra: null, comment: null, numeric: false },
+              { name: "score", typeName: "int", nullable: false, default: "0", key: null, extra: null, comment: null, numeric: true },
+              { name: "created_at", typeName: "datetime", nullable: false, default: "CURRENT_TIMESTAMP", key: null, extra: null, comment: null, numeric: false },
+            ], indexes: [
+              { name: "PRIMARY", columns: ["id"], unique: true, kind: "BTREE" },
+              { name: "uq_email", columns: ["email"], unique: true, kind: "BTREE" },
+              { name: "idx_name", columns: ["name"], unique: false, kind: "BTREE" },
+            ], rows: users },
+            orders: { kind: "table", engine: "InnoDB", comment: null, columns: [
+              { name: "id", typeName: "bigint", nullable: false, default: null, key: "PRI", extra: null, comment: null, numeric: true },
+              { name: "payload", typeName: "json", nullable: true, default: null, key: null, extra: null, comment: null, numeric: false },
+              { name: "blob", typeName: "varbinary", nullable: true, default: null, key: null, extra: null, comment: null, numeric: false },
+            ], indexes: [{ name: "PRIMARY", columns: ["id"], unique: true, kind: "BTREE" }], rows: [[1, '{"items":[1,2],"total":9.5}', { $hex: "deadbeef" }], [2, null, null]] },
+            v_users: { kind: "view", engine: null, comment: null, columns: [{ name: "id", typeName: "int unsigned", nullable: false, default: null, key: null, extra: null, comment: null, numeric: true }], indexes: [], rows: users.map((r) => [r[0]]) },
+          },
+          empty_db: {},
+        };
+      }
+      return { product: "MySQL", version: "8.0.36", currentSchema: c.options?.database || null, viaTunnel: !!c.tunnelId, protected: c.env === "prod", readOnly: !!c.options?.readOnly };
+    },
+    db_close: ({ connId }) => void (db.dbConnected = (db.dbConnected ?? []).filter((x) => x !== connId)),
+    db_schemas: () => [...Object.keys(db.sql).map((name) => ({ name, isSystem: false })), { name: "information_schema", isSystem: true }, { name: "mysql", isSystem: true }],
+    db_tables: ({ schema }) => Object.entries(db.sql[schema] ?? {}).map(([name, t]) => ({ name, kind: t.kind, rows: t.rows.length, sizeBytes: t.rows.length * 120, engine: t.engine, comment: t.comment })),
+    db_columns: ({ schema, table }) => (db.sql[schema]?.[table]?.columns ?? []).map(({ numeric: _n, ...c }) => c),
+    db_indexes: ({ schema, table }) => db.sql[schema]?.[table]?.indexes ?? [],
+    db_ddl: ({ schema, table }) => `CREATE TABLE \`${table}\` (\n  \`id\` int unsigned NOT NULL AUTO_INCREMENT,\n  PRIMARY KEY (\`id\`)\n) ENGINE=InnoDB /* ${schema} */`,
+    db_table_rows: ({ schema, table, sort, filters, limit, offset, withCount }) => {
+      const t = db.sql[schema]?.[table];
+      if (!t) return err("sql", `[1146] Table '${schema}.${table}' doesn't exist`);
+      db.dbLastPage = { schema, table, sort, filters, limit, offset };
+      let rows = [...t.rows];
+      const idx = (name) => t.columns.findIndex((c) => c.name === name);
+      for (const f of filters ?? []) {
+        const i = idx(f.column); if (i < 0) continue;
+        rows = rows.filter((r) => {
+          const v = r[i];
+          switch (f.op) {
+            case "=": return String(v) === f.value;
+            case "!=": return String(v) !== f.value;
+            case ">": return Number(v) > Number(f.value);
+            case "<": return Number(v) < Number(f.value);
+            case ">=": return Number(v) >= Number(f.value);
+            case "<=": return Number(v) <= Number(f.value);
+            case "like": return v != null && new RegExp("^" + f.value.replace(/%/g, ".*") + "$", "i").test(String(v));
+            case "notLike": return !(v != null && new RegExp("^" + f.value.replace(/%/g, ".*") + "$", "i").test(String(v)));
+            case "isNull": return v == null;
+            case "isNotNull": return v != null;
+            case "in": return f.value.split(",").map((x) => x.trim()).includes(String(v));
+            default: return true;
+          }
+        });
+      }
+      if (sort) { const i = idx(sort.column); rows.sort((a, b) => (a[i] > b[i] ? 1 : a[i] < b[i] ? -1 : 0) * (sort.desc ? -1 : 1)); }
+      const total = rows.length;
+      const page = rows.slice(offset, offset + limit + 1);
+      const truncated = page.length > limit;
+      const where = (filters ?? []).map((f) => `\`${f.column}\` ${f.op} ${f.value ?? ""}`).join(" AND ");
+      return {
+        set: { statement: "", columns: t.columns.map(({ name, typeName, numeric }) => ({ name, typeName, numeric })), rows: page.slice(0, limit), truncated, affected: null, elapsedMs: 3, error: null },
+        total: withCount ? total : null,
+        sql: `SELECT * FROM \`${schema}\`.\`${table}\`${where ? " WHERE " + where : ""}${sort ? ` ORDER BY \`${sort.column}\` ${sort.desc ? "DESC" : "ASC"}` : ""} LIMIT ${limit + 1} OFFSET ${offset}`,
+      };
+    },
+    db_query: ({ connId, sql, limit, confirmed }) => {
+      const conn = db.connections.find((x) => x.id === connId);
+      const stmts = sql.split(";").map((s) => s.trim()).filter(Boolean);
+      db.dbQueries = [...(db.dbQueries ?? []), sql];
+      const DANGER = /^(DROP|TRUNCATE)\b|^(DELETE|UPDATE)\b(?![\s\S]*\bWHERE\b)/i;
+      for (const st of stmts) {
+        if (conn?.options?.readOnly && !/^(SELECT|SHOW|EXPLAIN|DESC|WITH)/i.test(st)) return err("invalid", "参数无效：该连接是只读模式，不能执行写操作（可在连接设置里关闭只读）");
+        if (conn?.env === "prod" && !confirmed && DANGER.test(st)) return err("needs_confirm", `生产环境：${st.split(/\s+/)[0].toUpperCase()} 需要确认`);
+      }
+      const out = [];
+      for (const st of stmts) {
+        const m = st.match(/^SELECT\s+\*\s+FROM\s+(?:\`?(\w+)\`?\.)?\`?(\w+)\`?/i);
+        if (/^SELECT\s+1\b/i.test(st)) { out.push({ statement: st, columns: [{ name: "1", typeName: "bigint", numeric: true }], rows: [[1]], truncated: false, affected: null, elapsedMs: 1, error: null }); continue; }
+        if (/^SELECT\s+SLEEP/i.test(st)) { out.push({ statement: st, columns: [{ name: "SLEEP(5)", typeName: "int", numeric: true }], rows: [[0]], truncated: false, affected: null, elapsedMs: 5000, error: null }); continue; }
+        if (m) {
+          const t = db.sql[m[1] ?? "shop"]?.[m[2]];
+          if (!t) { out.push({ statement: st, columns: [], rows: [], truncated: false, affected: null, elapsedMs: 1, error: `[1146] Table '${m[2]}' doesn't exist` }); break; }
+          const lim = limit ?? 500;
+          out.push({ statement: st, columns: t.columns.map(({ name, typeName, numeric }) => ({ name, typeName, numeric })), rows: t.rows.slice(0, lim), truncated: t.rows.length > lim, affected: null, elapsedMs: 7, error: null });
+          continue;
+        }
+        if (/^(INSERT|UPDATE|DELETE|CREATE|DROP|TRUNCATE|ALTER)/i.test(st)) {
+          if (/^DROP TABLE users/i.test(st)) delete db.sql.shop.users;
+          out.push({ statement: st, columns: [], rows: [], truncated: false, affected: /^UPDATE/i.test(st) ? 1234 : 1, elapsedMs: 2, error: null });
+          continue;
+        }
+        out.push({ statement: st, columns: [], rows: [], truncated: false, affected: null, elapsedMs: 1, error: `[1064] You have an error in your SQL syntax near '${st.slice(0, 20)}'` });
+        break;
+      }
+      const ok = out.every((s) => !s.error);
+      (db.dbHistory[connId] ??= []).unshift({ id: ++n, sql, ok, elapsedMs: out.reduce((a, s) => a + s.elapsedMs, 0), rows: out.reduce((a, s) => a + (s.affected ?? s.rows.length), 0), createdAt: Date.now() });
+      return out;
+    },
+    db_cancel: () => { db.dbCancelled = (db.dbCancelled ?? 0) + 1; return true; },
+    db_history: ({ connId, limit }) => (db.dbHistory?.[connId] ?? []).slice(0, limit ?? 100),
+    db_history_clear: ({ connId }) => void (db.dbHistory[connId] = []),
     app_paths: () => ({ dataDir: "/Users/test/Library/Application Support/com.qimen.app", logDir: "/Users/test/Library/Logs/com.qimen.app", configDb: "/Users/test/Library/Application Support/com.qimen.app/qimen.db" }),
 
     // ---- 插件 ----

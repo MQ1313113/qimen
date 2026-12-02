@@ -356,3 +356,123 @@ export const redisApi = {
   zsetRemove: (connId: string, key: string, member: string) => invoke<void>("redis_zset_remove", { connId, key, member }),
   exec: (connId: string, line: string, confirmed = false) => invoke<unknown>("redis_exec", { connId, line, confirmed }),
 };
+
+// ---------------- 数据库（M3） ----------------
+
+export interface DbServerInfo {
+  product: string;
+  version: string;
+  currentSchema: string | null;
+  viaTunnel: boolean;
+  protected: boolean;
+  readOnly: boolean;
+}
+
+export interface DbSchema {
+  name: string;
+  isSystem: boolean;
+}
+
+export interface DbTable {
+  name: string;
+  kind: "table" | "view";
+  rows: number | null;
+  sizeBytes: number | null;
+  engine: string | null;
+  comment: string | null;
+}
+
+export interface DbColumnInfo {
+  name: string;
+  typeName: string;
+  nullable: boolean;
+  default: string | null;
+  key: string | null;
+  extra: string | null;
+  comment: string | null;
+}
+
+export interface DbIndex {
+  name: string;
+  columns: string[];
+  unique: boolean;
+  kind: string;
+}
+
+export interface DbColumn {
+  name: string;
+  typeName: string;
+  numeric: boolean;
+}
+
+/** 单元格：null / 字符串 / 数字 / 布尔 / 数组对象（ClickHouse）/ { $hex } 二进制 */
+export type DbCell = null | string | number | boolean | unknown[] | { $hex: string } | Record<string, unknown>;
+
+export interface DbResultSet {
+  statement: string;
+  columns: DbColumn[];
+  rows: DbCell[][];
+  truncated: boolean;
+  affected: number | null;
+  elapsedMs: number;
+  error: string | null;
+}
+
+export interface DbTablePage {
+  set: DbResultSet;
+  total: number | null;
+  sql: string;
+}
+
+export interface DbSort {
+  column: string;
+  desc: boolean;
+}
+
+export type DbFilterOp = "=" | "!=" | ">" | "<" | ">=" | "<=" | "like" | "notLike" | "isNull" | "isNotNull" | "in";
+
+export interface DbFilter {
+  column: string;
+  op: DbFilterOp;
+  value: string | null;
+}
+
+export interface DbHistoryItem {
+  id: number;
+  sql: string;
+  ok: boolean;
+  elapsedMs: number;
+  rows: number | null;
+  createdAt: number;
+}
+
+export const dbApi = {
+  connect: (connId: string) => invoke<DbServerInfo>("db_connect", { connId }),
+  close: (connId: string) => invoke<void>("db_close", { connId }),
+  schemas: (connId: string) => invoke<DbSchema[]>("db_schemas", { connId }),
+  tables: (connId: string, schema: string) => invoke<DbTable[]>("db_tables", { connId, schema }),
+  columns: (connId: string, schema: string, table: string) => invoke<DbColumnInfo[]>("db_columns", { connId, schema, table }),
+  indexes: (connId: string, schema: string, table: string) => invoke<DbIndex[]>("db_indexes", { connId, schema, table }),
+  ddl: (connId: string, schema: string, table: string) => invoke<string>("db_ddl", { connId, schema, table }),
+  query: (connId: string, sql: string, limit: number | null = null, confirmed = false) =>
+    invoke<DbResultSet[]>("db_query", { connId, sql, limit, confirmed }),
+  tableRows: (
+    connId: string,
+    schema: string,
+    table: string,
+    opts: { sort?: DbSort | null; filters?: DbFilter[]; limit?: number; offset?: number; withCount?: boolean } = {},
+  ) =>
+    invoke<DbTablePage>("db_table_rows", {
+      connId,
+      schema,
+      table,
+      sort: opts.sort ?? null,
+      filters: opts.filters ?? [],
+      limit: opts.limit ?? 500,
+      offset: opts.offset ?? 0,
+      withCount: opts.withCount ?? true,
+    }),
+  cancel: (connId: string) => invoke<boolean>("db_cancel", { connId }),
+  history: (connId: string, limit = 100) => invoke<DbHistoryItem[]>("db_history", { connId, limit }),
+  historyClear: (connId: string) => invoke<void>("db_history_clear", { connId }),
+};
