@@ -85,7 +85,7 @@ export function QuickOpen({ open, onClose }: { open: boolean; onClose: () => voi
                   {c.username ? `${c.username}@` : ""}
                   {c.host}
                 </span>
-                {c.env !== "local" && (
+                {c.env === "prod" && (
                   <span className={`ml-auto shrink-0 rounded px-1 text-[10px] text-white ${ENV_CLASS[c.env]}`}>{ENV_LABEL[c.env]}</span>
                 )}
               </div>

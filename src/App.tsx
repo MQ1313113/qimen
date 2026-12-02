@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import { ConnectionDialog } from "./features/connections/ConnectionDialog";
 import { ConnectionTree } from "./features/connections/ConnectionTree";
 import { QuickOpen } from "./features/connections/QuickOpen";
+import { TooltipLayer } from "./components/TooltipLayer";
 import { SettingsDialog } from "./features/settings/SettingsDialog";
 import { TabArea } from "./features/tabs/TabArea";
 import { formatShortcut, inTerminal, useShortcuts } from "./lib/shortcuts";
@@ -119,6 +120,7 @@ export default function App() {
       {newConn && (
         <ConnectionDialog target={{ editing: null, kind: "ssh", groupId: null }} onClose={() => setNewConn(false)} />
       )}
+      <TooltipLayer />
     </div>
   );
 }

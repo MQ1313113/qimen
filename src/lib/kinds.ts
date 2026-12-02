@@ -32,12 +32,13 @@ export const KINDS: Record<ConnectionKind, KindMeta> = {
 
 export const KIND_ORDER = Object.keys(KINDS) as ConnectionKind[];
 
-export const ENV_LABEL: Record<Env, string> = { local: "本地", test: "测试", prod: "生产" };
+/** 连接环境。界面上只区分「生产」和「普通」（test 是旧数据 / 导入保留的值，按普通处理） */
+export const ENV_LABEL: Record<Env, string> = { local: "普通", test: "普通", prod: "生产" };
 
-/** 连接树/标签页上的环境色条 */
+/** 连接树/标签页上的环境色条：只有生产标红 */
 export const ENV_CLASS: Record<Env, string> = {
   local: "bg-transparent",
-  test: "bg-env-test",
+  test: "bg-transparent",
   prod: "bg-env-prod",
 };
 

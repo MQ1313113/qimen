@@ -21,16 +21,23 @@ test("新建分组和 SSH 连接（含私钥文件选择），打开标签", asy
   const dlg = page.getByRole("dialog");
   await dlg.getByPlaceholder("例如：生产-订单库").fill("web-01");
   await dlg.locator("select").nth(1).selectOption({ label: "生产环境" });
-  await dlg.locator("select").nth(2).selectOption("prod");
+  await dlg.getByText("生产环境（危险操作需二次确认）").click();
   await dlg.getByPlaceholder("IP 或域名").fill("10.0.0.8");
-  await dlg.locator("select").nth(3).selectOption("key");
+  await dlg.locator("select").nth(2).selectOption("key");
   await dlg.getByRole("button", { name: "浏览…" }).click();
   await expect(dlg.getByPlaceholder("~/.ssh/id_ed25519")).toHaveValue("/Users/test/.ssh/id_ed25519");
   await page.screenshot({ path: "e2e/shots/2-ssh-dialog.png" });
   await dlg.getByRole("button", { name: "保存" }).click();
   await expect(dlg).toBeHidden();
 
+  // 分组默认收起，但新建的连接所在分组会自动展开；生产连接带「生产」标记
   const row = page.getByRole("treeitem", { name: /web-01/ });
+  await expect(row).toBeVisible();
+  await expect(row).toContainText("生产");
+  // 一键收起 / 展开
+  await page.getByRole("button", { name: "收起全部分组" }).click();
+  await expect(row).toHaveCount(0);
+  await page.getByRole("button", { name: "展开全部分组" }).click();
   await expect(row).toBeVisible();
   await row.dblclick();
   await expect(page.getByRole("tab", { name: /web-01/ })).toBeVisible();

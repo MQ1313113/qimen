@@ -11,6 +11,8 @@
 - M1 收尾时用户点名补齐的功能已全部完成（2026-12-01）；M5 剩余：多会话命令广播、会话恢复、签名公证、自动更新。
 - M2 Redis：单机模式已可用（键树 / 类型化编辑 / 命令行 / 经 SSH 隧道，2026-12-01）。第一批体验功能已补（新建键、JSON 格式化、右键菜单、TTL 倒计时、大 key 截断提示与字段筛选、按模式批量删除、命令行补全、生产保护、MEMORY USAGE）。**集群、哨兵、TLS 自定义证书、MsgPack 等解码器、INFO 面板、慢日志、Pub/Sub 还没做**。
 - M3 数据库第一批进行中（2026-12-02）：框架 + **MySQL / MariaDB、ClickHouse 已可用**（对象树、数据网格排序 / 分页 / 筛选、结构页、SQL 编辑器 CodeMirror 6、多结果集、取消、历史、只读模式、生产保护）。**PostgreSQL（含人大金仓）、SQLite、SQL Server 还没接**；行内编辑、表设计器、导入导出留后。
+- 侧栏树（连接树、Redis 键树、数据库对象树）**默认全部收起**，每个树的工具条上有一键「展开全部 / 收起全部」；新建连接、移入分组、新建键后自动展开对应路径；按模式过滤时 Redis 键树自动全展开。
+- 「环境」简化为连接设置里的**「生产环境（危险操作需二次确认）」勾选框**：勾上 = env `prod`（标红 + 生产保护），不勾 = `local`。`test` 只作为旧数据 / 导入保留值，按普通处理，界面不再出现三选一下拉。
 - 用户决定：SFTP「跟随终端目录」**不向 shell 注入命令**，只被动识别 OSC 7，另有「同步到终端目录」按钮（读服务器 `/proc`）。known_hosts：读系统文件、只写 Qimen 自己的文件。
 
 ## 技术栈
@@ -66,4 +68,7 @@ npm run build:mac          # macOS Universal .app + .dmg
 - 非 SSH 的标签视图（如 `RedisView`、`DbView`）在 `TabArea` 里切换标签时只隐藏不卸载，避免反复重连。
 - 数据库：`db/mod.rs` 里 `Driver` 是闭集枚举（Mysql / ClickHouse …），新增数据库 = 加变体 + 在新文件里实现同名的 inherent async 方法，不用 trait object。`Dialect` 只管引号、字面量、分页、数字类型判断。用户 SQL 由 `db/guard.rs` 拆分并分类：只读连接拒绝写操作，生产连接的危险语句返回 `NeedsConfirm`，整批先检查再执行（不会执行一半）。所有值转 JSON：DECIMAL 和 64 位整数保持字符串避免精度丢失；二进制 `{"$hex"}`。
 - 数据库集成测试在 `db/itest.rs`：起临时 mysqld（`--initialize-insecure`，**不能加 `--skip-name-resolve`**，否则 root@localhost 不匹配 127.0.0.1）和 clickhouse server（自写 config.xml / users.xml）。
+- 图标按钮必须有 `title`（或 `aria-label`）作为悬停描述：全局 `TooltipLayer`（`src/components/TooltipLayer.tsx`，挂在 `App` 里）在悬停 250ms 后于按钮下方显示，展示期间临时移除 `title` 抑制系统慢提示，移开后恢复。新增图标按钮只写 `title` 即可，不要另外实现提示。
+- SFTP 从系统拖入：监听 Tauri 的四条事件（`tauri://drag-enter/-over/-drop/-leave`）。wry 在 macOS 给的是**逻辑坐标**、Windows 可能是物理像素，命中判断两种换算都试；落点在某一行带 `data-drop-path` 的文件夹上时上传进该文件夹，否则上传到当前目录。**从应用往 Finder 拖出下载 Tauri 2 还不支持**，下载仍走双击 / 右键 / 按钮。
+- 弹框保存后展开新连接所属分组：快照要在**对话框打开那一刻**记录（保存时 store 先刷新、对话框后关闭），不能逐次渲染刷新快照，否则新连接会被当成旧的。
 - React 19 的 lint 规则禁止在 effect 里同步 setState：异步加载用「请求指纹 + 结果带指纹」派生 loading（见 `DbView` 的 `TableTab`），列宽 / 选中这类随数据集重置的状态用「带 key 的 override」派生（见 `DataGrid`）。

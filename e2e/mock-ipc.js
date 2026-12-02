@@ -563,8 +563,10 @@
     "plugin:clipboard-manager|read_text": () => db.clipboard ?? "",
     "plugin:clipboard-manager|write_text": ({ text }) => void (db.clipboard = text),
   };
-  // 测试用：模拟网络断开（最近一个会话）
+  // 测试用：模拟从系统拖入文件。按类型发到 Tauri 的四条独立事件上（见 @tauri-apps/api 的 TauriEvent）
   db.sessionIds = [];
+  const DRAG_EVENT = { enter: "tauri://drag-enter", over: "tauri://drag-over", drop: "tauri://drag-drop", leave: "tauri://drag-leave" };
+  window.__QIMEN_DRAG__ = ({ type, ...payload }) => emit(DRAG_EVENT[type] ?? "tauri://drag-over", payload);
   db.dropLatest = () => {
     const sid = db.sessionIds[db.sessionIds.length - 1];
     sessions.delete(sid);

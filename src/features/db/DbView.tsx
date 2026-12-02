@@ -3,6 +3,8 @@ import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import {
   ChevronDown,
   ChevronRight,
+  ChevronsDownUp,
+  ChevronsUpDown,
   Copy,
   Database,
   Eye,
@@ -128,12 +130,9 @@ export function DbView({ conn, active }: { conn: Connection; active: boolean }) 
         setStatus("ready");
         const list = await loadSchemas();
         if (guard.current !== gen) return;
-        // 默认展开当前库（或唯一的非系统库）
+        // 库默认收起；当前库的表列表先后台读好，点开立刻可见，编辑器补全也有数据
         const first = i.currentSchema ?? (list.filter((s) => !s.isSystem).length === 1 ? list.find((s) => !s.isSystem)?.name : undefined);
-        if (first) {
-          setExpanded(new Set([first]));
-          loadTables(first);
-        }
+        if (first) loadTables(first);
       } catch (e) {
         if (guard.current !== gen) return;
         setStatus("error");
@@ -209,6 +208,11 @@ export function DbView({ conn, active }: { conn: Connection; active: boolean }) 
 
   const q = search.trim().toLowerCase();
   const visibleSchemas = schemas.filter((s) => showSystem || !s.isSystem);
+  const expandAll = () => {
+    setExpanded(new Set(visibleSchemas.map((s) => s.name)));
+    for (const s of visibleSchemas) if (!tables[s.name]) loadTables(s.name);
+  };
+  const collapseAll = () => setExpanded(new Set());
 
   const schemaHint = (schema: string | null): SqlSchemaHint => {
     const out: Record<string, string[]> = {};
@@ -373,6 +377,12 @@ export function DbView({ conn, active }: { conn: Connection; active: boolean }) 
               onClick={() => setShowSystem((v) => !v)}
             >
               系统库
+            </button>
+            <button className="rounded p-1 text-muted hover:bg-hover" title="展开全部" aria-label="展开全部库" onClick={expandAll}>
+              <ChevronsUpDown size={13} />
+            </button>
+            <button className="rounded p-1 text-muted hover:bg-hover" title="收起全部" aria-label="收起全部库" onClick={collapseAll}>
+              <ChevronsDownUp size={13} />
             </button>
           </div>
           <div className="min-h-0 flex-1 overflow-auto py-1" role="tree" aria-label="数据库对象">

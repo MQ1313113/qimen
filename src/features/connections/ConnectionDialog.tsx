@@ -11,7 +11,7 @@ import type {
   Group,
   SecretField,
 } from "../../lib/ipc";
-import { DRIVER_LABEL, ENCODINGS, ENV_LABEL, KIND_ORDER, KINDS, SSH_AUTH } from "../../lib/kinds";
+import { DRIVER_LABEL, ENCODINGS, KIND_ORDER, KINDS, SSH_AUTH } from "../../lib/kinds";
 import { isMac } from "../../lib/shortcuts";
 import { useConnections, type SecretChanges } from "../../stores/connections";
 import { ForwardsEditor } from "./ForwardsEditor";
@@ -453,12 +453,8 @@ export function ConnectionDialog({ target, onClose }: { target: ConnectionDialog
         <Field label="分组">
           <Select value={groupId} onChange={setGroupId} options={groupOptions(groups)} />
         </Field>
-        <Field label="环境" hint={env === "prod" ? "生产环境：标红显示，危险操作需二次确认" : undefined}>
-          <Select
-            value={env}
-            onChange={setEnv}
-            options={(Object.keys(ENV_LABEL) as Env[]).map((e) => ({ value: e, label: ENV_LABEL[e] }))}
-          />
+        <Field label="安全" hint="勾选后连接标红；FLUSHDB、DROP、无 WHERE 的 UPDATE / DELETE 等危险操作要二次确认">
+          <Checkbox label="生产环境（危险操作需二次确认）" checked={env === "prod"} onChange={(v) => setEnv(v ? "prod" : "local")} />
         </Field>
         <div className="my-3 border-t border-line" />
         {layoutFields()}

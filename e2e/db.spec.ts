@@ -22,7 +22,7 @@ async function openMysql(page: Page, opts: { name?: string; env?: "local" | "pro
   await dlg.getByPlaceholder("例如：生产-订单库").fill(opts.name ?? "shop-db");
   await dlg.getByPlaceholder("IP 或域名").fill("db.local");
   if (opts.database) await dlg.getByPlaceholder("可留空").fill(opts.database);
-  if (opts.env) await dlg.getByLabel("环境").selectOption(opts.env);
+  if (opts.env === "prod") await dlg.getByText("生产环境（危险操作需二次确认）").click();
   if (opts.readOnly) await dlg.getByText("只读模式（禁止写操作）").click();
   await dlg.getByRole("button", { name: "保存" }).click();
   await expect(dlg).toBeHidden();
@@ -34,8 +34,17 @@ async function openMysql(page: Page, opts: { name?: string; env?: "local" | "pro
 test("数据库：对象树、表数据网格（排序 / 分页 / 筛选 / 复制）、结构页", async ({ page }) => {
   await openMysql(page, { database: "shop" });
   const tree = page.getByRole("tree", { name: "数据库对象" });
-  // 当前库自动展开，表带行数估计；系统库默认隐藏
+  // 库默认收起：点开 shop；表带行数估计；系统库默认隐藏
+  await expect(tree.getByRole("treeitem", { name: "shop" })).toBeVisible();
+  await expect(tree.getByRole("treeitem", { name: "shop.users" })).toHaveCount(0);
+  await tree.getByRole("treeitem", { name: "shop" }).click();
   await expect(tree.getByRole("treeitem", { name: "shop.users" })).toBeVisible();
+  // 一键收起 / 展开
+  await page.getByRole("button", { name: "收起全部库" }).click();
+  await expect(tree.getByRole("treeitem", { name: "shop.users" })).toHaveCount(0);
+  await page.getByRole("button", { name: "展开全部库" }).click();
+  await expect(tree.getByRole("treeitem", { name: "shop.users" })).toBeVisible();
+  await expect(tree.getByText("空库")).toBeVisible();
   await expect(tree.getByRole("treeitem", { name: "shop.v_users" })).toBeVisible();
   await expect(tree.getByRole("treeitem", { name: "mysql" })).toHaveCount(0);
   await page.getByRole("button", { name: "系统库" }).click();

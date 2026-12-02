@@ -123,7 +123,9 @@ export function SftpPanel({ sessionId, connected, shellCwd, onClose }: SftpPanel
   const [showHidden, setShowHidden] = useState(() => localStorage.getItem("qimen.sftp.hidden") === "1");
   const [onExists, setOnExists] = useState<OnExists>(() => (localStorage.getItem(ON_EXISTS_KEY) as OnExists) || "resume");
   const [dialog, setDialog] = useState<Dialog | null>(null);
+  /** 有文件从系统拖到面板上方；dropDir 是落点目录（悬停某个文件夹行时是那个文件夹） */
   const [dropActive, setDropActive] = useState(false);
+  const [dropDir, setDropDir] = useState<string | null>(null);
   const [syncing, setSyncing] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
   const [cols, setCols] = useState<ColWidths>(loadCols);
@@ -233,9 +235,9 @@ export function SftpPanel({ sessionId, connected, shellCwd, onClose }: SftpPanel
   }, [shellCwd, follow, connected, load]);
 
   const uploadPaths = useCallback(
-    (paths: string[]) => {
-      for (const p of paths)
-        enqueue({ sessionId, direction: "upload", local: p, remote: joinPath(pathRef.current, baseName(p)), onExists });
+    (paths: string[], into?: string) => {
+      const dir = into ?? pathRef.current;
+      for (const p of paths) enqueue({ sessionId, direction: "upload", local: p, remote: joinPath(dir, baseName(p)), onExists });
     },
     [enqueue, sessionId, onExists],
   );
@@ -249,22 +251,37 @@ export function SftpPanel({ sessionId, connected, shellCwd, onClose }: SftpPanel
     [onFinished, sessionId, load, path],
   );
 
-  // 从 Finder / 资源管理器拖入文件：Tauri 提供物理坐标，换算后判断是否落在本面板内
+  // 从 Finder / 资源管理器拖入：wry 在 macOS 上给的是逻辑坐标，Windows 上可能是物理像素，
+  // 两种换算都试一次，命中面板即为有效落点。
   useEffect(() => {
     let unlisten: (() => void) | undefined;
     let cancelled = false;
+    const hit = (pos: { x: number; y: number }): { inPanel: boolean; dir: string } => {
+      const dpr = window.devicePixelRatio || 1;
+      for (const [x, y] of [[pos.x, pos.y], [pos.x / dpr, pos.y / dpr]]) {
+        const el = document.elementFromPoint(x, y);
+        if (!el || !rootRef.current?.contains(el)) continue;
+        // 落在某个子文件夹行上 → 上传进这个文件夹
+        const row = (el as HTMLElement).closest<HTMLElement>("[data-drop-path]");
+        return { inPanel: true, dir: row?.dataset.dropPath || pathRef.current };
+      }
+      return { inPanel: false, dir: pathRef.current };
+    };
     import("@tauri-apps/api/webview")
       .then(({ getCurrentWebview }) =>
         getCurrentWebview().onDragDropEvent((e) => {
-          const over = (pos: { x: number; y: number }) => {
-            const el = document.elementFromPoint(pos.x / window.devicePixelRatio, pos.y / window.devicePixelRatio);
-            return !!el && !!rootRef.current?.contains(el);
-          };
-          if (e.payload.type === "leave") setDropActive(false);
-          else if (e.payload.type === "enter" || e.payload.type === "over") setDropActive(over(e.payload.position));
-          else if (e.payload.type === "drop") {
+          if (e.payload.type === "leave") {
             setDropActive(false);
-            if (over(e.payload.position) && connected) uploadPaths(e.payload.paths);
+            setDropDir(null);
+          } else if (e.payload.type === "enter" || e.payload.type === "over") {
+            const h = hit(e.payload.position);
+            setDropActive(h.inPanel);
+            setDropDir(h.inPanel ? h.dir : null);
+          } else if (e.payload.type === "drop") {
+            setDropActive(false);
+            setDropDir(null);
+            const h = hit(e.payload.position);
+            if (h.inPanel && connected) uploadPaths(e.payload.paths, h.dir);
           }
         }),
       )
@@ -442,10 +459,11 @@ export function SftpPanel({ sessionId, connected, shellCwd, onClose }: SftpPanel
                   <div
                     role="option"
                     aria-selected={selected.has(entry.path)}
+                    data-drop-path={entry.kind === "dir" || entry.linkIsDir ? entry.path : undefined}
                     title={`${entry.path}${entry.linkTarget ? " → " + entry.linkTarget : ""}\n${formatMode(entry.mode)}  ${entry.owner ?? ""}:${entry.group ?? ""}`}
                     className={`grid h-[24px] cursor-default items-center gap-1.5 overflow-hidden px-2 ${
                       selected.has(entry.path) ? "bg-selected" : "hover:bg-hover"
-                    }`}
+                    } ${dropDir && dropDir === entry.path ? "bg-accent/20 ring-1 ring-accent ring-inset" : ""}`}
                     style={{ gridTemplateColumns: gridCols }}
                     onClick={(e) => onRowClick(e, entry, i)}
                     onDoubleClick={() => enter(entry)}
@@ -546,8 +564,8 @@ export function SftpPanel({ sessionId, connected, shellCwd, onClose }: SftpPanel
       )}
 
       {dropActive && (
-        <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-accent/10 text-[13px] font-medium text-accent">
-          松开即上传到 {path}
+        <div className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center bg-accent/10 text-[13px] font-medium text-accent">
+          松开即上传到 {dropDir ?? path}
         </div>
       )}
 

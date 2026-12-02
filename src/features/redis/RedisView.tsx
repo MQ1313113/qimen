@@ -1,5 +1,5 @@
 import * as ContextMenu from "@radix-ui/react-context-menu";
-import { Braces, ChevronDown, ChevronRight, ChevronRight as Caret, Copy, Loader2, Plus, RefreshCw, Save, Search, ShieldAlert, Terminal, Trash2, X } from "lucide-react";
+import { Braces, ChevronDown, ChevronRight, ChevronRight as Caret, ChevronsDownUp, ChevronsUpDown, Copy, Loader2, Plus, RefreshCw, Save, Search, ShieldAlert, Terminal, Trash2, X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
 import { Button, ConfirmDialog, Field, Modal, PromptDialog, Select, TextInput } from "../../components/ui";
@@ -90,7 +90,8 @@ export function RedisView({ conn, active }: { conn: Connection; active: boolean 
   const [keys, setKeys] = useState<string[]>([]);
   const [cursor, setCursor] = useState(0);
   const [scanning, setScanning] = useState(false);
-  const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
+  /** 展开的前缀路径；默认全部收起 */
+  const [expanded, setExpanded] = useState<Set<string>>(new Set());
 
   const [sel, setSel] = useState<string | null>(null);
   const [keyInfo, setKeyInfo] = useState<RedisKeyInfo | null>(null);
@@ -256,12 +257,27 @@ export function RedisView({ conn, active }: { conn: Connection; active: boolean 
   const draftIsJsonLike = draft.trim().startsWith("{") || draft.trim().startsWith("[");
 
   const toggleGroup = (path: string) =>
-    setCollapsed((s) => {
+    setExpanded((s) => {
       const n = new Set(s);
       if (n.has(path)) n.delete(path);
       else n.add(path);
       return n;
     });
+  const expandAll = () => setExpanded(new Set(allPrefixes(groups)));
+  const collapseAll = () => setExpanded(new Set());
+  /** 新建 / 定位某个键时，把它的所有前缀展开 */
+  const expandPrefixes = (key: string) => {
+    const parts = key.split(":");
+    setExpanded((s) => {
+      const n = new Set(s);
+      let path = "";
+      for (let i = 0; i < parts.length - 1; i++) {
+        path = path ? `${path}:${parts[i]}` : parts[i];
+        n.add(path);
+      }
+      return n;
+    });
+  };
 
   const hints = useMemo(() => {
     const first = cmd.trimStart();
@@ -314,7 +330,8 @@ export function RedisView({ conn, active }: { conn: Connection; active: boolean 
     const hasChildren = n.children.length > 0;
     // 既是一个键、又有子节点的前缀（如 a 和 a:b 同时存在）
     const isLeaf = n.leaf !== undefined && !hasChildren;
-    const open = !collapsed.has(n.path);
+    // 按模式过滤时结果通常不多，全部展开直接看
+    const open = applied !== "" || expanded.has(n.path);
     const row = (
       <div
         role="treeitem"
@@ -504,6 +521,12 @@ export function RedisView({ conn, active }: { conn: Connection; active: boolean 
               }}
             >
               <Search size={13} />
+            </button>
+            <button className="rounded p-1 text-muted hover:bg-hover" title="展开全部" aria-label="展开全部键" onClick={expandAll}>
+              <ChevronsUpDown size={13} />
+            </button>
+            <button className="rounded p-1 text-muted hover:bg-hover" title="收起全部" aria-label="收起全部键" onClick={collapseAll}>
+              <ChevronsDownUp size={13} />
             </button>
           </div>
           <ContextMenu.Root>
@@ -925,6 +948,7 @@ export function RedisView({ conn, active }: { conn: Connection; active: boolean 
             await redisApi.keyCreate(conn.id, key, kind, value, ttl);
             setNewKey(null);
             await loadKeys(0);
+            expandPrefixes(key);
             await pickKey(key);
           }}
         />
@@ -1196,6 +1220,19 @@ interface Node {
   children: Node[];
   /** 到这个节点为止本身就是完整的键 */
   leaf?: string;
+}
+
+/** 所有有子节点的前缀路径（展开全部用） */
+function allPrefixes(nodes: Node[]): string[] {
+  const out: string[] = [];
+  const walk = (n: Node) => {
+    if (n.children.length) {
+      out.push(n.path);
+      n.children.forEach(walk);
+    }
+  };
+  nodes.forEach(walk);
+  return out;
 }
 
 function countLeaves(n: Node): number {

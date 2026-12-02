@@ -64,7 +64,7 @@ export function TabArea() {
               }`}
               title={tabTitle(t)}
             >
-              <span className={`absolute top-0 right-0 left-0 h-[2px] ${isActive && env === "local" ? "bg-accent" : ENV_CLASS[env]}`} />
+              <span className={`absolute top-0 right-0 left-0 h-[2px] ${isActive && env !== "prod" ? "bg-accent" : ENV_CLASS[env]}`} />
               {kind && (
                 <span className="shrink-0">
                   <KindIcon kind={kind} size={14} />

@@ -1,6 +1,6 @@
 import * as ContextMenu from "@radix-ui/react-context-menu";
-import { ChevronDown, ChevronRight, Folder, FolderOpen, FolderPlus, Import, Plus, Search } from "lucide-react";
-import { forwardRef, useMemo, useRef, useState, type ReactNode } from "react";
+import { ChevronDown, ChevronRight, ChevronsDownUp, ChevronsUpDown, Folder, FolderOpen, FolderPlus, Import, Plus, Search } from "lucide-react";
+import { forwardRef, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
 import { ConfirmDialog, KindIcon, PromptDialog } from "../../components/ui";
 import type { Connection, ConnectionKind, Group } from "../../lib/ipc";
@@ -36,7 +36,8 @@ export function ConnectionTree({ searchRef }: { searchRef: React.RefObject<HTMLI
   const { groups, connections, loaded, error, moveConnection, moveGroup } = useConnections();
   const openTab = useTabs((s) => s.open);
   const [query, setQuery] = useState("");
-  const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
+  /** 展开的分组 ID；默认全部收起 */
+  const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const [selected, setSelected] = useState<string | null>(null);
   const [dialog, setDialog] = useState<Dialog | null>(null);
   const [dropTarget, setDropTarget] = useState<string | null>(null);
@@ -74,12 +75,50 @@ export function ConnectionTree({ searchRef }: { searchRef: React.RefObject<HTMLI
   }, [groups, visibleConns, q]);
 
   const toggle = (id: string) =>
-    setCollapsed((s) => {
+    setExpanded((s) => {
       const n = new Set(s);
       if (n.has(id)) n.delete(id);
       else n.add(id);
       return n;
     });
+  /** 展开某个分组及它的所有祖先（新建 / 移入 / 导入后让用户看得到） */
+  const expandChain = (groupId: string | null, all: Group[] = groups) => {
+    if (!groupId) return;
+    const byId = new Map(all.map((g) => [g.id, g]));
+    setExpanded((s) => {
+      const n = new Set(s);
+      let cur: string | null = groupId;
+      while (cur && !n.has(cur)) {
+        n.add(cur);
+        cur = byId.get(cur)?.parentId ?? null;
+      }
+      return n;
+    });
+  };
+  const expandAll = () => setExpanded(new Set(groups.map((g) => g.id)));
+  const collapseAll = () => setExpanded(new Set());
+
+  // 对话框（新建 / 编辑 / 导入）打开时记下快照，关闭后对比出新增的连接 / 分组，展开它们的分组链。
+  // 注意只在「从没有对话框 → 打开对话框」这一刻取快照：保存时 store 会先刷新、对话框后关闭，
+  // 若在关闭前的每次渲染都刷新快照，新连接就被当成旧的、不会展开。
+  const snapshot = useRef<{ conns: Set<string>; groups: Set<string> } | null>(null);
+  const prevDialog = useRef<typeof dialog>(null);
+  useEffect(() => {
+    if (prevDialog.current === null && dialog !== null) {
+      snapshot.current = { conns: new Set(connections.map((c) => c.id)), groups: new Set(groups.map((g) => g.id)) };
+    }
+    prevDialog.current = dialog;
+  }, [dialog, connections, groups]);
+  const closeDialog = () => {
+    const snap = snapshot.current;
+    setDialog(null);
+    if (!snap) return;
+    // 对话框的提交函数是异步的，拿到的 onClose 可能是保存前那次渲染的闭包；
+    // 所以这里直接读 store 的最新数据，而不是用渲染时捕获的 connections / groups
+    const latest = useConnections.getState();
+    for (const c of latest.connections) if (!snap.conns.has(c.id)) expandChain(c.groupId, latest.groups);
+    for (const g of latest.groups) if (!snap.groups.has(g.id)) expandChain(g.parentId, latest.groups);
+  };
 
   const newConn = (kind: ConnectionKind, groupId: string | null) =>
     setDialog({ type: "conn", target: { editing: null, kind, groupId } });
@@ -112,7 +151,7 @@ export function ConnectionTree({ searchRef }: { searchRef: React.RefObject<HTMLI
       setDropTarget(key === undefined ? null : key);
       if (expandTimer.current) window.clearTimeout(expandTimer.current);
       // 悬停在折叠的分组上 0.5 秒自动展开，方便拖进它的子分组
-      if (next && collapsed.has(next)) expandTimer.current = window.setTimeout(() => toggle(next), 500);
+      if (next && !expanded.has(next)) expandTimer.current = window.setTimeout(() => toggle(next), 500);
     };
     const up = () => {
       window.removeEventListener("pointermove", move);
@@ -140,6 +179,8 @@ export function ConnectionTree({ searchRef }: { searchRef: React.RefObject<HTMLI
         // 拖到自己身上或自己当前父分组上都不处理；成环由后端拦截
         if (g && target !== id && g.parentId !== target) moveGroup(id, target).catch(() => {});
       }
+      // 放进去的分组展开，让用户看到移动结果
+      expandChain(target);
     };
     window.addEventListener("pointermove", move);
     window.addEventListener("pointerup", up);
@@ -162,8 +203,10 @@ export function ConnectionTree({ searchRef }: { searchRef: React.RefObject<HTMLI
           <span className="w-3.5" />
           <KindIcon kind={c.kind} />
           <span className="truncate">{c.name}</span>
-          {c.env !== "local" && (
-            <span className={`ml-auto shrink-0 rounded px-1 text-[10px] text-white ${ENV_CLASS[c.env]}`}>{ENV_LABEL[c.env]}</span>
+          {c.env === "prod" && (
+            <span className={`ml-auto shrink-0 rounded px-1 text-[10px] text-white ${ENV_CLASS[c.env]}`} title="生产环境：危险操作需二次确认">
+              {ENV_LABEL[c.env]}
+            </span>
           )}
         </Row>
       </ContextMenu.Trigger>
@@ -183,7 +226,7 @@ export function ConnectionTree({ searchRef }: { searchRef: React.RefObject<HTMLI
   );
 
   const renderGroup = (g: Group, depth: number): ReactNode => {
-    const open = q !== "" || !collapsed.has(g.id);
+    const open = q !== "" || expanded.has(g.id);
     const childGroups = visibleGroups.filter((x) => x.parentId === g.id);
     const childConns = visibleConns.filter((c) => c.groupId === g.id);
     return (
@@ -262,6 +305,12 @@ export function ConnectionTree({ searchRef }: { searchRef: React.RefObject<HTMLI
             className="h-6 w-full rounded border border-line bg-bg pr-2 pl-7 text-[12px] outline-none focus:border-accent"
           />
         </div>
+        <button className="rounded p-1 text-muted hover:bg-hover" title="展开全部分组" aria-label="展开全部分组" onClick={expandAll}>
+          <ChevronsUpDown size={15} />
+        </button>
+        <button className="rounded p-1 text-muted hover:bg-hover" title="收起全部分组" aria-label="收起全部分组" onClick={collapseAll}>
+          <ChevronsDownUp size={15} />
+        </button>
         <button className="rounded p-1 text-muted hover:bg-hover" title="新建连接" onClick={() => newConn("ssh", null)}>
           <Plus size={15} />
         </button>
@@ -303,7 +352,7 @@ export function ConnectionTree({ searchRef }: { searchRef: React.RefObject<HTMLI
         </ContextMenu.Portal>
       </ContextMenu.Root>
 
-      <TreeDialogs dialog={dialog} onClose={() => setDialog(null)} />
+      <TreeDialogs dialog={dialog} onClose={closeDialog} />
       {drag && (
         <div
           className="pointer-events-none fixed z-50 max-w-56 truncate rounded border border-accent bg-bg px-2 py-1 text-[12px] shadow-lg"

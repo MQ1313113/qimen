@@ -45,7 +45,7 @@ const SOURCES: { value: ImportSource; label: string; hint: string; pick: "file" 
   },
 ];
 
-const ENV_BADGE: Record<string, string> = { prod: "生产", test: "测试" };
+const ENV_BADGE: Record<string, string> = { prod: "生产" };
 
 const AUTH_LABEL: Record<ImportItem["auth"], string> = {
   password: "密码",

@@ -402,9 +402,18 @@ test("Redis 浏览器：连接、键树、各类型查看与编辑、切库、�
   const item = (name: string) => tree.getByRole("treeitem", { name, exact: true });
   await expect(item("user")).toBeVisible();
   await expect(item("queue")).toBeVisible();
-  await item("user").click(); // 折叠
+  // 前缀默认收起
   await expect(item("user:1")).toBeHidden();
   await item("user").click(); // 展开
+  await expect(item("user:1")).toBeVisible();
+  await item("user").click(); // 折叠
+  await expect(item("user:1")).toBeHidden();
+  // 一键展开 / 收起
+  await page.getByRole("button", { name: "展开全部键" }).click();
+  await expect(item("session:abc")).toBeVisible();
+  await page.getByRole("button", { name: "收起全部键" }).click();
+  await expect(item("session:abc")).toBeHidden();
+  await page.getByRole("button", { name: "展开全部键" }).click();
   await item("user:1").click();
 
   // String：JSON 值自动格式化显示；修改后保存
@@ -568,6 +577,7 @@ test("Redis 进阶：JSON 格式化、新建键、大 key 提示与筛选、右�
   const item = (name: string) => tree.getByRole("treeitem", { name, exact: true });
 
   // JSON 字符串自动格式化显示，提示「JSON 有效」；改坏后提示格式错误；压缩成一行
+  await page.getByRole("button", { name: "展开全部键" }).click();
   await item("user:1").click();
   const ta = page.locator("textarea");
   await expect(ta).toHaveValue('{\n  "name": "张三"\n}');
@@ -648,7 +658,7 @@ test("Redis 生产保护：危险命令先确认再执行", async ({ page }) => 
   await dlg.locator("select").first().selectOption("redis");
   await dlg.getByPlaceholder("例如：生产-订单库").fill("prod-cache");
   await dlg.getByPlaceholder("IP 或域名").fill("r.local");
-  await dlg.getByLabel("环境").selectOption("prod");
+  await dlg.getByText("生产环境（危险操作需二次确认）").click();
   await dlg.getByRole("button", { name: "保存" }).click();
   await expect(dlg).toBeHidden();
   await page.getByRole("treeitem", { name: /prod-cache/ }).dblclick();
@@ -670,4 +680,18 @@ test("Redis 生产保护：危险命令先确认再执行", async ({ page }) => 
   m = await page.evaluate(() => (window as unknown as { __QIMEN_MOCK__: { redisFlushed?: number } }).__QIMEN_MOCK__);
   expect(m.redisFlushed).toBe(1);
   await expect(page.getByRole("tree", { name: "Redis 键" })).toContainText("没有匹配的键");
+});
+
+test("图标按钮：悬停 250ms 显示描述（不依赖系统的慢提示）", async ({ page }) => {
+  await page.getByTitle("新建连接").hover();
+  const tip = page.getByRole("tooltip");
+  await expect(tip).toHaveText("新建连接");
+  // 提示显示期间原生 title 被临时移除，避免系统慢提示重复出现；移开后恢复
+  await expect(page.locator('button[title="新建连接"]')).toHaveCount(0);
+  await page.mouse.move(5, 5);
+  await expect(tip).toHaveCount(0);
+  await expect(page.locator('button[title="新建连接"]')).toHaveCount(1);
+  // 只有 aria-label 的按钮也能提示
+  await page.getByRole("button", { name: "导入会话与数据库连接（ssh config / Xshell / MobaXterm / Navicat / DBeaver / DataGrip）" }).hover();
+  await expect(page.getByRole("tooltip")).toContainText("导入会话");
 });
