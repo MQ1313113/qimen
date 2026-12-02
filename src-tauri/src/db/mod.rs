@@ -24,12 +24,15 @@ use crate::tunnel::{TunnelLease, TunnelManager};
 pub mod clickhouse;
 pub mod guard;
 pub mod mysql;
+pub mod pg;
 
 #[cfg(all(test, unix))]
 mod itest;
 
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 pub const META_TIMEOUT: Duration = Duration::from_secs(30);
+/// 用户 SQL 的硬上限：分析型查询可能很长，但不能让一条挂死的语句永远占着会话
+pub const QUERY_TIMEOUT: Duration = Duration::from_secs(600);
 /// 查询默认最多取多少行
 pub const DEFAULT_LIMIT: usize = 500;
 pub const MAX_LIMIT: usize = 10_000;
@@ -217,8 +220,11 @@ impl Dialect for BacktickDialect {
 
 /// 已连接的驱动（闭集枚举：新增数据库时加一个变体并实现同名方法）
 pub enum Driver {
-    Mysql(mysql::MysqlDriver),
-    ClickHouse(clickhouse::ChDriver),
+    // 三个驱动都是大结构体：各自装箱，避免枚举本身过大（clippy large_enum_variant）
+    Mysql(Box<mysql::MysqlDriver>),
+    ClickHouse(Box<clickhouse::ChDriver>),
+    /// PostgreSQL 与人大金仓（PG 协议）
+    Pg(Box<pg::PgDriver>),
 }
 
 macro_rules! dispatch {
@@ -226,6 +232,7 @@ macro_rules! dispatch {
         match $self {
             Driver::Mysql($d) => $e,
             Driver::ClickHouse($d) => $e,
+            Driver::Pg($d) => $e,
         }
     };
 }
@@ -305,8 +312,9 @@ pub struct DbSpec {
 pub async fn open_driver(spec: &DbSpec, host: &str, port: u16) -> AppResult<Driver> {
     let fut = async {
         match spec.kind {
-            ConnectionKind::Mysql => Ok(Driver::Mysql(mysql::MysqlDriver::connect(spec, host, port).await?)),
-            ConnectionKind::ClickHouse => Ok(Driver::ClickHouse(clickhouse::ChDriver::connect(spec, host, port).await?)),
+            ConnectionKind::Mysql => Ok(Driver::Mysql(Box::new(mysql::MysqlDriver::connect(spec, host, port).await?))),
+            ConnectionKind::ClickHouse => Ok(Driver::ClickHouse(Box::new(clickhouse::ChDriver::connect(spec, host, port).await?))),
+            ConnectionKind::Postgres | ConnectionKind::Kingbase => Ok(Driver::Pg(Box::new(pg::PgDriver::connect(spec, host, port).await?))),
             other => Err(AppError::Invalid(format!("{} 的内置驱动将在后续版本提供", other.as_str()))),
         }
     };
@@ -430,7 +438,10 @@ impl DbManager {
         let mut out = Vec::new();
         for st in statements {
             let schema = s.current_schema();
-            match s.driver.execute(&st, schema.as_deref(), limit).await {
+            let exec = tokio::time::timeout(QUERY_TIMEOUT, s.driver.execute(&st, schema.as_deref(), limit))
+                .await
+                .unwrap_or_else(|_| Err(AppError::Timeout(format!("语句执行超过 {} 秒，已放弃等待（可用「停止」取消服务端查询）", QUERY_TIMEOUT.as_secs()))));
+            match exec {
                 Ok(set) => {
                     // USE xxx 成功后记住当前库
                     if let Some(rest) = st.trim().strip_prefix("USE ").or_else(|| st.trim().strip_prefix("use "))
@@ -533,7 +544,7 @@ pub async fn db_connect(
     conn_id: String,
 ) -> AppResult<ServerInfo> {
     let c = state.store()?.get_connection(&conn_id)?;
-    if !matches!(c.kind, ConnectionKind::Mysql | ConnectionKind::ClickHouse) {
+    if !matches!(c.kind, ConnectionKind::Mysql | ConnectionKind::ClickHouse | ConnectionKind::Postgres | ConnectionKind::Kingbase) {
         return Err(AppError::Invalid(format!("{} 的内置驱动将在后续版本提供", c.kind.as_str())));
     }
     if c.host.trim().is_empty() {
@@ -548,6 +559,8 @@ pub async fn db_connect(
     let default_port = match c.kind {
         ConnectionKind::Mysql => 3306,
         ConnectionKind::ClickHouse => 8123,
+        ConnectionKind::Postgres => 5432,
+        ConnectionKind::Kingbase => 54321,
         _ => 0,
     };
     let database = Some(opt_str(&c, "database")).filter(|s| !s.trim().is_empty());
@@ -584,7 +597,9 @@ pub async fn db_connect(
     let driver = open_driver(&spec, &host, port).await?;
     let protected = c.env == Env::Prod;
     let read_only = c.options.get("readOnly").and_then(|v| v.as_bool()).unwrap_or(false);
-    mgr.put(&conn_id, Arc::new(Session::new(driver, tunnel, protected, read_only, database)))?;
+    // PostgreSQL / Kingbase 一个连接绑定一个库，「当前 schema」由 ping 返回（通常 public），不能用库名
+    let initial_schema = if matches!(c.kind, ConnectionKind::Postgres | ConnectionKind::Kingbase) { None } else { database };
+    mgr.put(&conn_id, Arc::new(Session::new(driver, tunnel, protected, read_only, initial_schema)))?;
     let info = mgr.server_info(&conn_id).await?;
     tracing::info!(conn = %conn_id, product = %info.product, version = %info.version, via_tunnel = info.via_tunnel, "数据库连接就绪");
     Ok(info)

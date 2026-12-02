@@ -81,6 +81,57 @@ fn mysqld() -> Server {
     s
 }
 
+/// 初始化并启动一个临时 PostgreSQL（postgres 用户 trust；locked 用户要密码，用来测认证失败）
+fn postgres() -> Server {
+    let bin = which("pg_ctl").or_else(|| Some("/opt/homebrew/opt/postgresql@17/bin/pg_ctl".into())).unwrap();
+    let bindir = std::path::Path::new(&bin).parent().unwrap().to_path_buf();
+    assert!(bindir.join("initdb").exists(), "需要 PostgreSQL（brew install postgresql@17）");
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let st = Command::new(bindir.join("initdb"))
+        .env("LC_ALL", "en_US.UTF-8")
+        .args(["-U", "postgres", "--auth=trust", "--no-locale", "-E", "UTF8", "-D"])
+        .arg(&data)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(st.success(), "initdb 失败");
+    // locked 用户走密码认证；其余 trust。pg_hba 按首条匹配生效，所以 locked 行放前面
+    std::fs::write(
+        data.join("pg_hba.conf"),
+        "host all locked 127.0.0.1/32 scram-sha-256
+host all all 127.0.0.1/32 trust
+local all all trust
+",
+    )
+    .unwrap();
+    let port = free_port();
+    let child = Command::new(bindir.join("postgres"))
+        .env("LC_ALL", "en_US.UTF-8")
+        .arg("-D")
+        .arg(&data)
+        .args(["-p", &port.to_string(), "-c", "listen_addresses=127.0.0.1", "-k"])
+        .arg(dir.path())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let s = Server { child, port, _dir: dir };
+    assert!(wait_tcp(port, 30), "postgres 未能在端口 {port} 启动");
+    std::thread::sleep(Duration::from_millis(300));
+    // 建带密码的用户
+    let psql = bindir.join("psql");
+    let st = Command::new(psql)
+        .args(["-h", "127.0.0.1", "-p", &port.to_string(), "-U", "postgres", "-c", "CREATE ROLE locked LOGIN PASSWORD 'pw-123'"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(st.success(), "创建 locked 用户失败");
+    s
+}
+
 fn clickhouse() -> Server {
     let bin = which("clickhouse").expect("需要 clickhouse（brew install clickhouse）");
     let dir = tempfile::tempdir().unwrap();
@@ -140,7 +191,8 @@ fn spec(kind: ConnectionKind, port: u16, user: &str, password: Option<&str>, dat
 async fn session(spec: &DbSpec, protected: bool, read_only: bool) -> (DbManager, String) {
     let driver = open_driver(spec, "127.0.0.1", spec.port).await.unwrap();
     let mgr = DbManager::new();
-    mgr.put("c", Arc::new(Session::new(driver, None, protected, read_only, spec.database.clone()))).unwrap();
+    let initial_schema = if matches!(spec.kind, ConnectionKind::Postgres | ConnectionKind::Kingbase) { None } else { spec.database.clone() };
+    mgr.put("c", Arc::new(Session::new(driver, None, protected, read_only, initial_schema))).unwrap();
     (mgr, "c".to_string())
 }
 
@@ -424,4 +476,188 @@ async fn clickhouse_end_to_end() {
     assert!(matches!(p.query(pid.clone(), "DROP TABLE events".into(), None, false).await.unwrap_err(), AppError::NeedsConfirm(_)));
     assert!(matches!(p.query(pid.clone(), "TRUNCATE TABLE events".into(), None, false).await.unwrap_err(), AppError::NeedsConfirm(_)));
     assert!(p.query(pid.clone(), "SELECT count() FROM events".into(), None, false).await.is_ok());
+}
+
+#[tokio::test]
+#[ignore]
+async fn postgres_end_to_end() {
+    macro_rules! phase {
+        ($name:expr) => {
+            eprintln!("PG-PHASE {}", $name);
+        };
+    }
+    phase!("spawn server");
+    let srv = postgres();
+    phase!("server up");
+    let (m, id) = session(&spec(ConnectionKind::Postgres, srv.port, "postgres", None, Some("postgres")), false, false).await;
+    phase!("session ready");
+    let info = m.server_info(&id).await.unwrap();
+    phase!("server_info");
+    assert_eq!(info.product, "PostgreSQL", "{info:?}");
+    assert!(info.version.starts_with("1") || info.version.starts_with("9"), "{info:?}");
+    assert_eq!(info.current_schema.as_deref(), Some("public"));
+
+    let setup = r#"
+        CREATE SCHEMA app;
+        CREATE TABLE app.items (
+            id bigserial PRIMARY KEY,
+            name varchar(64) NOT NULL,
+            price numeric(10,2),
+            big bigint,
+            ratio double precision,
+            ok boolean,
+            raw bytea,
+            note text,
+            doc jsonb,
+            tags text[],
+            born date,
+            seen timestamp(3),
+            CONSTRAINT uq_big UNIQUE (big)
+        );
+        COMMENT ON TABLE app.items IS '测试表';
+        COMMENT ON COLUMN app.items.name IS '名称';
+        CREATE INDEX idx_items_name ON app.items (name);
+        INSERT INTO app.items (name, price, big, ratio, ok, raw, note, doc, tags, born, seen) VALUES
+          ('苹果', 3.50, 9223372036854775807, 0.25, true, '\xDEADBEEF', 'hello', '{"k": [1,2]}', ARRAY['a','b'], '2024-02-29', '2024-02-29 12:34:56.789'),
+          ('pear', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL),
+          ('banana', 1.00, 2, 1.5, false, 'abc', '中文', '[]', ARRAY[]::text[], '2000-01-01', '2000-01-01 00:00:00');
+        CREATE VIEW app.cheap AS SELECT id, name FROM app.items WHERE price < 2;
+    "#;
+    let sets = m.query(id.clone(), setup.into(), None, false).await.unwrap();
+    assert!(sets.iter().all(|s| s.error.is_none()), "{:?}", sets.iter().filter_map(|s| s.error.clone()).collect::<Vec<_>>());
+    assert_eq!(sets.len(), 7);
+    assert_eq!(sets[5].affected, Some(3));
+
+    phase!("setup done");
+    // 元数据：schema 列表、表、列、索引、DDL
+    let schemas = m.schemas(id.clone()).await.unwrap();
+    phase!("schemas");
+    assert!(schemas.iter().any(|s| s.name == "app" && !s.is_system));
+    assert!(schemas.iter().any(|s| s.name == "public" && !s.is_system));
+    assert!(schemas.iter().any(|s| s.name == "pg_catalog" && s.is_system));
+    let tables = m.tables(id.clone(), "app".into()).await.unwrap();
+    let items = tables.iter().find(|t| t.name == "items").unwrap();
+    assert_eq!((items.kind.as_str(), items.comment.as_deref()), ("table", Some("测试表")));
+    assert!(items.size_bytes.unwrap_or(0) > 0);
+    assert_eq!(tables.iter().find(|t| t.name == "cheap").unwrap().kind, "view");
+    let cols = m.columns(id.clone(), "app".into(), "items".into()).await.unwrap();
+    assert_eq!(cols.len(), 12);
+    assert_eq!((cols[0].name.as_str(), cols[0].type_name.as_str(), cols[0].nullable, cols[0].key.as_deref(), cols[0].extra.as_deref()), ("id", "bigint", false, Some("PRI"), Some("serial")));
+    assert_eq!((cols[1].type_name.as_str(), cols[1].comment.as_deref()), ("character varying(64)", Some("名称")));
+    assert_eq!(cols[3].key.as_deref(), Some("UNI"));
+    let idx = m.indexes(id.clone(), "app".into(), "items".into()).await.unwrap();
+    assert!(idx.iter().any(|i| i.kind == "primary" && i.unique && i.columns == ["id"]));
+    assert!(idx.iter().any(|i| i.name == "uq_big" && i.unique));
+    assert!(idx.iter().any(|i| i.name == "idx_items_name" && !i.unique && i.kind == "btree" && i.columns == ["name"]));
+    let ddl = m.ddl(id.clone(), "app".into(), "items".into()).await.unwrap();
+    assert!(ddl.starts_with("CREATE TABLE \"app\".\"items\""), "{ddl}");
+    assert!(ddl.contains("PRIMARY KEY") && ddl.contains("idx_items_name") && ddl.contains("COMMENT ON TABLE"), "{ddl}");
+    let vddl = m.ddl(id.clone(), "app".into(), "cheap".into()).await.unwrap();
+    assert!(vddl.starts_with("CREATE VIEW") && vddl.contains("price < 2"), "{vddl}");
+    phase!("metadata done");
+
+    // 类型转换
+    phase!("select types");
+    let sets = m.query(id.clone(), "SELECT * FROM app.items ORDER BY id".into(), None, false).await.unwrap();
+    phase!("select types done");
+    let r = &sets[0];
+    assert_eq!(r.columns.iter().map(|c| c.type_name.as_str()).collect::<Vec<_>>(), ["int8", "varchar", "numeric", "int8", "float8", "bool", "bytea", "text", "jsonb", "text[]", "date", "timestamp"]);
+    assert!(r.columns[0].numeric && r.columns[2].numeric && !r.columns[1].numeric && !r.columns[9].numeric);
+    let row = &r.rows[0];
+    assert_eq!(row[0], json!(1));
+    assert_eq!(row[1], json!("苹果"));
+    assert_eq!(row[2], json!("3.50"), "numeric 保持字符串");
+    assert_eq!(row[3], json!(9223372036854775807i64));
+    assert_eq!(row[4], json!(0.25));
+    assert_eq!(row[5], json!(true));
+    assert_eq!(row[6], json!({ "$hex": "deadbeef" }));
+    assert_eq!(row[7], json!("hello"));
+    assert!(cell_str(&row[8]).contains("\"k\""));
+    assert_eq!(row[9], json!("{a,b}"));
+    assert_eq!(row[10], json!("2024-02-29"));
+    assert_eq!(row[11], json!("2024-02-29 12:34:56.789"));
+    let row2 = &r.rows[1];
+    assert!(row2[2].is_null() && row2[5].is_null() && row2[9].is_null());
+    assert_eq!(r.rows[2][5], json!(false));
+    assert_eq!(r.rows[2][7], json!("中文"));
+
+    // 分页 / 排序 / 筛选 / 计数（双引号标识符）
+    let page = m
+        .table_rows(id.clone(), "app".into(), "items".into(), Some(Sort { column: "name".into(), desc: true }), vec![], 2, 0, true)
+        .await
+        .unwrap();
+    assert_eq!((page.total, page.set.rows.len(), page.set.truncated), (Some(3), 2, true));
+    assert!(page.sql.contains("ORDER BY \"name\" DESC LIMIT 3 OFFSET 0"), "{}", page.sql);
+    let filtered = m
+        .table_rows(
+            id.clone(),
+            "app".into(),
+            "items".into(),
+            None,
+            vec![
+                Filter { column: "price".into(), op: ">=".into(), value: Some("1".into()) },
+                Filter { column: "name".into(), op: "like".into(), value: Some("%an%".into()) },
+            ],
+            100,
+            0,
+            true,
+        )
+        .await
+        .unwrap();
+    assert_eq!((filtered.set.rows.len(), filtered.total), (1, Some(1)));
+    assert!(filtered.sql.contains("\"price\" >= 1 AND \"name\" LIKE '%an%'"), "{}", filtered.sql);
+
+    phase!("paging done");
+    // 多语句出错 / 截断 / affected / 错误位置
+    let sets = m.query(id.clone(), "SELECT 1 AS a; SELECT * FROM app.nope; SELECT 3".into(), None, false).await.unwrap();
+    phase!("multi-statement done");
+    assert_eq!(sets.len(), 2);
+    assert_eq!(sets[0].rows[0][0], json!(1));
+    assert!(sets[1].error.as_deref().unwrap().contains("42P01"), "{:?}", sets[1].error);
+    phase!("truncation test");
+    let sets = m.query(id.clone(), "SELECT generate_series(1, 100000)".into(), Some(5), false).await.unwrap();
+    phase!("truncation done");
+    assert!(sets[0].truncated && sets[0].rows.len() == 5);
+    assert_eq!(m.query(id.clone(), "UPDATE app.items SET note = 'x' WHERE id IN (1,2)".into(), None, false).await.unwrap()[0].affected, Some(2));
+    // 截断后连接仍可用
+    assert_eq!(m.query(id.clone(), "SELECT 42".into(), None, false).await.unwrap()[0].rows[0][0], json!(42));
+
+    phase!("misc done");
+    // 取消：pg_sleep 20 秒，中途 cancel
+    let m = Arc::new(m);
+    let (m2, id2) = (m.clone(), id.clone());
+    let h = tokio::spawn(async move { m2.query(id2, "SELECT pg_sleep(20)".into(), None, false).await });
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    phase!("cancel issuing");
+    assert!(m.cancel(id.clone()).await.unwrap());
+    phase!("cancel sent");
+    let sets = tokio::time::timeout(Duration::from_secs(5), h).await.expect("取消后应很快返回").unwrap().unwrap();
+    phase!("cancel settled");
+    assert!(sets[0].error.as_deref().is_some_and(|e| e.contains("已取消")), "{sets:?}");
+    assert_eq!(m.query(id.clone(), "SELECT 43".into(), None, false).await.unwrap()[0].rows[0][0], json!(43));
+
+    phase!("auth tests");
+    // 认证失败 / 库不存在 / 连接被拒绝
+    let e = open_driver(&spec(ConnectionKind::Postgres, srv.port, "locked", Some("bad"), Some("postgres")), "127.0.0.1", srv.port).await.err().unwrap();
+    assert!(matches!(e, AppError::AuthFailed(_)), "{e}");
+    assert!(open_driver(&spec(ConnectionKind::Postgres, srv.port, "locked", Some("pw-123"), Some("postgres")), "127.0.0.1", srv.port).await.is_ok());
+    let e = open_driver(&spec(ConnectionKind::Postgres, srv.port, "postgres", None, Some("nope_db")), "127.0.0.1", srv.port).await.err().unwrap();
+    assert!(matches!(e, AppError::Sql(ref s) if s.contains("数据库不存在")), "{e}");
+    let e = open_driver(&spec(ConnectionKind::Postgres, 1, "postgres", None, None), "127.0.0.1", 1).await.err().unwrap();
+    assert!(e.to_string().contains("拒绝") || e.to_string().contains("网络"), "{e}");
+    // tls=require 但服务器没开 TLS：明确提示
+    let mut req = spec(ConnectionKind::Postgres, srv.port, "postgres", None, Some("postgres"));
+    req.tls = "require".into();
+    let e = open_driver(&req, "127.0.0.1", srv.port).await.err().unwrap();
+    assert!(e.to_string().contains("TLS"), "{e}");
+
+    phase!("guards");
+    // 只读 / 生产保护
+    let (ro, rid) = session(&spec(ConnectionKind::Postgres, srv.port, "postgres", None, Some("postgres")), false, true).await;
+    assert!(matches!(ro.query(rid.clone(), "CREATE TABLE x (a int)".into(), None, false).await.unwrap_err(), AppError::Invalid(ref s) if s.contains("只读")));
+    let (p, pid) = session(&spec(ConnectionKind::Postgres, srv.port, "postgres", None, Some("postgres")), true, false).await;
+    assert!(matches!(p.query(pid.clone(), "DROP TABLE app.items".into(), None, false).await.unwrap_err(), AppError::NeedsConfirm(_)));
+    assert!(matches!(p.query(pid.clone(), "DELETE FROM app.items".into(), None, false).await.unwrap_err(), AppError::NeedsConfirm(_)));
+    assert_eq!(p.query(pid.clone(), "DELETE FROM app.items WHERE id = 3".into(), None, false).await.unwrap()[0].affected, Some(1));
+    phase!("done");
 }

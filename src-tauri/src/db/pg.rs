@@ -1,0 +1,668 @@
+//! PostgreSQL / 人大金仓 Kingbase 驱动（`tokio-postgres`，纯 Rust，rustls）。
+//!
+//! 用户 SQL 走简单查询协议（文本格式，所有值是字符串），再 `prepare` 一次拿列类型，按类型转 JSON；
+//! 元数据走扩展协议带参数。一个 Qimen 连接绑定一个数据库，「库列表」展示的是该库下的 schema。
+//! 取消：`CancelToken::cancel_query`（另开一条连接发取消请求）。
+
+use std::sync::Arc;
+use std::time::Instant;
+
+use futures_util::StreamExt;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{ClientConfig, DigitallySignedStruct, SignatureScheme};
+use serde_json::Value as J;
+use tokio_postgres::config::SslMode;
+use tokio_postgres::error::SqlState;
+use tokio_postgres::types::{Kind, Type};
+use tokio_postgres::{CancelToken, Client, Config, NoTls, SimpleQueryMessage};
+use tokio_postgres_rustls::MakeRustlsConnect;
+
+use super::{Column, ColumnInfo, DbSpec, Dialect, IndexInfo, ResultSet, SchemaInfo, TableInfo};
+use crate::error::{AppError, AppResult, io_to_app};
+
+const SYSTEM_SCHEMAS: &[&str] = &["pg_catalog", "information_schema", "pg_toast", "sys", "sysaudit", "sys_catalog"];
+
+/// 双引号方言：PostgreSQL / Kingbase
+pub struct PgDialect;
+
+impl Dialect for PgDialect {
+    fn quote_ident(&self, s: &str) -> String {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    }
+    fn quote_str(&self, s: &str) -> String {
+        // standard_conforming_strings 默认开启：只需把单引号写两遍
+        format!("'{}'", s.replace('\'', "''"))
+    }
+    fn is_numeric_type(&self, type_name: &str) -> bool {
+        let t = type_name.trim().to_ascii_lowercase();
+        let t = t.trim_end_matches("[]");
+        matches!(
+            t,
+            "int2" | "int4" | "int8" | "smallint" | "integer" | "int" | "bigint" | "numeric" | "decimal" | "real" | "float4" | "float8"
+                | "double precision" | "money" | "oid" | "smallserial" | "serial" | "bigserial"
+        ) || t.starts_with("numeric(")
+            || t.starts_with("decimal(")
+    }
+}
+
+static DIALECT: PgDialect = PgDialect;
+
+/// 不校验证书的验证器（tls=prefer / require）：与 libpq 的 sslmode=require 语义一致，只加密不认证
+#[derive(Debug)]
+struct NoVerify(Arc<rustls::crypto::CryptoProvider>);
+
+impl ServerCertVerifier for NoVerify {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+    fn verify_tls12_signature(&self, _m: &[u8], _c: &CertificateDer<'_>, _d: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+    fn verify_tls13_signature(&self, _m: &[u8], _c: &CertificateDer<'_>, _d: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.0.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+fn tls_config(verify: bool) -> AppResult<ClientConfig> {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let builder = ClientConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| AppError::Internal(format!("TLS 初始化失败：{e}")))?;
+    let cfg = if verify {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        builder.with_root_certificates(roots).with_no_client_auth()
+    } else {
+        builder.dangerous().with_custom_certificate_verifier(Arc::new(NoVerify(provider))).with_no_client_auth()
+    };
+    Ok(cfg)
+}
+
+pub fn map_err(e: tokio_postgres::Error) -> AppError {
+    if let Some(db) = e.as_db_error() {
+        let code = db.code();
+        let msg = db.message().to_string();
+        return match *code {
+            SqlState::INVALID_PASSWORD | SqlState::INVALID_AUTHORIZATION_SPECIFICATION => AppError::AuthFailed(format!("用户名或密码错误：{msg}")),
+            SqlState::INVALID_CATALOG_NAME => AppError::Sql(format!("数据库不存在：{msg}")),
+            SqlState::QUERY_CANCELED => AppError::Cancelled,
+            SqlState::INSUFFICIENT_PRIVILEGE => AppError::Sql(format!("权限不足：{msg}")),
+            _ => {
+                let mut text = format!("[{}] {msg}", code.code());
+                if let Some(d) = db.detail() {
+                    text.push_str(&format!("\n{d}"));
+                }
+                if let Some(h) = db.hint() {
+                    text.push_str(&format!("\n提示：{h}"));
+                }
+                if let Some(tokio_postgres::error::ErrorPosition::Original(p)) = db.position() {
+                    text.push_str(&format!("\n（位置：第 {p} 个字符）"));
+                }
+                AppError::Sql(text)
+            }
+        };
+    }
+    if e.is_closed() {
+        return AppError::Ssh("与 PostgreSQL 服务器的连接已断开".into());
+    }
+    // 底层 IO / TLS 错误
+    use std::error::Error as _;
+    if let Some(src) = e.source() {
+        if let Some(io) = src.downcast_ref::<std::io::Error>() {
+            return io_to_app(io);
+        }
+        let s = src.to_string();
+        if s.contains("tls") || s.contains("TLS") || s.contains("certificate") {
+            return AppError::Ssh(format!("TLS 握手失败：{s}"));
+        }
+        return AppError::Ssh(format!("连接 PostgreSQL 失败：{s}"));
+    }
+    let text = e.to_string();
+    if text.contains("server does not support TLS") {
+        return AppError::Ssh("服务器未开启 TLS，而连接设置要求必须使用 TLS".into());
+    }
+    AppError::Sql(text)
+}
+
+enum Tls {
+    None,
+    Rustls(Arc<ClientConfig>),
+}
+
+pub struct PgDriver {
+    client: Client,
+    cancel: CancelToken,
+    tls: Tls,
+    /// 连接任务结束（断线）时置位
+    closed: Arc<std::sync::atomic::AtomicBool>,
+    product: String,
+    version: String,
+    /// 本连接上一次设置的 search_path 首位 schema；只有变化时才发 SET，避免每条语句前多一次往返
+    current_schema: std::sync::Mutex<Option<String>>,
+}
+
+impl PgDriver {
+    pub async fn connect(spec: &DbSpec, host: &str, port: u16) -> AppResult<Self> {
+        let mut cfg = Config::new();
+        cfg.host(host).port(port).connect_timeout(std::time::Duration::from_secs(15)).keepalives(true).application_name("Qimen");
+        let user = if spec.username.trim().is_empty() { "postgres" } else { spec.username.trim() };
+        cfg.user(user);
+        if let Some(p) = spec.password.as_deref() {
+            cfg.password(p);
+        }
+        cfg.dbname(spec.database.as_deref().filter(|d| !d.trim().is_empty()).unwrap_or("postgres"));
+        let (mode, tls) = match spec.tls.as_str() {
+            "disable" => (SslMode::Disable, Tls::None),
+            "require" => (SslMode::Require, Tls::Rustls(Arc::new(tls_config(false)?))),
+            "verify" => (SslMode::Require, Tls::Rustls(Arc::new(tls_config(true)?))),
+            _ => (SslMode::Prefer, Tls::Rustls(Arc::new(tls_config(false)?))),
+        };
+        cfg.ssl_mode(mode);
+
+        let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let client = match &tls {
+            Tls::None => {
+                let (c, conn) = cfg.connect(NoTls).await.map_err(map_err)?;
+                spawn_conn(conn, closed.clone());
+                c
+            }
+            Tls::Rustls(cc) => {
+                let (c, conn) = cfg.connect(MakeRustlsConnect::new((**cc).clone())).await.map_err(map_err)?;
+                spawn_conn(conn, closed.clone());
+                c
+            }
+        };
+        let cancel = client.cancel_token();
+        // 产品与版本：Kingbase 的 version() 含 "KingbaseES"
+        let ver_full = scalar_text(&client, "SELECT version()").await.unwrap_or_default();
+        let server_version = scalar_text(&client, "SHOW server_version").await.unwrap_or_default();
+        let (product, version) = if ver_full.contains("Kingbase") || ver_full.contains("KingbaseES") {
+            let v = ver_full.split_whitespace().nth(1).unwrap_or("").to_string();
+            ("Kingbase".to_string(), if v.is_empty() { server_version } else { v })
+        } else {
+            ("PostgreSQL".to_string(), server_version.split_whitespace().next().unwrap_or("").to_string())
+        };
+        Ok(Self { client, cancel, tls, closed, product, version, current_schema: std::sync::Mutex::new(None) })
+    }
+
+    pub fn dialect(&self) -> &dyn Dialect {
+        &DIALECT
+    }
+
+    fn ensure_open(&self) -> AppResult<()> {
+        if self.closed.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(AppError::Ssh("与 PostgreSQL 服务器的连接已断开，请重新连接".into()));
+        }
+        Ok(())
+    }
+
+    pub async fn ping(&self) -> AppResult<(String, String, Option<String>)> {
+        self.ensure_open()?;
+        let schema = scalar_text(&self.client, "SELECT current_schema()").await.ok().filter(|s| !s.is_empty());
+        Ok((self.product.clone(), self.version.clone(), schema.or(Some("public".into()))))
+    }
+
+    pub async fn schemas(&self) -> AppResult<Vec<SchemaInfo>> {
+        self.ensure_open()?;
+        let rows = self
+            .client
+            .query(
+                "SELECT nspname FROM pg_namespace WHERE nspname NOT LIKE 'pg_temp_%' AND nspname NOT LIKE 'pg_toast_temp_%' ORDER BY (nspname IN ('public')) DESC, nspname",
+                &[],
+            )
+            .await
+            .map_err(map_err)?;
+        Ok(rows
+            .into_iter()
+            .map(|r| {
+                let name: String = r.get(0);
+                SchemaInfo { is_system: SYSTEM_SCHEMAS.contains(&name.as_str()) || name.starts_with("pg_"), name }
+            })
+            .collect())
+    }
+
+    pub async fn tables(&self, schema: &str) -> AppResult<Vec<TableInfo>> {
+        self.ensure_open()?;
+        let rows = self
+            .client
+            .query(
+                "SELECT c.relname, c.relkind::text, \
+                        CASE WHEN c.reltuples < 0 THEN NULL ELSE c.reltuples::bigint END, \
+                        CASE WHEN c.relkind IN ('r','m','p') THEN pg_total_relation_size(c.oid) ELSE NULL END, \
+                        obj_description(c.oid, 'pg_class') \
+                 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+                 WHERE n.nspname = $1 AND c.relkind IN ('r','v','m','p','f') ORDER BY c.relname",
+                &[&schema],
+            )
+            .await
+            .map_err(map_err)?;
+        Ok(rows
+            .into_iter()
+            .map(|r| {
+                let kind: String = r.get(1);
+                let rows_est: Option<i64> = r.get(2);
+                let size: Option<i64> = r.get(3);
+                TableInfo {
+                    name: r.get(0),
+                    kind: if kind == "v" || kind == "m" { "view".into() } else { "table".into() },
+                    rows: rows_est.and_then(|x| u64::try_from(x).ok()),
+                    size_bytes: size.and_then(|x| u64::try_from(x).ok()),
+                    engine: Some(match kind.as_str() {
+                        "r" => "table",
+                        "p" => "partitioned",
+                        "m" => "materialized view",
+                        "f" => "foreign",
+                        _ => "view",
+                    }
+                    .into()),
+                    comment: r.get::<_, Option<String>>(4).filter(|s| !s.is_empty()),
+                }
+            })
+            .collect())
+    }
+
+    pub async fn columns(&self, schema: &str, table: &str) -> AppResult<Vec<ColumnInfo>> {
+        self.ensure_open()?;
+        let rows = self
+            .client
+            .query(
+                "SELECT a.attname, format_type(a.atttypid, a.atttypmod), NOT a.attnotnull, \
+                        pg_get_expr(d.adbin, d.adrelid), \
+                        (SELECT string_agg(CASE con.contype WHEN 'p' THEN 'PRI' WHEN 'u' THEN 'UNI' WHEN 'f' THEN 'FK' END, ',') \
+                           FROM pg_constraint con WHERE con.conrelid = c.oid AND a.attnum = ANY(con.conkey) AND con.contype IN ('p','u','f')), \
+                        CASE WHEN a.attidentity <> '' THEN 'identity' WHEN a.attgenerated <> '' THEN 'generated' \
+                             WHEN pg_get_expr(d.adbin, d.adrelid) LIKE 'nextval(%' THEN 'serial' END, \
+                        col_description(c.oid, a.attnum) \
+                 FROM pg_attribute a \
+                 JOIN pg_class c ON c.oid = a.attrelid JOIN pg_namespace n ON n.oid = c.relnamespace \
+                 LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum \
+                 WHERE n.nspname = $1 AND c.relname = $2 AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum",
+                &[&schema, &table],
+            )
+            .await
+            .map_err(map_err)?;
+        Ok(rows
+            .into_iter()
+            .map(|r| ColumnInfo {
+                name: r.get(0),
+                type_name: r.get(1),
+                nullable: r.get(2),
+                default: r.get(3),
+                key: r.get::<_, Option<String>>(4).filter(|s| !s.is_empty()),
+                extra: r.get(5),
+                comment: r.get::<_, Option<String>>(6).filter(|s| !s.is_empty()),
+            })
+            .collect())
+    }
+
+    pub async fn indexes(&self, schema: &str, table: &str) -> AppResult<Vec<IndexInfo>> {
+        self.ensure_open()?;
+        let rows = self
+            .client
+            .query(
+                "SELECT i.relname, ix.indisunique, ix.indisprimary, am.amname, \
+                        ARRAY(SELECT pg_get_indexdef(ix.indexrelid, k + 1, true) FROM generate_subscripts(ix.indkey, 1) AS k ORDER BY k) \
+                 FROM pg_index ix \
+                 JOIN pg_class t ON t.oid = ix.indrelid JOIN pg_namespace n ON n.oid = t.relnamespace \
+                 JOIN pg_class i ON i.oid = ix.indexrelid LEFT JOIN pg_am am ON am.oid = i.relam \
+                 WHERE n.nspname = $1 AND t.relname = $2 ORDER BY ix.indisprimary DESC, i.relname",
+                &[&schema, &table],
+            )
+            .await
+            .map_err(map_err)?;
+        Ok(rows
+            .into_iter()
+            .map(|r| {
+                let primary: bool = r.get(2);
+                let am: Option<String> = r.get(3);
+                IndexInfo {
+                    name: r.get(0),
+                    unique: r.get(1),
+                    kind: if primary { "primary".into() } else { am.unwrap_or_else(|| "btree".into()) },
+                    columns: r.get::<_, Vec<String>>(4),
+                }
+            })
+            .collect())
+    }
+
+    /// PostgreSQL 没有 SHOW CREATE TABLE：用系统目录拼出等价的建表语句（列、约束、索引、注释）
+    pub async fn ddl(&self, schema: &str, table: &str) -> AppResult<String> {
+        self.ensure_open()?;
+        let q = DIALECT.qualified(schema, table);
+        let kind: Option<String> = self
+            .client
+            .query_opt(
+                "SELECT c.relkind::text FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1 AND c.relname = $2",
+                &[&schema, &table],
+            )
+            .await
+            .map_err(map_err)?
+            .map(|r| r.get(0));
+        let Some(kind) = kind else { return Err(AppError::NotFound(format!("表 {schema}.{table} 不存在"))) };
+        if kind == "v" || kind == "m" {
+            let def: String = self
+                .client
+                .query_one("SELECT pg_get_viewdef(($1 || '.' || $2)::regclass, true)", &[&DIALECT.quote_ident(schema), &DIALECT.quote_ident(table)])
+                .await
+                .map_err(map_err)?
+                .get(0);
+            let head = if kind == "m" { "CREATE MATERIALIZED VIEW" } else { "CREATE VIEW" };
+            return Ok(format!("{head} {q} AS\n{def}"));
+        }
+        let cols = self.columns(schema, table).await?;
+        let mut lines: Vec<String> = cols
+            .iter()
+            .map(|c| {
+                let mut l = format!("  {} {}", DIALECT.quote_ident(&c.name), c.type_name);
+                if !c.nullable {
+                    l.push_str(" NOT NULL");
+                }
+                if let Some(d) = &c.default {
+                    l.push_str(&format!(" DEFAULT {d}"));
+                }
+                l
+            })
+            .collect();
+        let cons = self
+            .client
+            .query(
+                "SELECT conname, pg_get_constraintdef(con.oid, true) FROM pg_constraint con \
+                 JOIN pg_class c ON c.oid = con.conrelid JOIN pg_namespace n ON n.oid = c.relnamespace \
+                 WHERE n.nspname = $1 AND c.relname = $2 ORDER BY con.contype, conname",
+                &[&schema, &table],
+            )
+            .await
+            .map_err(map_err)?;
+        for r in &cons {
+            let name: String = r.get(0);
+            let def: String = r.get(1);
+            lines.push(format!("  CONSTRAINT {} {def}", DIALECT.quote_ident(&name)));
+        }
+        let mut out = format!("CREATE TABLE {q} (\n{}\n);", lines.join(",\n"));
+        let idx = self
+            .client
+            .query(
+                "SELECT indexdef FROM pg_indexes WHERE schemaname = $1 AND tablename = $2 \
+                 AND indexname NOT IN (SELECT conname FROM pg_constraint con JOIN pg_class c ON c.oid = con.conrelid WHERE c.relname = $2) ORDER BY indexname",
+                &[&schema, &table],
+            )
+            .await
+            .map_err(map_err)?;
+        for r in &idx {
+            let def: String = r.get(0);
+            out.push_str(&format!("\n{def};"));
+        }
+        let comments = self
+            .client
+            .query(
+                "SELECT a.attname, col_description(c.oid, a.attnum) FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid JOIN pg_namespace n ON n.oid = c.relnamespace \
+                 WHERE n.nspname = $1 AND c.relname = $2 AND a.attnum > 0 AND NOT a.attisdropped AND col_description(c.oid, a.attnum) IS NOT NULL ORDER BY a.attnum",
+                &[&schema, &table],
+            )
+            .await
+            .map_err(map_err)?;
+        if let Some(tc) = self
+            .client
+            .query_opt("SELECT obj_description(($1 || '.' || $2)::regclass, 'pg_class')", &[&DIALECT.quote_ident(schema), &DIALECT.quote_ident(table)])
+            .await
+            .ok()
+            .flatten()
+            .and_then(|r| r.get::<_, Option<String>>(0))
+            .filter(|s| !s.is_empty())
+        {
+            out.push_str(&format!("\nCOMMENT ON TABLE {q} IS {};", DIALECT.quote_str(&tc)));
+        }
+        for r in &comments {
+            let col: String = r.get(0);
+            let text: String = r.get(1);
+            out.push_str(&format!("\nCOMMENT ON COLUMN {q}.{} IS {};", DIALECT.quote_ident(&col), DIALECT.quote_str(&text)));
+        }
+        Ok(out)
+    }
+
+    pub async fn execute(&self, sql: &str, schema: Option<&str>, limit: usize) -> AppResult<ResultSet> {
+        // 集成测试用阶段标记（只在此 crate 的测试构建里打印）
+        macro_rules! mark {
+            ($stage:expr) => {
+                #[cfg(test)]
+                eprintln!("PG-EXEC {:<12} {}", $stage, &sql[..sql.len().min(48)]);
+            };
+        }
+        mark!("start");
+        self.ensure_open()?;
+        // 前端认为的当前 schema 变了才调整 search_path（PostgreSQL 没有 USE）
+        if let Some(s) = schema {
+            let need = self.current_schema.lock().map(|c| c.as_deref() != Some(s)).unwrap_or(true);
+            if need {
+                self.client
+                    .simple_query(&format!("SET search_path TO {}, public", DIALECT.quote_ident(s)))
+                    .await
+                    .map_err(map_err)?;
+                if let Ok(mut c) = self.current_schema.lock() {
+                    *c = Some(s.to_string());
+                }
+            }
+        }
+        mark!("search_path ok");
+        let started = Instant::now();
+        // SimpleQueryStream 不是 Unpin，要先固定住才能逐条 next()
+        let mut stream = std::pin::pin!(self.client.simple_query_raw(sql).await.map_err(map_err)?);
+        mark!("stream open");
+        let mut names: Vec<String> = Vec::new();
+        let mut rows_text: Vec<Vec<Option<String>>> = Vec::new();
+        let mut affected: Option<u64> = None;
+        let mut truncated = false;
+        // 截断或出错后不能直接把 stream 丢掉：简单查询协议里服务端仍会把这批消息发完，
+        // 连接停在半截，之后任何请求（prepare 等）都会永远等下去（集成测试真实踩到）。
+        // 所以进入 draining：只读不存，直到消息流自然结束；截断时先发取消请求让服务端尽快停。
+        let mut draining = false;
+        let mut failure: Option<tokio_postgres::Error> = None;
+        let mut hard_stop: Option<AppError> = None;
+        let mut drain_deadline: Option<Instant> = None;
+        while let Some(msg) = stream.next().await {
+            if let Some(d) = drain_deadline
+                && Instant::now() > d
+            {
+                hard_stop = Some(AppError::Timeout("结果被截断后，连接在 30 秒内没有读完剩余数据；为避免状态错乱，该连接已作废，请重新连接".into()));
+                self.closed.store(true, std::sync::atomic::Ordering::Relaxed);
+                break;
+            }
+            match msg {
+                Ok(SimpleQueryMessage::RowDescription(cols)) if !draining => {
+                    names = cols.iter().map(|c| c.name().to_string()).collect();
+                }
+                Ok(SimpleQueryMessage::Row(row)) => {
+                    if draining {
+                        continue;
+                    }
+                    if rows_text.len() >= limit {
+                        truncated = true;
+                        draining = true;
+                        drain_deadline = Some(Instant::now() + std::time::Duration::from_secs(30));
+                        mark!("truncated, cancel+drain");
+                        let _ = self.send_cancel().await;
+                        continue;
+                    }
+                    let mut vals = Vec::with_capacity(row.len());
+                    for i in 0..row.len() {
+                        vals.push(row.get(i).map(str::to_string));
+                    }
+                    if names.is_empty() {
+                        names = row.columns().iter().map(|c| c.name().to_string()).collect();
+                    }
+                    rows_text.push(vals);
+                }
+                Ok(SimpleQueryMessage::CommandComplete(n)) if names.is_empty() && !draining => affected = Some(n),
+                Ok(_) => {}
+                Err(e) => {
+                    if !draining {
+                        failure = Some(e);
+                        draining = true;
+                        drain_deadline = Some(Instant::now() + std::time::Duration::from_secs(30));
+                    }
+                    // draining 期间的错误（例如取消导致 57014）直接忽略
+                }
+            }
+        }
+        mark!("loop end");
+        if let Some(e) = hard_stop {
+            return Err(e);
+        }
+        if let Some(e) = failure {
+            return Err(map_err(e));
+        }
+        // 列类型：prepare 一次（不执行）；失败就不带类型
+        mark!("prepare");
+        let types: Vec<Option<Type>> = if names.is_empty() {
+            Vec::new()
+        } else {
+            match self.client.prepare(sql).await {
+                Ok(st) if st.columns().len() == names.len() => st.columns().iter().map(|c| Some(c.type_().clone())).collect(),
+                _ => vec![None; names.len()],
+            }
+        };
+        let columns: Vec<Column> = names
+            .iter()
+            .zip(types.iter())
+            .map(|(n, t)| {
+                let tn = t.as_ref().map(type_name).unwrap_or_else(|| "text".into());
+                Column { numeric: DIALECT.is_numeric_type(&tn), name: n.clone(), type_name: tn }
+            })
+            .collect();
+        let rows: Vec<Vec<J>> = rows_text
+            .into_iter()
+            .map(|r| r.into_iter().zip(types.iter()).map(|(v, t)| cell_json(v, t.as_ref())).collect())
+            .collect();
+        mark!("done");
+        Ok(ResultSet {
+            statement: sql.to_string(),
+            columns,
+            rows,
+            truncated,
+            affected,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            error: None,
+        })
+    }
+
+    /// 发一个服务端取消请求（尽力而为，最多等 5 秒）：用于「停止」按钮，以及结果截断后让服务端尽快停下
+    async fn send_cancel(&self) -> AppResult<bool> {
+        let fut = async {
+            match &self.tls {
+                Tls::None => self.cancel.cancel_query(NoTls).await,
+                Tls::Rustls(cc) => self.cancel.cancel_query(MakeRustlsConnect::new((**cc).clone())).await,
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), fut)
+            .await
+            .map_err(|_| AppError::Timeout("发送取消请求超时".into()))?
+            .map(|_| true)
+            .map_err(map_err)
+    }
+
+    pub async fn cancel(&self) -> AppResult<bool> {
+        self.send_cancel().await
+    }
+
+    pub async fn close(self) {
+        // Client 丢弃后连接任务自然结束
+    }
+}
+
+fn spawn_conn<S, T>(conn: tokio_postgres::Connection<S, T>, closed: Arc<std::sync::atomic::AtomicBool>)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    tokio::spawn(async move {
+        if let Err(e) = conn.await {
+            tracing::info!("PostgreSQL 连接结束：{e}");
+        }
+        closed.store(true, std::sync::atomic::Ordering::Relaxed);
+    });
+}
+
+async fn scalar_text(client: &Client, sql: &str) -> AppResult<String> {
+    let msgs = client.simple_query(sql).await.map_err(map_err)?;
+    for m in msgs {
+        if let SimpleQueryMessage::Row(r) = m {
+            return Ok(r.get(0).unwrap_or_default().to_string());
+        }
+    }
+    Ok(String::new())
+}
+
+fn type_name(t: &Type) -> String {
+    match t.kind() {
+        Kind::Array(inner) => format!("{}[]", type_name(inner)),
+        _ => t.name().to_string(),
+    }
+}
+
+/// 文本值 → JSON：数字类型转数字（numeric / money 保持字符串避免精度丢失），bool 转布尔，bytea 转十六进制
+fn cell_json(v: Option<String>, t: Option<&Type>) -> J {
+    let Some(s) = v else { return J::Null };
+    let Some(t) = t else { return J::String(s) };
+    if *t == Type::BOOL {
+        return match s.as_str() {
+            "t" | "true" => J::Bool(true),
+            "f" | "false" => J::Bool(false),
+            _ => J::String(s),
+        };
+    }
+    if matches!(*t, Type::INT2 | Type::INT4 | Type::INT8 | Type::OID) {
+        return s.parse::<i64>().map(J::from).unwrap_or(J::String(s));
+    }
+    if matches!(*t, Type::FLOAT4 | Type::FLOAT8) {
+        return s.parse::<f64>().ok().and_then(serde_json::Number::from_f64).map_or(J::String(s), J::Number);
+    }
+    if *t == Type::BYTEA {
+        if let Some(hex) = s.strip_prefix("\\x") {
+            return serde_json::json!({ "$hex": hex });
+        }
+        return J::String(s);
+    }
+    J::String(s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dialect_quotes() {
+        assert_eq!(DIALECT.quote_ident("a\"b"), "\"a\"\"b\"");
+        assert_eq!(DIALECT.quote_str("it's"), "'it''s'");
+        assert_eq!(DIALECT.qualified("public", "t"), "\"public\".\"t\"");
+        assert!(DIALECT.is_numeric_type("integer"));
+        assert!(DIALECT.is_numeric_type("numeric(10,2)"));
+        assert!(DIALECT.is_numeric_type("double precision"));
+        assert!(DIALECT.is_numeric_type("int8[]"));
+        assert!(!DIALECT.is_numeric_type("character varying(64)"));
+        assert!(!DIALECT.is_numeric_type("timestamp without time zone"));
+    }
+
+    #[test]
+    fn cells_by_type() {
+        assert_eq!(cell_json(None, Some(&Type::INT4)), J::Null);
+        assert_eq!(cell_json(Some("42".into()), Some(&Type::INT8)), serde_json::json!(42));
+        assert_eq!(cell_json(Some("t".into()), Some(&Type::BOOL)), J::Bool(true));
+        assert_eq!(cell_json(Some("1.5".into()), Some(&Type::FLOAT8)), serde_json::json!(1.5));
+        assert_eq!(cell_json(Some("NaN".into()), Some(&Type::FLOAT8)), J::String("NaN".into()));
+        assert_eq!(cell_json(Some("12345678901234567890.12".into()), Some(&Type::NUMERIC)), J::String("12345678901234567890.12".into()));
+        assert_eq!(cell_json(Some("\\xdeadbeef".into()), Some(&Type::BYTEA)), serde_json::json!({ "$hex": "deadbeef" }));
+        assert_eq!(cell_json(Some("x".into()), None), J::String("x".into()));
+        assert_eq!(type_name(&Type::TEXT_ARRAY), "text[]");
+    }
+}

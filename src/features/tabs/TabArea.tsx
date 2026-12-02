@@ -10,12 +10,12 @@ import { DbView } from "../db/DbView";
 import { RedisView } from "../redis/RedisView";
 
 /** 已有内置驱动的数据库类型 */
-const DB_KINDS: ConnectionKind[] = ["mysql", "click_house"];
+const DB_KINDS: ConnectionKind[] = ["mysql", "click_house", "postgres", "kingbase"];
 import { PaneLayer } from "./PaneTree";
 
 /** 各类型在哪个里程碑实现（占位页提示用） */
 function milestone(kind: ConnectionKind): string {
-  if (["postgres", "sqlite", "sql_server", "kingbase"].includes(kind)) return "M3：数据库客户端（第一批）";
+  if (["sqlite", "sql_server"].includes(kind)) return "M3：数据库客户端（第一批）";
   return "M4：数据库客户端（第二批 / JDBC 桥）";
 }
 
