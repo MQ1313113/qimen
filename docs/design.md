@@ -1,5 +1,6 @@
-# Qimen 设计方案 v0.4
+# Qimen 设计方案 v0.5
 
+> v0.5（2026-12-02）：新增 M3.5「部署编排」（§5.5）：把用户现有的五套集群部署脚本抽象成「部署包 + 通用引擎」，面向后续不断新增的产品设计。
 > v0.4（2026-12-02）：M3 数据库客户端详细设计（§5.3.1）；按用户实际连接分布把 ClickHouse 提前到第一批。
 > v0.3（2026-11-30）：按「最好、最兼容、最稳定」复审。修正达梦/Oracle 驱动在 macOS 不可行的问题，引入 JDBC 桥；补充老服务器兼容、凭据主密钥、稳定性与测试策略。
 
@@ -181,6 +182,47 @@ trait Dialect { fn quote_ident(&str) -> String; fn page_sql(base, order, limit, 
 | P1 | 值解码器：JSON / MsgPack / Java 序列化 / gzip / Protobuf（需 schema） |
 | P2 | INFO 监控面板、慢日志、Pub/Sub 订阅、MONITOR |
 
+### 5.5 部署编排（M3.5）
+
+**来源**：用户已有五套集群部署脚本（`服务器底座脚本构建/`：ClickHouse、EMQX、MQ×3、Redis Cluster、MySQL InnoDB Cluster），共约 8800 行 bash。控制机侧约 7700 行（解析 cluster.conf、SSH 下发、渲染、按序启动、等待健康、滚动重启、冒烟），节点侧约 1100 行（node-prepare.sh、agent.sh、模板，在 Linux 节点上跑）。脚本自身说明：**尚未在真实 Linux 集群端到端验证**。
+
+**目标**：后续产品不止这五套。所以不做五个写死的功能，而是做「**部署包（pack）+ 通用引擎**」：新增一个产品 = 写一个包（清单 + 节点侧脚本 + 模板），**不改 Rust、不发新版本**。
+
+**原则**
+- 控制机侧逻辑由 Rust 引擎承担（Windows 也能用；复用 russh、跳板、凭据库、隧道池）。节点侧脚本保持 bash，原样复用；**渲染配置在节点上做**（节点探测自己的硬件，用自己的 bash 渲染模板），控制机不需要 bash。
+- 节点 = 连接树里已有的 SSH 连接（凭据、跳板、known_hosts 全部复用）；部署成功后自动生成对应的 Redis / MySQL / ClickHouse 连接。
+- 密码进凭据库，只在推送那一刻解密渲染；不在控制机落盘明文（替代脚本里的 credentials.conf）。
+- 危险步骤（down / destroy / upgrade / purge）走 `NeedsConfirm` 确认框，替代脚本里的 `read -r`。
+- 健康等待优先用 Qimen 自己的驱动探（ClickHouse HTTP、MySQL、Redis），其次 TCP / HTTP / 远程命令退出码。
+
+**部署包结构**（一个目录，可 zip；放在应用数据目录 `packs/<id>/`，也可从文件导入）
+
+```
+clickhouse-cluster/
+  pack.toml          清单：元信息、参数表单、节点角色与约束、步骤流水线、健康探测、产出
+  remote/*.sh        节点侧脚本（原样保留）
+  templates/**       配置模板（在节点上用 envsubst / bash 渲染）
+  README.md          在界面里显示的说明
+```
+
+`pack.toml` 要点（TOML，便于人手写；serde 解析，加载时整体校验并给出中文错误）：
+- `[pack]` id / name / version / products（部署后要生成的连接类型）/ min_qimen。
+- `[[param]]` 表单字段：key、label、type（string / int / bool / password / enum / list / text）、default、required、validate（正则或范围）、group（表单分组）、hint。`password` 类型自动进凭据库。
+- `[[role]]` 角色：id、label、min / max 数量、`odd=true` 这类约束、每个角色额外字段（如 ch 的 shard / replica、keeper 的 id）。跨角色约束用 `[[constraint]]` 写成小表达式（如 `count(keeper) % 2 == 1`、`same_replica_count(ch, shard)`），内置常用谓词，不引入脚本语言。
+- `[[step]]` 流水线：id、label、`on`（角色选择器）、`mode`（serial / parallel / rolling）、`action`（`run` 远程脚本 / `push` 文件目录 / `render` 节点上渲染 / `wait` 探测 / `confirm` / `local_sql` 用驱动执行 SQL）、`env`（传给节点的变量，可引用参数、节点属性、同角色节点列表）、`wait`（成功条件与超时）、`danger=true`、`continue_on_error`。
+- `[[command]]` 把步骤编成用户可点的命令：install、status、restart、upgrade、down、smoke …（对应现有脚本的子命令）。
+- `[outputs]` 部署完成要展示的入口信息、要自动创建的连接（host / port / 用户名 / 密码参数引用）。
+
+**引擎（Rust，`src-tauri/src/deploy/`）**
+- `pack.rs` 解析与校验；`inventory.rs` 部署清单（存 SQLite，含参数值；密码存 secrets 表）；`runner.rs` 步骤运行器：按 mode 调度，每节点独立日志流（Tauri Channel），失败即停、可从失败步骤重跑、可取消（kill 远程进程）、幂等重入；`transport.rs` 基于 russh 的执行 / 推送（替代 rsh / rscript / rpush_dir，脚本经 stdin 送入 `bash -s`，目录用 tar 流）；`probe.rs` 健康探测。
+- 滚动模式：逐节点执行，每台执行完等 `wait` 条件满足再下一台；角色内可指定顺序（如 keeper 先 follower 后 leader，由脚本在节点上判断角色后返回标记）。
+
+**界面**：左侧栏新增「部署」分区。一个部署 = 选包 + 填参数 + 从连接树勾选 SSH 连接并指派角色（拓扑约束实时校验、画出拓扑图）→ 命令按钮（安装 / 状态 / 滚动重启 / 升级 / 停止）→ 步骤面板（每步每节点状态、日志、耗时）→ 完成后展示入口与一键建连接。「包管理」页：已装的包、导入 zip、查看 README、校验结果。
+
+**迁移现有五套脚本**：把每套的控制机侧 deploy.sh 翻译成 `pack.toml` 的步骤（命令结构一一对应），节点侧脚本和模板原样搬入 `remote/`、`templates/`，模板里的 `$VAR` 改由节点上渲染。顺序：ClickHouse（结构最干净、Qimen 有驱动可探测）→ EMQX、MQ（同形态）→ Redis → MySQL（mysqlsh 在节点上跑，switchover / recover 做成独立命令）。
+
+**前置**：需要真实 Linux 测试节点（本机 Docker 不可用）。建议云上 3 台最小规格 + 1 台做代理，或本机 multipass 起 3 台 Ubuntu 虚拟机。引擎的单元测试用本机 sshd 即可；包的端到端测试必须在真实节点上跑。
+
 ## 6. 安全
 - 密码、私钥口令只存系统凭据库；SQLite 中只存引用 ID
 - 可选"打开生产连接需验证"：macOS Touch ID，Windows Hello（P2）
@@ -214,6 +256,7 @@ trait Dialect { fn quote_ident(&str) -> String; fn page_sql(base, order, limit, 
 | M1 SSH ✅ | 终端、四种认证、主机指纹、多级跳板、旧算法兼容、编码、背压、端口转发、共享连接池、SFTP（队列 / 续传 / 递归 / GBK 文件名 / 被动跟随目录）、自动重连、分屏、设置页、rz/sz、导入 ssh config / Xshell / MobaXterm、加密备份 | 2026-12-01 完成；多会话广播、会话恢复留在 M5 |
 | M2 Redis ✅ | 浏览/编辑/命令行，支持走 SSH 隧道；新建键、JSON、右键、TTL 倒计时、大 key 筛选、批量删除、补全、生产保护 | 2026-12-01 完成；集群 / 哨兵 / INFO 面板留后 |
 | M3 DB 第一批 | **MySQL / MariaDB、ClickHouse** 先行（用户现有连接最多），然后 PostgreSQL（含人大金仓）、SQLite、SQL Server | 日常查询可用 |
+| M3.5 部署编排 | 通用部署引擎 + 部署包格式；首批包：ClickHouse → EMQX / MQ（Kafka、RocketMQ、RabbitMQ）→ Redis → MySQL；用户后续自行新增产品只写包不改 Rust | 在 Qimen 里一键部署 / 滚动重启 / 升级 / 看状态 |
 | M4 DB 第二批 | MongoDB、**JDBC 桥** + Oracle、达梦、自定义 JDBC、内置/JDBC 切换 | 数据库全覆盖 |
 | M5 打磨 | 表设计器、导入导出、会话导入、rz/sz、签名公证、自动更新 | 1.0 |
 

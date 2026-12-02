@@ -7,10 +7,11 @@
 - 同时出 **macOS（Universal）和 Windows** 安装包；Windows 包由用户在自己的 Windows 电脑上打（`docs/build-windows.md`），不用 CI。
 - 用户要求：技术和功能实现都要「**最好、最兼容、最稳定**」。选型时优先兼容老服务端、优先稳定版本。
 - 交互参考：SSH 学 Xshell / MobaXterm；数据库和 Redis 学 Navicat / TablePlus。
-- 完整方案见 `docs/design.md`（当前 v0.3）。里程碑：M0 骨架 ✅ → M1 SSH ✅（终端 / 端口转发 / SFTP / 分屏 / rz-sz / 导入 / 备份 / 设置页）→ M2 Redis → M3 DB 第一批 → M4 DB 第二批 + JDBC 桥 → M5 打磨。
+- 完整方案见 `docs/design.md`（当前 v0.5）。里程碑：M0 骨架 ✅ → M1 SSH ✅（终端 / 端口转发 / SFTP / 分屏 / rz-sz / 导入 / 备份 / 设置页）→ M2 Redis → M3 DB 第一批 → M4 DB 第二批 + JDBC 桥 → M5 打磨。
 - M1 收尾时用户点名补齐的功能已全部完成（2026-12-01）；M5 剩余：多会话命令广播、会话恢复、签名公证、自动更新。
 - M2 Redis：单机模式已可用（键树 / 类型化编辑 / 命令行 / 经 SSH 隧道，2026-12-01）。第一批体验功能已补（新建键、JSON 格式化、右键菜单、TTL 倒计时、大 key 截断提示与字段筛选、按模式批量删除、命令行补全、生产保护、MEMORY USAGE）。**集群、哨兵、TLS 自定义证书、MsgPack 等解码器、INFO 面板、慢日志、Pub/Sub 还没做**。
 - M3 数据库第一批进行中（2026-12-02）：框架 + **MySQL / MariaDB、ClickHouse 已可用**（对象树、数据网格排序 / 分页 / 筛选、结构页、SQL 编辑器 CodeMirror 6、多结果集、取消、历史、只读模式、生产保护）。**PostgreSQL（含人大金仓）、SQLite、SQL Server 还没接**；行内编辑、表设计器、导入导出留后。
+- **M3.5 部署编排（已定方案，待 M3 收完后开工）**：用户有五套集群部署脚本在 `../服务器底座脚本构建/`（ClickHouse、EMQX、MQ×3、Redis、MySQL）。方案是「部署包 + 通用引擎」（见 `docs/design.md` §5.5）：控制机侧逻辑用 Rust 重做（Windows 可用、复用 russh / 凭据库 / 跳板），节点侧 bash 脚本与模板原样保留并**在节点上渲染**；后续新增产品只写 `pack.toml` + 节点脚本，不改 Rust。首批包顺序 ClickHouse → EMQX / MQ → Redis → MySQL。**前置：需要真实 Linux 测试节点**（本机 Docker 不可用）。用户决定：先收完 M3（PostgreSQL、SQLite、SQL Server）再做。
 - 侧栏树（连接树、Redis 键树、数据库对象树）**默认全部收起**，每个树的工具条上有一键「展开全部 / 收起全部」；新建连接、移入分组、新建键后自动展开对应路径；按模式过滤时 Redis 键树自动全展开。
 - 「环境」简化为连接设置里的**「生产环境（危险操作需二次确认）」勾选框**：勾上 = env `prod`（标红 + 生产保护），不勾 = `local`。`test` 只作为旧数据 / 导入保留值，按普通处理，界面不再出现三选一下拉。
 - 用户决定：SFTP「跟随终端目录」**不向 shell 注入命令**，只被动识别 OSC 7，另有「同步到终端目录」按钮（读服务器 `/proc`）。known_hosts：读系统文件、只写 Qimen 自己的文件。
