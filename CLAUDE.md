@@ -10,7 +10,7 @@
 - 完整方案见 `docs/design.md`（当前 v0.5）。里程碑：M0 骨架 ✅ → M1 SSH ✅（终端 / 端口转发 / SFTP / 分屏 / rz-sz / 导入 / 备份 / 设置页）→ M2 Redis → M3 DB 第一批 → M4 DB 第二批 + JDBC 桥 → M5 打磨。
 - M1 收尾时用户点名补齐的功能已全部完成（2026-12-01）；M5 剩余：多会话命令广播、会话恢复、签名公证、自动更新。
 - M2 Redis：单机模式已可用（键树 / 类型化编辑 / 命令行 / 经 SSH 隧道，2026-12-01）。第一批体验功能已补（新建键、JSON 格式化、右键菜单、TTL 倒计时、大 key 截断提示与字段筛选、按模式批量删除、命令行补全、生产保护、MEMORY USAGE）。**集群、哨兵、TLS 自定义证书、MsgPack 等解码器、INFO 面板、慢日志、Pub/Sub 还没做**。
-- M3 数据库第一批进行中（2026-12-02）：框架 + **MySQL / MariaDB、ClickHouse、PostgreSQL / 人大金仓已可用**（对象树、数据网格排序 / 分页 / 筛选、结构页、SQL 编辑器 CodeMirror 6、多结果集、取消、历史、只读模式、生产保护）。PostgreSQL 走 PG 协议（PKG 驱动 + rustls），一个连接绑定一个库，「库」列表展示的是该库下的 schema；DDL 由系统目录拼出（PG 没有 SHOW CREATE TABLE）。**SQLite、SQL Server 还没接**；行内编辑、表设计器、导入导出留后。
+- M3 数据库第一批进行中（2026-12-02）：框架 + **MySQL / MariaDB、ClickHouse、PostgreSQL / 人大金仓、SQLite 已可用**（对象树、数据网格排序 / 分页 / 筛选、结构页、SQL 编辑器 CodeMirror 6、多结果集、取消、历史、只读模式、生产保护）。PostgreSQL 走 PG 协议（PKG 驱动 + rustls），一个连接绑定一个库，「库」列表展示的是该库下的 schema；DDL 由系统目录拼出（PG 没有 SHOW CREATE TABLE）。**SQL Server 还没接**；行内编辑、表设计器、导入导出留后。
 - **M3.5 部署编排（已定方案，待 M3 收完后开工）**：用户有五套集群部署脚本在 `../服务器底座脚本构建/`（ClickHouse、EMQX、MQ×3、Redis、MySQL）。方案是「部署包 + 通用引擎」（见 `docs/design.md` §5.5）：控制机侧逻辑用 Rust 重做（Windows 可用、复用 russh / 凭据库 / 跳板），节点侧 bash 脚本与模板原样保留并**在节点上渲染**；后续新增产品只写 `pack.toml` + 节点脚本，不改 Rust。首批包顺序 ClickHouse → EMQX / MQ → Redis → MySQL。**前置：需要真实 Linux 测试节点**（本机 Docker 不可用）。用户决定：先收完 M3（PostgreSQL、SQLite、SQL Server）再做。
 - 侧栏树（连接树、Redis 键树、数据库对象树）**默认全部收起**，每个树的工具条上有一键「展开全部 / 收起全部」；新建连接、移入分组、新建键后自动展开对应路径；按模式过滤时 Redis 键树自动全展开。
 - 「环境」简化为连接设置里的**「生产环境（危险操作需二次确认）」勾选框**：勾上 = env `prod`（标红 + 生产保护），不勾 = `local`。`test` 只作为旧数据 / 导入保留值，按普通处理，界面不再出现三选一下拉。
@@ -75,3 +75,15 @@ npm run build:mac          # macOS Universal .app + .dmg
 - SFTP 从系统拖入：监听 Tauri 的四条事件（`tauri://drag-enter/-over/-drop/-leave`）。wry 在 macOS 给的是**逻辑坐标**、Windows 可能是物理像素，命中判断两种换算都试；落点在某一行带 `data-drop-path` 的文件夹上时上传进该文件夹，否则上传到当前目录。**从应用往 Finder 拖出下载 Tauri 2 还不支持**，下载仍走双击 / 右键 / 按钮。
 - 弹框保存后展开新连接所属分组：快照要在**对话框打开那一刻**记录（保存时 store 先刷新、对话框后关闭），不能逐次渲染刷新快照，否则新连接会被当成旧的。
 - React 19 的 lint 规则禁止在 effect 里同步 setState：异步加载用「请求指纹 + 结果带指纹」派生 loading（见 `DbView` 的 `TableTab`），列宽 / 选中这类随数据集重置的状态用「带 key 的 override」派生（见 `DataGrid`）。
+
+## SQLite 驱动补充说明
+
+- 文件路径从连接选项 `filePath` 或 `database` 读取（前者优先）。
+- 只读模式走 `SQLITE_OPEN_READ_ONLY`，读写模式走 `READ_WRITE | CREATE`。
+- 一个连接一个文件；`ping()` 返回 schema 为 `main`，`schemas()` 只返回 `[main]`。
+- `INTEGER PRIMARY KEY` 是 rowid 别名，SQLite 不为它建索引；`indexes()` 在 `PRAGMA index_list` 为空时，从 `PRAGMA table_info` 的 pk 列合成一条 `kind: "primary"` 的索引（与 Navicat / TablePlus 展示一致）。
+- 多语句按分号拆分，前面的用 `execute()`，最后一条用 `prepare()` + `raw_query()` 以接住可能的结果集；前面语句出错时返回 `Err`（由 `DbManager::query` 包成带 error 的 ResultSet）。
+- 取消：`InterruptHandle::interrupt()`（线程安全），`map_err` 把 `ErrorCode::OperationInterrupted` 转 `AppError::Cancelled`。
+- 集成测试用 `randomblob(1000000)` 让每行生成慢下来，确保 1500ms 内能拦截；CTE 生成行太快，默认 500 行限制在取消前就完成了。
+- `column_decltype` 特性必须启用，否则 `Statement::columns()` 迭代器不可用。
+- `Connection` 是 `!Sync`（内有 RefCell），所有同步调用包在 `spawn_blocking` 里，连接用 `Arc<Mutex<Connection>>` 跨任务共享。

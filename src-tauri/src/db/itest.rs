@@ -191,7 +191,7 @@ fn spec(kind: ConnectionKind, port: u16, user: &str, password: Option<&str>, dat
 async fn session(spec: &DbSpec, protected: bool, read_only: bool) -> (DbManager, String) {
     let driver = open_driver(spec, "127.0.0.1", spec.port).await.unwrap();
     let mgr = DbManager::new();
-    let initial_schema = if matches!(spec.kind, ConnectionKind::Postgres | ConnectionKind::Kingbase) { None } else { spec.database.clone() };
+    let initial_schema = if matches!(spec.kind, ConnectionKind::Postgres | ConnectionKind::Kingbase | ConnectionKind::Sqlite) { None } else { spec.database.clone() };
     mgr.put("c", Arc::new(Session::new(driver, None, protected, read_only, initial_schema))).unwrap();
     (mgr, "c".to_string())
 }
@@ -476,6 +476,150 @@ async fn clickhouse_end_to_end() {
     assert!(matches!(p.query(pid.clone(), "DROP TABLE events".into(), None, false).await.unwrap_err(), AppError::NeedsConfirm(_)));
     assert!(matches!(p.query(pid.clone(), "TRUNCATE TABLE events".into(), None, false).await.unwrap_err(), AppError::NeedsConfirm(_)));
     assert!(p.query(pid.clone(), "SELECT count() FROM events".into(), None, false).await.is_ok());
+}
+
+/// 临时 SQLite 文件（在系统临时目录）
+fn sqlite_temp() -> (tempfile::TempDir, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("test.db");
+    (dir, path.to_str().unwrap().to_string())
+}
+
+#[tokio::test]
+#[ignore]
+async fn sqlite_end_to_end() {
+    let (_dir, path) = sqlite_temp();
+    let (m, id) = session(&spec(ConnectionKind::Sqlite, 0, "", None, Some(&path)), false, false).await;
+    let info = m.server_info(&id).await.unwrap();
+    assert_eq!(info.product, "SQLite", "{info:?}");
+    assert!(info.version.starts_with("3."), "{info:?}");
+    assert_eq!(info.current_schema.as_deref(), Some("main"));
+
+    let setup = r#"
+        CREATE TABLE items (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL,
+            price REAL,
+            big INTEGER,
+            ok INTEGER,
+            raw BLOB,
+            note TEXT
+        );
+        CREATE INDEX idx_items_name ON items (name);
+        CREATE VIEW cheap AS SELECT id, name FROM items WHERE price < 2;
+        INSERT INTO items (name, price, big, ok, raw, note) VALUES
+          ('苹果', 3.5, 9223372036854775807, 1, X'DEADBEEF', 'hello'),
+          ('pear', NULL, NULL, NULL, NULL, NULL),
+          ('banana', 1.0, 2, 0, X'616263', '中文');
+    "#;
+    let sets = m.query(id.clone(), setup.into(), None, false).await.unwrap();
+    assert!(sets.iter().all(|s| s.error.is_none()), "{:?}", sets.iter().filter_map(|s| s.error.clone()).collect::<Vec<_>>());
+    assert!(sets.iter().any(|s| s.affected == Some(3)));
+
+    // 元数据：只有 main；表、列、索引、DDL
+    let schemas = m.schemas(id.clone()).await.unwrap();
+    assert_eq!(schemas.len(), 1);
+    assert_eq!(schemas[0].name, "main");
+    let tables = m.tables(id.clone(), "main".into()).await.unwrap();
+    let items = tables.iter().find(|t| t.name == "items").unwrap();
+    assert_eq!(items.kind, "table");
+    let view = tables.iter().find(|t| t.name == "cheap").unwrap();
+    assert_eq!(view.kind, "view");
+    let cols = m.columns(id.clone(), "main".into(), "items".into()).await.unwrap();
+    assert_eq!(cols.len(), 7);
+    assert_eq!((cols[0].name.as_str(), cols[0].type_name.as_str(), cols[0].nullable, cols[0].key.as_deref()), ("id", "INTEGER", true, Some("PRI")));
+    assert_eq!((cols[1].name.as_str(), cols[1].nullable), ("name", false));
+    let idx = m.indexes(id.clone(), "main".into(), "items".into()).await.unwrap();
+    assert!(idx.iter().any(|i| i.kind == "primary" && i.columns == ["id"]));
+    assert!(idx.iter().any(|i| i.name == "idx_items_name" && i.columns == ["name"]));
+    let ddl = m.ddl(id.clone(), "main".into(), "items".into()).await.unwrap();
+    assert!(ddl.starts_with("CREATE TABLE"), "{ddl}");
+    let vddl = m.ddl(id.clone(), "main".into(), "cheap".into()).await.unwrap();
+    assert!(vddl.contains("price < 2"), "{vddl}");
+
+    // 类型转换
+    let sets = m.query(id.clone(), "SELECT * FROM items ORDER BY id".into(), None, false).await.unwrap();
+    let r = &sets[0];
+    assert_eq!(r.columns.iter().map(|c| c.type_name.as_str()).collect::<Vec<_>>(), ["INTEGER", "TEXT", "REAL", "INTEGER", "INTEGER", "BLOB", "TEXT"]);
+    let row = &r.rows[0];
+    assert_eq!(row[0], json!(1));
+    assert_eq!(row[1], json!("苹果"));
+    assert_eq!(row[2], json!(3.5));
+    assert_eq!(row[3], json!(9223372036854775807i64));
+    assert_eq!(row[4], json!(1));
+    assert_eq!(row[5], json!({ "$hex": "deadbeef" }));
+    assert_eq!(row[6], json!("hello"));
+    let row2 = &r.rows[1];
+    assert!(row2[2].is_null() && row2[5].is_null());
+    assert_eq!(r.rows[2][4], json!(0));
+    assert_eq!(r.rows[2][6], json!("中文"));
+
+    // 分页 / 排序 / 筛选 / 计数
+    let page = m
+        .table_rows(id.clone(), "main".into(), "items".into(), Some(Sort { column: "name".into(), desc: true }), vec![], 2, 0, true)
+        .await
+        .unwrap();
+    assert_eq!((page.total, page.set.rows.len(), page.set.truncated), (Some(3), 2, true));
+    assert!(page.sql.contains(r#"ORDER BY "name" DESC LIMIT 3 OFFSET 0"#), "{}", page.sql);
+    let filtered = m
+        .table_rows(
+            id.clone(),
+            "main".into(),
+            "items".into(),
+            None,
+            vec![
+                crate::db::Filter { column: "price".into(), op: ">=".into(), value: Some("1".into()) },
+                crate::db::Filter { column: "name".into(), op: "like".into(), value: Some("%an%".into()) },
+            ],
+            100,
+            0,
+            true,
+        )
+        .await
+        .unwrap();
+    assert_eq!((filtered.set.rows.len(), filtered.total), (1, Some(1)));
+
+    // 多语句出错 / 截断 / affected
+    let sets = m.query(id.clone(), "SELECT 1 AS a; SELECT * FROM nope; SELECT 3".into(), None, false).await.unwrap();
+    assert_eq!(sets.len(), 2);
+    assert_eq!(sets[0].rows[0][0], json!(1));
+    assert!(sets[1].error.is_some());
+    let sets = m.query(id.clone(), "SELECT * FROM (WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM cnt LIMIT 100000) SELECT x FROM cnt)".into(), Some(5), false).await.unwrap();
+    assert!(sets[0].truncated && sets[0].rows.len() == 5);
+    assert_eq!(m.query(id.clone(), "UPDATE items SET note = 'x' WHERE id IN (1,2)".into(), None, false).await.unwrap()[0].affected, Some(2));
+    // 截断后连接仍可用
+    assert_eq!(m.query(id.clone(), "SELECT 42".into(), None, false).await.unwrap()[0].rows[0][0], json!(42));
+
+    // 取消：用 10 万行 CTE 模拟慢查询
+    let m = Arc::new(m);
+    let (m2, id2) = (m.clone(), id.clone());
+    let h = tokio::spawn(async move {
+        m2.query(
+            id2,
+            "SELECT x, length(randomblob(1000000)) FROM (WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM cnt LIMIT 10000) SELECT x FROM cnt)".into(),
+            None,
+            false,
+        )
+        .await
+    });
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(m.cancel(id.clone()).await.unwrap());
+    let sets = tokio::time::timeout(Duration::from_secs(5), h).await.expect("取消后应很快返回").unwrap().unwrap();
+    assert!(sets[0].error.is_some());
+    // 取消后连接仍可用
+    assert_eq!(m.query(id.clone(), "SELECT 43".into(), None, false).await.unwrap()[0].rows[0][0], json!(43));
+
+    // 文件不存在 / 权限不足
+    let e = open_driver(&spec(ConnectionKind::Sqlite, 0, "", None, Some("/nonexistent/x.db")), "", 0).await.err().unwrap();
+    assert!(e.to_string().contains("无法打开") || e.to_string().contains("unable"), "{e}");
+
+    // 只读 / 生产保护
+    let (ro, rid) = session(&spec(ConnectionKind::Sqlite, 0, "", None, Some(&path)), false, true).await;
+    assert!(matches!(ro.query(rid.clone(), "CREATE TABLE x (a int)".into(), None, false).await.unwrap_err(), AppError::Invalid(ref s) if s.contains("只读")));
+    let (p, pid) = session(&spec(ConnectionKind::Sqlite, 0, "", None, Some(&path)), true, false).await;
+    assert!(matches!(p.query(pid.clone(), "DROP TABLE items".into(), None, false).await.unwrap_err(), AppError::NeedsConfirm(_)));
+    assert!(matches!(p.query(pid.clone(), "DELETE FROM items".into(), None, false).await.unwrap_err(), AppError::NeedsConfirm(_)));
+    assert_eq!(p.query(pid.clone(), "DELETE FROM items WHERE id = 3".into(), None, false).await.unwrap()[0].affected, Some(1));
 }
 
 #[tokio::test]

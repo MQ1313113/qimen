@@ -25,6 +25,7 @@ pub mod clickhouse;
 pub mod guard;
 pub mod mysql;
 pub mod pg;
+pub mod sqlite;
 
 #[cfg(all(test, unix))]
 mod itest;
@@ -220,11 +221,12 @@ impl Dialect for BacktickDialect {
 
 /// 已连接的驱动（闭集枚举：新增数据库时加一个变体并实现同名方法）
 pub enum Driver {
-    // 三个驱动都是大结构体：各自装箱，避免枚举本身过大（clippy large_enum_variant）
+    // 四个驱动都是大结构体：各自装箱，避免枚举本身过大（clippy large_enum_variant）
     Mysql(Box<mysql::MysqlDriver>),
     ClickHouse(Box<clickhouse::ChDriver>),
     /// PostgreSQL 与人大金仓（PG 协议）
     Pg(Box<pg::PgDriver>),
+    Sqlite(Box<sqlite::SqliteDriver>),
 }
 
 macro_rules! dispatch {
@@ -233,6 +235,7 @@ macro_rules! dispatch {
             Driver::Mysql($d) => $e,
             Driver::ClickHouse($d) => $e,
             Driver::Pg($d) => $e,
+            Driver::Sqlite($d) => $e,
         }
     };
 }
@@ -315,12 +318,23 @@ pub async fn open_driver(spec: &DbSpec, host: &str, port: u16) -> AppResult<Driv
             ConnectionKind::Mysql => Ok(Driver::Mysql(Box::new(mysql::MysqlDriver::connect(spec, host, port).await?))),
             ConnectionKind::ClickHouse => Ok(Driver::ClickHouse(Box::new(clickhouse::ChDriver::connect(spec, host, port).await?))),
             ConnectionKind::Postgres | ConnectionKind::Kingbase => Ok(Driver::Pg(Box::new(pg::PgDriver::connect(spec, host, port).await?))),
+            ConnectionKind::Sqlite => {
+                // filePath 在 DbSpec.database 里传过来；read_only 在 Session 创建时处理，这里先 false
+                let path = spec.database.as_deref().filter(|p| !p.trim().is_empty()).ok_or_else(|| AppError::Invalid("SQLite 数据库文件路径不能为空".into()))?;
+                Ok(Driver::Sqlite(Box::new(sqlite::SqliteDriver::connect(path, false).await?)))
+            }
             other => Err(AppError::Invalid(format!("{} 的内置驱动将在后续版本提供", other.as_str()))),
         }
     };
     tokio::time::timeout(CONNECT_TIMEOUT, fut)
         .await
-        .map_err(|_| AppError::Timeout(format!("连接 {}:{} 超时", spec.host, spec.port)))?
+        .map_err(|_| {
+            if spec.kind == ConnectionKind::Sqlite {
+                AppError::Timeout("打开 SQLite 文件超时".into())
+            } else {
+                AppError::Timeout(format!("连接 {}:{} 超时", spec.host, spec.port))
+            }
+        })?
 }
 
 async fn meta<T>(fut: impl std::future::Future<Output = AppResult<T>>) -> AppResult<T> {
@@ -544,10 +558,10 @@ pub async fn db_connect(
     conn_id: String,
 ) -> AppResult<ServerInfo> {
     let c = state.store()?.get_connection(&conn_id)?;
-    if !matches!(c.kind, ConnectionKind::Mysql | ConnectionKind::ClickHouse | ConnectionKind::Postgres | ConnectionKind::Kingbase) {
+    if !matches!(c.kind, ConnectionKind::Mysql | ConnectionKind::ClickHouse | ConnectionKind::Postgres | ConnectionKind::Kingbase | ConnectionKind::Sqlite) {
         return Err(AppError::Invalid(format!("{} 的内置驱动将在后续版本提供", c.kind.as_str())));
     }
-    if c.host.trim().is_empty() {
+    if c.host.trim().is_empty() && c.kind != ConnectionKind::Sqlite {
         return Err(AppError::Invalid("主机地址不能为空".into()));
     }
     let password = if c.saved_secrets.contains(&SecretField::Password) {
@@ -563,7 +577,12 @@ pub async fn db_connect(
         ConnectionKind::Kingbase => 54321,
         _ => 0,
     };
-    let database = Some(opt_str(&c, "database")).filter(|s| !s.trim().is_empty());
+    let database = if c.kind == ConnectionKind::Sqlite {
+        // SQLite: 文件路径可能在 options.database 或 options.filePath，优先 filePath
+        Some(opt_str(&c, "filePath")).filter(|s| !s.trim().is_empty()).or_else(|| Some(opt_str(&c, "database")).filter(|s| !s.trim().is_empty()))
+    } else {
+        Some(opt_str(&c, "database")).filter(|s| !s.trim().is_empty())
+    };
     let spec = DbSpec {
         kind: c.kind,
         host: c.host.trim().to_string(),
@@ -598,7 +617,7 @@ pub async fn db_connect(
     let protected = c.env == Env::Prod;
     let read_only = c.options.get("readOnly").and_then(|v| v.as_bool()).unwrap_or(false);
     // PostgreSQL / Kingbase 一个连接绑定一个库，「当前 schema」由 ping 返回（通常 public），不能用库名
-    let initial_schema = if matches!(c.kind, ConnectionKind::Postgres | ConnectionKind::Kingbase) { None } else { database };
+    let initial_schema = if matches!(c.kind, ConnectionKind::Postgres | ConnectionKind::Kingbase | ConnectionKind::Sqlite) { None } else { database };
     mgr.put(&conn_id, Arc::new(Session::new(driver, tunnel, protected, read_only, initial_schema)))?;
     let info = mgr.server_info(&conn_id).await?;
     tracing::info!(conn = %conn_id, product = %info.product, version = %info.version, via_tunnel = info.via_tunnel, "数据库连接就绪");
