@@ -763,3 +763,102 @@ test("Redis 集群与哨兵：连接表单、测试连接、顶栏标记、集�
   await page.getByRole("treeitem", { name: /bad-name/ }).dblclick();
   await expect(page.getByText(/不认识主节点名称「wrong」，它监控的是：mymaster/)).toBeVisible();
 });
+
+test("Redis 监控：INFO 概览（指标换算 / 自动刷新 / 筛选）、慢日志（排序 / 清空）、集群按节点展示", async ({ page }) => {
+  const dlg = page.getByRole("dialog");
+  const calls = () => page.evaluate(() => (window as unknown as { __QIMEN_MOCK__: { redisInfoCalls?: number } }).__QIMEN_MOCK__.redisInfoCalls ?? 0);
+
+  await page.getByTitle("新建连接").click();
+  await dlg.locator("select").first().selectOption("redis");
+  await dlg.getByPlaceholder("例如：生产-订单库").fill("cache");
+  await dlg.getByPlaceholder("IP 或域名").fill("r.local");
+  await dlg.getByText("生产环境（危险操作需二次确认）").click();
+  await dlg.getByRole("button", { name: "保存" }).click();
+  await page.getByRole("treeitem", { name: /cache/ }).dblclick();
+  await expect(page.getByText("Redis 7.2.4")).toBeVisible();
+
+  await page.getByRole("button", { name: "监控" }).click();
+  const mon = page.locator("[data-redis-monitor]");
+  const row = mon.locator("[data-monitor-nodes] tbody tr");
+  await expect(row).toHaveCount(1);
+  // 原始数值换算成人能读的：运行时间、内存、上限 0 = 不限、键数是各库之和、命中率
+  await expect(row).toContainText("r.local:6379");
+  await expect(row).toContainText("主（1 个从节点）");
+  await expect(row).toContainText("3 天 4 小时");
+  await expect(row).toContainText("1.2 MB");
+  await expect(row).toContainText("不限");
+  await expect(row).toContainText("75.0%");
+  const keys = await page.evaluate(() => Object.keys((window as unknown as { __QIMEN_MOCK__: { redisDb: Record<number, object> } }).__QIMEN_MOCK__.redisDb[0]).length);
+  await expect(row.locator("td").nth(8)).toHaveText(String(keys + 1));
+  // 自动刷新：数值会变；关掉后不再请求
+  const first = await row.locator("td").nth(7).textContent();
+  await expect.poll(async () => row.locator("td").nth(7).textContent(), { timeout: 8000 }).not.toBe(first);
+  await mon.getByText(/自动刷新/).click();
+  const frozen = await calls();
+  await page.waitForTimeout(3500);
+  expect(await calls()).toBe(frozen);
+  await mon.getByRole("button", { name: "立即刷新" }).click();
+  await expect.poll(calls).toBe(frozen + 1);
+  // 全部指标可筛选
+  const detail = mon.locator("[data-monitor-detail]");
+  await expect(detail).toContainText("mem_fragmentation_ratio");
+  await mon.getByPlaceholder("筛选指标，如 memory").fill("uptime");
+  await expect(detail).toContainText("uptime_in_seconds");
+  await expect(detail).not.toContainText("mem_fragmentation_ratio");
+  await mon.getByPlaceholder("筛选指标，如 memory").fill("zzz");
+  await expect(detail).toContainText("没有符合的指标");
+  await page.screenshot({ path: "e2e/shots/30-redis-monitor.png" });
+
+  // 慢日志：默认按时间，新的在前；点「耗时」按耗时排
+  await mon.getByRole("tab", { name: "慢日志" }).click();
+  await expect(mon.locator("[data-slow-summary]")).toContainText("服务器记录执行超过 10.0 ms 的命令");
+  await expect(mon.locator("[data-slow-summary]")).toContainText("现存 3 条");
+  const cmds = () => mon.locator("[data-slowlog] tbody tr td:nth-child(3)").allTextContents();
+  expect(await cmds()).toEqual(["GET user:1", "KEYS *", 'SET slow:key "value with space"']);
+  await mon.getByRole("columnheader", { name: "耗时" }).click();
+  expect(await cmds()).toEqual(["KEYS *", 'SET slow:key "value with space"', "GET user:1"]);
+  const durations = await mon.locator("[data-slowlog] tbody tr td:nth-child(2)").allTextContents();
+  expect(durations).toEqual(["2.50 s", "120.5 ms", "1.53 ms"]);
+  await expect(mon.locator("[data-slowlog] tbody tr").first()).toContainText("10.0.0.6:40000 (worker-1)");
+  // 单机不显示「节点」列
+  await expect(mon.getByRole("columnheader", { name: "节点" })).toHaveCount(0);
+  await page.screenshot({ path: "e2e/shots/31-redis-slowlog.png" });
+  // 清空：先确认（生产连接有提示），确认后列表为空，按钮变灰
+  await mon.getByRole("button", { name: "清空慢日志" }).click();
+  const confirm = page.getByRole("dialog").filter({ hasText: "清空慢日志？" });
+  await expect(confirm).toContainText("这是生产环境的连接");
+  await confirm.getByRole("button", { name: "取消" }).click();
+  expect(await cmds()).toHaveLength(3);
+  await mon.getByRole("button", { name: "清空慢日志" }).click();
+  await confirm.getByRole("button", { name: "清空", exact: true }).click();
+  await expect(mon.getByText("没有慢日志")).toBeVisible();
+  await expect(mon.getByRole("button", { name: "清空慢日志" })).toBeDisabled();
+  const resets = await page.evaluate(() => (window as unknown as { __QIMEN_MOCK__: { redisSlowResets: { confirmed: boolean }[] } }).__QIMEN_MOCK__.redisSlowResets);
+  expect(resets).toEqual([{ confirmed: true }]);
+  await page.keyboard.press("Escape");
+  await expect(mon).toBeHidden();
+
+  // 集群：每个主节点一行；取不到的节点单独标出，不影响其他；有合计
+  await page.evaluate(() => delete (window as unknown as { __QIMEN_MOCK__: { redisSlow?: unknown } }).__QIMEN_MOCK__.redisSlow);
+  await page.getByTitle("新建连接").click();
+  await dlg.locator("select").first().selectOption("redis");
+  await dlg.getByRole("combobox", { name: "模式" }).selectOption("cluster");
+  await dlg.getByPlaceholder("例如：生产-订单库").fill("cluster-r");
+  await dlg.getByPlaceholder("IP 或域名").fill("c1.local");
+  await dlg.getByRole("button", { name: "保存" }).click();
+  await page.getByRole("treeitem", { name: /cluster-r/ }).dblclick();
+  await expect(page.locator("[data-redis-mode]").last()).toHaveText("集群 · 3 个主节点");
+  await page.getByRole("button", { name: "监控" }).last().click();
+  await expect(row).toHaveCount(3);
+  await expect(row.nth(2)).toContainText("取不到：连接被对方中断");
+  await expect(row.nth(1)).toContainText("1.00 GB");
+  await expect(mon.locator("[data-monitor-sum]")).toContainText("合计：内存 2.4 MB");
+  // 点第二行：下面的全部指标换成它的
+  await expect(mon.getByText("全部指标 · 10.0.0.1:7000")).toBeVisible();
+  await row.nth(1).click();
+  await expect(mon.getByText("全部指标 · 10.0.0.2:7001")).toBeVisible();
+  await mon.getByRole("tab", { name: "慢日志" }).click();
+  await expect(mon.getByRole("columnheader", { name: "节点" })).toBeVisible();
+  await expect(mon.getByText("10.0.0.3:7002：连接被对方中断")).toBeVisible();
+  await expect(mon.locator("[data-slowlog] tbody tr").first()).toContainText("10.0.0.1:7000");
+});

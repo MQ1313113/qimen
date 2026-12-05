@@ -304,6 +304,32 @@ export interface RedisInfo {
   nodes: string[];
 }
 
+export interface RedisNodeInfo {
+  node: string;
+  /** 这个节点没取到时的原因 */
+  error: string | null;
+  sections: { name: string; items: [string, string][] }[];
+}
+
+export interface RedisSlowEntry {
+  node: string;
+  id: number;
+  /** Unix 秒 */
+  time: number;
+  micros: number;
+  command: string;
+  client: string | null;
+  clientName: string | null;
+}
+
+export interface RedisSlowLog {
+  entries: RedisSlowEntry[];
+  total: number | null;
+  /** 负数 = 慢日志已关闭；null = 读不到 */
+  thresholdMicros: number | null;
+  errors: string[];
+}
+
 export interface RedisScanPage {
   /** 0 表示本轮扫描结束 */
   cursor: number;
@@ -367,6 +393,10 @@ export const redisApi = {
     invoke<void>("redis_zset_add", { connId, key, member, score }),
   zsetRemove: (connId: string, key: string, member: string) => invoke<void>("redis_zset_remove", { connId, key, member }),
   exec: (connId: string, line: string, confirmed = false) => invoke<unknown>("redis_exec", { connId, line, confirmed }),
+  /** 每个数据节点的 INFO */
+  info: (connId: string) => invoke<RedisNodeInfo[]>("redis_info", { connId }),
+  slowlog: (connId: string, count = 128) => invoke<RedisSlowLog>("redis_slowlog", { connId, count }),
+  slowlogReset: (connId: string, confirmed = false) => invoke<void>("redis_slowlog_reset", { connId, confirmed }),
 };
 
 // ---------------- 数据库（M3） ----------------

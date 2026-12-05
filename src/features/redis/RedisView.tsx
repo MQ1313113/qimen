@@ -1,11 +1,12 @@
 import * as ContextMenu from "@radix-ui/react-context-menu";
-import { Braces, ChevronDown, ChevronRight, ChevronRight as Caret, ChevronsDownUp, ChevronsUpDown, Copy, Loader2, Plus, RefreshCw, Save, Search, ShieldAlert, Terminal, Trash2, X } from "lucide-react";
+import { Activity, Braces, ChevronDown, ChevronRight, ChevronRight as Caret, ChevronsDownUp, ChevronsUpDown, Copy, Loader2, Plus, RefreshCw, Save, Search, ShieldAlert, Terminal, Trash2, X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
 import { Button, ConfirmDialog, Field, Modal, PromptDialog, Select, TextInput } from "../../components/ui";
 import { errorMessage, redisApi, type AppError, type Connection, type RedisInfo, type RedisKeyInfo, type RedisKeyValue, type RedisNewKind } from "../../lib/ipc";
 import { PromptHost } from "../ssh/PromptDialogs";
 import { completeCommand, describeCommand, type RedisCmd } from "./commands";
+import { RedisMonitor } from "./Monitor";
 
 /** 后端把 hash / zset 的平铺数组转成 [字段, 值] / [成员, 分数] 对；RESP3 下 hash 可能是对象 */
 function pairs(v: unknown): [string, string][] {
@@ -116,6 +117,7 @@ export function RedisView({ conn, active }: { conn: Connection; active: boolean 
 
   // 命令行
   const [consoleOpen, setConsoleOpen] = useState(false);
+  const [monitorOpen, setMonitorOpen] = useState(false);
   const [lines, setLines] = useState<{ input: string; output: string; failed?: boolean }[]>([]);
   const [cmd, setCmd] = useState("");
   const [hintIdx, setHintIdx] = useState(0);
@@ -474,6 +476,9 @@ export function RedisView({ conn, active }: { conn: Connection; active: boolean 
           }}
         >
           <Trash2 size={14} />
+        </button>
+        <button className="rounded p-1 text-muted hover:bg-hover disabled:opacity-50" title="监控（INFO / 慢日志）" aria-label="监控" disabled={status !== "ready"} onClick={() => setMonitorOpen(true)}>
+          <Activity size={14} />
         </button>
         <button
           className={`rounded p-1 hover:bg-hover ${consoleOpen ? "text-accent" : "text-muted"}`}
@@ -1042,6 +1047,7 @@ export function RedisView({ conn, active }: { conn: Connection; active: boolean 
           }}
         />
       )}
+      {monitorOpen && <RedisMonitor connId={conn.id} protectedConn={!!info?.protected} onClose={() => setMonitorOpen(false)} />}
       <PromptHost sessionPrefix={`redis-tunnel-${conn.id}`} visible={active} />
     </div>
   );

@@ -22,6 +22,7 @@ use crate::ssh::SshManager;
 use crate::tunnel::TunnelManager;
 
 pub mod backend;
+pub mod monitor;
 pub use backend::{Forwarder, Mode};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);

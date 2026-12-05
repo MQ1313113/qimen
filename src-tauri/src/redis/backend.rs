@@ -694,6 +694,24 @@ impl Backend {
         }
     }
 
+    /// 在每个数据节点上各执行一次（监控用）：单机 / 哨兵就是那一个节点，集群是每个主节点。
+    /// 某个节点失败只影响它自己那一项
+    pub async fn on_each_node(&mut self, c: &Cmd) -> Vec<(String, AppResult<Value>)> {
+        if let Backend::Cluster(cl) = self {
+            // 先看一眼分布：故障切换后节点名单可能已经变了
+            let _ = cl.refresh().await;
+            let mut out = Vec::with_capacity(cl.masters.len());
+            for addr in cl.masters.clone() {
+                let r = cl.on(&addr, c).await.map_err(redis_err);
+                out.push((addr, r));
+            }
+            return out;
+        }
+        let node = self.data_nodes().into_iter().next().unwrap_or_default();
+        let r = lift(self.request(c).await).map_err(redis_err);
+        vec![(node, r)]
+    }
+
     /// 一页 SCAN。集群会依次扫完每个主节点，游标里带着节点序号
     pub async fn scan(&mut self, cursor: u64, pattern: &str, count: u32) -> AppResult<(u64, Vec<String>)> {
         if let Backend::Cluster(c) = self {

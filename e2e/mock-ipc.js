@@ -483,6 +483,47 @@
     redis_set_remove: ({ key, member }) => { const k = db.redisDb[db.redisCur][key]; k.value = k.value.filter((m) => m !== member); },
     redis_zset_add: ({ key, member, score }) => { const k = db.redisDb[db.redisCur][key] ??= { type: "zset", value: [], ttl: -1 }; const i = k.value.findIndex((v, j) => j % 2 === 0 && v === member); if (i >= 0) k.value[i + 1] = String(score); else k.value.push(member, String(score)); },
     redis_zset_remove: ({ key, member }) => { const k = db.redisDb[db.redisCur][key]; const i = k.value.findIndex((v, j) => j % 2 === 0 && v === member); if (i >= 0) k.value.splice(i, 2); },
+    // ---- 监控 ----
+    redis_info: ({ connId }) => {
+      const c = db.connections.find((x) => x.id === connId);
+      db.redisInfoCalls = (db.redisInfoCalls ?? 0) + 1;
+      const mode = c?.options?.mode ?? "standalone";
+      const addrs = mode === "cluster" ? ["10.0.0.1:7000", "10.0.0.2:7001", "10.0.0.3:7002"] : mode === "sentinel" ? ["10.0.0.9:6379"] : [`${c.host}:${c.port}`];
+      const keys = Object.keys(db.redisDb[0]).length;
+      return addrs.map((node, i) =>
+        // 集群的第三个节点模拟「取不到」
+        mode === "cluster" && i === 2
+          ? { node, error: "连接被对方中断", sections: [] }
+          : {
+              node,
+              error: null,
+              sections: [
+                { name: "Server", items: [["redis_version", "7.2.4"], ["uptime_in_seconds", "273600"], ["os", "Linux 5.10 x86_64"]] },
+                { name: "Clients", items: [["connected_clients", String(7 + i)]] },
+                { name: "Memory", items: [["used_memory", "1258291"], ["used_memory_human", "1.20M"], ["maxmemory", i === 0 ? "0" : "1073741824"], ["mem_fragmentation_ratio", "1.08"]] },
+                { name: "Stats", items: [["instantaneous_ops_per_sec", String(42 + db.redisInfoCalls)], ["keyspace_hits", "300"], ["keyspace_misses", "100"]] },
+                { name: "Replication", items: [["role", "master"], ["connected_slaves", "1"]] },
+                { name: "Keyspace", items: [["db0", `keys=${keys},expires=1,avg_ttl=0`], ["db1", "keys=1,expires=0,avg_ttl=0"]] },
+              ],
+            },
+      );
+    },
+    redis_slowlog: ({ connId }) => {
+      const c = db.connections.find((x) => x.id === connId);
+      const cluster = c?.options?.mode === "cluster";
+      db.redisSlow ??= [
+        { node: cluster ? "10.0.0.1:7000" : `${c.host}:${c.port}`, id: 3, time: 1700000300, micros: 1530, command: "GET user:1", client: "10.0.0.5:51234", clientName: null },
+        { node: cluster ? "10.0.0.2:7001" : `${c.host}:${c.port}`, id: 2, time: 1700000200, micros: 2500000, command: "KEYS *", client: "10.0.0.6:40000", clientName: "worker-1" },
+        { node: cluster ? "10.0.0.1:7000" : `${c.host}:${c.port}`, id: 1, time: 1700000100, micros: 120500, command: 'SET slow:key "value with space"', client: "10.0.0.5:51234", clientName: null },
+      ];
+      return { entries: db.redisSlow, total: db.redisSlow.length, thresholdMicros: 10000, errors: cluster ? ["10.0.0.3:7002：连接被对方中断"] : [] };
+    },
+    redis_slowlog_reset: ({ connId, confirmed }) => {
+      const c = db.connections.find((x) => x.id === connId);
+      if (c?.env === "prod" && !confirmed) return err("needs_confirm", "生产环境清空慢日志需要确认");
+      db.redisSlowResets = [...(db.redisSlowResets ?? []), { confirmed: !!confirmed }];
+      db.redisSlow = [];
+    },
     redis_exec: ({ connId, line, confirmed }) => {
       db.redisExec = [...(db.redisExec ?? []), line];
       const [c, ...a] = line.trim().split(/\s+/);

@@ -181,7 +181,7 @@ trait Dialect { fn quote_ident(&str) -> String; fn page_sql(base, order, limit, 
 | P0 | 底部命令行（补全 + 历史） |
 | P1 | 批量删除（按模式，带预览）、内存占用分析 |
 | P1 | 值解码器：JSON / MsgPack / Java 序列化 / gzip / Protobuf（需 schema） |
-| P2 | INFO 监控面板、慢日志、Pub/Sub 订阅、MONITOR |
+| P2 | INFO 监控面板 ✅、慢日志 ✅（2026-12-05）；Pub/Sub 订阅、MONITOR 未做 |
 
 ### 5.5 部署编排（M3.5）
 

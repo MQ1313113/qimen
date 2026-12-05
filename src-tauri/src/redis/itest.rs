@@ -745,3 +745,111 @@ async fn select_survives_reconnect() {
     mgr.string_set(id.clone(), "c".into(), "3".into(), None).await.unwrap();
     assert_eq!(cli(srv.port, &["-n", "7", "get", "c"]), "3");
 }
+
+// ---------------- 监控：INFO / 慢日志 ----------------
+
+fn info_value(n: &super::monitor::NodeInfo, section: &str, key: &str) -> Option<String> {
+    n.sections.iter().find(|s| s.name.eq_ignore_ascii_case(section))?.items.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone())
+}
+
+#[tokio::test]
+#[ignore]
+async fn info_and_slowlog_on_a_single_server() {
+    let srv = redis_server(None);
+    let (session, _) = open_session(&spec(srv.port, None), None).await.unwrap();
+    let (mgr, id) = manager_with(session).await;
+    for i in 0..5 {
+        mgr.string_set(id.clone(), format!("k{i}"), "v".into(), None).await.unwrap();
+    }
+
+    // INFO：一个节点，常用的几节都在，数值和服务器一致
+    let info = mgr.info(id.clone()).await.unwrap();
+    assert_eq!(info.len(), 1);
+    let n = &info[0];
+    assert_eq!((n.node.clone(), n.error.clone()), (format!("127.0.0.1:{}", srv.port), None));
+    for section in ["Server", "Clients", "Memory", "Stats", "Replication", "Keyspace"] {
+        assert!(n.sections.iter().any(|s| s.name == section), "缺少 {section} 小节：{:?}", n.sections.iter().map(|s| &s.name).collect::<Vec<_>>());
+    }
+    assert!(info_value(n, "Server", "redis_version").is_some_and(|v| !v.is_empty()));
+    assert_eq!(info_value(n, "Replication", "role").as_deref(), Some("master"));
+    assert!(info_value(n, "Keyspace", "db0").is_some_and(|v| v.starts_with("keys=5,")), "{:?}", info_value(n, "Keyspace", "db0"));
+    assert!(info_value(n, "Memory", "used_memory").and_then(|v| v.parse::<u64>().ok()).is_some_and(|b| b > 0));
+
+    // 慢日志：把阈值调到 0（每条命令都记），执行一条带空格参数的命令
+    assert_eq!(cli(srv.port, &["config", "set", "slowlog-log-slower-than", "0"]), "OK");
+    mgr.string_set(id.clone(), "slow:key".into(), "value with space".into(), None).await.unwrap();
+    let log = mgr.slowlog(id.clone(), 50).await.unwrap();
+    assert_eq!((log.threshold_micros, log.errors.len()), (Some(0), 0));
+    let hit = log.entries.iter().find(|e| e.command.contains("slow:key")).expect("慢日志里应有刚执行的 SET");
+    assert_eq!(hit.command, "SET slow:key \"value with space\"", "带空格的参数要加引号");
+    assert_eq!(hit.node, format!("127.0.0.1:{}", srv.port));
+    assert!(hit.micros >= 0 && hit.client.as_deref().is_some_and(|c| c.starts_with("127.0.0.1:")), "{hit:?}");
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+    assert!((now - hit.time).abs() < 60, "时间应是 Unix 秒：{} vs {now}", hit.time);
+    // 新的在前
+    assert!(log.entries.windows(2).all(|w| (w[0].time, w[0].id) >= (w[1].time, w[1].id)));
+    assert!(log.total.is_some_and(|t| t >= log.entries.len() as i64));
+    // 条数上限生效
+    assert!(mgr.slowlog(id.clone(), 2).await.unwrap().entries.len() <= 2);
+
+    // 关掉记录后清空：之后是空的
+    assert_eq!(cli(srv.port, &["config", "set", "slowlog-log-slower-than", "-1"]), "OK");
+    mgr.slowlog_reset(id.clone(), false).await.unwrap();
+    let log = mgr.slowlog(id.clone(), 50).await.unwrap();
+    assert_eq!((log.entries.len(), log.total, log.threshold_micros), (0, Some(0), Some(-1)));
+
+    // 生产连接：清空要确认
+    let (ps, _) = super::open_session_with(&spec(srv.port, None), None, true).await.unwrap();
+    let (prod, pid) = manager_with(ps).await;
+    let e = prod.slowlog_reset(pid.clone(), false).await.unwrap_err();
+    assert!(matches!(e, AppError::NeedsConfirm(_)), "{e}");
+    prod.slowlog_reset(pid.clone(), true).await.unwrap();
+    // 看 INFO 和慢日志不需要确认
+    assert_eq!(prod.info(pid.clone()).await.unwrap().len(), 1);
+    prod.slowlog(pid, 10).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore]
+async fn info_and_slowlog_cover_every_cluster_master() {
+    let (mut procs, ports) = cluster_setup(None);
+    let (session, start) = open_session(&cluster_spec(ports[0], None), None).await.unwrap();
+    let (mgr, id) = manager_with(session).await;
+    for p in &ports {
+        cli(*p, &["config", "set", "slowlog-log-slower-than", "0"]);
+    }
+    for i in 0..60 {
+        mgr.string_set(id.clone(), format!("c:{i}"), "v".into(), None).await.unwrap();
+    }
+    // 每个主节点一份 INFO
+    let info = mgr.info(id.clone()).await.unwrap();
+    assert_eq!(info.len(), 3);
+    let mut nodes: Vec<String> = info.iter().map(|n| n.node.clone()).collect();
+    nodes.sort();
+    let mut expected = start.nodes.clone();
+    expected.sort();
+    assert_eq!(nodes, expected);
+    assert!(info.iter().all(|n| n.error.is_none() && info_value(n, "Replication", "role").as_deref() == Some("master") && info_value(n, "Cluster", "cluster_enabled").as_deref() == Some("1")));
+    let keys: u64 = info.iter().filter_map(|n| info_value(n, "Keyspace", "db0")).filter_map(|v| v.strip_prefix("keys=").and_then(|r| r.split(',').next()).and_then(|k| k.parse::<u64>().ok())).sum();
+    assert_eq!(keys, 60, "三个节点的键数加起来应是全部");
+    // 慢日志合并了三个节点的记录，每条带着它来自哪个节点
+    let log = mgr.slowlog(id.clone(), 200).await.unwrap();
+    let from: std::collections::HashSet<&str> = log.entries.iter().filter(|e| e.command.starts_with("SET c:")).map(|e| e.node.as_str()).collect();
+    assert_eq!(from.len(), 3, "三个主节点都应有记录");
+    assert_eq!(log.entries.iter().filter(|e| e.command.starts_with("SET c:")).count(), 60);
+    assert!(log.errors.is_empty() && log.threshold_micros == Some(0));
+    mgr.slowlog_reset(id.clone(), false).await.unwrap();
+
+    // 杀掉一个主节点后立刻查看：不能整体失败。坏的那个节点单独报错，其余照常
+    let victim: u16 = start.nodes[0].rsplit(':').next().unwrap().parse().unwrap();
+    let vi = ports.iter().position(|p| *p == victim).unwrap();
+    let _ = procs.children[vi].kill();
+    let _ = procs.children[vi].wait();
+    let info = mgr.info(id.clone()).await.unwrap();
+    let ok = info.iter().filter(|n| n.error.is_none()).count();
+    assert!(ok >= 2 && info.len() >= 2, "应至少有两个节点正常返回：{:?}", info.iter().map(|n| (&n.node, &n.error)).collect::<Vec<_>>());
+    if let Some(bad) = info.iter().find(|n| n.error.is_some()) {
+        assert_eq!(bad.node, start.nodes[0]);
+        assert!(bad.sections.is_empty());
+    }
+}
