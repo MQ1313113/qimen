@@ -695,3 +695,71 @@ test("图标按钮：悬停 250ms 显示描述（不依赖系统的慢提示）"
   await page.getByRole("button", { name: "导入会话与数据库连接（ssh config / Xshell / MobaXterm / Navicat / DBeaver / DataGrip）" }).hover();
   await expect(page.getByRole("tooltip")).toContainText("导入会话");
 });
+
+test("Redis 集群与哨兵：连接表单、测试连接、顶栏标记、集群不显示切库", async ({ page }) => {
+  const dlg = page.getByRole("dialog");
+  const result = dlg.locator("[data-test-result]");
+
+  // ---- 哨兵 ----
+  await page.getByTitle("新建连接").click();
+  await dlg.locator("select").first().selectOption("redis");
+  await dlg.getByRole("combobox", { name: "模式" }).selectOption("sentinel");
+  // 表单跟着模式变：地址一栏说明填的是哨兵，默认端口提示 26379，多出「主节点名称」
+  await expect(dlg.getByText("哨兵地址")).toBeVisible();
+  await expect(dlg.getByText(/填任意一个哨兵的地址/)).toBeVisible();
+  await expect(dlg.getByPlaceholder("26379")).toBeVisible();
+  await dlg.getByPlaceholder("例如：生产-订单库").fill("sentinel-r");
+  await dlg.getByPlaceholder("IP 或域名").fill("s1.local");
+  // 没填主节点名称：保存和测试都拦住
+  await dlg.getByRole("button", { name: "测试连接" }).click();
+  await expect(dlg.getByText("哨兵模式要填主节点名称")).toBeVisible();
+  await dlg.getByPlaceholder("mymaster").fill("mymaster");
+  await dlg.getByRole("button", { name: "测试连接" }).click();
+  await expect(result).toContainText("当前主节点 10.0.0.9:6379");
+  await dlg.getByRole("button", { name: "保存" }).click();
+  await expect(dlg).toBeHidden();
+  // 端口没填：按哨兵的默认端口 26379 存，不是 6379
+  const saved = (await mock(page)).connections.find((c) => c.name === "sentinel-r")!;
+  expect([saved.port, saved.options.mode, saved.options.sentinelMaster]).toEqual([26379, "sentinel", "mymaster"]);
+  await page.getByRole("treeitem", { name: /sentinel-r/ }).dblclick();
+  const badge = page.locator("[data-redis-mode]").last();
+  await expect(badge).toHaveText("哨兵 · 主节点 10.0.0.9:6379");
+  // 哨兵模式可以切库
+  await expect(page.locator("[data-redis-db]").last()).toBeVisible();
+
+  // ---- 集群 ----
+  await page.getByTitle("新建连接").click();
+  await dlg.locator("select").first().selectOption("redis");
+  await dlg.getByRole("combobox", { name: "模式" }).selectOption("cluster");
+  await expect(dlg.getByText("任一节点")).toBeVisible();
+  await expect(dlg.getByText("填集群里任意一个节点即可，其余节点自动发现")).toBeVisible();
+  // 集群没有「默认数据库」「主节点名称」
+  await expect(dlg.getByText("默认数据库")).toHaveCount(0);
+  await expect(dlg.getByPlaceholder("mymaster")).toHaveCount(0);
+  await dlg.getByPlaceholder("例如：生产-订单库").fill("cluster-r");
+  await dlg.getByPlaceholder("IP 或域名").fill("c1.local");
+  await dlg.getByRole("button", { name: "测试连接" }).click();
+  await expect(result).toContainText("集群，3 个主节点");
+  await dlg.getByRole("button", { name: "保存" }).click();
+  await expect(dlg).toBeHidden();
+  expect((await mock(page)).connections.find((c) => c.name === "cluster-r")!.port).toBe(6379);
+  await page.getByRole("treeitem", { name: /cluster-r/ }).dblclick();
+  const cbadge = page.locator("[data-redis-mode]").last();
+  await expect(cbadge).toHaveText("集群 · 3 个主节点");
+  await expect(cbadge).toHaveAttribute("title", /10\.0\.0\.1:7000/);
+  // 键照常列出；集群只有 db0，切库控件不显示
+  await expect(page.getByRole("treeitem", { name: /^user/ }).last()).toBeVisible();
+  await expect(page.locator("[data-redis-db]").last()).toBeHidden();
+  await page.screenshot({ path: "e2e/shots/29-redis-cluster.png" });
+
+  // 哨兵的主节点名称填错：连接时说出哨兵实际监控的名字
+  await page.getByTitle("新建连接").click();
+  await dlg.locator("select").first().selectOption("redis");
+  await dlg.getByRole("combobox", { name: "模式" }).selectOption("sentinel");
+  await dlg.getByPlaceholder("例如：生产-订单库").fill("bad-name");
+  await dlg.getByPlaceholder("IP 或域名").fill("s1.local");
+  await dlg.getByPlaceholder("mymaster").fill("wrong");
+  await dlg.getByRole("button", { name: "保存" }).click();
+  await page.getByRole("treeitem", { name: /bad-name/ }).dblclick();
+  await expect(page.getByText(/不认识主节点名称「wrong」，它监控的是：mymaster/)).toBeVisible();
+});

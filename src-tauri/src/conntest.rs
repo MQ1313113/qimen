@@ -16,11 +16,10 @@ use crate::commands::AppState;
 use crate::db::{self, DbManager, DbSpec};
 use crate::error::{AppError, AppResult};
 use crate::model::{Connection, ConnectionInput, ConnectionKind, DriverMode, SecretField};
-use crate::redis::{self, RedisManager, RedisSpec};
+use crate::redis::{self, Forwarder, RedisManager, RedisSpec};
 use crate::ssh::SshManager;
 use crate::ssh::client::{ConnectCtx, HopSpec, connect_chain};
 use crate::ssh::manager::{hop_from_parts, resolve_chain};
-use crate::tunnel::TunnelLease;
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -51,13 +50,17 @@ pub async fn probe_ssh(hops: &[HopSpec], ctx: &ConnectCtx) -> AppResult<String> 
     Ok(if hops.len() > 1 { format!("登录成功：{route}") } else { "登录成功".to_string() })
 }
 
-/// Redis：连上、认证通过、能执行命令
-pub async fn probe_redis(spec: &RedisSpec, tunnel: Option<TunnelLease>) -> AppResult<String> {
-    let (session, info) = redis::open_session_with(spec, tunnel, false).await?;
+/// Redis：连上、认证通过、能执行命令。哨兵会连到当前主节点；集群会读到槽位分布并连上各主节点
+pub async fn probe_redis(spec: &RedisSpec, forwarder: Option<Forwarder>) -> AppResult<String> {
+    let (session, info) = redis::open_session_with(spec, forwarder, false).await?;
     drop(session);
     let via = if info.via_tunnel { "，经 SSH 隧道" } else { "" };
     let version = if info.version.is_empty() { String::new() } else { format!(" {}", info.version) };
-    Ok(format!("连接成功：Redis{version}，db{} 有 {} 个键{via}", info.db, info.db_size))
+    Ok(match info.mode.as_str() {
+        "cluster" => format!("连接成功：Redis{version} 集群，{} 个主节点，共 {} 个键{via}", info.nodes.len(), info.db_size),
+        "sentinel" => format!("连接成功：Redis{version}，当前主节点 {}，db{} 有 {} 个键{via}", info.nodes.join(""), info.db, info.db_size),
+        _ => format!("连接成功：Redis{version}，db{} 有 {} 个键{via}", info.db, info.db_size),
+    })
 }
 
 /// 数据库：连上并取到版本。`host` / `port` 是实际要连的地址（经隧道时是本地转发端口）
@@ -183,11 +186,8 @@ pub async fn connection_test(
         }
         ConnectionKind::Redis => {
             let spec = redis::spec_from_connection(&draft, password)?;
-            let tunnel = match &via {
-                Some((tid, hops)) => Some(redis_mgr.tunnels.forward(tid, &spec.host, spec.port, || connect_chain(hops, &ctx)).await?),
-                None => None,
-            };
-            probe_redis(&spec, tunnel).await?
+            let forwarder = via.map(|(tid, hops)| redis::tunnel_forwarder(redis_mgr.tunnels.clone(), tid, hops, ctx.session_id.clone(), ctx.known_hosts.clone(), ctx.asker.clone()));
+            probe_redis(&spec, forwarder).await?
         }
         _ => {
             let spec = db::spec_from_connection(&draft, password)?;

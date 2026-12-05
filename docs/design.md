@@ -175,7 +175,7 @@ trait Dialect { fn quote_ident(&str) -> String; fn page_sql(base, order, limit, 
 ### 5.4 Redis 客户端（Navicat Redis 风格）
 | 优先级 | 功能 |
 |---|---|
-| P0 | 单机 / Sentinel / Cluster / TLS / ACL 用户名；db 切换 |
+| P0 ✅ | 单机 / Sentinel / Cluster / TLS / ACL 用户名；db 切换（集群、哨兵 2026-12-05 完成：自动跟随主节点切换和槽位迁移；读从节点、TLS 自定义证书未做） |
 | P0 | 左侧 key 按 `:` 分组成树，SCAN 分页加载（绝不 KEYS *）、模式过滤 |
 | P0 | 右侧按类型的值编辑器：String（JSON 格式化/十六进制）、Hash、List、Set、ZSet、Stream；TTL 设置 |
 | P0 | 底部命令行（补全 + 历史） |
@@ -300,7 +300,7 @@ clickhouse-cluster/
 |---|---|---|
 | M0 骨架 | Tauri 工程、连接树、凭据存储、SQLite 配置库、标签页框架；**CI 出双平台安装包** | 两个平台都能装的空壳，从第一天验证跨平台 |
 | M1 SSH ✅ | 终端、四种认证、主机指纹、多级跳板、旧算法兼容、编码、背压、端口转发、共享连接池、SFTP（队列 / 续传 / 递归 / GBK 文件名 / 被动跟随目录）、自动重连、分屏、设置页、rz/sz、导入 ssh config / Xshell / MobaXterm、加密备份 | 2026-12-01 完成；多会话广播、会话恢复留在 M5 |
-| M2 Redis ✅ | 浏览/编辑/命令行，支持走 SSH 隧道；新建键、JSON、右键、TTL 倒计时、大 key 筛选、批量删除、补全、生产保护 | 2026-12-01 完成；集群 / 哨兵 / INFO 面板留后 |
+| M2 Redis ✅ | 浏览/编辑/命令行，支持走 SSH 隧道；新建键、JSON、右键、TTL 倒计时、大 key 筛选、批量删除、补全、生产保护 | 2026-12-01 完成；集群 / 哨兵 2026-12-05 补上；INFO 面板、慢日志、Pub/Sub、解码器留后 |
 | M3 DB 第一批 | **MySQL / MariaDB、ClickHouse** 先行（用户现有连接最多），然后 PostgreSQL（含人大金仓）、SQLite、SQL Server | 日常查询可用 |
 | M3.5 部署编排 | **先在真实节点上验证 `cluster/` 里的五套脚本**，再做通用部署引擎 + 部署包格式；首批包：ClickHouse → EMQX / MQ（Kafka、RocketMQ、RabbitMQ）→ Redis → MySQL；用户后续自行新增产品只写包不改 Rust | 在 Qimen 里一键部署 / 滚动重启 / 升级 / 看状态 |
 | M4 DB 第二批 | MongoDB、**JDBC 桥** + Oracle、达梦、自定义 JDBC、内置/JDBC 切换 | 数据库全覆盖 |

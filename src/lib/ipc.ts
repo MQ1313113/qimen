@@ -299,6 +299,9 @@ export interface RedisInfo {
   viaTunnel: boolean;
   /** 生产环境：危险操作需二次确认 */
   protected: boolean;
+  mode: "standalone" | "sentinel" | "cluster";
+  /** 实际读写的数据节点：单机 1 个；哨兵是当前主节点；集群是全部主节点 */
+  nodes: string[];
 }
 
 export interface RedisScanPage {

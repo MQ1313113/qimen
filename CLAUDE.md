@@ -9,7 +9,7 @@
 - 交互参考：SSH 学 Xshell / MobaXterm；数据库和 Redis 学 Navicat / TablePlus。
 - 完整方案见 `docs/design.md`（当前 v0.6）。里程碑：M0 骨架 ✅ → M1 SSH ✅（终端 / 端口转发 / SFTP / 分屏 / rz-sz / 导入 / 备份 / 设置页）→ M2 Redis → M3 DB 第一批 → M4 DB 第二批 + JDBC 桥 → M5 打磨。
 - M1 收尾时用户点名补齐的功能已全部完成（2026-12-01）；M5 剩余：多会话命令广播、会话恢复、签名公证、自动更新。
-- M2 Redis：单机模式已可用（键树 / 类型化编辑 / 命令行 / 经 SSH 隧道，2026-12-01）。第一批体验功能已补（新建键、JSON 格式化、右键菜单、TTL 倒计时、大 key 截断提示与字段筛选、按模式批量删除、命令行补全、生产保护、MEMORY USAGE）。**集群、哨兵、TLS 自定义证书、MsgPack 等解码器、INFO 面板、慢日志、Pub/Sub 还没做**。
+- M2 Redis：单机模式已可用（键树 / 类型化编辑 / 命令行 / 经 SSH 隧道，2026-12-01）。第一批体验功能已补（新建键、JSON 格式化、右键菜单、TTL 倒计时、大 key 截断提示与字段筛选、按模式批量删除、命令行补全、生产保护、MEMORY USAGE）。**集群和哨兵已支持（2026-12-05，在本机真实的哨兵组和 3 主 3 从集群上测过，含故障切换）**。**TLS 自定义证书、MsgPack 等解码器、INFO 面板、慢日志、Pub/Sub 还没做**。
 - M3 数据库第一批代码已收齐（2026-12-02）：框架 + **MySQL / MariaDB、ClickHouse、PostgreSQL / 人大金仓、SQLite、SQL Server 已可用**（对象树、数据网格排序 / 分页 / 筛选、结构页、SQL 编辑器 CodeMirror 6、多结果集、取消、历史、只读模式、生产保护）。PostgreSQL 走 PG 协议（PKG 驱动 + rustls），一个连接绑定一个库，「库」列表展示的是该库下的 schema；DDL 由系统目录拼出（PG 没有 SHOW CREATE TABLE）。SQL Server 走 TDS 协议（tiberius + 系统 TLS 库），**还没在真实 SQL Server 上跑过集成测试**（本机无 Docker，测试用 `QIMEN_MSSQL=host,port,user,password[,db]` 指向现成服务器）；**行内编辑、导出（CSV / Excel / SQL）、导入 CSV、表设计器（含新建表）、查询收藏、对象列表页已完成（2026-12-05）**；外键 / 主键变更 / 列顺序留后。查询收藏存在配置库 `query_favorites` 表（迁移 v3，按连接、连接删除时级联删），**不在 `.qimen-backup` 备份里**（查询历史也不在）。
 - **M3.5 部署编排（脚本已入库并修过缺陷；下一步是真机验证，之后才做引擎）**：五套集群部署脚本在仓库 `cluster/`（ClickHouse、EMQX、MQ〔Kafka / RocketMQ / RabbitMQ〕、MySQL、Redis）。`cluster/*.tar.gz` 是用户给的原始压缩包，**不要改**（离线回归拿它做对照）；用户自己的原件在 `../服务器底座脚本构建/服务器底座脚本构建/`。2026-12-05 已逐个修缺陷，并配了离线回归 `cluster/tests/run-all.sh`（不连任何主机）。**五套都还没在真实 Linux 节点上跑过**：需要用户提供 3～4 台测试机（本机 Docker 不可用）。方案是「部署包 + 通用引擎」（见 `docs/design.md` §5.5，v0.6 已按实际代码修订）：控制机侧逻辑用 Rust 重做（Windows 可用、复用 russh / 凭据库 / 跳板），节点侧保持 bash 并**在节点上渲染**（目前只有 MySQL 是节点渲染，其余四套迁移时要把渲染代码挪到节点侧）；后续新增产品只写 `pack.toml` + 节点脚本，不改 Rust。首批包顺序 ClickHouse → EMQX / MQ → Redis → MySQL。`cluster/` 目前没有提交进 git（是否提交待用户决定）。
 - 侧栏树（连接树、Redis 键树、数据库对象树）**默认全部收起**，每个树的工具条上有一键「展开全部 / 收起全部」；新建连接、移入分组、新建键后自动展开对应路径；按模式过滤时 Redis 键树自动全展开。
@@ -43,6 +43,11 @@ npm run build:mac          # macOS Universal .app + .dmg
 - 集成测试用 `/usr/sbin/sshd` 以当前用户起临时实例，密钥由 `src/ssh/testkeys.rs` 运行时生成（**仓库里不放任何私钥**）。
 - DeskCode 服务面板有「测试 sshd」：`127.0.0.1:2222`，用户名为本机用户，私钥 `/tmp/qimen-sshd/client_key`，仅私钥登录。
 - Docker（colima）已安装但虚拟机镜像从 GitHub 下载反复超时，**尚未可用**。因此以下还没用真实服务器验证：密码登录、键盘交互/堡垒机、CentOS 6 / Dropbear、GBK 文件名的 Linux 服务器、`/proc` 目录同步、Windows 上的 Agent。
+- **集成测试起的服务必须收干净**（2026-12-05 踩过两次，都有回归测试守着）：
+  - `clickhouse server` 默认会分出看门狗，我们启动的是看门狗、真正的服务是它的子进程，只杀得到看门狗。测试里用 `CLICKHOUSE_WATCHDOG_ENABLE=0` 关掉，并按配置路径兜底清理。漏掉的话每跑一条测试留一个 300 多 MB 的进程，机器变慢后 Playwright 会出现偶发失败。
+  - PostgreSQL 要用 SIGINT 正常关闭，不能直接强杀：它占着一个 System V 共享内存段，强杀不释放，macOS 全系统只有 32 个名额，漏满后 `initdb` 报 `could not create shared memory segment: No space left on device`。清理办法：`ipcs -m` 查看，`ipcrm -m <id>` 释放。
+  - Playwright 偶发失败时先看 `uptime` 的负载和有没有残留进程，再怀疑代码。
+- Redis 集群的集成测试：Redis 8.x 不开 TLS 的集群要加 `--cluster-bus-port-protected-mode no` 才肯启动（测试里先带这个选项、起不来再去掉，兼容老版本）；节点端口要低于 55535（还要占「端口 + 10000」）；`--cluster-replica-validity-factor 0`，否则刚建好的集群里从节点会拒绝接班。
 - macOS APFS 不允许非 UTF-8 文件名，GBK 文件名的 SFTP 测试在 macOS 上会自动跳过。
 - **开发版服务以 `QIMEN_NO_WATCH=1` 运行时没有文件监听**：vite 不会感知源码改动，改完前端代码必须重启「Qimen 开发版」服务，再跑 Playwright（它复用这个 vite），否则测的是旧代码。
 - **vite 启动卡死（端口一直不监听）**：本机曾出现 `open(~/Documents)` 在 node 进程里永久阻塞（TCC / 沙箱对 Documents 的访问仲裁挂住），vite 的 FSEvents 监听要打开所有父目录，于是整个启动卡在那里；`ls` 等其他进程正常。处理：Playwright 的 webServer 用 `QIMEN_NO_WATCH=1 npm run dev` 关闭监听（测试不需要 HMR）；开发时若 `npm run tauri dev` 一直「Waiting for your frontend dev server」，先删 `node_modules/.vite/lock`，仍不行就重启 DeskCode / 重新登录让 TCC 状态复位。
@@ -65,6 +70,14 @@ npm run build:mac          # macOS Universal .app + .dmg
 - 备份文件 `.qimen-backup`：Argon2id（19MB/2 轮）+ AES-256-GCM，信封字段做 AAD；恢复按原 ID 合并。
 - rz/sz：`ssh/zmodem.rs` 的 `Detector` 在输出写入终端前识别 `**\x18B00/01`；集成测试依赖 `brew install lrzsz`，缺失时自动跳过。
 - Redis：`redis/mod.rs` 里业务逻辑是 `impl RedisManager` 的方法，`#[tauri::command]` 只是薄封装（集成测试直接调方法）。一个连接一个会话，命令串行（SELECT 会改共享连接的状态）。密码只在内存，不进日志。经隧道时用 `TunnelManager::forward` 开本地端口，隧道的提问会话 ID 为 `redis-tunnel-<connId>`，前端 `RedisView` 用同前缀的 `PromptHost` 显示。
+- Redis 三种接入方式在 `redis/backend.rs`：`Backend`（单机 / 哨兵 / 集群）实现了 redis 库的 `ConnectionLike`，上层 `cmd(..).query_async(conn)` 的写法不用区分模式。要点：
+  - redis 库在 `req_packed_command` 这一层把服务器错误当成普通返回值 `Value::ServerError`，到 `query_async` 才转成 `Err`。要按 MOVED / ASK / READONLY 做判断必须先过 `lift()`，否则重定向逻辑永远不会触发。
+  - **SELECT 不发给服务器，而是带着新库号重开连接**：`ConnectionManager` 断线重连后会回到建连时的库，只发 SELECT 的话一次重连就会悄悄回到原来的库。
+  - 哪些情况会重发命令：MOVED / ASK / READONLY（服务器明确说没执行）和「还没连上这个节点」。**连接中途断开不重发**（命令可能已执行），只刷新主节点 / 槽位分布，让后面的命令去对的节点；所以故障切换后头一两条命令会如实报错。
+  - 哨兵和集群的节点连接用 `fail_fast`（只快速重试一次）：节点挂了要尽快报错好去问「现在该连谁」。
+  - 集群：没有键的命令发给第一个主节点；`DBSIZE / KEYS / FLUSHDB / FLUSHALL` 对所有主节点执行并合并；键不在第一个参数的命令在 `route()` 里单列（MEMORY USAGE、OBJECT、EVAL、XREAD…），新增这类命令要补进去。扫描游标 = 节点序号（高位）+ 节点内游标（低 44 位），整体不超过 2^53。批量删除逐键发（多键命令要求同槽位）。事务管道不支持。
+  - 经 SSH 隧道时每个节点各开一个本地转发端口（`Forwarder`），共用同一条 SSH 连接。
+  - 没做：读从节点、集群 / 哨兵的 TLS 自定义证书、NAT 环境下的地址映射（节点登记的是内网地址时要经 SSH 隧道）。
 - Redis 生产保护：连接 env=prod 时会话 `protected=true`，`DANGEROUS` 列表里的命令（FLUSHALL/FLUSHDB/CONFIG/DEBUG…）未带 `confirmed=true` 执行会返回 `AppError::NeedsConfirm`（code `needs_confirm`），前端弹确认后重发。批量删除走 `keys_preview` + `keys_delete`（UNLINK，老版本回退 DEL），拒绝空模式和 `*`。
 - Redis 命令行：补全表在 `src/features/redis/commands.ts`（`completeCommand` / `describeCommand`）；输入框 Enter 必须 `preventDefault`，否则 keypress 会落到刚弹出的确认框按钮上把它立刻关掉。
 - 非 SSH 的标签视图（如 `RedisView`、`DbView`）在 `TabArea` 里切换标签时只隐藏不卸载，避免反复重连。

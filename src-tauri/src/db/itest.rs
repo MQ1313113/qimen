@@ -31,13 +31,37 @@ struct Server {
     child: Child,
     port: u16,
     _dir: tempfile::TempDir,
+    /// 兜底清理：命令行里含有这段文字的进程在结束时一并杀掉（必须是这台实例独有的，如它的临时配置路径）
+    also_kill: Option<String>,
+    /// 先用这个信号请它自己退出（如 "INT"），几秒内不退再强杀。强杀的进程来不及释放系统级资源
+    stop_signal: Option<&'static str>,
 }
 
 impl Drop for Server {
     fn drop(&mut self) {
+        if let Some(sig) = self.stop_signal {
+            let _ = Command::new("kill").args([&format!("-{sig}"), &self.child.id().to_string()]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+            for _ in 0..100 {
+                if matches!(self.child.try_wait(), Ok(Some(_))) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
+        // 有的服务会自己再分出子进程（见 clickhouse()）：只杀我们启动的那个，子进程会变成孤儿一直占着内存
+        if let Some(pattern) = &self.also_kill {
+            // `--`：后面是匹配内容，不是选项
+            let _ = Command::new("pkill").args(["-KILL", "-f", "--", pattern]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+        }
     }
+}
+
+/// 命令行里含有 `pattern` 的进程数
+fn count_processes(pattern: &str) -> usize {
+    let out = Command::new("pgrep").args(["-f", "--", pattern]).output().expect("需要 pgrep");
+    String::from_utf8_lossy(&out.stdout).lines().filter(|l| !l.trim().is_empty()).count()
 }
 
 fn wait_tcp(port: u16, secs: u64) -> bool {
@@ -75,7 +99,7 @@ fn mysqld() -> Server {
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
-    let s = Server { child, port, _dir: dir };
+    let s = Server { child, port, _dir: dir, also_kill: None, stop_signal: None };
     assert!(wait_tcp(port, 30), "mysqld 未能在端口 {port} 启动");
     // 端口通了之后 mysqld 还要一点时间才接受连接
     std::thread::sleep(Duration::from_millis(500));
@@ -118,7 +142,10 @@ local all all trust
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
-    let s = Server { child, port, _dir: dir };
+    // PostgreSQL 启动时要占一个 System V 共享内存段，只有正常关闭才会释放；macOS 全系统只有 32 个名额。
+    // 以前直接强杀，每跑一条用到它的测试就漏一个，漏满 32 个之后 initdb 就再也起不来。
+    // SIGINT = 快速关闭：断开客户端、正常收尾、释放共享内存
+    let s = Server { child, port, _dir: dir, also_kill: None, stop_signal: Some("INT") };
     assert!(wait_tcp(port, 30), "postgres 未能在端口 {port} 启动");
     std::thread::sleep(Duration::from_millis(300));
     // 建带密码的用户
@@ -165,14 +192,20 @@ fn clickhouse() -> Server {
 </clickhouse>"#,
     )
     .unwrap();
+    // 这台实例独有的配置路径：既是启动参数，也是兜底清理时认它的依据
+    let config_path = dir.path().join("config.xml").display().to_string();
     let child = Command::new(&bin)
         .args(["server"])
-        .arg(format!("--config-file={}", dir.path().join("config.xml").display()))
+        .arg(format!("--config-file={config_path}"))
+        // `clickhouse server` 默认会分出一个看门狗：我们启动的是看门狗，真正的服务是它的子进程。
+        // 测试结束时只杀得到看门狗，服务进程就成了孤儿（每个占 300 多 MB，跑一次漏一个）。关掉看门狗，只留一个进程
+        .env("CLICKHOUSE_WATCHDOG_ENABLE", "0")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
-    let s = Server { child, port: http, _dir: dir };
+    // 万一某个版本不认这个环境变量：按这台实例独有的配置路径兜底清理
+    let s = Server { child, port: http, _dir: dir, also_kill: Some(config_path), stop_signal: None };
     assert!(wait_tcp(http, 60), "clickhouse 未能在端口 {http} 启动");
     s
 }
@@ -1742,4 +1775,42 @@ async fn clickhouse_table_designer() {
     assert_eq!((cols.len(), cols[2].default.clone()), (3, None));
     assert_eq!(cell_str(&m.query(id.clone(), "SELECT title FROM dz.ev".into(), None, false).await.unwrap()[0].rows[0][0]), "a");
     assert!(m.design_preview(id.clone(), sc.clone(), t.clone(), vec![DesignOp::AddIndex { name: "i".into(), columns: vec!["id".into()], unique: false }]).await.is_err());
+}
+
+/// 回归：测试用的 ClickHouse 结束后不能留下任何进程（以前每跑一条用到它的测试就漏一个服务进程）
+#[tokio::test]
+#[ignore]
+async fn clickhouse_test_server_leaves_no_process_behind() {
+    let srv = clickhouse();
+    let pattern = srv.also_kill.clone().expect("clickhouse() 应登记兜底清理的特征");
+    assert_eq!(count_processes(&pattern), 1, "关掉看门狗后应该只有一个进程");
+    // 真的能用
+    let (m, id) = session(&spec(ConnectionKind::ClickHouse, srv.port, "default", None, None), false, false).await;
+    assert_eq!(m.server_info(&id).await.unwrap().product, "ClickHouse");
+    drop(srv);
+    assert_eq!(count_processes(&pattern), 0, "测试结束后不应残留 ClickHouse 进程");
+}
+
+/// 当前用户名下的 System V 共享内存段个数
+fn shm_segments() -> usize {
+    let out = Command::new("ipcs").arg("-m").output().expect("需要 ipcs");
+    String::from_utf8_lossy(&out.stdout).lines().filter(|l| l.starts_with("m ")).count()
+}
+
+/// 回归：测试用的 PostgreSQL 结束后要把共享内存段还回去（以前每次漏一个，漏满系统上限后 initdb 全部失败）
+#[tokio::test]
+#[ignore]
+async fn postgres_test_server_releases_shared_memory() {
+    let before = shm_segments();
+    for _ in 0..3 {
+        let srv = postgres();
+        assert!(shm_segments() > before, "运行中的 PostgreSQL 应占着一个共享内存段（否则这条测试测不到东西）");
+        // 带着一条没关的客户端连接去停它：快速关闭不应被客户端拖住
+        let (m, id) = session(&spec(ConnectionKind::Postgres, srv.port, "postgres", None, Some("postgres")), false, false).await;
+        assert_eq!(m.server_info(&id).await.unwrap().product, "PostgreSQL");
+        let started = std::time::Instant::now();
+        drop(srv);
+        assert!(started.elapsed() < Duration::from_secs(4), "停止用了 {:?}，应该是正常退出而不是等到超时强杀", started.elapsed());
+    }
+    assert_eq!(shm_segments(), before, "起停 3 次后共享内存段个数应和开始时一样");
 }

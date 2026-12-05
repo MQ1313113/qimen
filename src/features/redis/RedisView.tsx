@@ -421,9 +421,20 @@ export function RedisView({ conn, active }: { conn: Connection; active: boolean 
           {info ? ` · ${info.dbSize} keys` : ""}
           {info?.viaTunnel ? " · 经 SSH 隧道" : ""}
         </span>
+        {info?.mode === "cluster" && (
+          <span className="shrink-0 rounded bg-accent/15 px-1.5 py-0.5 text-[11px] text-accent" title={`主节点：\n${info.nodes.join("\n")}`} data-redis-mode>
+            集群 · {info.nodes.length} 个主节点
+          </span>
+        )}
+        {info?.mode === "sentinel" && (
+          <span className="shrink-0 rounded bg-accent/15 px-1.5 py-0.5 text-[11px] text-accent" title="上面的地址是哨兵；读写的是哨兵指出的当前主节点，主节点切换后自动跟过去" data-redis-mode>
+            哨兵 · 主节点 {info.nodes[0]}
+          </span>
+        )}
         {protectedBadge}
         <span className="flex-1" />
-        <span className="flex items-center gap-1">
+        {/* 集群只有 db0，不显示切库 */}
+        <span className={`flex items-center gap-1 ${info?.mode === "cluster" ? "hidden" : ""}`} data-redis-db>
           DB
           <span className="w-24">
             <Select

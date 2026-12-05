@@ -9,10 +9,9 @@ use std::time::Duration;
 
 use serde_json::json;
 
-use super::{open_session, RedisManager, RedisSpec, Session};
+use super::{open_session, Forwarder, Mode, RedisManager, RedisSpec, Session};
 use crate::error::AppError;
-use crate::ssh::client::connect_chain;
-use crate::ssh::itest::{accept, ctx, env, free_port, hop, key_auth, sshd};
+use crate::ssh::itest::{accept, env, free_port, hop, key_auth, sshd};
 use crate::ssh::prompt::testing::ScriptedAsker;
 
 struct RedisServer {
@@ -54,7 +53,13 @@ fn spec(port: u16, password: Option<&str>) -> RedisSpec {
         password: password.map(|p| zeroize::Zeroizing::new(p.to_string())),
         db: 0,
         tls: false,
+        mode: Mode::Standalone,
     }
+}
+
+/// 经测试用 sshd 的转发器（和正式代码里 `tunnel_forwarder` 走同一条路）
+fn forwarder(mgr: &RedisManager, hops: Vec<crate::ssh::client::HopSpec>, e: &crate::ssh::itest::Env, asker: Arc<ScriptedAsker>) -> Forwarder {
+    super::tunnel_forwarder(mgr.tunnels.clone(), "jump-conn".into(), hops, "test".into(), e.kh.clone(), asker)
 }
 
 async fn manager_with(session: Session) -> (RedisManager, String) {
@@ -228,13 +233,11 @@ async fn via_ssh_tunnel() {
     let s = sshd("", "ed25519");
     let e = env();
     let asker = Arc::new(ScriptedAsker::new(vec![accept(true)]));
-    let c = ctx(&e, asker);
     let hops = [hop("jump", s.port, key_auth("ed25519_plain", None))];
     let mgr = RedisManager::new();
-    let lease = mgr.tunnels.forward("jump-conn", "127.0.0.1", srv.port, || connect_chain(&hops, &c)).await.unwrap();
-    // 隧道端口不是 redis 自己的端口
-    assert_ne!(lease.local_port, srv.port);
-    let (session, info) = open_session(&spec(9, None), Some(lease)).await.unwrap();
+    let fw = forwarder(&mgr, hops.to_vec(), &e, asker.clone());
+    // 填的是服务器自己的地址和端口；实际连的是本地转发端口（Redis 只听 127.0.0.1，能连上就说明走了隧道）
+    let (session, info) = open_session(&spec(srv.port, None), Some(fw)).await.unwrap();
     assert!(info.via_tunnel);
     mgr.put("r", Arc::new(session)).unwrap();
     mgr.string_set("r".into(), "t".into(), "via-tunnel".into(), None).await.unwrap();
@@ -255,4 +258,490 @@ async fn test_connection_probe() {
     assert!(probe_redis(&spec(srv.port, None), None).await.is_err());
     let closed = free_port();
     assert!(probe_redis(&spec(closed, None), None).await.is_err());
+}
+
+// ---------------- 哨兵 / 集群 ----------------
+
+/// 一组子进程 + 它们的临时目录，丢弃时全部回收
+struct Procs {
+    children: Vec<Child>,
+    _dir: tempfile::TempDir,
+}
+
+impl Drop for Procs {
+    fn drop(&mut self) {
+        for c in &mut self.children {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
+fn cli(port: u16, args: &[&str]) -> String {
+    let out = Command::new("redis-cli").args(["-p", &port.to_string()]).args(args).output().expect("需要 redis-cli");
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn wait_port(port: u16) {
+    for _ in 0..100 {
+        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!("端口 {port} 没有起来");
+}
+
+fn wait_until(what: &str, secs: u64, mut ok: impl FnMut() -> bool) {
+    for _ in 0..secs * 10 {
+        if ok() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    panic!("等待超时：{what}");
+}
+
+/// 起一个 redis-server；起不来（参数不被这个版本接受等）时返回 None
+fn try_spawn_redis(dir: &std::path::Path, port: u16, extra: &[&str]) -> Option<Child> {
+    let d = dir.join(port.to_string());
+    std::fs::create_dir_all(&d).unwrap();
+    let mut child = Command::new("redis-server")
+        .args(["--port", &port.to_string(), "--bind", "127.0.0.1", "--save", "", "--appendonly", "no", "--loglevel", "warning", "--dir", d.to_str().unwrap()])
+        .args(extra)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("需要 redis-server（brew install redis）");
+    for _ in 0..100 {
+        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            return Some(child);
+        }
+        // 进程已经退出：不用再等
+        if child.try_wait().ok().flatten().is_some() {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    None
+}
+
+fn spawn_redis(dir: &std::path::Path, port: u16, extra: &[&str]) -> Child {
+    try_spawn_redis(dir, port, extra).unwrap_or_else(|| panic!("redis-server 未能在端口 {port} 启动"))
+}
+
+/// 一主一从 + 三个哨兵（quorum 2，下线判定 1 秒）。返回 (进程, 主端口, 从端口, 哨兵端口)
+fn sentinel_setup(password: Option<&str>) -> (Procs, u16, u16, Vec<u16>) {
+    let dir = tempfile::tempdir().unwrap();
+    let (m, r) = (free_port(), free_port());
+    let auth: Vec<&str> = password.map(|p| vec!["--requirepass", p, "--masterauth", p]).unwrap_or_default();
+    let mut children = vec![spawn_redis(dir.path(), m, &auth)];
+    let mut rargs = vec!["--replicaof", "127.0.0.1"];
+    let ms = m.to_string();
+    rargs.push(&ms);
+    rargs.extend(&auth);
+    children.push(spawn_redis(dir.path(), r, &rargs));
+    let mut sentinels = Vec::new();
+    for _ in 0..3 {
+        let sp = free_port();
+        let conf = dir.path().join(format!("sentinel-{sp}.conf"));
+        let mut text = format!(
+            "port {sp}\nbind 127.0.0.1\ndir {}\nsentinel monitor mymaster 127.0.0.1 {m} 2\nsentinel down-after-milliseconds mymaster 1000\nsentinel failover-timeout mymaster 6000\nsentinel parallel-syncs mymaster 1\n",
+            dir.path().display()
+        );
+        if let Some(p) = password {
+            text.push_str(&format!("sentinel auth-pass mymaster {p}\n"));
+        }
+        std::fs::write(&conf, text).unwrap();
+        children.push(Command::new("redis-sentinel").arg(&conf).stdout(Stdio::null()).stderr(Stdio::null()).spawn().expect("需要 redis-sentinel"));
+        wait_port(sp);
+        sentinels.push(sp);
+    }
+    let procs = Procs { children, _dir: dir };
+    // 等哨兵互相发现、并且看到了从节点：这之后故障切换才做得起来
+    wait_until("哨兵就绪", 30, || {
+        sentinels.iter().all(|sp| {
+            let info = cli(*sp, &["sentinel", "master", "mymaster"]);
+            let field = |name: &str| info.lines().skip_while(|l| *l != name).nth(1).unwrap_or("").to_string();
+            field("num-other-sentinels") == "2" && field("num-slaves") == "1"
+        })
+    });
+    (procs, m, r, sentinels)
+}
+
+fn sentinel_spec(port: u16, master: &str, password: Option<&str>) -> RedisSpec {
+    RedisSpec { mode: Mode::Sentinel { master: master.into() }, ..spec(port, password) }
+}
+
+#[tokio::test]
+#[ignore]
+async fn sentinel_finds_master_and_follows_failover() {
+    let (mut procs, m, r, sentinels) = sentinel_setup(Some("pw-s"));
+    // 填的是哨兵地址；实际连到主节点
+    let (session, info) = open_session(&sentinel_spec(sentinels[0], "mymaster", Some("pw-s")), None).await.unwrap();
+    assert_eq!((info.mode.as_str(), info.nodes.clone()), ("sentinel", vec![format!("127.0.0.1:{m}")]));
+    let (mgr, id) = manager_with(session).await;
+    mgr.string_set(id.clone(), "k".into(), "before".into(), None).await.unwrap();
+    assert_eq!(mgr.key_value(id.clone(), "k".into(), None).await.unwrap()["value"], "before");
+    // 切库：重开连接，仍然在主节点上
+    mgr.select(id.clone(), 3).await.unwrap();
+    mgr.string_set(id.clone(), "in3".into(), "x".into(), None).await.unwrap();
+    assert_eq!(cli(m, &["-a", "pw-s", "--no-auth-warning", "-n", "3", "get", "in3"]), "x");
+    mgr.select(id.clone(), 0).await.unwrap();
+    // 等从节点同步到这条数据，故障切换后才读得到
+    wait_until("从节点同步", 10, || cli(r, &["-a", "pw-s", "--no-auth-warning", "get", "k"]) == "before");
+
+    // 名称不对：说出哨兵实际监控的名字；填的不是哨兵：说明该填什么；密码不对：认证失败
+    let e = open_session(&sentinel_spec(sentinels[0], "nope", Some("pw-s")), None).await.err().unwrap();
+    assert!(matches!(e, AppError::Invalid(ref t) if t.contains("不认识主节点名称") && t.contains("mymaster")), "{e}");
+    let e = open_session(&sentinel_spec(m, "mymaster", Some("pw-s")), None).await.err().unwrap();
+    assert!(matches!(e, AppError::Invalid(ref t) if t.contains("不是哨兵")), "{e}");
+    let e = open_session(&sentinel_spec(sentinels[0], "mymaster", Some("wrong")), None).await.err().unwrap();
+    assert!(matches!(e, AppError::AuthFailed(_)), "{e}");
+
+    // 杀掉主节点：哨兵把从节点提升为主；我们的会话应当自己切过去，不用重新连接
+    let _ = procs.children[0].kill();
+    let _ = procs.children[0].wait();
+    wait_until("哨兵完成故障切换", 40, || cli(sentinels[1], &["sentinel", "get-master-addr-by-name", "mymaster"]).ends_with(&r.to_string()));
+    // 第一条命令会撞上断开的连接（如实报错，不重发）；之后的命令落在新主节点上
+    let mut ok = false;
+    for _ in 0..40 {
+        if mgr.string_set(id.clone(), "k2".into(), "after".into(), None).await.is_ok() {
+            ok = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    assert!(ok, "故障切换后会话应自动连到新主节点");
+    assert_eq!(cli(r, &["-a", "pw-s", "--no-auth-warning", "get", "k2"]), "after");
+    assert_eq!(mgr.key_value(id.clone(), "k".into(), None).await.unwrap()["value"], "before", "切换前写的数据还在");
+    // 最初填的那个哨兵挂了也能连：会话里记着其他哨兵（这里换一个哨兵地址重新连接来验证主节点地址）
+    let (_s2, info2) = open_session(&sentinel_spec(sentinels[2], "mymaster", Some("pw-s")), None).await.unwrap();
+    assert_eq!(info2.nodes, vec![format!("127.0.0.1:{r}")]);
+}
+
+#[tokio::test]
+#[ignore]
+async fn sentinel_planned_failover_recovers_without_reconnecting() {
+    // 哨兵主动切换（运维常做的操作）：旧主节点还活着，但被改成了从节点
+    let (_procs, m, r, sentinels) = sentinel_setup(None);
+    let (session, _) = open_session(&sentinel_spec(sentinels[0], "mymaster", None), None).await.unwrap();
+    let (mgr, id) = manager_with(session).await;
+    mgr.string_set(id.clone(), "a".into(), "1".into(), None).await.unwrap();
+    wait_until("从节点同步", 10, || cli(r, &["get", "a"]) == "1");
+    assert_eq!(cli(sentinels[0], &["sentinel", "failover", "mymaster"]), "OK");
+    wait_until("主从互换", 40, || cli(sentinels[0], &["sentinel", "get-master-addr-by-name", "mymaster"]).ends_with(&r.to_string()) && cli(m, &["role"]).starts_with("slave"));
+    // 哨兵切换时会断开旧主节点上的客户端连接：第一条命令如实报错（它可能已经执行，不能重发），
+    // 之后的命令应落在新主节点上；绝不能「写成功了但写在只读的旧主节点上」
+    let mut failures = 0;
+    let mut ok = false;
+    for _ in 0..40 {
+        match mgr.string_set(id.clone(), "b".into(), "2".into(), None).await {
+            Ok(()) => {
+                ok = true;
+                break;
+            }
+            Err(_) => failures += 1,
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert!(ok, "切换后会话应自动连到新主节点");
+    assert!(failures <= 3, "不应该要失败很多次才恢复（失败了 {failures} 次）");
+    assert_eq!(cli(r, &["get", "b"]), "2");
+    assert_eq!(mgr.key_value(id.clone(), "a".into(), None).await.unwrap()["value"], "1");
+}
+
+/// 集群节点还要占用「端口 + 10000」做节点间通信，所以端口不能太高：在 20000–45000 里找一个两头都空着的
+fn cluster_port(taken: &[u16]) -> u16 {
+    let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().subsec_nanos() as u64 + u64::from(std::process::id());
+    for i in 0..2000u64 {
+        let p = 20000 + ((seed.wrapping_mul(6364136223846793005).wrapping_add(i * 7919)) % 25000) as u16;
+        if taken.contains(&p) {
+            continue;
+        }
+        if std::net::TcpListener::bind(("127.0.0.1", p)).is_ok() && std::net::TcpListener::bind(("127.0.0.1", p + 10000)).is_ok() {
+            return p;
+        }
+    }
+    panic!("找不到可用的集群端口");
+}
+
+/// 3 主 3 从的集群。返回 (进程, 六个端口)
+fn cluster_setup(password: Option<&str>) -> (Procs, Vec<u16>) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ports: Vec<u16> = Vec::new();
+    for _ in 0..6 {
+        let p = cluster_port(&ports);
+        ports.push(p);
+    }
+    let mut children = Vec::new();
+    for p in &ports {
+        // validity-factor 0：从节点不管和主节点断开多久都肯接班。默认值下，刚建好的测试集群里从节点会以
+        // 「断开时间超过允许值」为由拒绝接班，集群就一直停在 fail
+        let mut extra = vec!["--cluster-enabled", "yes", "--cluster-node-timeout", "2000", "--cluster-config-file", "nodes.conf", "--cluster-replica-validity-factor", "0"];
+        if let Some(pw) = password {
+            extra.extend(["--requirepass", pw, "--masterauth", pw]);
+        }
+        // 新版 Redis（8.x）不开 TLS 的集群要显式声明「节点间通信端口只对可信主机开放」才肯启动；
+        // 测试实例只听 127.0.0.1。老版本不认识这个选项，带着它起不来时去掉再试
+        let mut with_flag = extra.clone();
+        with_flag.extend(["--cluster-bus-port-protected-mode", "no"]);
+        let child = try_spawn_redis(dir.path(), *p, &with_flag).unwrap_or_else(|| spawn_redis(dir.path(), *p, &extra));
+        children.push(child);
+    }
+    let procs = Procs { children, _dir: dir };
+    let addrs: Vec<String> = ports.iter().map(|p| format!("127.0.0.1:{p}")).collect();
+    let mut create = Command::new("redis-cli");
+    create.args(["--cluster", "create"]).args(&addrs).args(["--cluster-replicas", "1", "--cluster-yes"]);
+    if let Some(pw) = password {
+        create.args(["-a", pw, "--no-auth-warning"]);
+    }
+    let out = create.output().expect("需要 redis-cli");
+    assert!(out.status.success(), "建集群失败：{}", String::from_utf8_lossy(&out.stdout));
+    let auth: Vec<&str> = password.map(|p| vec!["-a", p, "--no-auth-warning"]).unwrap_or_default();
+    wait_until("集群就绪", 40, || {
+        ports.iter().all(|p| {
+            let mut a = auth.clone();
+            a.extend(["cluster", "info"]);
+            let info = cli(*p, &a);
+            let mut r = auth.clone();
+            r.extend(["info", "replication"]);
+            let repl = cli(*p, &r);
+            // 从节点要已经和主节点同步上，之后的故障切换才做得起来
+            let synced = repl.contains("role:master") || repl.contains("master_link_status:up");
+            info.contains("cluster_state:ok") && info.contains("cluster_slots_assigned:16384") && info.contains("cluster_known_nodes:6") && synced
+        })
+    });
+    (procs, ports)
+}
+
+fn cluster_spec(port: u16, password: Option<&str>) -> RedisSpec {
+    RedisSpec { mode: Mode::Cluster, ..spec(port, password) }
+}
+
+#[tokio::test]
+#[ignore]
+async fn cluster_routes_scans_and_survives_failover() {
+    let (mut procs, ports) = cluster_setup(Some("pw-c"));
+    let a = ["-a", "pw-c", "--no-auth-warning"];
+    // 随便填一个节点（这里故意填一个从节点）：能读到分布，连上三个主节点
+    let (session, info) = open_session(&cluster_spec(ports[5], Some("pw-c")), None).await.unwrap();
+    assert_eq!((info.mode.as_str(), info.nodes.len(), info.db), ("cluster", 3, 0), "{info:?}");
+    let (mgr, id) = manager_with(session).await;
+
+    // 300 个键分散在三个主节点上：每个都写得进、读得回
+    for i in 0..300 {
+        mgr.string_set(id.clone(), format!("k:{i}"), format!("v{i}"), None).await.unwrap();
+    }
+    for i in [0, 7, 150, 299] {
+        assert_eq!(mgr.key_value(id.clone(), format!("k:{i}"), None).await.unwrap()["value"], format!("v{i}"));
+    }
+    let per_node: Vec<u64> = info.nodes.iter().map(|n| cli(n.rsplit(':').next().unwrap().parse().unwrap(), &[a[0], a[1], a[2], "dbsize"]).parse().unwrap()).collect();
+    assert!(per_node.iter().all(|n| *n > 0) && per_node.iter().sum::<u64>() == 300, "键应分散在各节点：{per_node:?}");
+    // DBSIZE 是各主节点之和
+    assert_eq!(mgr.dbsize(id.clone()).await.unwrap(), 300);
+
+    // 各种类型都能用（路由对了才行）；键信息里的 MEMORY USAGE / OBJECT ENCODING 的键不在第一个参数
+    mgr.hash_set(id.clone(), "h".into(), "f".into(), "1".into()).await.unwrap();
+    mgr.list_push(id.clone(), "l".into(), "x".into(), false).await.unwrap();
+    mgr.zset_add(id.clone(), "z".into(), "m".into(), 1.5).await.unwrap();
+    let ki = mgr.key_info(id.clone(), "h".into()).await.unwrap();
+    assert_eq!((ki.kind.as_str(), ki.len), ("hash", Some(1)));
+    assert!(ki.encoding.is_some() && ki.memory.is_some(), "{ki:?}");
+    mgr.key_rename(id.clone(), "{t}a".into(), "{t}b".into()).await.unwrap_err(); // 源键不存在：报错但不崩
+    mgr.string_set(id.clone(), "{t}a".into(), "1".into(), None).await.unwrap();
+    mgr.key_rename(id.clone(), "{t}a".into(), "{t}b".into()).await.unwrap();
+    assert_eq!(mgr.key_value(id.clone(), "{t}b".into(), None).await.unwrap()["value"], "1");
+
+    // 扫描：翻完所有页，不重不漏，覆盖全部节点
+    let mut seen = std::collections::HashSet::new();
+    let mut cur = 0u64;
+    let mut pages = 0;
+    loop {
+        let page = mgr.scan(id.clone(), cur, "k:*".into(), 50).await.unwrap();
+        for k in page.keys {
+            assert!(seen.insert(k.clone()), "扫描出了重复的键 {k}");
+        }
+        cur = page.cursor;
+        pages += 1;
+        assert!(cur < (1u64 << 53), "游标要能被前端的数字类型精确表示");
+        if cur == 0 {
+            break;
+        }
+        assert!(pages < 200, "扫描没有结束");
+    }
+    assert_eq!(seen.len(), 300);
+
+    // 按模式批量删除：预览跨节点，删除逐键路由
+    let preview = mgr.keys_preview(id.clone(), "k:1*".into(), 1000).await.unwrap();
+    let keys: Vec<String> = preview["keys"].as_array().unwrap().iter().map(|k| k.as_str().unwrap().to_string()).collect();
+    assert_eq!(keys.len(), 111, "k:1 k:10..19 k:100..199");
+    assert_eq!(mgr.keys_delete(id.clone(), keys).await.unwrap(), 111);
+    assert_eq!(mgr.dbsize(id.clone()).await.unwrap(), 300 - 111 + 4);
+
+    // 命令行：带键的命令自动路由；KEYS 合并各节点；SELECT 非 0 库说明原因
+    assert_eq!(mgr.exec(id.clone(), "GET k:0".into(), false).await.unwrap(), json!("v0"));
+    assert_eq!(mgr.exec(id.clone(), "KEYS k:2?".into(), false).await.unwrap().as_array().unwrap().len(), 10);
+    let e = mgr.select(id.clone(), 1).await.unwrap_err();
+    assert!(e.to_string().contains("只有 db0"), "{e}");
+    mgr.select(id.clone(), 0).await.unwrap();
+    // 多键命令跨槽位：把 Redis 的原话报出来
+    let e = mgr.exec(id.clone(), "MGET k:0 k:2".into(), false).await.unwrap_err();
+    assert!(e.to_string().to_uppercase().contains("CROSSSLOT"), "{e}");
+
+    // 槽位迁到别的节点（MOVED）：会话自己跟过去，读写照常
+    let slot = super::backend::key_slot(b"moved-key");
+    mgr.string_set(id.clone(), "moved-key".into(), "here".into(), None).await.unwrap();
+    let nodes_txt = cli(ports[0], &[a[0], a[1], a[2], "cluster", "nodes"]);
+    let masters: Vec<(String, u16)> = nodes_txt.lines().filter(|l| l.contains("master")).map(|l| { let f: Vec<&str> = l.split(' ').collect(); (f[0].to_string(), f[1].split('@').next().unwrap().rsplit(':').next().unwrap().parse().unwrap()) }).collect();
+    let owner_port: u16 = cli(ports[0], &[a[0], a[1], a[2], "cluster", "shards"]).len() as u16; // 只为确认命令可用
+    let _ = owner_port;
+    let src = masters.iter().find(|(_, p)| cli(*p, &[a[0], a[1], a[2], "exists", "moved-key"]) == "1").expect("找不到持有该键的主节点").clone();
+    let dst = masters.iter().find(|(nid, _)| *nid != src.0).unwrap().clone();
+    let out = Command::new("redis-cli")
+        .args(["--cluster", "reshard", &format!("127.0.0.1:{}", src.1), "--cluster-from", &src.0, "--cluster-to", &dst.0, "--cluster-slots", "1", "--cluster-yes", "-a", "pw-c", "--no-auth-warning"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+    // reshard 挪的是源节点编号最小的一个槽位，不一定是我们的键所在的槽位：再精确地把那个槽位也挪过去
+    let s = slot.to_string();
+    if cli(src.1, &[a[0], a[1], a[2], "exists", "moved-key"]) == "1" {
+        cli(dst.1, &[a[0], a[1], a[2], "cluster", "setslot", &s, "importing", &src.0]);
+        cli(src.1, &[a[0], a[1], a[2], "cluster", "setslot", &s, "migrating", &dst.0]);
+        // 迁移进行中（ASK）：键还在源节点，读得到；新键会被指到目标节点
+        assert_eq!(mgr.key_value(id.clone(), "moved-key".into(), None).await.unwrap()["value"], "here");
+        let out = Command::new("redis-cli").args(["-p", &src.1.to_string(), "-a", "pw-c", "--no-auth-warning", "migrate", "127.0.0.1", &dst.1.to_string(), "", "0", "5000", "AUTH", "pw-c", "KEYS", "moved-key"]).output().unwrap();
+        assert!(String::from_utf8_lossy(&out.stdout).contains("OK"), "{}", String::from_utf8_lossy(&out.stdout));
+        // 键已经搬走但槽位还没正式交接：源节点回 ASK，会话带 ASKING 去目标节点读
+        assert_eq!(mgr.key_value(id.clone(), "moved-key".into(), None).await.unwrap()["value"], "here", "迁移中应跟随 ASK");
+        for (_, p) in &masters {
+            cli(*p, &[a[0], a[1], a[2], "cluster", "setslot", &s, "node", &dst.0]);
+        }
+    }
+    // 正式交接后（MOVED）：照常读写
+    assert_eq!(mgr.key_value(id.clone(), "moved-key".into(), None).await.unwrap()["value"], "here", "交接后应跟随 MOVED");
+    mgr.string_set(id.clone(), "moved-key".into(), "there".into(), None).await.unwrap();
+    assert_eq!(cli(dst.1, &[a[0], a[1], a[2], "get", "moved-key"]), "there");
+
+    // 杀掉一个主节点：它的从节点被提升；会话不用重连，之后全部键仍可读写
+    let victim = masters[0].1;
+    let vi = ports.iter().position(|p| *p == victim).unwrap();
+    let _ = procs.children[vi].kill();
+    let _ = procs.children[vi].wait();
+    let alive = *ports.iter().find(|p| **p != victim).unwrap();
+    wait_until("集群完成故障切换", 60, || {
+        let info = cli(alive, &[a[0], a[1], a[2], "cluster", "info"]);
+        let nodes = cli(alive, &[a[0], a[1], a[2], "cluster", "nodes"]);
+        // 被杀的节点已被判定下线、它的从节点已接班（又是 3 个可用的主节点）、集群状态恢复
+        let victim_failed = nodes.lines().any(|l| l.contains(&format!(":{victim}@")) && l.contains("fail"));
+        victim_failed && info.contains("cluster_state:ok") && nodes.lines().filter(|l| l.contains("master") && !l.contains("fail")).count() == 3
+    });
+    // 头几条命令会撞上断开的连接（如实报错，不重发）；随后应自己恢复，不需要重新连接
+    let started = std::time::Instant::now();
+    let mut last_err = String::new();
+    let mut recovered = false;
+    while started.elapsed() < Duration::from_secs(40) {
+        let mut all_ok = true;
+        for i in [0, 2, 3, 4, 5, 6, 7, 8, 9, 20, 21, 22, 23, 250, 299] {
+            if let Err(e) = mgr.string_set(id.clone(), format!("k:{i}"), "post".into(), None).await {
+                last_err = e.to_string();
+                all_ok = false;
+                break;
+            }
+        }
+        if all_ok {
+            recovered = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    assert!(recovered, "主节点挂掉、从节点提升后，会话应自动恢复；最后一次的错误：{last_err}");
+    assert!(started.elapsed() < Duration::from_secs(20), "恢复用了 {:?}，太慢", started.elapsed());
+    assert_eq!(mgr.key_value(id.clone(), "k:299".into(), None).await.unwrap()["value"], "post");
+    assert!(mgr.dbsize(id.clone()).await.unwrap() > 0);
+}
+
+#[tokio::test]
+#[ignore]
+async fn cluster_mode_mismatch_and_auth_are_explained() {
+    // 单机服务器按集群模式连：说明该改成单机
+    let srv = redis_server(None);
+    let e = open_session(&cluster_spec(srv.port, None), None).await.err().unwrap();
+    assert!(matches!(e, AppError::Invalid(ref t) if t.contains("没有开启集群模式") && t.contains("单机")), "{e}");
+    // 集群密码不对
+    let (_procs, ports) = cluster_setup(Some("pw-c"));
+    let e = open_session(&cluster_spec(ports[0], Some("bad")), None).await.err().unwrap();
+    assert!(matches!(e, AppError::AuthFailed(_)), "{e}");
+    // 集群节点按单机模式连：能连，但键不在这个节点时把 MOVED 原话报出来（不会静默出错）
+    let (session, info) = open_session(&spec(ports[0], Some("pw-c")), None).await.unwrap();
+    assert_eq!(info.mode, "standalone");
+    let (mgr, id) = manager_with(session).await;
+    let mut moved = 0;
+    for i in 0..20 {
+        if let Err(e) = mgr.string_set(id.clone(), format!("x{i}"), "1".into(), None).await {
+            assert!(e.to_string().to_uppercase().contains("MOVED"), "{e}");
+            moved += 1;
+        }
+    }
+    assert!(moved > 0, "20 个键里应该有不属于这个节点的");
+}
+
+#[tokio::test]
+#[ignore]
+async fn cluster_and_sentinel_via_ssh_tunnel() {
+    // 节点只听 127.0.0.1；经 sshd 转发时，每个节点各占一个本地端口
+    let s = sshd("", "ed25519");
+    let e = env();
+    let hops = vec![hop("jump", s.port, key_auth("ed25519_plain", None))];
+
+    let (_cp, ports) = cluster_setup(None);
+    let mgr = RedisManager::new();
+    let asker = Arc::new(ScriptedAsker::new(vec![accept(true)]));
+    let (session, info) = open_session(&cluster_spec(ports[0], None), Some(forwarder(&mgr, hops.clone(), &e, asker.clone()))).await.unwrap();
+    assert!(info.via_tunnel && info.nodes.len() == 3, "{info:?}");
+    mgr.put("c", Arc::new(session)).unwrap();
+    for i in 0..60 {
+        mgr.string_set("c".into(), format!("t:{i}"), "v".into(), None).await.unwrap();
+    }
+    assert_eq!(mgr.dbsize("c".into()).await.unwrap(), 60);
+    // 一条 SSH 连接上开了多个转发
+    assert_eq!(mgr.tunnels.active().await.len(), 1);
+    mgr.close("c".into()).await.unwrap();
+
+    let (_sp, m, _r, sentinels) = sentinel_setup(None);
+    let (session, info) = open_session(&sentinel_spec(sentinels[0], "mymaster", None), Some(forwarder(&mgr, hops, &e, asker))).await.unwrap();
+    assert_eq!((info.via_tunnel, info.nodes.clone()), (true, vec![format!("127.0.0.1:{m}")]));
+    mgr.put("s", Arc::new(session)).unwrap();
+    mgr.string_set("s".into(), "via".into(), "tunnel".into(), None).await.unwrap();
+    assert_eq!(cli(m, &["get", "via"]), "tunnel");
+}
+
+#[tokio::test]
+#[ignore]
+async fn select_survives_reconnect() {
+    // 切到 db5 后把连接从服务端踢掉：自动重连后必须还在 db5（否则之后的读写会悄悄落在 db0）
+    let srv = redis_server(None);
+    let (session, _) = open_session(&spec(srv.port, None), None).await.unwrap();
+    let (mgr, id) = manager_with(session).await;
+    mgr.select(id.clone(), 5).await.unwrap();
+    mgr.string_set(id.clone(), "a".into(), "1".into(), None).await.unwrap();
+    assert_eq!(cli(srv.port, &["-n", "5", "get", "a"]), "1");
+    assert!(cli(srv.port, &["client", "kill", "type", "normal"]).parse::<i64>().unwrap_or(0) >= 1);
+    let mut ok = false;
+    for _ in 0..40 {
+        if mgr.string_set(id.clone(), "b".into(), "2".into(), None).await.is_ok() {
+            ok = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(ok, "应自动重连");
+    assert_eq!(cli(srv.port, &["-n", "5", "get", "b"]), "2", "重连后应仍在 db5");
+    assert_eq!(cli(srv.port, &["-n", "0", "exists", "b"]), "0", "不应写进 db0");
+    // 命令行里敲 SELECT 也一样
+    assert_eq!(mgr.exec(id.clone(), "SELECT 7".into(), false).await.unwrap(), json!("OK"));
+    mgr.string_set(id.clone(), "c".into(), "3".into(), None).await.unwrap();
+    assert_eq!(cli(srv.port, &["-n", "7", "get", "c"]), "3");
 }

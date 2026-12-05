@@ -221,7 +221,8 @@
       const pw = password ?? (editingId && !cleared.includes("password") ? db.secrets[editingId]?.password : null) ?? null;
       if (input.host.includes("auth") && pw !== "right") return err("auth_failed", "认证失败：用户名或密码不正确");
       const via = input.tunnelId ? "，经 SSH 隧道" : "";
-      const message = input.kind === "ssh" ? "登录成功" : input.kind === "redis" ? `连接成功：Redis 7.2.4，db0 有 5 个键${via}` : input.kind === "sqlite" ? "打开成功：SQLite 3.45.0，3 张表 / 视图" : `连接成功：MySQL 8.0.36${via}`;
+      const rmode = input.options?.mode;
+      const message = input.kind === "ssh" ? "登录成功" : input.kind === "redis" ? (rmode === "cluster" ? `连接成功：Redis 7.2.4 集群，3 个主节点，共 5 个键${via}` : rmode === "sentinel" ? `连接成功：Redis 7.2.4，当前主节点 10.0.0.9:6379，db0 有 5 个键${via}` : `连接成功：Redis 7.2.4，db0 有 5 个键${via}`) : input.kind === "sqlite" ? "打开成功：SQLite 3.45.0，3 张表 / 视图" : `连接成功：MySQL 8.0.36${via}`;
       return { message, elapsedMs: 42 };
     },
     set_secret: ({ connId, field, value }) => {
@@ -407,10 +408,16 @@
       db.redisConnected = [...(db.redisConnected ?? []), connId];
       db.redisDb ??= { 0: { "big:h": { type: "hash", value: Array.from({ length: 40 }, (_, i) => [`field${i}`, String(i)]).flat(), ttl: -1 }, "user:1": { type: "string", value: '{"name":"张三"}', ttl: -1 }, "user:2": { type: "string", value: "b", ttl: 120 }, "session:abc": { type: "hash", value: ["token", "t1", "uid", "1"], ttl: -1 }, "queue": { type: "list", value: ["a", "b", "c"], ttl: -1 }, "tags": { type: "set", value: ["x", "y"], ttl: -1 }, "rank": { type: "zset", value: ["p1", "10", "p2", "20"], ttl: -1 } }, 1: { "other": { type: "string", value: "1", ttl: -1 } } };
       db.redisCur = 0;
-      return { version: "7.2.4", dbSize: Object.keys(db.redisDb[0]).length, db: 0, viaTunnel: !!c.tunnelId, protected: c.env === "prod" };
+      const mode = c.options?.mode ?? "standalone";
+      if (mode === "sentinel" && c.options?.sentinelMaster !== "mymaster") return err("invalid", `参数无效：哨兵 ${c.host}:${c.port} 不认识主节点名称「${c.options?.sentinelMaster}」，它监控的是：mymaster`);
+      const nodes = mode === "cluster" ? ["10.0.0.1:7000", "10.0.0.2:7001", "10.0.0.3:7002"] : mode === "sentinel" ? ["10.0.0.9:6379"] : [`${c.host}:${c.port}`];
+      return { version: "7.2.4", dbSize: Object.keys(db.redisDb[0]).length, db: 0, viaTunnel: !!c.tunnelId, protected: c.env === "prod", mode, nodes };
     },
     redis_close: ({ connId }) => void (db.redisConnected = (db.redisConnected ?? []).filter((x) => x !== connId)),
-    redis_select: ({ db: n }) => void (db.redisCur = n),
+    redis_select: ({ connId, db: n }) => {
+      if (n !== 0 && db.connections.find((x) => x.id === connId)?.options?.mode === "cluster") return err("redis", "集群模式只有 db0，不能切换数据库");
+      db.redisCur = n;
+    },
     redis_dbsize: () => Object.keys(db.redisDb[db.redisCur] ?? {}).length,
     redis_scan: ({ pattern }) => {
       // 与后端一致：空模式等于 *

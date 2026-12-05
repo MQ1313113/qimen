@@ -112,7 +112,7 @@ pub(crate) fn key_auth(file: &str, pass: Option<&str>) -> AuthSpec {
 
 pub(crate) struct Env {
     _kh_dir: tempfile::TempDir,
-    kh: Arc<KnownHosts>,
+    pub(crate) kh: Arc<KnownHosts>,
 }
 
 pub(crate) fn env() -> Env {

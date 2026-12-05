@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use redis::{cmd, ConnectionAddr, IntoConnectionInfo, RedisConnectionInfo, Value};
+use redis::{cmd, Value};
 use serde::Serialize;
 use serde_json::{json, Value as J};
 use tauri::State;
@@ -19,22 +19,24 @@ use crate::error::{io_to_app, AppError, AppResult};
 use crate::model::{ConnectionKind, SecretField};
 use crate::ssh::client::{connect_chain, ConnectCtx};
 use crate::ssh::SshManager;
-use crate::tunnel::{TunnelLease, TunnelManager};
+use crate::tunnel::TunnelManager;
+
+pub mod backend;
+pub use backend::{Forwarder, Mode};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const CMD_TIMEOUT: Duration = Duration::from_secs(30);
 /// 单次取值最多取多少条（Hash / List / Set / ZSet / Stream），避免大 key 卡住界面
 const VALUE_LIMIT: usize = 1000;
 
-type Conn = redis::aio::ConnectionManager;
+type Conn = backend::Backend;
 
 #[cfg(all(test, unix))]
 mod itest;
 
 pub struct Session {
+    /// 隧道租约在 `Backend` 里（每个节点一个），会话关闭时一起释放
     conn: AsyncMutex<Conn>,
-    /// 经 SSH 隧道时持有租约；连接断开或会话关闭时自动释放
-    _tunnel: Option<TunnelLease>,
     /// 生产环境标记：危险命令（FLUSHALL / FLUSHDB / 批量删除等）需要前端明确确认
     pub protected: bool,
 }
@@ -90,6 +92,10 @@ pub struct RedisInfo {
     pub via_tunnel: bool,
     /// 生产环境：危险操作需二次确认
     pub protected: bool,
+    /// standalone / sentinel / cluster
+    pub mode: String,
+    /// 实际读写的数据节点：单机 1 个；哨兵是当前主节点；集群是全部主节点
+    pub nodes: Vec<String>,
 }
 
 #[derive(Debug, Serialize, PartialEq)]
@@ -115,6 +121,12 @@ pub struct KeyInfo {
 }
 
 fn redis_err(e: redis::RedisError) -> AppError {
+    // backend 里包进来的我们自己的错误：原样取出说明
+    if e.kind() == redis::ErrorKind::Client
+        && let Some(d) = e.detail()
+    {
+        return AppError::Redis(d.to_string());
+    }
     let text = e.to_string();
     let lower = text.to_ascii_lowercase();
     if e.is_timeout() {
@@ -148,57 +160,40 @@ fn opt_str(c: &crate::model::Connection, key: &str) -> String {
 
 /// 一次连接所需的全部参数（命令层从配置库解出；集成测试直接构造）
 pub struct RedisSpec {
+    /// 单机：服务器地址；哨兵：哨兵的地址；集群：任意一个节点的地址
     pub host: String,
     pub port: u16,
     pub username: String,
     pub password: Option<zeroize::Zeroizing<String>>,
     pub db: i64,
     pub tls: bool,
+    pub mode: Mode,
 }
 
-/// 建立 Redis 会话。`tunnel` 不为空时实际连本地转发端口。
+/// 建立 Redis 会话。`forwarder` 不为空时，每个节点都经它开一个本地转发端口再连。
 #[cfg(test)]
-pub async fn open_session(spec: &RedisSpec, tunnel: Option<TunnelLease>) -> AppResult<(Session, RedisInfo)> {
-    open_session_with(spec, tunnel, false).await
+pub async fn open_session(spec: &RedisSpec, forwarder: Option<Forwarder>) -> AppResult<(Session, RedisInfo)> {
+    open_session_with(spec, forwarder, false).await
 }
 
-pub async fn open_session_with(spec: &RedisSpec, tunnel: Option<TunnelLease>, protected: bool) -> AppResult<(Session, RedisInfo)> {
-    let (host, port) = match &tunnel {
-        Some(t) => ("127.0.0.1".to_string(), t.local_port),
-        None => (spec.host.trim().to_string(), spec.port),
-    };
-    let addr = if spec.tls {
-        ConnectionAddr::TcpTls { host, port, insecure: false, tls_params: None }
-    } else {
-        ConnectionAddr::Tcp(host, port)
-    };
-    let mut auth = RedisConnectionInfo::default().set_db(spec.db);
-    if !spec.username.trim().is_empty() {
-        auth = auth.set_username(spec.username.trim());
-    }
-    if let Some(p) = spec.password.as_deref() {
-        auth = auth.set_password(p);
-    }
-    let info = ConnectionAddr::into_connection_info(addr).map_err(redis_err)?.set_redis_settings(auth);
-    let client = redis::Client::open(info).map_err(redis_err)?;
-    let conn = tokio::time::timeout(CONNECT_TIMEOUT, Conn::new(client))
+pub async fn open_session_with(spec: &RedisSpec, forwarder: Option<Forwarder>, protected: bool) -> AppResult<(Session, RedisInfo)> {
+    let via_tunnel = forwarder.is_some();
+    let opener = backend::Opener { username: spec.username.clone(), password: spec.password.clone(), tls: spec.tls, forwarder };
+    let db = if spec.mode == Mode::Cluster { 0 } else { spec.db };
+    let mut conn = tokio::time::timeout(CONNECT_TIMEOUT * 2, Conn::connect(opener, &spec.mode, spec.host.trim(), spec.port, db))
         .await
-        .map_err(|_| AppError::Timeout(format!("连接 Redis {}:{} 超时", spec.host, spec.port)))?
-        .map_err(redis_err)?;
+        .map_err(|_| AppError::Timeout(format!("连接 Redis {}:{} 超时", spec.host, spec.port)))??;
 
     // 先验证一下连接真的可用（认证错误在这里暴露），顺便拿版本和键数
-    let mut c0 = conn.clone();
-    let version = timed(async { cmd("INFO").arg("server").query_async::<String>(&mut c0).await.map_err(redis_err) })
+    let version = timed(async { cmd("INFO").arg("server").query_async::<String>(&mut conn).await.map_err(redis_err) })
         .await?
         .lines()
         .find_map(|l| l.strip_prefix("redis_version:").map(|v| v.trim().to_string()))
         .unwrap_or_default();
-    let mut c1 = conn.clone();
-    let db_size = timed(async { cmd("DBSIZE").query_async::<u64>(&mut c1).await.map_err(redis_err) }).await.unwrap_or(0);
+    let db_size = timed(async { cmd("DBSIZE").query_async::<u64>(&mut conn).await.map_err(redis_err) }).await.unwrap_or(0);
 
-    let via_tunnel = tunnel.is_some();
-    let info = RedisInfo { version, db_size, db: spec.db, via_tunnel, protected };
-    Ok((Session { conn: AsyncMutex::new(conn), _tunnel: tunnel, protected }, info))
+    let info = RedisInfo { version, db_size, db, via_tunnel, protected, mode: conn.mode().to_string(), nodes: conn.data_nodes() };
+    Ok((Session { conn: AsyncMutex::new(conn), protected }, info))
 }
 
 /// 连接设置 → 连接参数（`redis_connect` 和「测试连接」共用）
@@ -209,16 +204,22 @@ pub fn spec_from_connection(c: &crate::model::Connection, password: Option<zeroi
     if c.host.trim().is_empty() {
         return Err(AppError::Invalid("Redis 主机地址不能为空".into()));
     }
-    let mode = opt_str(c, "mode");
-    if mode == "cluster" || mode == "sentinel" {
-        return Err(AppError::Invalid(format!(
-            "{} 模式将在后续版本支持，当前请使用单机模式",
-            if mode == "cluster" { "集群" } else { "哨兵" }
-        )));
-    }
+    let mode = match opt_str(c, "mode").as_str() {
+        "cluster" => Mode::Cluster,
+        "sentinel" => {
+            let master = opt_str(c, "sentinelMaster").trim().to_string();
+            if master.is_empty() {
+                return Err(AppError::Invalid("哨兵模式要填主节点名称（哨兵配置里 sentinel monitor 后面的名字，常见的是 mymaster）".into()));
+            }
+            Mode::Sentinel { master }
+        }
+        _ => Mode::Standalone,
+    };
     Ok(RedisSpec {
+        mode,
         host: c.host.clone(),
-        port: c.port.unwrap_or(6379),
+        // 哨兵的默认端口是 26379
+        port: c.port.unwrap_or(if opt_str(c, "mode") == "sentinel" { 26379 } else { 6379 }),
         username: c.username.clone(),
         password,
         db: c.options.get("db").and_then(|v| v.as_i64()).unwrap_or(0).clamp(0, i64::from(i32::MAX)),
@@ -243,26 +244,35 @@ pub async fn redis_connect(
     };
     let spec = spec_from_connection(&c, password)?;
 
-    // 经 SSH 隧道：在本地开一个转发端口，Redis 客户端连 127.0.0.1
-    let tunnel = match c.tunnel_id.as_deref() {
+    // 经 SSH 隧道：每个要连的节点各开一个本地转发端口，Redis 客户端连 127.0.0.1
+    let forwarder = match c.tunnel_id.as_deref() {
         Some(tid) => {
             let hops = crate::ssh::manager::resolve_chain(&state, tid)?;
-            let ctx = ConnectCtx {
-                session_id: format!("redis-tunnel-{conn_id}"),
-                known_hosts: ssh.known_hosts.clone(),
-                asker: ssh.asker.clone(),
-                save_secret: None,
-                progress: Arc::new(|_: String| {}),
-            };
-            Some(mgr.tunnels.forward(tid, &spec.host, spec.port, || connect_chain(&hops, &ctx)).await?)
+            Some(tunnel_forwarder(mgr.tunnels.clone(), tid.to_string(), hops, format!("redis-tunnel-{conn_id}"), ssh.known_hosts.clone(), ssh.asker.clone()))
         }
         None => None,
     };
     let protected = c.env == crate::model::Env::Prod;
-    let (session, info) = open_session_with(&spec, tunnel, protected).await?;
+    let (session, info) = open_session_with(&spec, forwarder, protected).await?;
     mgr.put(&conn_id, Arc::new(session))?;
-    tracing::info!(conn = %conn_id, db = info.db, via_tunnel = info.via_tunnel, "Redis 连接就绪");
+    tracing::info!(conn = %conn_id, db = info.db, mode = %info.mode, nodes = info.nodes.len(), via_tunnel = info.via_tunnel, "Redis 连接就绪");
     Ok(info)
+}
+
+/// 用已保存的 SSH 连接（跳板链）做转发：连接池按 `tunnel_id` 共用同一条 SSH 连接，每个目标各占一个本地端口
+pub fn tunnel_forwarder(
+    tunnels: Arc<TunnelManager>,
+    tunnel_id: String,
+    hops: Vec<crate::ssh::client::HopSpec>,
+    session_id: String,
+    known_hosts: Arc<crate::ssh::known_hosts::KnownHosts>,
+    asker: Arc<dyn crate::ssh::prompt::Asker>,
+) -> Forwarder {
+    Arc::new(move |host: String, port: u16| {
+        let (tunnels, tunnel_id, hops) = (tunnels.clone(), tunnel_id.clone(), hops.clone());
+        let ctx = ConnectCtx { session_id: session_id.clone(), known_hosts: known_hosts.clone(), asker: asker.clone(), save_secret: None, progress: Arc::new(|_: String| {}) };
+        Box::pin(async move { tunnels.forward(&tunnel_id, &host, port, || connect_chain(&hops, &ctx)).await })
+    })
 }
 
 // ---------------- 辅助 ----------------
@@ -372,25 +382,8 @@ impl RedisManager {
         let count = count.clamp(10, 5000);
         with_conn(self, &conn_id, move |c| {
             Box::pin(async move {
-                let v: Value = cmd("SCAN")
-                    .arg(cursor)
-                    .arg("MATCH")
-                    .arg(&pattern)
-                    .arg("COUNT")
-                    .arg(count)
-                    .query_async(c)
-                    .await
-                    .map_err(redis_err)?;
-                let Value::Array(items) = v else {
-                    return Err(AppError::Redis("SCAN 返回了意外的结果".into()));
-                };
-                let mut it = items.into_iter();
-                let next = it.next().map(as_str).and_then(|s| s.parse().ok()).unwrap_or(0);
-                let keys = match it.next() {
-                    Some(Value::Array(ks)) => ks.into_iter().map(as_str).collect(),
-                    _ => Vec::new(),
-                };
-                Ok(ScanPage { cursor: next, keys })
+                let (cursor, keys) = c.scan(cursor, &pattern, count).await?;
+                Ok(ScanPage { cursor, keys })
             })
         })
         .await
@@ -608,21 +601,15 @@ impl RedisManager {
                 let mut cur: u64 = 0;
                 let mut more = false;
                 loop {
-                    let v: Value = cmd("SCAN").arg(cur).arg("MATCH").arg(&pattern).arg("COUNT").arg(1000).query_async(c).await.map_err(redis_err)?;
-                    let Value::Array(mut items) = v else { break };
-                    if items.len() != 2 {
-                        break;
-                    }
-                    if let Value::Array(ks) = items.pop().unwrap_or(Value::Array(vec![])) {
-                        for k in ks {
-                            if keys.len() >= limit {
-                                more = true;
-                                break;
-                            }
-                            keys.push(as_str(k));
+                    let (next, page) = c.scan(cur, &pattern, 1000).await?;
+                    for k in page {
+                        if keys.len() >= limit {
+                            more = true;
+                            break;
                         }
+                        keys.push(k);
                     }
-                    cur = as_str(items.pop().unwrap_or(Value::Int(0))).parse().unwrap_or(0);
+                    cur = next;
                     if cur == 0 || more {
                         break;
                     }
@@ -638,31 +625,7 @@ impl RedisManager {
         if keys.is_empty() {
             return Ok(0);
         }
-        with_conn(self, &conn_id, move |c| {
-            Box::pin(async move {
-                let mut n = 0u64;
-                for chunk in keys.chunks(500) {
-                    let mut q = cmd("UNLINK");
-                    for k in chunk {
-                        q.arg(k);
-                    }
-                    let r: Result<u64, _> = q.query_async(c).await;
-                    n += match r {
-                        Ok(x) => x,
-                        Err(e) if e.to_string().to_lowercase().contains("unknown command") => {
-                            let mut d = cmd("DEL");
-                            for k in chunk {
-                                d.arg(k);
-                            }
-                            d.query_async::<u64>(c).await.map_err(redis_err)?
-                        }
-                        Err(e) => return Err(redis_err(e)),
-                    };
-                }
-                Ok(n)
-            })
-        })
-        .await
+        with_conn(self, &conn_id, move |c| Box::pin(async move { c.delete_keys(&keys).await })).await
     }
 
     /// 某个连接是否为生产环境（危险命令需确认）

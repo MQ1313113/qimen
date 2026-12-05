@@ -115,6 +115,7 @@ export function ConnectionDialog({ target, onClose }: { target: ConnectionDialog
     if (layout !== "sqlite" && layout !== "jdbc" && !host.trim()) return "请填写主机地址";
     if (layout === "sqlite" && !opt("filePath", "")) return "请填写数据库文件路径";
     if (layout === "jdbc" && !opt("jdbcUrl", "")) return "请填写 JDBC URL";
+    if (kind === "redis" && options.mode === "sentinel" && !String(options.sentinelMaster ?? "").trim()) return "哨兵模式要填主节点名称";
     const portNum = port.trim() ? Number(port) : null;
     if (portNum !== null && !(Number.isInteger(portNum) && portNum >= 1 && portNum <= 65535)) return "端口必须是 1–65535 的整数";
 
@@ -131,7 +132,8 @@ export function ConnectionDialog({ target, onClose }: { target: ConnectionDialog
       kind,
       name: name.trim(),
       host: host.trim(),
-      port: portNum ?? meta.defaultPort,
+      // 哨兵的默认端口是 26379，不是 Redis 的 6379
+      port: portNum ?? (kind === "redis" && options.mode === "sentinel" ? 26379 : meta.defaultPort),
       username: username.trim(),
       env,
       driverMode,
@@ -354,9 +356,23 @@ export function ConnectionDialog({ target, onClose }: { target: ConnectionDialog
                 ]}
               />
             </Field>
-            {hostPort}
+            <Field
+              label={mode === "sentinel" ? "哨兵地址" : mode === "cluster" ? "任一节点" : "主机"}
+              hint={
+                mode === "sentinel"
+                  ? "填任意一个哨兵的地址（端口通常是 26379）；Qimen 向它问出当前主节点再连过去，主节点切换后自动跟随"
+                  : mode === "cluster"
+                    ? "填集群里任意一个节点即可，其余节点自动发现"
+                    : undefined
+              }
+            >
+              <span className="grid grid-cols-[1fr_88px] gap-2">
+                <TextInput value={host} onChange={(e) => setHost(e.target.value)} placeholder="IP 或域名" autoFocus={!!editing} />
+                <TextInput value={port} inputMode="numeric" onChange={(e) => setPort(e.target.value.replace(/\D/g, ""))} placeholder={mode === "sentinel" ? "26379" : "6379"} />
+              </span>
+            </Field>
             {mode === "sentinel" && (
-              <Field label="主节点名称">
+              <Field label="主节点名称" hint="哨兵配置里 sentinel monitor 后面的名字">
                 <TextInput value={opt("sentinelMaster", "")} onChange={(e) => setOpt("sentinelMaster", e.target.value)} placeholder="mymaster" />
               </Field>
             )}
