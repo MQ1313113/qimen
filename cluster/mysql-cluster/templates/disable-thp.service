@@ -1,0 +1,14 @@
+# 由 mysql-cluster/deploy.sh 生成：开机关闭透明大页（THP 会导致 MySQL 内存碎片和延迟抖动）
+[Unit]
+Description=Disable Transparent Huge Pages (mysql-cluster)
+DefaultDependencies=no
+After=sysinit.target local-fs.target
+Before=basic.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'for f in /sys/kernel/mm/transparent_hugepage/enabled /sys/kernel/mm/transparent_hugepage/defrag; do [ -w $$f ] && echo never > $$f; done; true'
+
+[Install]
+WantedBy=basic.target

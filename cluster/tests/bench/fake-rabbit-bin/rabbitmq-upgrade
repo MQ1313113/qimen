@@ -1,0 +1,3 @@
+#!/bin/bash
+# 假 rabbitmq-upgrade：await_online_quorum_plus_one / drain / revive 都成功
+exit 0

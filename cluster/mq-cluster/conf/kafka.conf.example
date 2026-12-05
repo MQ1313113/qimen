@@ -1,0 +1,84 @@
+# =============================================================================
+# Kafka 高可用集群配置（KRaft 模式，无 ZooKeeper）
+# 用法：cp conf/kafka.conf.example conf/kafka.conf，修改后执行 ./mq.sh kafka all
+# 本文件会被 bash source，语法即 bash 变量赋值（等号两边不能有空格）。
+# =============================================================================
+
+CLUSTER_NAME=kafka_prod
+
+# ---------- 镜像 ----------
+KAFKA_IMAGE=apache/kafka:4.1.0
+KAFKA_UI_IMAGE=kafbat/kafka-ui:v1.3.0
+KAFKA_EXPORTER_IMAGE=danielqsj/kafka-exporter:v1.9.0
+
+# ---------- 部署目录 ----------
+BASE_DIR=/opt/mq/kafka                  # 节点上的 compose 与配置目录
+DATA_DIR=/data/kafka                    # 数据目录（建议独立 SSD/NVMe 数据盘）
+TZ_NAME=Asia/Shanghai
+# 与其他服务（如另一套 MQ）同机部署时，本产品可使用的内存百分比（10~100），调优参数按此折算
+MEM_SHARE=100
+
+# ---------- 国内环境：Docker 安装源与镜像加速 ----------
+DOCKER_REPO=https://mirrors.aliyun.com/docker-ce   # 官方源用 https://download.docker.com
+REGISTRY_MIRROR=""                                 # 如 https://docker.m.daocloud.io，多个用空格分隔
+# 离线模式：目录内放 `docker save` 导出的 *.tar，push 时分发到各节点 docker load
+OFFLINE_IMAGES_DIR=""
+
+# ---------- SSH ----------
+SSH_USER=root                           # 非 root 用户需要免密 sudo
+SSH_KEY=~/.ssh/id_rsa
+
+# ---------- TLS（可选） ----------
+TLS_ENABLE=0                            # 1=启用；默认自动生成自签 CA（build/<集群>/tls/ca.crt 发给客户端）
+TLS_CA_CERT=""                          # 使用企业 CA 时填写 CA 证书与私钥路径
+TLS_CA_KEY=""
+TLS_EXTRA_SANS=""                       # 证书额外 SAN，如 VIP 或域名："10.0.0.100 mq.example.com"
+
+# ---------- 账号（留空=首次 render 自动生成 24 位随机密码，保存在 build/<集群>/state） ----------
+# 密码只能包含字母数字和 _ @ + . : -，至少 8 位
+ADMIN_USER=admin                        # 超级管理员（也用于 broker 间、controller 间认证）
+ADMIN_PASSWORD=""
+APP_USER=app                            # 业务账号：读写全部 topic / 消费组 / 事务
+APP_PASSWORD=""
+UI_USER=admin                           # kafka-ui 登录
+UI_PASSWORD=""
+
+# ---------- 端口 ----------
+BROKER_PORT=9092
+CONTROLLER_PORT=9093
+JMX_EXPORTER_PORT=7071                  # Prometheus 指标（JMX）
+UI_PORT=8080
+KAFKA_EXPORTER_PORT=9308                # 消费延迟指标
+
+# ---------- 可靠性与存储 ----------
+REPLICATION_FACTOR=3                    # broker 不足 3 台时自动降为 broker 数
+MIN_INSYNC_REPLICAS=2                   # 生产者 acks=all 时至少写入的副本数
+DEFAULT_PARTITIONS=""                   # 留空 = max(broker 数 × 2, 6)
+LOG_RETENTION_HOURS=168
+LOG_RETENTION_BYTES=-1                  # 每分区保留上限，-1 不限
+MESSAGE_MAX_BYTES=10485760
+AUTO_CREATE_TOPICS=false                # 生产环境建议关闭，通过管理工具显式建 topic
+
+# ---------- 调优（留空=按节点硬件自动计算） ----------
+BROKER_HEAP_MB=""                       # 默认 内存 25%，[1G, 8G]，其余留给 page cache
+CONTROLLER_HEAP_MB=""                   # 默认 内存 10%，[1G, 2G]
+METRICS_ENABLE=1                        # 1=挂载 jmx_prometheus_javaagent（首次 render 从 Maven 中央仓库下载）
+JMX_AGENT_VERSION=1.0.1
+OFFLINE_FILES_DIR=""                    # 离线环境：放 jmx_prometheus_javaagent-<版本>.jar
+
+# ---------- 节点清单 ----------
+# 每行：主机(内网IP)  SSH端口  角色(逗号分隔: controller,broker,ui)  node_id  机架(可选)
+# 要求：controller 奇数且 >=3；broker >=3；node_id 全局唯一；同一主机只写一行。
+# 机架：同机架/可用区写相同值，副本会分散到不同机架。
+NODES="
+10.0.0.11  22  controller        1    -
+10.0.0.12  22  controller        2    -
+10.0.0.13  22  controller        3    -
+10.0.0.21  22  broker            101  az1
+10.0.0.22  22  broker            102  az2
+10.0.0.23  22  broker,ui         103  az3
+"
+# 小规模也可 controller 与 broker 同机（combined 模式），3 台即可：
+# 10.0.0.11  22  controller,broker      1  az1
+# 10.0.0.12  22  controller,broker      2  az2
+# 10.0.0.13  22  controller,broker,ui   3  az3

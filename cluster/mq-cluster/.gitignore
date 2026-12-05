@@ -1,0 +1,7 @@
+# 含密码与节点信息，不要提交（示例文件 conf/*.conf.example 照常入库）
+conf/*.conf
+# 渲染产物与状态文件：含自动生成的密码、KRaft 集群 ID、Erlang cookie、自签 CA 私钥。
+# 不入库，但必须和配置文件一起另行备份（丢了就无法再管理已部署的集群）
+build/
+# Kafka 监控用的 jar（render 时下载，或从 OFFLINE_FILES_DIR 复制）
+cache/

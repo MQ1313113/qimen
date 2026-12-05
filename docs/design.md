@@ -1,5 +1,6 @@
-# Qimen 设计方案 v0.5
+# Qimen 设计方案 v0.6
 
+> v0.6（2026-12-05）：§5.5「部署编排」按五套脚本的实际代码重新核对并修订。脚本已入库 `cluster/`、修复缺陷并配了离线回归；修正了 v0.5 里「各包都能直接在节点上渲染」「用 Qimen 的驱动做健康探测」等与实际不符的假设；新增部署状态、主机级资源、三态探测、带参数的命令；迁移之前先做真机验证。
 > v0.5（2026-12-02）：新增 M3.5「部署编排」（§5.5）：把用户现有的五套集群部署脚本抽象成「部署包 + 通用引擎」，面向后续不断新增的产品设计。
 > v0.4（2026-12-02）：M3 数据库客户端详细设计（§5.3.1）；按用户实际连接分布把 ClickHouse 提前到第一批。
 > v0.3（2026-11-30）：按「最好、最兼容、最稳定」复审。修正达梦/Oracle 驱动在 macOS 不可行的问题，引入 JDBC 桥；补充老服务器兼容、凭据主密钥、稳定性与测试策略。
@@ -184,44 +185,89 @@ trait Dialect { fn quote_ident(&str) -> String; fn page_sql(base, order, limit, 
 
 ### 5.5 部署编排（M3.5）
 
-**来源**：用户已有五套集群部署脚本（`服务器底座脚本构建/`：ClickHouse、EMQX、MQ×3、Redis Cluster、MySQL InnoDB Cluster），共约 8800 行 bash。控制机侧约 7700 行（解析 cluster.conf、SSH 下发、渲染、按序启动、等待健康、滚动重启、冒烟），节点侧约 1100 行（node-prepare.sh、agent.sh、模板，在 Linux 节点上跑）。脚本自身说明：**尚未在真实 Linux 集群端到端验证**。
+**来源与现状（2026-12-05）**：用户的五套集群部署脚本已放进仓库 `cluster/`（ClickHouse、EMQX、MQ〔Kafka / RocketMQ / RabbitMQ〕、MySQL InnoDB Cluster、Redis Cluster；原始压缩包保留在 `cluster/*.tar.gz`）。共约 1.03 万行 bash：控制机侧约 7700 行，节点侧约 2600 行（Redis 的节点侧命令是内嵌在控制机脚本里拼出来的，算在控制机侧）。逐个通读后已修掉一批缺陷（某台节点失败却报成功、查询失败被当成「健康」、同一台机器上几套工具互相覆盖 keepalived / Docker / 内核参数等），并配了离线回归 `cluster/tests/run-all.sh`（9 组 373 项：ssh / docker / systemctl 全部换成假的，不连任何主机；原始压缩包在场时还会跑「对照」，证明每个缺陷在原件里确实存在）。
 
-**目标**：后续产品不止这五套。所以不做五个写死的功能，而是做「**部署包（pack）+ 通用引擎**」：新增一个产品 = 写一个包（清单 + 节点侧脚本 + 模板），**不改 Rust、不发新版本**。
+**还没做到的**：五套脚本**都没有在真实 Linux 集群上端到端跑过**。离线回归能证明流程、判断、退出码和报错文案是对的，证明不了 Docker、systemd、keepalived 和各产品本身的行为。真机验证是 M3.5 的第一步，排在引擎之前。
+
+**目标**：后续产品不止这五套。所以不做五个写死的功能，而是做「**部署包（pack）+ 通用引擎**」：新增一个产品 = 写一个包（清单 + 节点侧脚本），**不改 Rust、不发新版本**。
+
+**五套脚本的实际形态**（v0.5 是按印象写的，这里按代码核对过）
+
+| 包 | 部署形态 | 清单里的角色 | 配置在哪里生成 | 控制机上要长期保存的东西 |
+|---|---|---|---|---|
+| ClickHouse | Docker Compose + Keeper + HAProxy + keepalived | `ch` `keeper` `proxy`，可同机；每台带分片 / 副本 / keeper 编号 | 控制机（先 SSH 探测 CPU、内存） | `cluster.conf` 里手填的密码 |
+| EMQX | Docker Compose + HAProxy + keepalived | `emqx`（core / replicant）、`lb` | 控制机 | 自动生成的密码、Erlang cookie、API key |
+| MQ | Docker Compose；RabbitMQ 另有 HAProxy + keepalived | Kafka：`controller` `broker` `ui`；RocketMQ：`namesrv` `broker` `grpc` `dashboard`；RabbitMQ：`rabbit` `proxy` | 控制机 | 密码、Erlang cookie、KRaft 集群 ID、自签 CA 私钥 |
+| MySQL | systemd（二进制包安装）+ Router + keepalived | 实例 `IP:端口` 列表、Router 列表 | **节点**（节点上的 agent 自己探测硬件、生成 my.cnf） | `credentials.conf`、各节点探测结果 |
+| Redis | `docker run`，一台主机多个实例 | 主机列表 + 自动规划的主从分布 | 控制机 | 密码、主从分布表 `topology.txt` |
+
+**v0.5 与实际对不上、这一版修正的地方**
+1. **渲染**：v0.5 以为各包都有模板、可以直接拿到节点上渲染。实际只有 MySQL 在节点上生成配置；其余四套没有独立的模板文件，配置是控制机上的 bash 直接拼出来的，调优参数也在控制机上算。方向不变（在节点上渲染），但迁移时要把这四套的渲染代码挪到节点侧，见下面「节点自渲染」。
+2. **健康探测**：v0.5 打算优先用 Qimen 自己的驱动去探。实际各产品的探测都是在节点上通过 `docker exec <产品自带的命令行>` 做的：Qimen 没有 Kafka / RabbitMQ / EMQX 客户端，不少端口也只对集群内开放。探测改为以节点侧脚本为主。
+3. **命令带参数**：`rolling-upgrade <镜像>`、`restart [目标]`、`switchover IP:端口`、`add-node`、`remove-node … --force`、`recover`、`destroy --purge-data`、`smoke --keep`、`bench …`。v0.5 的命令只是一个按钮。
+4. **一台机器多套集群**：v0.5 没考虑。实际这是缺陷最集中的地方（见「主机级资源」）。
+5. **部署状态**：v0.5 没有这个概念。实际每套脚本都在控制机上留着一份「丢了就再也管不了这套集群」的东西（上表最后一列）。
 
 **原则**
-- 控制机侧逻辑由 Rust 引擎承担（Windows 也能用；复用 russh、跳板、凭据库、隧道池）。节点侧脚本保持 bash，原样复用；**渲染配置在节点上做**（节点探测自己的硬件，用自己的 bash 渲染模板），控制机不需要 bash。
-- 节点 = 连接树里已有的 SSH 连接（凭据、跳板、known_hosts 全部复用）；部署成功后自动生成对应的 Redis / MySQL / ClickHouse 连接。
-- 密码进凭据库，只在推送那一刻解密渲染；不在控制机落盘明文（替代脚本里的 credentials.conf）。
-- 危险步骤（down / destroy / upgrade / purge）走 `NeedsConfirm` 确认框，替代脚本里的 `read -r`。
-- 健康等待优先用 Qimen 自己的驱动探（ClickHouse HTTP、MySQL、Redis），其次 TCP / HTTP / 远程命令退出码。
+- 控制机侧逻辑由 Rust 引擎承担：Windows 也能用，不依赖控制机上的 bash / ssh / openssl 命令行；复用 russh、跳板、凭据库、隧道池。节点侧保持 bash。
+- **节点自渲染**：引擎把「参数 + 清单 + 密钥」经 SSH 标准输入交给每个节点；节点探测自己的硬件，用包里的渲染脚本生成自己那一份配置到暂存目录，再原地同步进部署目录。四套在控制机渲染的包，迁移时把 `lib/render.sh`、`lib/tune.sh` 挪到节点侧——渲染函数本来就是按「第 i 个节点」写的，改动集中在入口。原来的「离线审阅配置」改成：在节点上渲染到暂存目录，把文件清单和内容（密码打码）取回来给用户看，确认后再生效。
+- 节点 = 连接树里已有的 SSH 连接（凭据、跳板、known_hosts 全部复用）。一台主机可以同时担任多个角色，也可以同时属于多个部署。
+- **部署状态进配置库**：自动生成的密码、cookie、集群 ID、CA 私钥、主从分布表等全部存 SQLite，密文用主密钥加密（同 `secrets` 表），随 `.qimen-backup` 一起备份；控制机上不再有明文的 `cluster.conf` / `credentials.conf` / `build/…/state`。密钥只经标准输入下发，不进命令行参数，不进日志（引擎知道所有密钥的值，写日志前逐个替换掉）。个别产品自带工具只能从命令行收密码的，写进该包 README 的「已知限制」。
+- **探测是三态**：健康 / 不健康（带原因）/ 查不出来。「查不出来」一律按不通过处理并如实显示，绝不当成健康——这次修掉的最危险的一类缺陷就是「查询失败 → 当成 0 个未同步分区 → 继续滚动重启」。
+- **先整体检查，再动手**：任何会改动节点的命令，先在所有相关节点上做完只读检查，有一台不通过就一台都不动。
+- 并发、串行、滚动都由引擎调度，包里的脚本只管「在一台节点上做一件事」并如实返回退出码。脚本里自己做并发、自己吞掉失败的那类缺陷从结构上不再出现。
+- 危险步骤（down / destroy / upgrade / purge）走 `NeedsConfirm` 确认框，替代脚本里的 `read -r`；标了「生产环境」的部署，销毁类操作要求输入集群名。
+
+**主机级资源**：一台机器上只有一份的东西，五套脚本原先各管各的。引擎里做成一等概念：包在清单里声明要占用什么；引擎知道每台主机上的全部部署，在规划阶段、动手之前就能发现冲突。节点上的归属标记继续保留，作为第二道防线（防的是 Qimen 之外部署的东西）。
+
+| 资源 | 现在脚本里的约定（已统一） | 引擎里的做法 |
+|---|---|---|
+| keepalived（整机一份 `keepalived.conf`） | 首行 `# managed-by: <工具>/<集群>`。别人的不覆盖、不重启、不停；没有标记的，只有「没在运行 / 里面已是本集群的 VIP / 安装包自带样例」才备份后替换；ClickHouse / EMQX / MQ 去掉 VIP 后自动让出（MySQL 需手工停） | 一台主机只允许一个部署声明 keepalived；VRRP router-id 由引擎在同网段内分配，不会重复 |
+| 保留端口 `ip_local_reserved_ports`（整机一个值） | EMQX / MySQL / Redis 合并写入 `/etc/sysctl.d/99-zz-reserved-ports.conf`；ClickHouse / MQ 目前没有保留自己的监听端口（RocketMQ、RabbitMQ 有几个默认端口落在临时端口范围内） | 引擎取本机所有部署的并集统一写 |
+| `/etc/docker/daemon.json` | 旁路标记 `/etc/docker/.*-managed`，先来的负责，其余不改；Redis 只在文件不存在时写 | 由引擎自带的节点工具统一负责，包只声明需要哪些设置 |
+| 监听端口 | 靠说明文档提醒错开（如三套工具的 HAProxy 状态页默认都是 8405） | 引擎按主机汇总所有部署的端口，重复就报错 |
+| 内核参数 | 各写各的 `/etc/sysctl.d/99-<工具>.conf`，同名参数谁生效取决于执行先后和文件名顺序（如 `somaxconn`、`ip_local_port_range` 各套取值不同） | 同名参数由引擎合并（取更大的上限），取舍不了时提示用户 |
 
 **部署包结构**（一个目录，可 zip；放在应用数据目录 `packs/<id>/`，也可从文件导入）
 
 ```
 clickhouse-cluster/
-  pack.toml          清单：元信息、参数表单、节点角色与约束、步骤流水线、健康探测、产出
-  remote/*.sh        节点侧脚本（原样保留）
-  templates/**       配置模板（在节点上用 envsubst / bash 渲染）
-  README.md          在界面里显示的说明
+  pack.toml          清单：元信息、参数表单、角色与约束、主机级资源、密钥与状态、探测、步骤、命令、产出
+  remote/*.sh        节点侧脚本：初始化、渲染、各个探测、滚动重启前后的钩子
+  templates/**       随包分发的静态文件（SQL、服务单元、配置模板）
+  README.md          在界面里显示的说明（含「已知限制」）
 ```
 
 `pack.toml` 要点（TOML，便于人手写；serde 解析，加载时整体校验并给出中文错误）：
-- `[pack]` id / name / version / products（部署后要生成的连接类型）/ min_qimen。
-- `[[param]]` 表单字段：key、label、type（string / int / bool / password / enum / list / text）、default、required、validate（正则或范围）、group（表单分组）、hint。`password` 类型自动进凭据库。
-- `[[role]]` 角色：id、label、min / max 数量、`odd=true` 这类约束、每个角色额外字段（如 ch 的 shard / replica、keeper 的 id）。跨角色约束用 `[[constraint]]` 写成小表达式（如 `count(keeper) % 2 == 1`、`same_replica_count(ch, shard)`），内置常用谓词，不引入脚本语言。
-- `[[step]]` 流水线：id、label、`on`（角色选择器）、`mode`（serial / parallel / rolling）、`action`（`run` 远程脚本 / `push` 文件目录 / `render` 节点上渲染 / `wait` 探测 / `confirm` / `local_sql` 用驱动执行 SQL）、`env`（传给节点的变量，可引用参数、节点属性、同角色节点列表）、`wait`（成功条件与超时）、`danger=true`、`continue_on_error`。
-- `[[command]]` 把步骤编成用户可点的命令：install、status、restart、upgrade、down、smoke …（对应现有脚本的子命令）。
+- `[pack]` id / name / version / products（部署后要生成的连接类型）/ min_qimen / verified（在哪些系统上端到端验证过；空着的包在界面上标「未经真机验证」）。
+- `[[param]]` 表单字段：key、label、type（string / int / bool / password / enum / list / text）、default、required、validate（正则或范围）、group（表单分组）、hint。`password` 类型进凭据库；留空时由引擎按 `gen`（随机密码 / 十六进制 / KRaft 集群 ID 等）生成一次并存入部署状态，之后保持不变。
+- `[[role]]` 角色：id、label、min / max 数量、`odd=true` 这类约束、每个角色的额外字段（如 ch 的 shard / replica、keeper 的 id、Kafka 的机架）。一台主机可担任多个角色；MySQL / Redis 这种「一台主机多个实例」用端口列表展开。跨角色约束用 `[[constraint]]` 写成小表达式（如 `count(keeper) % 2 == 1`、`same_replica_count(ch, shard)`），内置常用谓词，不引入脚本语言。
+- `[[claim]]` 主机级资源声明：keepalived、保留端口、监听端口、Docker 设置、内核参数（见上表）。
+- `[[state]]` 步骤产出、需要长期保存的值（如 Redis 的主从分布表）：节点脚本按 `key=value` 输出，引擎存入部署状态，后续步骤可引用。
+- `[[probe]]` 探测：节点脚本 + 超时。退出码约定：0 健康；1 不健康，标准输出是给用户看的原因；其他（含超时、输出不合约定）一律算「查不出来」。
+- `[[step]]` 流水线：id、label、`on`（角色选择器）、`mode`（serial / parallel / rolling）、`action`（`run` 远程脚本 / `push` 文件目录 / `render` 节点自渲染 / `wait` 探测 / `confirm` / `local_sql` 用驱动执行 SQL）、`env`（传给节点的变量，可引用参数、节点属性、同角色节点列表、部署状态）、`precheck`（只读检查，全部节点通过才开始）、`danger=true`、`continue_on_error`。
+- 滚动（`mode = "rolling"`）另有：`order`（按探测返回的当前身份排序，如 follower 先、leader 最后；RocketMQ 每组先从后主）、`before` / `after` 钩子（如 RabbitMQ 的 drain / revive）、`gate`（每处理完一台必须满足的探测，如 Kafka 未同步分区归零、ClickHouse 复制追平）、`settle`（额外等待秒数）、`force` 可跳过开始前的检查但不跳过 `gate`。
+- `[[command]]` 把步骤编成用户可点的命令：install、status、restart、upgrade、down、smoke …（对应现有脚本的子命令）。命令可带自己的参数表单（镜像、目标节点、`force`、`purge`）。
 - `[outputs]` 部署完成要展示的入口信息、要自动创建的连接（host / port / 用户名 / 密码参数引用）。
 
 **引擎（Rust，`src-tauri/src/deploy/`）**
-- `pack.rs` 解析与校验；`inventory.rs` 部署清单（存 SQLite，含参数值；密码存 secrets 表）；`runner.rs` 步骤运行器：按 mode 调度，每节点独立日志流（Tauri Channel），失败即停、可从失败步骤重跑、可取消（kill 远程进程）、幂等重入；`transport.rs` 基于 russh 的执行 / 推送（替代 rsh / rscript / rpush_dir，脚本经 stdin 送入 `bash -s`，目录用 tar 流）；`probe.rs` 健康探测。
-- 滚动模式：逐节点执行，每台执行完等 `wait` 条件满足再下一台；角色内可指定顺序（如 keeper 先 follower 后 leader，由脚本在节点上判断角色后返回标记）。
+- `pack.rs` 解析与校验；`inventory.rs` 部署清单与部署状态（存 SQLite，密文进 secrets 表）；`claims.rs` 主机级资源汇总与冲突检查；`runner.rs` 步骤运行器：按 mode 调度，每节点独立日志流（Tauri Channel），失败即停、可从失败步骤重跑、可取消（kill 远程进程）、幂等重入；`transport.rs` 基于 russh 的执行 / 推送（替代 rsh / rscript / rpush_dir：脚本经 stdin 送入 `bash -s`，目录用 tar 流，非 root 账号走免密 sudo）；`probe.rs` 三态探测。
+- `toolkit/`：引擎自带的节点侧小工具，对应现在几个包里各有一份、内容几乎相同的脚本——配置目录原地同步（已有目录不删不重建；按单个文件挂进容器的文件原地改写）、keepalived 归属检查与启停、保留端口合并、Docker 设置。收成一份，包直接引用。
+- CA 与节点证书用 Rust 生成（rcgen，底层 ring），不调用 openssl 命令行；CA 私钥存部署状态。
+- 离线环境：镜像包、安装包、jar 等登记为部署的「附件」，带 sha256，由引擎流式传到节点；下载或复制到一半的文件不会被当成可用。
 
-**界面**：左侧栏新增「部署」分区。一个部署 = 选包 + 填参数 + 从连接树勾选 SSH 连接并指派角色（拓扑约束实时校验、画出拓扑图）→ 命令按钮（安装 / 状态 / 滚动重启 / 升级 / 停止）→ 步骤面板（每步每节点状态、日志、耗时）→ 完成后展示入口与一键建连接。「包管理」页：已装的包、导入 zip、查看 README、校验结果。
+**界面**：左侧栏新增「部署」分区。一个部署 = 选包 + 填参数 + 从连接树勾选 SSH 连接并指派角色（拓扑约束和主机级资源冲突实时校验、画出拓扑图）→ 命令按钮（安装 / 状态 / 滚动重启 / 升级 / 停止）→ 步骤面板（每步每节点状态、日志、耗时；探测结果区分「不健康」和「查不出来」）→ 完成后展示入口与一键建连接。「包管理」页：已装的包、导入 zip、查看 README、校验结果、是否经过真机验证。
 
-**迁移现有五套脚本**：把每套的控制机侧 deploy.sh 翻译成 `pack.toml` 的步骤（命令结构一一对应），节点侧脚本和模板原样搬入 `remote/`、`templates/`，模板里的 `$VAR` 改由节点上渲染。顺序：ClickHouse（结构最干净、Qimen 有驱动可探测）→ EMQX、MQ（同形态）→ Redis → MySQL（mysqlsh 在节点上跑，switchover / recover 做成独立命令）。
+**迁移顺序**
+0. **先真机验证现有脚本**：在真实节点上把 `cluster/` 里的五套 bash 脚本原样跑通，把离线测不到的问题修完。这一步不依赖引擎。
+1. 引擎骨架 + 节点工具 + ClickHouse 包（结构最干净；Qimen 有驱动，部署完可以从本机连一次做验证）。
+2. EMQX、MQ（同一种形态：Compose + HAProxy + keepalived）。
+3. Redis（主从规划挪到节点上算，结果存部署状态）。
+4. MySQL（本来就是节点 agent 形态，改动最小；switchover / recover / add-node / remove-node 做成带参数的命令）。
 
-**前置**：需要真实 Linux 测试节点（本机 Docker 不可用）。建议云上 3 台最小规格 + 1 台做代理，或本机 multipass 起 3 台 Ubuntu 虚拟机。引擎的单元测试用本机 sshd 即可；包的端到端测试必须在真实节点上跑。
+每迁一个包，用同一份参数分别跑 bash 版和包版，逐个文件对比两边生成的配置，完全一致才算迁完；包自己的节点脚本继续用 `cluster/tests/` 这套离线回归守着。
+
+**前置**：需要 3～4 台真实 Linux 测试机（本机 Docker 不可用），建议 4 核 8G 以上，最好同时有 CentOS / Rocky 系和 Ubuntu 系。VIP 漂移要在同一个二层网段里才能验证（本地虚拟机或物理机可以；云主机一般不行，除非用云厂商的 HAVIP），其余部分云主机即可。引擎的单元测试用本机 sshd；包的端到端测试必须在真实节点上跑。
 
 ## 6. 安全
 - 密码、私钥口令只存系统凭据库；SQLite 中只存引用 ID
@@ -256,7 +302,7 @@ clickhouse-cluster/
 | M1 SSH ✅ | 终端、四种认证、主机指纹、多级跳板、旧算法兼容、编码、背压、端口转发、共享连接池、SFTP（队列 / 续传 / 递归 / GBK 文件名 / 被动跟随目录）、自动重连、分屏、设置页、rz/sz、导入 ssh config / Xshell / MobaXterm、加密备份 | 2026-12-01 完成；多会话广播、会话恢复留在 M5 |
 | M2 Redis ✅ | 浏览/编辑/命令行，支持走 SSH 隧道；新建键、JSON、右键、TTL 倒计时、大 key 筛选、批量删除、补全、生产保护 | 2026-12-01 完成；集群 / 哨兵 / INFO 面板留后 |
 | M3 DB 第一批 | **MySQL / MariaDB、ClickHouse** 先行（用户现有连接最多），然后 PostgreSQL（含人大金仓）、SQLite、SQL Server | 日常查询可用 |
-| M3.5 部署编排 | 通用部署引擎 + 部署包格式；首批包：ClickHouse → EMQX / MQ（Kafka、RocketMQ、RabbitMQ）→ Redis → MySQL；用户后续自行新增产品只写包不改 Rust | 在 Qimen 里一键部署 / 滚动重启 / 升级 / 看状态 |
+| M3.5 部署编排 | **先在真实节点上验证 `cluster/` 里的五套脚本**，再做通用部署引擎 + 部署包格式；首批包：ClickHouse → EMQX / MQ（Kafka、RocketMQ、RabbitMQ）→ Redis → MySQL；用户后续自行新增产品只写包不改 Rust | 在 Qimen 里一键部署 / 滚动重启 / 升级 / 看状态 |
 | M4 DB 第二批 | MongoDB、**JDBC 桥** + Oracle、达梦、自定义 JDBC、内置/JDBC 切换 | 数据库全覆盖 |
 | M5 打磨 | 表设计器、导入导出、会话导入、rz/sz、签名公证、自动更新 | 1.0 |
 
@@ -278,3 +324,6 @@ Qimen/
 1. 是否有 Apple 开发者账号（$99/年，用于签名公证）和 Windows 代码签名证书？没有的话前期可以先出未签名包自用。
 2. 达梦、Oracle 需要支持的具体版本（影响驱动选型，例如达梦 DM8、Oracle 11g 还是 19c+）。
 3. 是否需要多设备间同步连接配置（目前列为不做）。
+4. 部署编排：自动生成的密码怎么交到用户手里。Kafka / RabbitMQ / EMQX 这些 Qimen 没有客户端的产品，用户要把密码填进自己的应用。建议做法：点「复制」时由后端直接写入系统剪贴板、30 秒后清空，明文不经过前端，不违反「明文只进不出」。
+5. `cluster/` 是否提交进 git（目前未跟踪；各包的 `.gitignore` 已排除含密码的文件和渲染产物）。
+6. 部署编排的测试机用云主机还是本地虚拟机（VIP 漂移只能在同一个二层网段里验证）。

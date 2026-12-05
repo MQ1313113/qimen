@@ -1,0 +1,21 @@
+#!/bin/bash
+# 假 systemctl：记日志；Docker 是否在运行、reload 是否有效，由节点根目录下的状态文件决定
+echo "systemctl $*" >> "$FAKE_LOG"
+load_mirrors() { # 模拟 dockerd 读 daemon.json：把 registry-mirrors 记成「已生效」（地址末尾补 /，和真的 docker info 一样）
+  local f=$FAKE_ROOT/etc/docker/daemon.json
+  if [ -s "$f" ]; then
+    sed -n 's/.*"registry-mirrors": *\[\(.*\)\].*/\1/p' "$f" | tr -d '"' | tr ',' '\n' | awk 'NF{sub(/\/*$/, "/"); printf "%s ", $0}' > "$FAKE_ROOT/docker_active_mirrors"
+  else
+    : > "$FAKE_ROOT/docker_active_mirrors"
+  fi
+}
+case "$*" in
+  "is-active -q docker") [ -f "$FAKE_ROOT/docker_running" ]; exit $? ;;
+  "is-active -q firewalld") [ -f "$FAKE_ROOT/firewalld_running" ]; exit $? ;;
+  "reload docker")
+    [ -f "$FAKE_ROOT/reload_unsupported" ] && exit 1
+    [ -f "$FAKE_ROOT/reload_noop" ] || load_mirrors
+    exit 0 ;;
+  "restart docker" | "start docker") : > "$FAKE_ROOT/docker_running"; load_mirrors; exit 0 ;;
+esac
+exit 0

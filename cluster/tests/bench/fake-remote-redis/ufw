@@ -1,0 +1,7 @@
+#!/bin/bash
+if [ "${1:-}" = status ]; then
+  if [ -f "$FAKE_ROOT/ufw_active" ]; then echo "Status: active"; else echo "Status: inactive"; fi
+  exit 0
+fi
+echo "ufw $*" >> "$FAKE_LOG"
+exit 0

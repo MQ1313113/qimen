@@ -1,0 +1,26 @@
+# 由 mysql-cluster/deploy.sh 生成。实例名 %i = 端口，配置文件 @DATA_ROOT@/<端口>/my.cnf
+[Unit]
+Description=MySQL Server instance %i (mysql-cluster)
+After=network-online.target disable-thp.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=mysql
+Group=mysql
+ExecStart=@BASE_DIR@/bin/mysqld --defaults-file=@DATA_ROOT@/%i/my.cnf
+# 让 mysqld 支持 RESTART 语句：clone 方式加节点、MySQL Shell 修改配置后都依赖它自动重启
+Environment=MYSQLD_PARENT_PID=1
+Restart=on-failure
+RestartPreventExitStatus=1
+RestartSec=5
+# 大 buffer pool 的崩溃恢复 / 关闭刷脏可能很慢
+TimeoutStartSec=900
+TimeoutStopSec=900
+LimitNOFILE=1048576
+LimitNPROC=65535
+# 内存紧张时优先杀别的进程
+OOMScoreAdjust=-800
+
+[Install]
+WantedBy=multi-user.target

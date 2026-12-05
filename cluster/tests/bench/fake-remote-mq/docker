@@ -1,0 +1,29 @@
+#!/bin/bash
+# 假 docker（MQ 回归）
+#   exec <容器> bash -c <命令>：真正执行这条命令，这样命令里的管道（比如原件的 "| grep -c Partition: || true"）
+#     和真实环境里表现一致。执行前做两件事，模拟“在容器里”：
+#       - 把 compose 文件里给容器配的 KAFKA_* 环境变量带进来（docker exec 会继承容器的环境变量）
+#       - /opt/kafka/bin 换成假 Kafka 命令行目录；RabbitMQ 的命令行工具从假目录里找
+#   其余：compose / inspect / --version / load 按固定方式应答并记日志
+s="$FAKE_STATE/$FAKE_HOST"
+if [ "${1:-}" = exec ] && [ "${3:-}" = bash ] && [ "${4:-}" = -c ]; then
+  c=$2; cmd=${5:-}
+  echo "$FAKE_HOST docker exec $c: $cmd" >> "$FAKE_LOG"
+  for f in "$FAKE_ROOT"/opt/mq/*/docker-compose.yml; do
+    [ -f "$f" ] || continue
+    for v in KAFKA_OPTS KAFKA_HEAP_OPTS KAFKA_JVM_PERFORMANCE_OPTS; do
+      val=$(/usr/bin/sed -n "s/^ *$v: \"\\(.*\\)\"\$/\\1/p" "$f" | head -1)
+      [ -z "$val" ] || export "$v=$val"
+    done
+  done
+  cmd=${cmd//\/opt\/kafka\/bin/$FAKE_KAFKA_BIN}
+  PATH="$FAKE_RABBIT_BIN:$PATH" exec /bin/bash -c "$cmd"
+fi
+echo "$FAKE_HOST docker $*" >> "$FAKE_LOG"
+case "${1:-} ${2:-}" in
+  "compose "*) exit 0 ;;
+  "inspect -f") if [ -f "$s.unhealthy" ]; then echo unhealthy; else echo healthy; fi ;;
+  "--version ") echo "Docker version 27.3.1, build ce12230" ;;
+  "load "*) cat >/dev/null ;;
+  *) exit 0 ;;
+esac

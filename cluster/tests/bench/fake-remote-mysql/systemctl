@@ -1,0 +1,9 @@
+#!/bin/bash
+# 假 systemctl：所有调用记日志；is-active 只有在状态目录里有 <主机>.active.<服务名> 时才算运行中
+echo "${FAKE_HOST:-local} systemctl $*" >> "$FAKE_LOG"
+case " $* " in
+  *" is-active "*)
+    for a in "$@"; do unit=$a; done
+    [ -f "$FAKE_STATE/$FAKE_HOST.active.$unit" ]; exit $? ;;
+esac
+exit 0

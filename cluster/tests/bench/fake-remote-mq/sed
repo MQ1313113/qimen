@@ -1,0 +1,4 @@
+#!/bin/bash
+# 节点是 Linux（GNU sed：sed -i 脚本 文件）；本机是 macOS（BSD sed：sed -i '' 脚本 文件）
+if [ "${1:-}" = -i ]; then shift; exec /usr/bin/sed -i '' "$@"; fi
+exec /usr/bin/sed "$@"

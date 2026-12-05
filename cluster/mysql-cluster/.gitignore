@@ -1,0 +1,9 @@
+# 含真实节点与密码
+cluster.conf
+credentials.conf
+# 运行产物
+logs/
+.state/
+# 安装包体积大，不入库（保留说明文件）
+packages/*
+!packages/README.md

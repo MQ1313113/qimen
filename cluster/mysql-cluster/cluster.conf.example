@@ -1,0 +1,99 @@
+# =====================================================================
+#  MySQL InnoDB Cluster 部署配置（bash 语法）
+#  复制为 cluster.conf 后修改：cp cluster.conf.example cluster.conf
+# =====================================================================
+
+# ---------------- 集群拓扑 ----------------
+# 集群名：字母数字开头，只含字母数字 _ . -
+CLUSTER_NAME="prod_cluster"
+
+# 数据库实例：IP:端口，空格分隔。必须是 IP（不要写主机名）。
+#   - 至少 3 个，建议奇数（3/5/7），组复制上限 9 个
+#   - 第一个实例作为初始主节点
+#   - 同机多实例：同一个 IP 写不同端口，例如
+#       DB_NODES="10.0.0.11:3306 10.0.0.11:3307 10.0.0.11:3308"
+#     这种情况只能防"实例挂掉"，防不了"整台机器挂掉"；生产建议至少 3 台机器
+#   - 端口范围 1025-35535（mysqlx 端口 = 端口+30000，管理端口 = 端口+20000，仅本机访问）
+DB_NODES="10.0.0.11:3306 10.0.0.12:3306 10.0.0.13:3306"
+
+# MySQL Router 节点（IP，空格分隔），可以和数据库同机。
+#   建议 2 台，配合 VIP 做高可用；也可以把 Router 部署在每台应用服务器上（应用连 127.0.0.1:6446）
+#   留空则不部署 Router（应用自行连主库，不推荐）
+ROUTER_NODES="10.0.0.11 10.0.0.12"
+
+# VIP（可选，需 ROUTER_NODES >= 2 且在同一个二层网段）。
+#   公有云（阿里云/腾讯云/华为云等）的 VPC 一般不支持 VRRP，请留空，改用云厂商 HAVIP 或内网负载均衡
+#   一台机器只能给一套集群做 VIP：Router 机器的 keepalived 已被别的集群占用，或者正带着一份来历不明的配置在运行时，
+#   precheck / vip 会报错停下，不会覆盖（规则见 README「已知限制」）
+VIP=""
+VIP_IFACE=""          # 绑定 VIP 的网卡，留空自动取 Router 节点 IP 所在网卡；填了就必须是各 Router 机器上都存在的网卡名（precheck / vip 会检查）
+VIP_PREFIX=""         # VIP 掩码位数，留空取网卡掩码
+VRRP_ROUTER_ID=53     # 同一网段内多套 keepalived 时必须唯一（1-255）。其他工具的默认值：ClickHouse 51、EMQX 52、MQ 60/61
+
+# ---------------- SSH（中控机 → 各节点） ----------------
+SSH_USER="root"       # 非 root 用户需要免密 sudo
+SSH_PORT=22
+SSH_KEY=""            # 私钥路径，留空用默认 ~/.ssh/id_*
+SSH_PASSWORD=""       # 不推荐；需要安装 sshpass。推荐 ssh-copy-id 配置免密
+
+# ---------------- 安装 ----------------
+# auto   : packages/ 里有安装包就用，没有就联网下载（中控机下载失败时改由节点自己下载）
+# offline: 只用 packages/ 里的安装包（见 packages/README.md）
+# online : 总是联网下载（已下载过的不会重复下载）
+INSTALL_MODE="auto"
+MYSQL_VERSION="8.4.6"                            # Server / Shell / Router 统一版本，建议 8.4 LTS
+# 下载源：依次尝试 $MYSQL_MIRROR/<MySQL-8.4|MySQL-Shell|MySQL-Router>/<文件> → 官方 CDN → 官方归档（含全部历史版本）
+# 内网有镜像时改成镜像地址（目录结构需与官方 CDN 一致）
+MYSQL_MIRROR="https://cdn.mysql.com/Downloads"
+OPT_DIR="/opt/mysql"                             # 软件解压目录（以及节点上的安装包缓存 $OPT_DIR/packages）
+BASE_DIR="/usr/local/mysql"                      # 指向当前版本的软链接
+DATA_ROOT="/data/mysql"                          # 每个实例: $DATA_ROOT/<端口>/{data,binlog,relaylog,log,tmp,run}
+ROUTER_DIR="/data/mysqlrouter"
+
+# ---------------- 账号 ----------------
+# 留空的密码会自动生成并保存到 credentials.conf（权限 600，请妥善保管）
+# 只允许字母数字和 _@#%^*+=.,:~!-，长度 8-64
+# 注意：集群部署后再改这里的密码不会同步到数据库，需要手工 ALTER USER
+ROOT_PASSWORD=""                 # root@localhost，只能在本机通过 socket 登录
+CLUSTER_ADMIN_USER="clusteradmin"
+CLUSTER_ADMIN_PASSWORD=""
+ADMIN_HOST="%"                   # 管理账号的允许来源，建议收紧到内网段，例如 "10.0.0.%"
+ROUTER_USER="mysqlrouter"
+ROUTER_PASSWORD=""
+# 业务库和账号（可选）。APP_USER 留空则不创建
+APP_DB=""
+APP_USER=""
+APP_PASSWORD=""
+APP_HOST="%"
+
+# ---------------- 数据库参数 ----------------
+# 未填写的项按每台机器的 CPU / 内存 / 磁盘类型 / 本机实例数自动计算
+LOWER_CASE_TABLE_NAMES=0         # 0 区分表名大小写 / 1 不区分。只能在初始化时设定，之后不能改！
+DEFAULT_TIME_ZONE="+08:00"
+CHARACTER_SET="utf8mb4"
+COLLATION="utf8mb4_0900_ai_ci"
+TRANSACTION_ISOLATION="READ-COMMITTED"   # 高并发推荐 RC（减少间隙锁），要保持 MySQL 默认改为 REPEATABLE-READ
+BINLOG_EXPIRE_DAYS=7
+INSTANCE_MEM_MB=""               # 每个实例可用内存（MB），留空自动：（总内存 - 系统预留）/ 本机实例数
+DISK_TYPE=""                     # nvme | ssd | hdd，留空自动探测（虚拟机磁盘常被误报为 hdd，可在此纠正）
+MAX_CONNECTIONS=""               # 留空按内存估算（300-8000）
+ROUTER_MAX_CONNECTIONS=20000     # Router 总连接上限（Router 默认只有 512，高并发必须调大）
+
+# 组复制
+MGR_CONSISTENCY="BEFORE_ON_PRIMARY_FAILOVER"   # 切主后新主应用完积压事务再接受读写，保证读到最新数据
+MGR_EXPEL_TIMEOUT=5              # 节点失联多少秒后被踢出（越小切换越快，网络抖动大时适当调大）
+MGR_AUTO_REJOIN_TRIES=3          # 被踢出后自动重新加入的次数
+
+# 追加到 [mysqld] 末尾的自定义参数，会覆盖上面自动计算的同名参数，每行一个
+MYCNF_EXTRA=""
+# 例如:
+# MYCNF_EXTRA="
+# long_query_time = 0.5
+# max_allowed_packet = 256M
+# "
+
+# ---------------- 操作系统 ----------------
+OS_TUNE=1                        # 1 = 内核参数 / THP / limits / IO 调度器调优；0 = 跳过（端口保留仍会配置）
+FIREWALL_ACTION="open"           # open = 在 firewalld / ufw 中放行所需端口；skip = 不动防火墙
+SELINUX_ACTION="permissive"      # permissive = SELinux 改为宽容模式；skip = 不动
+PARALLEL=1                       # 1 = 多台机器并行安装

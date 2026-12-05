@@ -1,0 +1,8 @@
+#!/bin/bash
+# 假 sysctl：-n net.ipv4.ip_local_reserved_ports 读「内核当前值」文件；其余只记日志
+if [ "${1:-}" = -n ] && [ "${2:-}" = net.ipv4.ip_local_reserved_ports ]; then
+  cat "$FAKE_ROOT/kernel_reserved_ports" 2>/dev/null
+  exit 0
+fi
+echo "${FAKE_HOST:-local} sysctl $*" >> "$FAKE_LOG"
+exit 0

@@ -1,0 +1,6 @@
+#!/bin/bash
+# 假 ip：`ip link show <网卡>` 是否成功取决于 $FAKE_ROOT/sys/class/net/<网卡> 是否存在；
+#        `ip -o -4 addr show` 回答本机地址就是 $FAKE_HOST
+if [ "${1:-}" = link ] && [ "${2:-}" = show ]; then [ -e "$FAKE_ROOT/sys/class/net/${3:-}" ]; exit $?; fi
+case "$*" in *"addr show"*) echo "2: eth0    inet $FAKE_HOST/24 brd 10.0.0.255 scope global eth0\\       valid_lft forever preferred_lft forever" ;; esac
+exit 0

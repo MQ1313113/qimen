@@ -1,0 +1,26 @@
+#!/bin/bash
+# 假 docker：
+#   info / version：给 os_tune.sh 用
+#   exec <容器> sh -c <脚本> sh <主机> <端口> <redis-cli 参数…>：按状态文件模拟 redis-cli 的应答
+case "${1:-}" in
+  info) cat "$FAKE_ROOT/docker_active_mirrors" 2>/dev/null; exit 0 ;;
+  version) echo 27.3.1; exit 0 ;;
+  exec)
+    shift 2                                   # exec <容器>
+    [ "${1:-}" = sh ] && [ "${2:-}" = -c ] || exit 0
+    shift 4                                   # sh -c <脚本> sh
+    h=${1:-}; p=${2:-}
+    [ $# -ge 2 ] && shift 2
+    echo "$FAKE_HOST redis-cli $h:$p $*" >> "$FAKE_LOG"
+    if [ -f "$FAKE_STATE/$h.$p.down" ]; then echo "Could not connect to Redis at $h:$p: Connection refused" >&2; exit 1; fi
+    case "$*" in
+      ping) echo PONG ;;
+      "cluster info") cat "$FAKE_FIX/redis-cluster-info" ;;
+      "cluster nodes") [ -f "$FAKE_STATE/cluster_nodes_fail" ] && { echo "ERR 模拟的意外失败" >&2; exit 1; }; cat "$FAKE_STATE/cluster-nodes" ;;
+      info | "info replication")
+        if [ "$p" = 7000 ]; then echo "role:master"; else printf 'role:slave\nmaster_host:10.0.0.11\nmaster_port:7000\nmaster_link_status:up\n'; fi
+        printf 'loading:0\nused_memory_human:1.50M\nmaxmemory_human:4.00G\nconnected_clients:3\ninstantaneous_ops_per_sec:12\n' ;;
+    esac
+    exit 0 ;;
+esac
+exit 0

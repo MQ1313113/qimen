@@ -1,0 +1,53 @@
+# =============================================================================
+# Redis Cluster 部署配置
+# 用法：cp cluster.conf.example cluster.conf，修改后执行 ./deploy.sh plan 查看分布，再 ./deploy.sh all
+# 本文件会被 bash source（等号两边不能有空格）。留空的项会自动计算。
+# =============================================================================
+
+CLUSTER_NAME=redis-cluster          # 容器名前缀与输出目录名；同一批主机可部署多套集群（端口错开）
+
+# ---------- 主机 ----------
+# 集群内网 IP（Redis 绑定和节点间通信用）。至少 3 台才能做到"任意一台宕机不影响服务"
+HOSTS=(10.0.0.11 10.0.0.12 10.0.0.13)
+# 控制机 SSH 连接地址，与 HOSTS 一一对应；不写则与 HOSTS 相同（例如走公网/跳板时才需要）
+# SSH_HOSTS=(1.2.3.4 1.2.3.5 1.2.3.6)
+SSH_USER=root                       # 非 root 用户需要免密 sudo（sudo -n）
+SSH_PORT=22
+SSH_KEY=~/.ssh/id_rsa               # 留空则使用 ssh 默认密钥 / agent
+
+# ---------- 拓扑 ----------
+MASTERS=3                           # 分片数（主节点数），最少 3；写入量/内存不够时增加
+REPLICAS_PER_MASTER=1               # 每个主节点的从节点数；1 = 3主3从，2 = 更高可用、更多读副本
+BASE_PORT=7000                      # 每台主机实例端口从这里递增；集群总线端口 = 端口 + 10000
+
+# ---------- 镜像 ----------
+REDIS_IMAGE=redis:7.4               # 可换成私有仓库地址，如 harbor.example.com/library/redis:7.4
+IMAGE_TAR=""                        # 离线部署：docker save redis:7.4 -o redis-7.4.tar 后填写该文件路径
+REDIS_UID=999                       # 镜像内 redis 用户 UID（官方镜像为 999）
+
+# ---------- 安全 ----------
+REDIS_PASSWORD=""                   # 留空自动生成 32 位强密码，保存在 output/<集群名>/credentials
+DISABLE_COMMANDS="FLUSHALL FLUSHDB KEYS"   # 禁用的危险命令，空格分隔；不需要禁用就设为空 ""
+
+# ---------- 内存 ----------
+MAXMEMORY_PER_NODE=""               # 单实例内存上限，如 8gb；留空 = 主机内存 × MEM_RATIO ÷ 该机实例数
+MEM_RATIO=0.6                       # 自动计算时 Redis 可用的主机内存比例，其余留给 fork、复制缓冲和系统
+MEM_LIMIT_FACTOR=1.5                # 容器内存上限 = maxmemory × 该系数（0 = 不限制）
+MAXMEMORY_POLICY=allkeys-lru        # 纯缓存用 allkeys-lru/allkeys-lfu；当数据库用（不允许丢数据）改 noeviction
+
+# ---------- 持久化 ----------
+PERSISTENCE=both                    # both = AOF(everysec)+RDB（推荐）；aof；rdb；none = 纯缓存不落盘
+DATA_DIR=/data/redis-cluster        # 节点上的数据目录，建议放在 SSD/NVMe 独立数据盘
+
+# ---------- 性能 ----------
+IO_THREADS=""                       # 留空自动：每实例分到的 CPU 核数 < 4 时为 1，否则为核数/2（最多 8）
+MAXCLIENTS=50000
+
+# ---------- 系统 ----------
+INSTALL_DOCKER=yes                  # 节点未装 Docker 时自动安装
+DOCKER_REPO=https://download.docker.com    # 国内可用 https://mirrors.aliyun.com/docker-ce
+REGISTRY_MIRROR=""                  # 镜像加速，空格分隔；仅在节点没有 /etc/docker/daemon.json 时写入，写入后热加载生效（不重启 Docker）
+OS_TUNE=yes                         # 内核参数、关闭透明大页、预留端口
+FIREWALL_MANAGE=yes                 # firewalld/ufw 运行时自动放行端口（未运行则跳过）
+ALLOW_CIDR=""                       # 允许访问数据端口的客户端网段，空格分隔，如 "10.0.0.0/8"；留空 = 只允许集群主机（集群主机之间始终互通，不用写进来）
+TZ_NAME=Asia/Shanghai

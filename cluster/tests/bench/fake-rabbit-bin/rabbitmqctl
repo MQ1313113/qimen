@@ -1,0 +1,3 @@
+#!/bin/bash
+# 假 rabbitmqctl：enable_feature_flag 等成功
+exit 0

@@ -1,0 +1,78 @@
+# =============================================================================
+# RocketMQ 5.x 高可用集群配置（NameServer 内嵌 Controller，broker 自动主从切换）
+# 用法：cp conf/rocketmq.conf.example conf/rocketmq.conf，修改后执行 ./mq.sh rocketmq all
+# =============================================================================
+
+CLUSTER_NAME=rmq_prod                   # 即 brokerClusterName
+
+# ---------- 镜像 ----------
+ROCKETMQ_IMAGE=apache/rocketmq:5.3.2
+DASHBOARD_IMAGE=apacherocketmq/rocketmq-dashboard:2.0.0
+
+# ---------- 部署目录 ----------
+BASE_DIR=/opt/mq/rocketmq                  # 节点上的 compose 与配置目录
+DATA_DIR=/data/rocketmq                    # 数据目录（建议独立 SSD/NVMe 数据盘）
+TZ_NAME=Asia/Shanghai
+# 与其他服务（如另一套 MQ）同机部署时，本产品可使用的内存百分比（10~100），调优参数按此折算
+MEM_SHARE=100
+
+# ---------- 国内环境：Docker 安装源与镜像加速 ----------
+DOCKER_REPO=https://mirrors.aliyun.com/docker-ce   # 官方源用 https://download.docker.com
+REGISTRY_MIRROR=""                                 # 如 https://docker.m.daocloud.io，多个用空格分隔
+# 离线模式：目录内放 `docker save` 导出的 *.tar，push 时分发到各节点 docker load
+OFFLINE_IMAGES_DIR=""
+
+# ---------- SSH ----------
+SSH_USER=root                           # 非 root 用户需要免密 sudo
+SSH_KEY=~/.ssh/id_rsa
+
+# ---------- TLS（可选） ----------
+TLS_ENABLE=0                            # 1=启用；默认自动生成自签 CA（build/<集群>/tls/ca.crt 发给客户端）
+TLS_CA_CERT=""                          # 使用企业 CA 时填写 CA 证书与私钥路径
+TLS_CA_KEY=""
+TLS_EXTRA_SANS=""                       # 证书额外 SAN，如 VIP 或域名："10.0.0.100 mq.example.com"
+RMQ_TLS_MODE=permissive                 # permissive=明文与 TLS 都接受；enforcing=只接受 TLS
+
+# ---------- 账号（ACL 2.0；留空=首次 render 自动生成） ----------
+ADMIN_USER=rocketmq                     # 超级用户（broker 内部组件、mqadmin、dashboard 使用）
+ADMIN_PASSWORD=""
+APP_USER=app                            # 业务账号：全部 Topic 收发、全部消费组
+APP_PASSWORD=""
+UI_USER=admin                           # dashboard 登录
+UI_PASSWORD=""
+
+# ---------- 端口 ----------
+NAMESRV_PORT=9876
+CONTROLLER_PORT=9878                    # 内嵌 Controller（DLedger）
+BROKER_PORT=10911                       # 另占用 BROKER_PORT-2（10909）
+HA_PORT=10912                           # 主从复制
+METRICS_PORT=5557                       # broker Prometheus 指标
+GRPC_PORT=8081                          # Proxy gRPC（5.x 客户端）
+PROXY_REMOTING_PORT=8082                # Proxy Remoting
+PROXY_METRICS_PORT=5558
+DASHBOARD_PORT=8180
+
+# ---------- 可靠性与存储 ----------
+MIN_INSYNC_REPLICAS=1                   # 同步副本收缩下限；组内只剩 1 台时仍可写（设为 2 则必须 2 副本才可写）
+FILE_RESERVED_HOURS=72                  # 消息保留小时
+DELETE_WHEN=04                          # 每天几点清理过期文件
+DISK_MAX_USED_RATIO=85                  # 磁盘使用率超过此值拒绝写入
+MAX_MESSAGE_SIZE=4194304
+AUTO_CREATE_TOPIC=false
+
+# ---------- 调优（留空=按节点硬件自动计算） ----------
+BROKER_HEAP_MB=""                       # 默认 内存 25%，[2G, 16G]；直接内存 15%，[1G, 8G]
+NAMESRV_HEAP_MB=""                      # 默认 内存 4%，[1G, 2G]
+PROXY_HEAP_MB=""
+METRICS_ENABLE=1
+
+# ---------- 节点清单 ----------
+# 每行：主机(内网IP)  SSH端口  角色(逗号分隔: namesrv,broker,grpc,dashboard)  broker组名
+# 要求：namesrv 奇数且 >=3；每个 broker 组 >=2 台（1 主 N 从，Controller 自动选主）；同一主机只写一行。
+# 多个 broker 组横向扩展吞吐；broker 与 namesrv 可同机。
+NODES="
+10.0.0.31  22  namesrv,broker            broker-a
+10.0.0.32  22  namesrv,broker            broker-a
+10.0.0.33  22  namesrv,broker,grpc       broker-b
+10.0.0.34  22  broker,grpc,dashboard     broker-b
+"

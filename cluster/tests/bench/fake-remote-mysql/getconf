@@ -1,0 +1,7 @@
+#!/bin/bash
+# 假 getconf：节点是 glibc 2.35 的 Linux
+case "${1:-}" in
+  GNU_LIBC_VERSION) echo "glibc 2.35" ;;
+  _NPROCESSORS_ONLN) echo 16 ;;
+  *) exec /usr/bin/getconf "$@" ;;
+esac

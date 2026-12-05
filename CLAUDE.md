@@ -7,11 +7,11 @@
 - 同时出 **macOS（Universal）和 Windows** 安装包；Windows 包由用户在自己的 Windows 电脑上打（`docs/build-windows.md`），不用 CI。
 - 用户要求：技术和功能实现都要「**最好、最兼容、最稳定**」。选型时优先兼容老服务端、优先稳定版本。
 - 交互参考：SSH 学 Xshell / MobaXterm；数据库和 Redis 学 Navicat / TablePlus。
-- 完整方案见 `docs/design.md`（当前 v0.5）。里程碑：M0 骨架 ✅ → M1 SSH ✅（终端 / 端口转发 / SFTP / 分屏 / rz-sz / 导入 / 备份 / 设置页）→ M2 Redis → M3 DB 第一批 → M4 DB 第二批 + JDBC 桥 → M5 打磨。
+- 完整方案见 `docs/design.md`（当前 v0.6）。里程碑：M0 骨架 ✅ → M1 SSH ✅（终端 / 端口转发 / SFTP / 分屏 / rz-sz / 导入 / 备份 / 设置页）→ M2 Redis → M3 DB 第一批 → M4 DB 第二批 + JDBC 桥 → M5 打磨。
 - M1 收尾时用户点名补齐的功能已全部完成（2026-12-01）；M5 剩余：多会话命令广播、会话恢复、签名公证、自动更新。
 - M2 Redis：单机模式已可用（键树 / 类型化编辑 / 命令行 / 经 SSH 隧道，2026-12-01）。第一批体验功能已补（新建键、JSON 格式化、右键菜单、TTL 倒计时、大 key 截断提示与字段筛选、按模式批量删除、命令行补全、生产保护、MEMORY USAGE）。**集群、哨兵、TLS 自定义证书、MsgPack 等解码器、INFO 面板、慢日志、Pub/Sub 还没做**。
 - M3 数据库第一批代码已收齐（2026-12-02）：框架 + **MySQL / MariaDB、ClickHouse、PostgreSQL / 人大金仓、SQLite、SQL Server 已可用**（对象树、数据网格排序 / 分页 / 筛选、结构页、SQL 编辑器 CodeMirror 6、多结果集、取消、历史、只读模式、生产保护）。PostgreSQL 走 PG 协议（PKG 驱动 + rustls），一个连接绑定一个库，「库」列表展示的是该库下的 schema；DDL 由系统目录拼出（PG 没有 SHOW CREATE TABLE）。SQL Server 走 TDS 协议（tiberius + 系统 TLS 库），**还没在真实 SQL Server 上跑过集成测试**（本机无 Docker，测试用 `QIMEN_MSSQL=host,port,user,password[,db]` 指向现成服务器）；行内编辑、表设计器、导入导出留后。
-- **M3.5 部署编排（已定方案，待 M3 收完后开工）**：用户有五套集群部署脚本在 `../服务器底座脚本构建/`（ClickHouse、EMQX、MQ×3、Redis、MySQL）。方案是「部署包 + 通用引擎」（见 `docs/design.md` §5.5）：控制机侧逻辑用 Rust 重做（Windows 可用、复用 russh / 凭据库 / 跳板），节点侧 bash 脚本与模板原样保留并**在节点上渲染**；后续新增产品只写 `pack.toml` + 节点脚本，不改 Rust。首批包顺序 ClickHouse → EMQX / MQ → Redis → MySQL。**前置：需要真实 Linux 测试节点**（本机 Docker 不可用）。用户决定：先收完 M3（PostgreSQL、SQLite、SQL Server）再做。
+- **M3.5 部署编排（脚本已入库并修过缺陷；下一步是真机验证，之后才做引擎）**：五套集群部署脚本在仓库 `cluster/`（ClickHouse、EMQX、MQ〔Kafka / RocketMQ / RabbitMQ〕、MySQL、Redis）。`cluster/*.tar.gz` 是用户给的原始压缩包，**不要改**（离线回归拿它做对照）；用户自己的原件在 `../服务器底座脚本构建/服务器底座脚本构建/`。2026-12-05 已逐个修缺陷，并配了离线回归 `cluster/tests/run-all.sh`（不连任何主机）。**五套都还没在真实 Linux 节点上跑过**：需要用户提供 3～4 台测试机（本机 Docker 不可用）。方案是「部署包 + 通用引擎」（见 `docs/design.md` §5.5，v0.6 已按实际代码修订）：控制机侧逻辑用 Rust 重做（Windows 可用、复用 russh / 凭据库 / 跳板），节点侧保持 bash 并**在节点上渲染**（目前只有 MySQL 是节点渲染，其余四套迁移时要把渲染代码挪到节点侧）；后续新增产品只写 `pack.toml` + 节点脚本，不改 Rust。首批包顺序 ClickHouse → EMQX / MQ → Redis → MySQL。`cluster/` 目前没有提交进 git（是否提交待用户决定）。
 - 侧栏树（连接树、Redis 键树、数据库对象树）**默认全部收起**，每个树的工具条上有一键「展开全部 / 收起全部」；新建连接、移入分组、新建键后自动展开对应路径；按模式过滤时 Redis 键树自动全展开。
 - 「环境」简化为连接设置里的**「生产环境（危险操作需二次确认）」勾选框**：勾上 = env `prod`（标红 + 生产保护），不勾 = `local`。`test` 只作为旧数据 / 导入保留值，按普通处理，界面不再出现三选一下拉。
 - 用户决定：SFTP「跟随终端目录」**不向 shell 注入命令**，只被动识别 OSC 7，另有「同步到终端目录」按钮（读服务器 `/proc`）。known_hosts：读系统文件、只写 Qimen 自己的文件。
@@ -35,6 +35,7 @@ cargo test -- --ignored keyring   # 真实钥匙串往返测试
 cargo test --lib ssh::itest -- --ignored --test-threads=1   # SSH/SFTP/rz-sz 集成测试：自动起本机 sshd（高位端口，不需 root）；rz/sz 用例需要 lrzsz
 cargo test --lib redis::itest -- --ignored --test-threads=1 # Redis 集成测试：自动起本机 redis-server（brew install redis），含经 sshd 隧道的用例
 npm run build:mac          # macOS Universal .app + .dmg
+/bin/bash cluster/tests/run-all.sh   # 部署脚本离线回归（不连任何主机）；可只跑部分套件：syntax apply ch-flow ch-vip emqx mq mysql redis docker
 ```
 
 ## 测试环境
@@ -75,6 +76,18 @@ npm run build:mac          # macOS Universal .app + .dmg
 - SFTP 从系统拖入：监听 Tauri 的四条事件（`tauri://drag-enter/-over/-drop/-leave`）。wry 在 macOS 给的是**逻辑坐标**、Windows 可能是物理像素，命中判断两种换算都试；落点在某一行带 `data-drop-path` 的文件夹上时上传进该文件夹，否则上传到当前目录。**从应用往 Finder 拖出下载 Tauri 2 还不支持**，下载仍走双击 / 右键 / 按钮。
 - 弹框保存后展开新连接所属分组：快照要在**对话框打开那一刻**记录（保存时 store 先刷新、对话框后关闭），不能逐次渲染刷新快照，否则新连接会被当成旧的。
 - React 19 的 lint 规则禁止在 effect 里同步 setState：异步加载用「请求指纹 + 结果带指纹」派生 loading（见 `DbView` 的 `TableTab`），列宽 / 选中这类随数据集重置的状态用「带 key 的 override」派生（见 `DataGrid`）。
+
+## 部署脚本（cluster/）补充说明
+
+- 控制机是 macOS 自带的 bash 3.2：不能用关联数组、`mapfile`、`${x,,}`；变量后面紧跟中文字符时必须写成 `${var}`（否则多字节字符会被并进变量名）。节点是 Linux bash 4+。
+- 改完脚本跑 `cluster/tests/run-all.sh`。它把 `tests/bench/` 复制到临时目录，用假的 ssh / docker / systemctl 跑完整流程，不往仓库里写任何东西；原始压缩包在场时还会跑「对照」（证明缺陷在原件里确实存在）。修一个缺陷就补一条回归和一条对照。离线回归证明不了真实 Docker / systemd / keepalived / 各产品的行为，这类结论要写明「未经真机验证」。
+- 同一台机器上几套工具共用的东西，各包必须按同一个约定来：
+  - keepalived：`keepalived.conf` 首行 `# managed-by: <工具>/<集群>`。别人的不覆盖、不重启、不停；没有标记的只在「没在运行 / 里面已是本集群的 VIP / 安装包自带样例」时备份后替换。ClickHouse / EMQX / MQ 走 `remote/vip.sh`（**三个包里内容相同，改动时三处一起改**），MySQL 走 `lib/keepalived.sh`。
+  - 保留端口：合并写入 `/etc/sysctl.d/99-zz-reserved-ports.conf`（文件 ∪ 内核当前值 ∪ 本次要加的），不覆盖别人的。
+  - Docker：`/etc/docker/.*-managed` 标记，按文件名排在最前的那个工具负责 `daemon.json`，其余不改。
+- 任何会改动节点的命令先在所有相关节点上做完只读检查，有一台不通过就一台都不动（`push` / `vip` 的预检）。查询失败不能当成「健康」或「0」。
+- 密码不进命令行参数、不进日志；节点侧脚本经 ssh 标准输入送入 `bash -s`。
+- 绝不能提交：`build/`、`output/`、`.state/`、`logs/`、`cache/`、`cluster.conf`、`credentials.conf`、`conf/*.conf`（含密码、集群 ID、CA 私钥；各包 `.gitignore` 已排除）。
 
 ## SQLite 驱动补充说明
 

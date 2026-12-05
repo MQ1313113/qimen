@@ -1,0 +1,89 @@
+# =============================================================================
+# EMQX 高可用集群配置清单
+# 用法：cp cluster.conf.example cluster.conf，按实际环境修改后执行 ./deploy.sh all
+# 本文件会被 bash source，语法即 bash 变量赋值（等号两边不能有空格）。
+# =============================================================================
+
+# ---------- 集群与镜像 ----------
+CLUSTER_NAME=emqxcl
+# 5.8.x 是最后一个 Apache 2.0 开源版本，可免费组集群。
+# 5.9 起改为 BSL 许可，默认只允许单节点，集群必须填写 EMQX_LICENSE。
+EMQX_IMAGE=emqx/emqx:5.8.9
+EMQX_LICENSE=""                         # 商业 License key；填写后才允许 5.9+/6.x 镜像与 replicant 节点
+HAPROXY_IMAGE=haproxy:2.8-alpine        # HAProxy LTS
+BENCH_IMAGE=emqx/emqtt-bench:latest     # 仅 bench 命令使用
+
+# 国内环境：Docker 安装源与镜像加速
+DOCKER_REPO=https://mirrors.aliyun.com/docker-ce    # 官方源用 https://download.docker.com
+REGISTRY_MIRROR=""                                  # 如 https://docker.m.daocloud.io，多个用空格分隔
+# 离线模式：目录内放 `docker save` 导出的 *.tar，push 时分发到节点并 docker load
+OFFLINE_IMAGES_DIR=""
+
+# ---------- 目录 ----------
+BASE_DIR=/opt/emqxcluster               # 节点上的部署目录（compose 与配置）
+DATA_DIR=/data/emqx                     # EMQX 数据与日志（data/ log/），建议 SSD
+
+# ---------- SSH ----------
+SSH_USER=root                           # 非 root 用户需要免密 sudo
+SSH_KEY=~/.ssh/id_rsa
+
+# ---------- 凭据（留空 = 首次执行时自动生成，保存在 output/<集群名>/credentials） ----------
+# 只能包含字母数字和 _@#%+=.,-，至少 8 位
+DASHBOARD_PASSWORD=""                   # Dashboard admin 初始密码（仅首次启动生效，之后在 Dashboard 修改）
+ERLANG_COOKIE=""                        # 节点间认证，集群内必须一致，至少 16 位
+HAPROXY_STATS_PASSWORD=""
+
+# ---------- MQTT 认证 ----------
+ALLOW_ANONYMOUS=no                      # no：启用内置数据库密码认证，拒绝匿名；yes：不认证（仅测试）
+# 初始化的业务账号，空格分隔，格式 用户名:密码[:super]（super = 超级用户，不受 ACL 限制）
+# 设备账号建议在 Dashboard 批量导入，或接入 MySQL/Redis/HTTP 认证
+MQTT_USERS="app:ChangeMe_App_123 backend:ChangeMe_Backend_123:super"
+ALLOW_CIDR=""                           # 只允许这些网段接入 MQTT/Dashboard，空格分隔，如 "10.0.0.0/8 192.168.0.0/16"；空 = 不限制
+
+# ---------- TLS（可选） ----------
+TLS_CERT_DIR=""                         # 目录内放 cert.pem key.pem [cacert.pem]，填写后启用 8883 与 8084
+TLS_VERIFY_PEER=no                      # yes = 双向认证（客户端必须提供 cacert.pem 签发的证书）
+
+# ---------- 端口 ----------
+MQTT_PORT=1883
+MQTTS_PORT=8883
+WS_PORT=8083
+WSS_PORT=8084
+DASHBOARD_PORT=18083
+LB_STATS_PORT=8405                      # HAProxy 状态页与 Prometheus 指标（lb 机器上还跑着别的集群的 HAProxy 时要改成不同端口）
+DIST_PORT=4370                          # Erlang 分布式端口（节点名为 emqx@IP 时固定为 4370）
+RPC_PORT=5369                           # 集群 RPC
+ENABLE_WS=yes                           # 是否开启 WebSocket 接入
+DIRECT_LISTENER=yes                     # EMQX 节点自身是否也开放 1883 等端口（内网服务可绕过 HAProxy 直连）
+UPSTREAM_PORT_BASE=20000                # HAProxy → EMQX 内部端口池起点，占用 [起点, 起点+399]
+UPSTREAM_POOL_SIZE=""                   # 每个节点每种协议的内部端口数，空 = 按连接上限自动计算（每个端口约 5 万连接）
+
+# ---------- HAProxy / VIP ----------
+# 一台机器只能给一套集群做 VIP（keepalived.conf 只有一份）。lb 机器的 keepalived 已被别的集群占用，
+# 或者正带着一份来历不明的配置在运行时，check / push 会报错停下，不会覆盖（规则见 README「VIP 与 keepalived」）。
+# 改了 VIP / VIP_IFACE 要重新 render 再 push；去掉 VIP 后执行 restart，本集群名下的 keepalived 会自动停掉让出。
+VIP=10.0.0.100                           # 填写后两台 lb 节点启用 keepalived 主备漂移，如 10.0.0.100
+VIP_IFACE=eth0                          # VIP 绑定网卡（两台 lb 上都要有这个网卡名，check 和 push 会检查）
+VIP_ROUTER_ID=52                        # 同网段多套 keepalived 时需唯一（1-255）
+LB_IDLE_TIMEOUT=10m                     # 连接空闲超时，必须大于设备 MQTT keepalive × 1.5
+
+# ---------- 调优（留空 = 按节点硬件自动计算） ----------
+MAX_CONN_PER_NODE=""                    # 单节点最大连接数
+CONN_RATE_PER_NODE=""                   # 单节点每秒新建连接上限（防重连风暴），默认 核数×500
+MAX_PACKET_SIZE=1MB                     # 单条 MQTT 报文上限
+SESSION_EXPIRY=2h                       # 离线会话保留时长（clean_session=false 的客户端）
+MAX_MQUEUE_LEN=1000                     # 每个离线会话最多缓存的消息数
+MAX_INFLIGHT=32                         # 每个客户端未确认的 QoS1/2 消息数
+
+# ---------- 节点清单 ----------
+# 每行：集群内网IP  SSH地址(同内网IP写-)  SSH端口  角色(逗号分隔: emqx,lb)  emqx类型(core|replicant|-)
+# 要求：第 1 列必须是节点网卡上的 IPv4（节点名与监听都用它）；同一主机只写一行。
+# 开源版所有 emqx 节点都是 core；replicant 需要 License。
+# 3 台机器的最小高可用部署：3 个 emqx,core，其中 2 台兼做 lb（此时必须配置 VIP）。
+NODES="
+10.0.0.11  -  22  emqx     core
+10.0.0.12  -  22  emqx     core
+10.0.0.13  -  22  emqx     core
+10.0.0.21  -  22  lb       -
+10.0.0.22  -  22  lb       -
+"

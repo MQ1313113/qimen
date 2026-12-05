@@ -1,0 +1,4 @@
+#!/bin/bash
+# 假 id：节点上以 root 执行
+if [ "${1:-}" = -u ]; then echo 0; exit 0; fi
+exec /usr/bin/id "$@"

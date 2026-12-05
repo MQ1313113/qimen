@@ -1,0 +1,14 @@
+#!/bin/bash
+# 假 systemctl：所有调用记日志。
+#   is-active <服务>          只有状态目录里有 <主机>.active.<服务> 时才算运行中
+#   start / restart <服务>    记为运行中；stop / disable --now <服务> 记为已停止
+echo "${FAKE_HOST:-local} systemctl $*" >> "$FAKE_LOG"
+for a in "$@"; do unit=$a; done
+f="$FAKE_STATE/${FAKE_HOST:-local}.active.$unit"
+case " $* " in
+  *" is-active "*) [ -f "$f" ]; exit $? ;;
+  *" start "* | *" restart "*) : > "$f" ;;
+  *" stop "*) rm -f "$f" ;;
+  *" disable "*) case " $* " in *" --now "*) rm -f "$f" ;; esac ;;
+esac
+exit 0

@@ -1,0 +1,34 @@
+#!/bin/bash
+# 假 ssh（离线回归专用）：不连网络，把“远程命令”放到本机临时目录里执行。
+# - 远程路径前缀 $FAKE_PREFIX 换成每台“主机”各自的目录 $FAKE_NODES/<host>
+# - 系统路径（/etc/keepalived 等）也换到该目录下；/etc/os-release、/proc/meminfo 换成固定样例
+# - “远程命令”的 PATH 最前面是 $FAKE_REMOTE_BIN（假 docker / systemctl / ip …）
+# - 脚本经标准输入送来（bash -s）时，脚本正文同样做系统路径替换
+host=""
+while [ $# -gt 0 ]; do
+  case $1 in
+    -o|-i|-p|-l|-F|-S|-E|-J) shift 2 ;;
+    -*) shift ;;
+    *) host=${1#*@}; shift; break ;;
+  esac
+done
+[ -n "$host" ] || { echo "fake ssh: 缺少主机" >&2; exit 255; }
+[ -f "$FAKE_STATE/$host.ssh_down" ] && { echo "fake ssh: $host 不可达" >&2; exit 255; }
+cmd="$*"
+if [ -f "$FAKE_STATE/$host.fail_match" ] && case "$cmd" in *"$(cat "$FAKE_STATE/$host.fail_match")"*) true ;; *) false ;; esac; then cat >/dev/null 2>&1 </dev/stdin || true; echo "fake ssh: $host 上的命令被注入失败" >&2; exit 1; fi
+root="$FAKE_NODES/$host"; mkdir -p "$root/etc/keepalived" "$root/sys/class/net" "$root/etc/docker" "$root/etc/sysctl.d"
+cmd=${cmd//$FAKE_PREFIX/$root}
+for p in /etc/keepalived /sys/class/net /etc/docker /etc/sysctl.d; do cmd=${cmd//$p/$root$p}; done
+p=/etc/os-release; cmd=${cmd//$p/$FAKE_FIX/os-release}
+p=/proc/meminfo; cmd=${cmd//$p/$FAKE_FIX/meminfo}
+export FAKE_HOST=$host FAKE_ROOT=$root PATH="$FAKE_REMOTE_BIN:$PATH"
+# 脚本从标准输入送来（bash -s）时，脚本正文里的系统路径也要换到该“主机”的目录下
+case "$cmd" in
+  *"bash -s"*)
+    script=$(cat)
+    for p in /etc/keepalived /sys/class/net /etc/docker /etc/sysctl.d; do script=${script//$p/$root$p}; done
+    printf '%s\n' "$script" | /bin/bash -c "$cmd"
+    exit $?
+    ;;
+esac
+exec /bin/bash -c "$cmd"

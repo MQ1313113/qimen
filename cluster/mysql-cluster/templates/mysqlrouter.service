@@ -1,0 +1,17 @@
+# 由 mysql-cluster/deploy.sh 生成
+[Unit]
+Description=MySQL Router (mysql-cluster)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=mysqlrouter
+Group=mysqlrouter
+ExecStart=@ROUTER_BASE@/bin/mysqlrouter -c @ROUTER_DIR@/mysqlrouter.conf
+Restart=always
+RestartSec=3
+LimitNOFILE=1048576
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,85 @@
+# =============================================================================
+# RabbitMQ 4.x 高可用集群配置（仲裁队列 + HAProxy/keepalived VIP）
+# 用法：cp conf/rabbitmq.conf.example conf/rabbitmq.conf，修改后执行 ./mq.sh rabbitmq all
+# =============================================================================
+
+CLUSTER_NAME=rabbit_prod
+
+# ---------- 镜像 ----------
+RABBITMQ_IMAGE=rabbitmq:4.1-management
+HAPROXY_IMAGE=haproxy:2.8-alpine
+
+# ---------- 部署目录 ----------
+BASE_DIR=/opt/mq/rabbitmq                  # 节点上的 compose 与配置目录
+DATA_DIR=/data/rabbitmq                    # 数据目录（建议独立 SSD/NVMe 数据盘）
+TZ_NAME=Asia/Shanghai
+# 与其他服务（如另一套 MQ）同机部署时，本产品可使用的内存百分比（10~100），调优参数按此折算
+MEM_SHARE=100
+
+# ---------- 国内环境：Docker 安装源与镜像加速 ----------
+DOCKER_REPO=https://mirrors.aliyun.com/docker-ce   # 官方源用 https://download.docker.com
+REGISTRY_MIRROR=""                                 # 如 https://docker.m.daocloud.io，多个用空格分隔
+# 离线模式：目录内放 `docker save` 导出的 *.tar，push 时分发到各节点 docker load
+OFFLINE_IMAGES_DIR=""
+
+# ---------- SSH ----------
+SSH_USER=root                           # 非 root 用户需要免密 sudo
+SSH_KEY=~/.ssh/id_rsa
+
+# ---------- TLS（可选） ----------
+TLS_ENABLE=0                            # 1=启用；默认自动生成自签 CA（build/<集群>/tls/ca.crt 发给客户端）
+TLS_CA_CERT=""                          # 使用企业 CA 时填写 CA 证书与私钥路径
+TLS_CA_KEY=""
+TLS_EXTRA_SANS=""                       # 证书额外 SAN，如 VIP 或域名："10.0.0.100 mq.example.com"
+
+# ---------- 账号（留空=首次 render 自动生成） ----------
+ADMIN_USER=admin                        # 管理员（guest 会被删除）
+ADMIN_PASSWORD=""
+APP_USER=app                            # 业务账号（APP_VHOST 全部权限，可用 HTTP API）
+APP_PASSWORD=""
+APP_VHOST=/
+MONITOR_USER=monitor                    # 监控账号（HAProxy 健康检查也用它）
+MONITOR_PASSWORD=""
+ERLANG_COOKIE=""                        # 节点间认证 cookie，集群建成后不可更改
+STATS_PASSWORD=""                       # HAProxy 状态页 admin 密码
+
+# ---------- 端口 ----------
+AMQP_PORT=5672                          # 节点间另用 4369、AMQP_PORT+20000、35672-35682
+AMQPS_PORT=5671                         # TLS_ENABLE=1 时启用
+MGMT_PORT=15672
+PROM_PORT=15692
+# 入口（proxy 节点）。proxy 与 rabbit 同机时必须改成不同端口
+PROXY_AMQP_PORT=5672
+PROXY_AMQPS_PORT=5671
+PROXY_MGMT_PORT=15672
+PROXY_STATS_PORT=8405                   # proxy 机器上还跑着别的集群的 HAProxy 时，要改成不同的端口
+
+# ---------- VIP（两台 proxy 主备漂移；留空则不启用 keepalived） ----------
+# 一台机器只能给一套集群做 VIP（keepalived.conf 只有一份）。proxy 机器的 keepalived 已被别的集群占用，
+# 或者正带着一份来历不明的配置在运行时，check / push 会报错停下，不会覆盖（规则见 README「VIP 与 keepalived」）。
+# 改了 VIP / VIP_IFACE 要重新 render 再 push；去掉 VIP 后执行 restart，本集群名下的 keepalived 会自动停掉让出。
+VIP=""                                  # 如 10.0.0.100（需与 proxy 节点同网段，云上需用云厂商 HAVIP）
+VIP_IFACE=eth0                          # VIP 绑定网卡（两台 proxy 上都要有这个网卡名，check 和 push 会检查）
+VIP_ROUTER_ID=61                        # 同网段多套 keepalived 时需唯一（1-255）
+VRRP_PASS=""                            # 两台 proxy 之间的通告口令，最多 8 位字母数字；留空自动生成
+PROXY_TIMEOUT_CLIENT=3h                 # AMQP 长连接空闲超时（需大于客户端心跳 60s）
+PROXY_TIMEOUT_SERVER=3h
+PROXY_SERVER_MAXCONN=20000              # 每个后端节点最大连接数
+
+# ---------- 队列与资源 ----------
+QUORUM_GROUP_SIZE=3                     # 仲裁队列副本数（自动不超过节点数）
+DELIVERY_LIMIT=20                       # 消息重投上限，超过进入死信/丢弃，防止毒消息无限循环
+MEM_WATERMARK=60                        # 内存告警阈值（%），超过则阻塞生产者
+DISK_FREE_LIMIT=5GB                     # 磁盘剩余低于此值阻塞生产者
+MAX_MESSAGE_SIZE=16777216
+
+# ---------- 节点清单 ----------
+# 每行：主机(内网IP)  SSH端口  角色(逗号分隔: rabbit,proxy)
+# 要求：rabbit 奇数且 >=3；启用 VIP 时 proxy 恰好 2 台；同一主机只写一行。
+NODES="
+10.0.0.41  22  rabbit
+10.0.0.42  22  rabbit
+10.0.0.43  22  rabbit
+10.0.0.51  22  proxy
+10.0.0.52  22  proxy
+"

@@ -1,0 +1,46 @@
+#!/bin/bash
+# 假 docker：按 $FAKE_STATE/<host>.* 状态文件应答
+s="$FAKE_STATE/$FAKE_HOST"
+echo "$FAKE_HOST docker $*" >> "$FAKE_LOG"
+ino() { stat -f %i "$1" 2>/dev/null || stat -c %i "$1"; }
+case "${1:-} ${2:-}" in
+  "compose up")
+    [ -f "$s.heal_on_restart" ] && rm -f "$s.unhealthy" "$s.readonly"
+    # 模拟“按单个文件挂进容器”：容器启动时挂进去的是当时那个文件本身（inode）。
+    # 之后宿主机上用 rename 换掉这个文件，容器里看到的仍是旧内容；原地改写内容，容器里才跟着变。
+    # （compose 命令都是先 cd 到部署目录再执行的，所以这里的当前目录就是部署目录；
+    #   只有重建 clickhouse 这个服务——或没指定服务、全部重建——时才重新挂载）
+    for a in "$@"; do svc=$a; done
+    if [ -f "$PWD/clickhouse/client.xml" ] && { [ "$svc" = clickhouse ] || [ "$svc" = -d ]; }; then
+      echo "$PWD" > "$s.base"
+      ino "$PWD/clickhouse/client.xml" > "$s.client_ino"
+      cp "$PWD/clickhouse/client.xml" "$s.client_seen"
+    fi
+    exit 0 ;;
+  "compose "*) exit 0 ;;
+  "inspect -f") if [ -f "$s.unhealthy" ]; then echo unhealthy; else echo healthy; fi ;;
+  "exec -i") cat >/dev/null
+    # EMQX 管理接口（docker exec -i emqx curl … /api/v5/…，末行是 HTTP 状态码）：/nodes 回答 3 个节点都在运行
+    if [ "${3:-}" = emqx ]; then
+      case "$*" in
+        */api/v5/nodes*) printf '[{"node":"emqx@10.0.0.11","node_status":"running"},{"node":"emqx@10.0.0.12","node_status":"running"},{"node":"emqx@10.0.0.13","node_status":"running"}]\n200\n' ;;
+        *) printf '{}\n200\n' ;;
+      esac
+      exit 0
+    fi
+    # 容器里的 clickhouse-client 用“它看到的” client.xml 里的密码去连服务端；
+    # 服务端的账号在 users.d（按目录挂载，随 push 热加载），两边对不上就认证失败
+    if [ -f "$s.base" ]; then
+      base=$(cat "$s.base"); seen="$base/clickhouse/client.xml"
+      [ "$(ino "$seen")" = "$(cat "$s.client_ino")" ] || seen="$s.client_seen"
+      pw=$(/usr/bin/sed -n 's:.*<password>\(.*\)</password>.*:\1:p' "$seen" | head -1)
+      h=$(printf '%s' "$pw" | shasum -a 256 | awk '{print $1}')
+      if ! grep -rq "$h" "$base/clickhouse/users.d"; then
+        echo "Code: 516. DB::Exception: default: Authentication failed: password is incorrect" >&2
+        exit 4
+      fi
+    fi
+    if [ -f "$s.readonly" ]; then printf '1\t0\t0\n'; else printf '0\t0\t0\n'; fi ;;
+  "--version ") echo "Docker version 27.3.1, build ce12230" ;;
+  *) exit 0 ;;
+esac

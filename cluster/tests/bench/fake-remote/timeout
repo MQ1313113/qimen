@@ -1,0 +1,10 @@
+#!/bin/bash
+# 假 timeout：keeper 的 srvr 四字命令按状态文件应答；其余（端口连通性探测）一律成功
+case "$*" in
+  *"printf srvr"*)
+    s="$FAKE_STATE/$FAKE_HOST"
+    [ -f "$s.keeper_down" ] && exit 1
+    mode=follower; [ -f "$s.keeper_leader" ] && mode=leader
+    printf 'ClickHouse Keeper version: v25.8\nMode: %s\n' "$mode" ;;
+  *) exit 0 ;;
+esac

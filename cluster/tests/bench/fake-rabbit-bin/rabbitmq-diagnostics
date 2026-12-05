@@ -1,0 +1,6 @@
+#!/bin/bash
+# 假 rabbitmq-diagnostics：cluster_status 回答 3 个节点都在线；其余子命令成功
+case " $* " in
+  *" cluster_status "*) printf '{"running_nodes":["rabbit@10.0.0.41","rabbit@10.0.0.42","rabbit@10.0.0.43"],"disk_nodes":["rabbit@10.0.0.41","rabbit@10.0.0.42","rabbit@10.0.0.43"]}\n' ;;
+esac
+exit 0

@@ -1,0 +1,9 @@
+#!/bin/bash
+# 假 sysctl：-n 读「内核当前值」；-p <文件> 把文件里的保留端口写成「内核当前值」（后写的覆盖先写的，和真内核一样）
+K=$FAKE_ROOT/kernel_reserved_ports
+if [ "${1:-}" = -n ] && [ "${2:-}" = net.ipv4.ip_local_reserved_ports ]; then cat "$K" 2>/dev/null; exit 0; fi
+echo "sysctl $*" >> "$FAKE_LOG"
+for a in "$@"; do f=$a; done
+v=$(sed -n 's/^net\.ipv4\.ip_local_reserved_ports *= *//p' "$f" 2>/dev/null | tail -n 1)
+[ -n "$v" ] && echo "$v" > "$K"
+exit 0

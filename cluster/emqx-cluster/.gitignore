@@ -1,0 +1,4 @@
+# 含密码与 License，不要提交
+cluster.conf
+build/
+output/
