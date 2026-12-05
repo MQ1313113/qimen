@@ -22,8 +22,10 @@ use crate::ssh::SshManager;
 use crate::tunnel::TunnelManager;
 
 pub mod backend;
+pub mod decode;
 pub mod monitor;
-pub use backend::{Forwarder, Mode};
+pub mod pubsub;
+pub use backend::{Forwarder, Mode, TlsMaterial, TlsVerify};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const CMD_TIMEOUT: Duration = Duration::from_secs(30);
@@ -49,6 +51,9 @@ const DANGEROUS: &[&str] = &["FLUSHALL", "FLUSHDB", "DEBUG", "SHUTDOWN", "CONFIG
 pub struct RedisManager {
     sessions: Mutex<HashMap<String, Arc<Session>>>,
     pub tunnels: Arc<TunnelManager>,
+    /// 进行中的订阅（订阅 ID → 句柄）
+    subs: pubsub::Subs,
+    sub_seq: std::sync::atomic::AtomicU64,
 }
 
 impl RedisManager {
@@ -75,7 +80,13 @@ impl RedisManager {
         Ok(())
     }
 
+    fn next_token(&self) -> u64 {
+        self.sub_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+
     fn remove(&self, conn_id: &str) {
+        // 连接关了，它名下的订阅也停掉
+        pubsub::cancel_for_conn(&self.subs, conn_id);
         if let Ok(mut m) = self.sessions.lock()
             && let Some(s) = m.remove(conn_id)
         {
@@ -133,6 +144,9 @@ fn redis_err(e: redis::RedisError) -> AppError {
     if e.is_timeout() {
         return AppError::Timeout(format!("Redis 响应超时（{text}）"));
     }
+    if let Some(msg) = tls_problem(&lower) {
+        return AppError::Redis(format!("{msg}（{text}）"));
+    }
     if e.is_io_error() {
         return io_to_app(&std::io::Error::new(std::io::ErrorKind::ConnectionReset, text));
     }
@@ -147,6 +161,28 @@ fn redis_err(e: redis::RedisError) -> AppError {
         return AppError::Redis(format!("Redis 拒绝执行：{text}"));
     }
     AppError::Redis(text)
+}
+
+/// TLS 握手失败时把原因说成人话（原文是 rustls 的英文枚举名）
+fn tls_problem(lower: &str) -> Option<&'static str> {
+    let has = |s: &str| lower.contains(s);
+    if has("unknownissuer") || has("unknown issuer") || has("unknownca") || has("unknown ca") {
+        Some("TLS 证书校验失败：证书不是受信任的机构签发的。自签或内部 CA 请在连接设置里填「CA 证书文件」")
+    } else if has("notvalidforname") || has("not valid for name") {
+        Some("TLS 证书校验失败：证书里的主机名和连接地址对不上。可以在连接设置里把证书校验改成「不校验主机名」")
+    } else if has("expired") {
+        Some("TLS 证书校验失败：证书已过期")
+    } else if has("notvalidyet") {
+        Some("TLS 证书校验失败：证书还没到生效时间（检查本机时间）")
+    } else if has("certificaterequired") || has("certificate required") || has("handshakefailure") || has("handshake failure") {
+        Some("TLS 握手被服务器拒绝：服务器可能要求客户端证书（双向认证），请在连接设置里填客户端证书和私钥")
+    } else if has("invalidcontenttype") || has("corrupt message") || has("invalid content type") {
+        Some("这个端口没有启用 TLS（收到的不是 TLS 数据）。请确认端口，或在连接设置里取消「使用 TLS 连接」")
+    } else if has("invalid peer certificate") || has("certificate") && has("invalid") {
+        Some("TLS 证书校验失败")
+    } else {
+        None
+    }
 }
 
 async fn timed<T>(fut: impl std::future::Future<Output = AppResult<T>>) -> AppResult<T> {
@@ -168,7 +204,52 @@ pub struct RedisSpec {
     pub password: Option<zeroize::Zeroizing<String>>,
     pub db: i64,
     pub tls: bool,
+    /// `tls` 为真时才用到
+    pub tls_opts: TlsOptions,
     pub mode: Mode,
+}
+
+/// 连接设置里的 TLS 选项（证书是文件路径，连接时才读）
+#[derive(Debug, Clone, Default)]
+pub struct TlsOptions {
+    pub verify: TlsVerify,
+    pub ca_path: Option<String>,
+    pub cert_path: Option<String>,
+    pub key_path: Option<String>,
+}
+
+fn read_pem(what: &str, path: &str) -> AppResult<Vec<u8>> {
+    let p = path.trim();
+    let expanded = match p.strip_prefix("~/") {
+        Some(rest) => std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(|h| std::path::Path::new(&h).join(rest)).unwrap_or_else(|| p.into()),
+        None => std::path::PathBuf::from(p),
+    };
+    let bytes = std::fs::read(&expanded).map_err(|e| AppError::Invalid(format!("{what}读不了（{}）：{e}", expanded.display())))?;
+    if !bytes.windows(10).any(|w| w == b"-----BEGIN") {
+        return Err(AppError::Invalid(format!("{what}不是 PEM 格式（应该是以 -----BEGIN 开头的文本文件）。DER / PFX 请先用 openssl 转成 PEM")));
+    }
+    Ok(bytes)
+}
+
+/// 读入证书文件。只在 `tls` 为真时调用
+pub fn load_tls(o: &TlsOptions) -> AppResult<TlsMaterial> {
+    let path = |p: &Option<String>| p.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let ca = match path(&o.ca_path) {
+        Some(p) => Some(read_pem("CA 证书文件", &p)?),
+        None => None,
+    };
+    let client = match (path(&o.cert_path), path(&o.key_path)) {
+        (Some(c), Some(k)) => {
+            let key = zeroize::Zeroizing::new(read_pem("客户端私钥文件", &k)?);
+            if key.windows(9).any(|w| w == b"ENCRYPTED") {
+                return Err(AppError::Invalid("客户端私钥带口令，暂不支持。请先去掉口令：openssl pkey -in 原私钥 -out 新私钥".into()));
+            }
+            Some((read_pem("客户端证书文件", &c)?, key))
+        }
+        (None, None) => None,
+        _ => return Err(AppError::Invalid("客户端证书和客户端私钥要一起填（或者都不填）".into())),
+    };
+    Ok(TlsMaterial { verify: o.verify, ca, client })
 }
 
 /// 建立 Redis 会话。`forwarder` 不为空时，每个节点都经它开一个本地转发端口再连。
@@ -179,11 +260,21 @@ pub async fn open_session(spec: &RedisSpec, forwarder: Option<Forwarder>) -> App
 
 pub async fn open_session_with(spec: &RedisSpec, forwarder: Option<Forwarder>, protected: bool) -> AppResult<(Session, RedisInfo)> {
     let via_tunnel = forwarder.is_some();
-    let opener = backend::Opener { username: spec.username.clone(), password: spec.password.clone(), tls: spec.tls, forwarder };
+    let tls = if spec.tls { Some(load_tls(&spec.tls_opts)?) } else { None };
+    let opener = backend::Opener { username: spec.username.clone(), password: spec.password.clone(), tls, forwarder };
     let db = if spec.mode == Mode::Cluster { 0 } else { spec.db };
     let mut conn = tokio::time::timeout(CONNECT_TIMEOUT * 2, Conn::connect(opener, &spec.mode, spec.host.trim(), spec.port, db))
         .await
-        .map_err(|_| AppError::Timeout(format!("连接 Redis {}:{} 超时", spec.host, spec.port)))??;
+        .map_err(|_| {
+            // 没开 TLS 的端口收到 TLS 握手不会回应，只会一直等：超时是这种情况下唯一的表现
+            let hint = if spec.tls { "。已勾选「使用 TLS 连接」：如果这个端口没有启用 TLS，也会表现为超时" } else { "" };
+            AppError::Timeout(format!("连接 Redis {}:{} 超时{hint}", spec.host, spec.port))
+        })?
+        .map_err(|e| match e {
+            // 只开了 TLS 的端口收到明文命令会直接断开
+            AppError::Ssh(m) if !spec.tls && m.contains("中断") => AppError::Ssh(format!("{m}。如果服务器只接受 TLS 连接，请在连接设置里勾选「使用 TLS 连接」")),
+            e => e,
+        })?;
 
     // 先验证一下连接真的可用（认证错误在这里暴露），顺便拿版本和键数
     let version = timed(async { cmd("INFO").arg("server").query_async::<String>(&mut conn).await.map_err(redis_err) })
@@ -225,6 +316,16 @@ pub fn spec_from_connection(c: &crate::model::Connection, password: Option<zeroi
         password,
         db: c.options.get("db").and_then(|v| v.as_i64()).unwrap_or(0).clamp(0, i64::from(i32::MAX)),
         tls: c.options.get("tls").and_then(|v| v.as_bool()).unwrap_or(false),
+        tls_opts: TlsOptions {
+            verify: match opt_str(c, "tlsVerify").as_str() {
+                "chain" => TlsVerify::ChainOnly,
+                "none" => TlsVerify::None,
+                _ => TlsVerify::Full,
+            },
+            ca_path: Some(opt_str(c, "tlsCaPath")),
+            cert_path: Some(opt_str(c, "tlsCertPath")),
+            key_path: Some(opt_str(c, "tlsKeyPath")),
+        },
     })
 }
 

@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use serde_json::json;
 
-use super::{open_session, Forwarder, Mode, RedisManager, RedisSpec, Session};
+use super::{open_session, Forwarder, Mode, RedisManager, RedisSpec, Session, TlsOptions, TlsVerify};
 use crate::error::AppError;
 use crate::ssh::itest::{accept, env, free_port, hop, key_auth, sshd};
 use crate::ssh::prompt::testing::ScriptedAsker;
@@ -53,6 +53,7 @@ fn spec(port: u16, password: Option<&str>) -> RedisSpec {
         password: password.map(|p| zeroize::Zeroizing::new(p.to_string())),
         db: 0,
         tls: false,
+        tls_opts: Default::default(),
         mode: Mode::Standalone,
     }
 }
@@ -852,4 +853,359 @@ async fn info_and_slowlog_cover_every_cluster_master() {
         assert_eq!(bad.node, start.nodes[0]);
         assert!(bad.sections.is_empty());
     }
+}
+
+// ---------------- TLS：自定义 CA / 客户端证书 / 校验级别 ----------------
+
+/// 用 openssl 现做一套证书（仓库里不放任何证书和私钥）：
+/// `ca.crt`、服务器证书（只写了 DNS:localhost，没有 IP）、客户端证书，以及一个不相干的 `other-ca.crt`
+struct Pki {
+    dir: tempfile::TempDir,
+}
+
+impl Pki {
+    fn path(&self, name: &str) -> String {
+        self.dir.path().join(name).to_string_lossy().into_owned()
+    }
+}
+
+fn openssl(dir: &std::path::Path, args: &[&str]) {
+    let out = Command::new("openssl").current_dir(dir).args(args).output().expect("需要 openssl");
+    assert!(out.status.success(), "openssl {args:?} 失败：{}", String::from_utf8_lossy(&out.stderr));
+}
+
+fn pki() -> Pki {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let ca_cnf = |cn: &str| format!("[req]\ndistinguished_name=dn\nx509_extensions=v3\nprompt=no\n[dn]\nCN={cn}\n[v3]\nbasicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\nsubjectKeyIdentifier=hash\n");
+    let leaf_cnf = |cn: &str| format!("[req]\ndistinguished_name=dn\nprompt=no\n[dn]\nCN={cn}\n");
+    std::fs::write(d.join("ca.cnf"), ca_cnf("qimen-test-ca")).unwrap();
+    std::fs::write(d.join("other.cnf"), ca_cnf("some-other-ca")).unwrap();
+    std::fs::write(d.join("server.cnf"), leaf_cnf("localhost")).unwrap();
+    std::fs::write(d.join("client.cnf"), leaf_cnf("qimen-client")).unwrap();
+    std::fs::write(d.join("server.ext"), "subjectAltName=DNS:localhost\nbasicConstraints=CA:FALSE\nkeyUsage=digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\n").unwrap();
+    std::fs::write(d.join("client.ext"), "basicConstraints=CA:FALSE\nkeyUsage=digitalSignature\nextendedKeyUsage=clientAuth\n").unwrap();
+    for (cnf, key, crt) in [("ca.cnf", "ca.key", "ca.crt"), ("other.cnf", "other-ca.key", "other-ca.crt")] {
+        openssl(d, &["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", key, "-out", crt, "-days", "2", "-config", cnf]);
+    }
+    for name in ["server", "client"] {
+        openssl(d, &["req", "-newkey", "rsa:2048", "-nodes", "-keyout", &format!("{name}.key"), "-out", &format!("{name}.csr"), "-config", &format!("{name}.cnf")]);
+        openssl(d, &["x509", "-req", "-in", &format!("{name}.csr"), "-CA", "ca.crt", "-CAkey", "ca.key", "-CAcreateserial", "-out", &format!("{name}.crt"), "-days", "2", "-extfile", &format!("{name}.ext")]);
+    }
+    Pki { dir }
+}
+
+/// 只开 TLS 端口的 redis-server；`require_client_cert` = 双向认证
+fn tls_redis(pki: &Pki, require_client_cert: bool) -> RedisServer {
+    let port = free_port();
+    let child = Command::new("redis-server")
+        .args(["--port", "0", "--tls-port", &port.to_string(), "--bind", "127.0.0.1", "-::1", "--save", "", "--appendonly", "no", "--loglevel", "warning"])
+        .args(["--tls-cert-file", &pki.path("server.crt"), "--tls-key-file", &pki.path("server.key"), "--tls-ca-cert-file", &pki.path("ca.crt")])
+        .args(["--tls-auth-clients", if require_client_cert { "yes" } else { "no" }])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("需要 redis-server（带 TLS 支持）");
+    let server = RedisServer { child, port };
+    for _ in 0..100 {
+        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            return server;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!("带 TLS 的 redis-server 未能在端口 {port} 启动");
+}
+
+fn tls_spec(host: &str, port: u16, verify: TlsVerify, ca: Option<String>, client: Option<(String, String)>) -> RedisSpec {
+    let (cert_path, key_path) = match client {
+        Some((c, k)) => (Some(c), Some(k)),
+        None => (None, None),
+    };
+    RedisSpec { host: host.into(), tls: true, tls_opts: TlsOptions { verify, ca_path: ca, cert_path, key_path }, ..spec(port, None) }
+}
+
+async fn tls_err(s: RedisSpec) -> String {
+    open_session(&s, None).await.err().expect("应当连接失败").to_string()
+}
+
+#[tokio::test]
+#[ignore]
+async fn tls_custom_ca_and_verify_levels() {
+    let pki = pki();
+    let srv = tls_redis(&pki, false);
+    let ca = || Some(pki.path("ca.crt"));
+
+    // 自己的 CA + 名字对得上：完整校验通过，读写正常
+    let (session, info) = open_session(&tls_spec("localhost", srv.port, TlsVerify::Full, ca(), None), None).await.unwrap();
+    assert!(!info.version.is_empty());
+    let (mgr, id) = manager_with(session).await;
+    mgr.string_set(id.clone(), "t".into(), "over-tls".into(), None).await.unwrap();
+    assert_eq!(mgr.key_value(id.clone(), "t".into(), None).await.unwrap()["value"], "over-tls");
+    // 切库要重开连接：TLS 设置要跟着带过去
+    mgr.select(id.clone(), 2).await.unwrap();
+    mgr.string_set(id.clone(), "in2".into(), "x".into(), None).await.unwrap();
+
+    // 不填 CA（只信系统根证书）/ 填了别的 CA：说明证书不受信任，并指出该填 CA
+    let e = tls_err(tls_spec("localhost", srv.port, TlsVerify::Full, None, None)).await;
+    assert!(e.contains("不是受信任的机构签发") && e.contains("CA 证书文件"), "{e}");
+    let e = tls_err(tls_spec("localhost", srv.port, TlsVerify::Full, Some(pki.path("other-ca.crt")), None)).await;
+    assert!(e.contains("不是受信任的机构签发"), "{e}");
+
+    // 证书里只有 localhost，按 IP 连：完整校验说主机名对不上；「不校验主机名」能连
+    let e = tls_err(tls_spec("127.0.0.1", srv.port, TlsVerify::Full, ca(), None)).await;
+    assert!(e.contains("主机名和连接地址对不上") && e.contains("不校验主机名"), "{e}");
+    open_session(&tls_spec("127.0.0.1", srv.port, TlsVerify::ChainOnly, ca(), None), None).await.unwrap();
+    // 「不校验主机名」仍然校验证书链：换成别的 CA 就不行
+    let e = tls_err(tls_spec("127.0.0.1", srv.port, TlsVerify::ChainOnly, Some(pki.path("other-ca.crt")), None)).await;
+    assert!(e.contains("不是受信任的机构签发"), "{e}");
+    let e = tls_err(tls_spec("127.0.0.1", srv.port, TlsVerify::ChainOnly, None, None)).await;
+    assert!(e.contains("不是受信任的机构签发"), "{e}");
+    // 「不校验」：什么都不填也能连
+    open_session(&tls_spec("127.0.0.1", srv.port, TlsVerify::None, None, None), None).await.unwrap();
+
+    // 证书文件的问题说清楚
+    let e = tls_err(tls_spec("localhost", srv.port, TlsVerify::Full, Some(pki.path("nope.crt")), None)).await;
+    assert!(e.contains("CA 证书文件读不了"), "{e}");
+    let junk = pki.path("junk.crt");
+    std::fs::write(&junk, b"\x30\x82 not pem").unwrap();
+    let e = tls_err(tls_spec("localhost", srv.port, TlsVerify::Full, Some(junk), None)).await;
+    assert!(e.contains("不是 PEM 格式"), "{e}");
+    let e = tls_err(tls_spec("localhost", srv.port, TlsVerify::Full, ca(), Some((pki.path("client.crt"), String::new())))).await;
+    assert!(e.contains("要一起填"), "{e}");
+
+    // 对着没开 TLS 的端口用 TLS：服务器不回应，只能等到超时；提示里要指出这种可能
+    let plain = redis_server(None);
+    let e = tls_err(tls_spec("127.0.0.1", plain.port, TlsVerify::None, None, None)).await;
+    assert!(e.contains("超时") && e.contains("没有启用 TLS"), "{e}");
+    // 反过来：不勾 TLS 去连只开了 TLS 的端口
+    let e = open_session(&spec(srv.port, None), None).await.err().expect("应当连接失败").to_string();
+    assert!(e.contains("中断") && e.contains("勾选「使用 TLS 连接」"), "{e}");
+
+    // 测试连接走的是同一条路
+    let msg = crate::conntest::probe_redis(&tls_spec("localhost", srv.port, TlsVerify::Full, ca(), None), None).await.unwrap();
+    assert!(msg.starts_with("连接成功：Redis "), "{msg}");
+}
+
+#[tokio::test]
+#[ignore]
+async fn tls_client_certificate() {
+    let pki = pki();
+    let srv = tls_redis(&pki, true);
+    let ca = || Some(pki.path("ca.crt"));
+    // 服务器要求客户端证书：不带就连不上，并提示可能要客户端证书
+    let e = tls_err(tls_spec("localhost", srv.port, TlsVerify::Full, ca(), None)).await;
+    assert!(e.contains("客户端证书"), "{e}");
+    // 带上证书和私钥：能连
+    let client = || Some((pki.path("client.crt"), pki.path("client.key")));
+    let (session, _) = open_session(&tls_spec("localhost", srv.port, TlsVerify::Full, ca(), client()), None).await.unwrap();
+    let (mgr, id) = manager_with(session).await;
+    mgr.string_set(id.clone(), "m".into(), "mtls".into(), None).await.unwrap();
+    assert_eq!(mgr.key_value(id, "m".into(), None).await.unwrap()["value"], "mtls");
+    // 带口令的私钥：明确说不支持，并给出去掉口令的办法
+    openssl(pki.dir.path(), &["pkey", "-in", "client.key", "-out", "client-enc.key", "-aes256", "-passout", "pass:secret"]);
+    let e = tls_err(tls_spec("localhost", srv.port, TlsVerify::Full, ca(), Some((pki.path("client.crt"), pki.path("client-enc.key"))))).await;
+    assert!(e.contains("带口令") && e.contains("openssl pkey"), "{e}");
+}
+
+#[tokio::test]
+#[ignore]
+async fn tls_through_ssh_tunnel_checks_chain_but_not_hostname() {
+    let pki = pki();
+    let srv = tls_redis(&pki, false);
+    let s = sshd("", "ed25519");
+    let e = env();
+    let hops = vec![hop("jump", s.port, key_auth("ed25519_plain", None))];
+    let mgr = RedisManager::new();
+    let fw = |asker: Arc<ScriptedAsker>| forwarder(&mgr, hops.clone(), &e, asker);
+    // 经隧道时实际连的是 127.0.0.1 的转发端口，证书里的 localhost 对不上：完整校验也只校验证书链
+    let asker = Arc::new(ScriptedAsker::new(vec![accept(true)]));
+    let (session, info) = open_session(&tls_spec("localhost", srv.port, TlsVerify::Full, Some(pki.path("ca.crt")), None), Some(fw(asker.clone()))).await.unwrap();
+    assert!(info.via_tunnel);
+    mgr.put("t", Arc::new(session)).unwrap();
+    mgr.string_set("t".into(), "k".into(), "v".into(), None).await.unwrap();
+    // 证书链仍然要对：换成别的 CA 连不上
+    let err = open_session(&tls_spec("localhost", srv.port, TlsVerify::Full, Some(pki.path("other-ca.crt")), None), Some(fw(asker))).await.err().unwrap().to_string();
+    assert!(err.contains("不是受信任的机构签发"), "{err}");
+}
+
+// ---------------- 发布 / 订阅 ----------------
+
+use super::pubsub::{PubSubBatch, PubSubSink};
+
+/// 和 `wait_until` 一样，但等待时不阻塞线程：被等的事情要靠本进程里的异步任务去完成时必须用它
+/// （测试的运行时是单线程的，阻塞着等，那些任务根本没机会运行）
+async fn wait_async(what: &str, secs: u64, mut ok: impl FnMut() -> bool) {
+    for _ in 0..secs * 20 {
+        if ok() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("等待超时：{what}");
+}
+
+/// 收集订阅送来的批次
+#[derive(Clone, Default)]
+struct Inbox(Arc<std::sync::Mutex<Vec<PubSubBatch>>>);
+
+impl Inbox {
+    fn sink(&self) -> PubSubSink {
+        let store = self.0.clone();
+        Arc::new(move |b| store.lock().unwrap().push(b))
+    }
+    fn messages(&self) -> Vec<(String, Option<String>, serde_json::Value)> {
+        self.0.lock().unwrap().iter().flat_map(|b| b.messages.iter().map(|m| (m.channel.clone(), m.pattern.clone(), m.payload.clone()))).collect()
+    }
+    fn dropped(&self) -> u64 {
+        self.0.lock().unwrap().iter().map(|b| b.dropped).sum()
+    }
+    fn closed(&self) -> Option<String> {
+        self.0.lock().unwrap().iter().find_map(|b| b.closed.clone())
+    }
+    async fn wait(&self, what: &str, mut ok: impl FnMut(&Inbox) -> bool) {
+        for _ in 0..100 {
+            if ok(self) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("等待超时：{what}；已收到 {:?}", self.messages().iter().take(5).collect::<Vec<_>>());
+    }
+}
+
+#[tokio::test]
+#[ignore]
+async fn pubsub_receives_until_unsubscribed() {
+    let srv = redis_server(Some("pw-p"));
+    let (session, _) = open_session(&spec(srv.port, Some("pw-p")), None).await.unwrap();
+    let (mgr, id) = manager_with(session).await;
+    let a = ["-a", "pw-p", "--no-auth-warning"];
+
+    // 没填频道：拒绝
+    let e = mgr.subscribe(id.clone(), "s0".into(), vec![" ".into()], vec![], Inbox::default().sink()).await.unwrap_err();
+    assert!(matches!(e, AppError::Invalid(_)), "{e}");
+
+    // 订阅一个频道和一个模式（订阅连接要自己带上密码）
+    let inbox = Inbox::default();
+    mgr.subscribe(id.clone(), "s1".into(), vec!["news".into()], vec!["user:*".into()], inbox.sink()).await.unwrap();
+    // 主会话照常能用（订阅占的是另一条连接）
+    mgr.string_set(id.clone(), "k".into(), "v".into(), None).await.unwrap();
+    assert_eq!(mgr.publish(id.clone(), "news".into(), "你好 world".into()).await.unwrap(), 1, "有 1 个订阅者收到");
+    assert_eq!(mgr.publish(id.clone(), "user:42".into(), "{\"id\":42}".into()).await.unwrap(), 1);
+    assert_eq!(mgr.publish(id.clone(), "other".into(), "x".into()).await.unwrap(), 0, "没人订阅的频道");
+    // 别的客户端发的也收得到；二进制内容不乱码
+    cli(srv.port, &[a[0], a[1], a[2], "publish", "news", "from-cli"]);
+    let mut raw = redis::Client::open(format!("redis://:pw-p@127.0.0.1:{}/", srv.port)).unwrap().get_multiplexed_async_connection().await.unwrap();
+    let _: i64 = redis::cmd("PUBLISH").arg("news").arg(&[0xff_u8, 0x00, 0x41][..]).query_async(&mut raw).await.unwrap();
+    inbox.wait("四条消息", |i| i.messages().len() == 4).await;
+    assert_eq!(
+        inbox.messages(),
+        vec![
+            ("news".to_string(), None, json!("你好 world")),
+            ("user:42".to_string(), Some("user:*".to_string()), json!("{\"id\":42}")),
+            ("news".to_string(), None, json!("from-cli")),
+            ("news".to_string(), None, json!({"$binaryHex": "ff0041"})),
+        ]
+    );
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
+    assert!(inbox.0.lock().unwrap().iter().flat_map(|b| b.messages.iter()).all(|m| (now - m.time_ms).abs() < 60_000));
+
+    // 同一个订阅 ID 换成别的频道：旧的停掉，只收新的
+    let inbox2 = Inbox::default();
+    mgr.subscribe(id.clone(), "s1".into(), vec!["alerts".into()], vec![], inbox2.sink()).await.unwrap();
+    wait_async("旧订阅退出", 5, || cli(srv.port, &[a[0], a[1], a[2], "pubsub", "numsub", "news"]).ends_with('0')).await;
+    assert_eq!(mgr.publish(id.clone(), "news".into(), "gone".into()).await.unwrap(), 0);
+    assert_eq!(mgr.publish(id.clone(), "alerts".into(), "fire".into()).await.unwrap(), 1);
+    inbox2.wait("新频道的消息", |i| i.messages().len() == 1).await;
+    assert_eq!(inbox.messages().len(), 4, "旧订阅不应再收到东西");
+
+    // 停止订阅：服务器上不再有订阅者，之后也收不到
+    assert!(mgr.unsubscribe("s1"));
+    assert!(!mgr.unsubscribe("s1"), "已经停了");
+    wait_async("订阅连接关闭", 5, || cli(srv.port, &[a[0], a[1], a[2], "pubsub", "numsub", "alerts"]).ends_with('0')).await;
+    assert_eq!(mgr.publish(id.clone(), "alerts".into(), "late".into()).await.unwrap(), 0);
+    assert_eq!((inbox2.messages().len(), inbox2.closed()), (1, None), "主动停止不算「断开」");
+
+    // 关掉连接：它名下的订阅一起停
+    mgr.subscribe(id.clone(), "s2".into(), vec!["x".into()], vec![], Inbox::default().sink()).await.unwrap();
+    wait_async("订阅建立", 5, || cli(srv.port, &[a[0], a[1], a[2], "pubsub", "numsub", "x"]).ends_with('1')).await;
+    mgr.close(id.clone()).await.unwrap();
+    wait_async("随连接关闭而停止", 5, || cli(srv.port, &[a[0], a[1], a[2], "pubsub", "numsub", "x"]).ends_with('0')).await;
+    assert!(!mgr.unsubscribe("s2"));
+}
+
+#[tokio::test]
+#[ignore]
+async fn pubsub_counts_what_it_drops_and_reports_disconnects() {
+    let srv = redis_server(None);
+    let (session, _) = open_session(&spec(srv.port, None), None).await.unwrap();
+    let (mgr, id) = manager_with(session).await;
+    let inbox = Inbox::default();
+    mgr.subscribe(id.clone(), "flood".into(), vec!["f".into()], vec![], inbox.sink()).await.unwrap();
+
+    // 一口气发 5000 条：收到的 + 丢弃的 = 5000，一条都不能凭空消失；每批不超过上限
+    let mut raw = redis::Client::open(format!("redis://127.0.0.1:{}/", srv.port)).unwrap().get_multiplexed_async_connection().await.unwrap();
+    let mut pipe = redis::pipe();
+    for i in 0..5000 {
+        pipe.cmd("PUBLISH").arg("f").arg(i).ignore();
+    }
+    pipe.query_async::<()>(&mut raw).await.unwrap();
+    inbox.wait("5000 条都有着落", |i| i.messages().len() as u64 + i.dropped() == 5000).await;
+    assert!(inbox.0.lock().unwrap().iter().all(|b| b.messages.len() <= 500), "每批最多 500 条");
+    assert!(inbox.dropped() > 0, "这么快应该有丢弃（否则这条测试没测到丢弃计数）");
+    // 没丢的那些保持发送顺序
+    let got: Vec<i64> = inbox.messages().iter().map(|m| m.2.as_str().unwrap().parse().unwrap()).collect();
+    assert!(got.windows(2).all(|w| w[0] < w[1]));
+    assert_eq!(got[0], 0);
+
+    // 服务器没了：告诉前端订阅已断开，并从订阅表里拿掉
+    drop(srv);
+    inbox.wait("断开通知", |i| i.closed().is_some()).await;
+    assert!(inbox.closed().unwrap().contains("已断开"));
+    assert!(!mgr.unsubscribe("flood"), "断开后订阅表里不应再有它");
+}
+
+#[tokio::test]
+#[ignore]
+async fn pubsub_over_tls_tunnel_and_cluster() {
+    // TLS：订阅连接要带着同一套证书设置
+    let pki = pki();
+    let tls = tls_redis(&pki, true);
+    let s = tls_spec("localhost", tls.port, TlsVerify::Full, Some(pki.path("ca.crt")), Some((pki.path("client.crt"), pki.path("client.key"))));
+    let (session, _) = open_session(&s, None).await.unwrap();
+    let (mgr, id) = manager_with(session).await;
+    let inbox = Inbox::default();
+    mgr.subscribe(id.clone(), "t".into(), vec!["secure".into()], vec![], inbox.sink()).await.unwrap();
+    assert_eq!(mgr.publish(id.clone(), "secure".into(), "over tls".into()).await.unwrap(), 1);
+    inbox.wait("TLS 上的消息", |i| i.messages().len() == 1).await;
+
+    // 经 SSH 隧道：订阅连接也走隧道
+    let srv = redis_server(None);
+    let sshd_ = sshd("", "ed25519");
+    let e = env();
+    let mgr2 = RedisManager::new();
+    let fw = forwarder(&mgr2, vec![hop("jump", sshd_.port, key_auth("ed25519_plain", None))], &e, Arc::new(ScriptedAsker::new(vec![accept(true)])));
+    let (session, info) = open_session(&spec(srv.port, None), Some(fw)).await.unwrap();
+    assert!(info.via_tunnel);
+    mgr2.put("c", Arc::new(session)).unwrap();
+    let inbox = Inbox::default();
+    mgr2.subscribe("c".into(), "t".into(), vec!["tun".into()], vec![], inbox.sink()).await.unwrap();
+    assert_eq!(cli(srv.port, &["publish", "tun", "via ssh"]), "1");
+    inbox.wait("隧道里的消息", |i| i.messages().len() == 1).await;
+    assert_eq!(inbox.messages()[0].2, json!("via ssh"));
+
+    // 集群：订阅连在一个主节点上，在别的节点发布也收得到（集群会广播）
+    let (_procs, ports) = cluster_setup(None);
+    let (session, start) = open_session(&cluster_spec(ports[0], None), None).await.unwrap();
+    let (mgr3, id3) = manager_with(session).await;
+    let inbox = Inbox::default();
+    mgr3.subscribe(id3.clone(), "c".into(), vec!["bus".into()], vec![], inbox.sink()).await.unwrap();
+    let subscribed_on: u16 = start.nodes[0].rsplit(':').next().unwrap().parse().unwrap();
+    let other = *ports.iter().find(|p| **p != subscribed_on).unwrap();
+    cli(other, &["publish", "bus", "from another node"]);
+    mgr3.publish(id3.clone(), "bus".into(), "from qimen".into()).await.unwrap();
+    inbox.wait("集群广播的消息", |i| i.messages().len() == 2).await;
+    let mut got: Vec<String> = inbox.messages().iter().map(|m| m.2.as_str().unwrap().to_string()).collect();
+    got.sort();
+    assert_eq!(got, ["from another node", "from qimen"]);
 }

@@ -113,6 +113,31 @@
   };
   const bytes = (s) => new TextEncoder().encode(s).buffer;
 
+  // 把一条消息送给所有订阅了它的订阅（频道名相同，或模式匹配）；返回送达的订阅者个数
+  const globToRe = (g) => new RegExp("^" + g.replace(/[.+^${}()|\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".") + "$");
+  const deliver = (channel, payload) => {
+    let n = 0;
+    for (const [subId, sub] of Object.entries(db.redisSubs ?? {})) {
+      const messages = [];
+      if (sub.channels.includes(channel)) messages.push({ channel, pattern: null, payload, timeMs: Date.now() });
+      for (const p of sub.patterns) if (globToRe(p).test(channel)) messages.push({ channel, pattern: p, payload, timeMs: Date.now() });
+      if (messages.length) {
+        n += messages.length;
+        emit("redis://pubsub", { subId, messages, dropped: 0, closed: null });
+      }
+    }
+    return n;
+  };
+  // 测试用：模拟别的客户端发布、消息过快被丢弃、订阅连接断开
+  window.__QIMEN_PUBSUB__ = {
+    publish: deliver,
+    drop: (count) => Object.keys(db.redisSubs ?? {}).forEach((subId) => emit("redis://pubsub", { subId, messages: [], dropped: count, closed: null })),
+    close: (reason) => {
+      for (const subId of Object.keys(db.redisSubs ?? {})) emit("redis://pubsub", { subId, messages: [], dropped: 0, closed: reason });
+      db.redisSubs = {};
+    },
+  };
+
   /** 每个 SSH 会话：{ output, promptIds } */
   const sessions = new Map();
   const pendingPrompts = new Map(); // promptId -> resolve
@@ -483,6 +508,40 @@
     redis_set_remove: ({ key, member }) => { const k = db.redisDb[db.redisCur][key]; k.value = k.value.filter((m) => m !== member); },
     redis_zset_add: ({ key, member, score }) => { const k = db.redisDb[db.redisCur][key] ??= { type: "zset", value: [], ttl: -1 }; const i = k.value.findIndex((v, j) => j % 2 === 0 && v === member); if (i >= 0) k.value[i + 1] = String(score); else k.value.push(member, String(score)); },
     redis_zset_remove: ({ key, member }) => { const k = db.redisDb[db.redisCur][key]; const i = k.value.findIndex((v, j) => j % 2 === 0 && v === member); if (i >= 0) k.value.splice(i, 2); },
+    // ---- 解码（真正的解码在后端，这里只模拟几种结果，够测界面） ----
+    redis_decode: ({ data, format }) => {
+      db.redisDecodes = [...(db.redisDecodes ?? []), { data, format }];
+      const binary = typeof data === "object";
+      const hex = binary ? data.$binaryHex : "";
+      const bytes = binary ? hex.length / 2 : new TextEncoder().encode(data).length;
+      const hexView = () => ({ steps: [], kind: "hex", bytes, note: null, text: `00000000  ${(hex.match(/../g) ?? []).join(" ")}\n` });
+      if (format === "hex") return hexView();
+      if (format === "msgpack") return err("invalid", "参数无效：不能按 MsgPack 解码：解出一个值之后还剩 3 字节，这不像是 MsgPack");
+      if (binary) {
+        // 1f8b 开头：当作「gzip 里包着 JSON」
+        if (hex.startsWith("1f8b")) return { steps: ["gzip", "JSON"], kind: "json", bytes, note: null, text: '{\n  "from": "gzip",\n  "n": 1\n}' };
+        if (hex.startsWith("81")) return { steps: ["MsgPack"], kind: "json", bytes, note: null, text: '{\n  "id": 1000\n}' };
+        return hexView();
+      }
+      try {
+        const t = data.trim();
+        if (t.startsWith("{") || t.startsWith("[")) return { steps: ["JSON"], kind: "json", bytes, note: null, text: JSON.stringify(JSON.parse(t), null, 2) };
+      } catch { /* 不是 JSON */ }
+      return { steps: [], kind: "text", bytes, note: null, text: data };
+    },
+    // ---- 发布 / 订阅 ----
+    redis_subscribe: async ({ connId, subId, channels, patterns }) => {
+      if (!channels?.length && !patterns?.length) return err("invalid", "参数无效：请填写要订阅的频道");
+      if (channels?.includes("denied")) return err("redis", "Redis 拒绝执行：NOPERM this user has no permissions to access the 'denied' channel");
+      db.redisSubs ??= {};
+      db.redisSubs[subId] = { connId, channels: channels ?? [], patterns: patterns ?? [] };
+    },
+    redis_unsubscribe: ({ subId }) => {
+      const had = !!db.redisSubs?.[subId];
+      delete db.redisSubs?.[subId];
+      return had;
+    },
+    redis_publish: ({ channel, message }) => deliver(channel, message),
     // ---- 监控 ----
     redis_info: ({ connId }) => {
       const c = db.connections.find((x) => x.id === connId);

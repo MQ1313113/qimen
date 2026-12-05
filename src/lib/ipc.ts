@@ -304,6 +304,33 @@ export interface RedisInfo {
   nodes: string[];
 }
 
+/** 一个值的原样：普通字符串，或不是合法 UTF-8 的二进制 */
+export type RedisRawValue = string | { $binaryHex: string };
+
+export interface RedisDecoded {
+  /** 依次做了什么，如 ["gzip", "MsgPack"]；为空表示就是普通文本 */
+  steps: string[];
+  text: string;
+  kind: "json" | "text" | "hex" | "java";
+  bytes: number;
+  note: string | null;
+}
+
+export interface RedisPubSubMsg {
+  channel: string;
+  pattern: string | null;
+  payload: RedisRawValue;
+  timeMs: number;
+}
+
+export interface RedisPubSubBatch {
+  subId: string;
+  messages: RedisPubSubMsg[];
+  dropped: number;
+  /** 订阅结束的原因（连接断开）；进行中为 null */
+  closed: string | null;
+}
+
 export interface RedisNodeInfo {
   node: string;
   /** 这个节点没取到时的原因 */
@@ -393,6 +420,13 @@ export const redisApi = {
     invoke<void>("redis_zset_add", { connId, key, member, score }),
   zsetRemove: (connId: string, key: string, member: string) => invoke<void>("redis_zset_remove", { connId, key, member }),
   exec: (connId: string, line: string, confirmed = false) => invoke<unknown>("redis_exec", { connId, line, confirmed }),
+  /** 解码一个值（纯计算，不访问服务器）：auto / json / msgpack / gzip / java / text / hex */
+  decode: (data: RedisRawValue, format = "auto") => invoke<RedisDecoded>("redis_decode", { data, format }),
+  /** 开始订阅；消息经事件 `redis://pubsub` 一批一批送来。同一个 subId 再订阅会替换原来的 */
+  subscribe: (connId: string, subId: string, channels: string[], patterns: string[]) => invoke<void>("redis_subscribe", { connId, subId, channels, patterns }),
+  unsubscribe: (subId: string) => invoke<boolean>("redis_unsubscribe", { subId }),
+  /** 返回收到消息的订阅者个数 */
+  publish: (connId: string, channel: string, message: string) => invoke<number>("redis_publish", { connId, channel, message }),
   /** 每个数据节点的 INFO */
   info: (connId: string) => invoke<RedisNodeInfo[]>("redis_info", { connId }),
   slowlog: (connId: string, count = 128) => invoke<RedisSlowLog>("redis_slowlog", { connId, count }),

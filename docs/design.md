@@ -175,13 +175,13 @@ trait Dialect { fn quote_ident(&str) -> String; fn page_sql(base, order, limit, 
 ### 5.4 Redis 客户端（Navicat Redis 风格）
 | 优先级 | 功能 |
 |---|---|
-| P0 ✅ | 单机 / Sentinel / Cluster / TLS / ACL 用户名；db 切换（集群、哨兵 2026-12-05 完成：自动跟随主节点切换和槽位迁移；读从节点、TLS 自定义证书未做） |
+| P0 ✅ | 单机 / Sentinel / Cluster / TLS / ACL 用户名；db 切换（集群、哨兵 2026-12-05 完成：自动跟随主节点切换和槽位迁移；TLS 自定义 CA / 客户端证书 / 校验级别同日完成；读从节点未做） |
 | P0 | 左侧 key 按 `:` 分组成树，SCAN 分页加载（绝不 KEYS *）、模式过滤 |
 | P0 | 右侧按类型的值编辑器：String（JSON 格式化/十六进制）、Hash、List、Set、ZSet、Stream；TTL 设置 |
 | P0 | 底部命令行（补全 + 历史） |
 | P1 | 批量删除（按模式，带预览）、内存占用分析 |
-| P1 | 值解码器：JSON / MsgPack / Java 序列化 / gzip / Protobuf（需 schema） |
-| P2 | INFO 监控面板 ✅、慢日志 ✅（2026-12-05）；Pub/Sub 订阅、MONITOR 未做 |
+| P1 ✅ | 值解码器：JSON / MsgPack / gzip / zlib / Java 序列化（只列类名和字符串）/ 十六进制（2026-12-05）；Protobuf 未做（需要 schema） |
+| P2 | INFO 监控面板 ✅、慢日志 ✅、Pub/Sub 订阅 ✅（2026-12-05）；MONITOR 未做 |
 
 ### 5.5 部署编排（M3.5）
 

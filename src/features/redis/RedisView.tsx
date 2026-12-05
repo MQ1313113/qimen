@@ -1,20 +1,27 @@
 import * as ContextMenu from "@radix-ui/react-context-menu";
-import { Activity, Braces, ChevronDown, ChevronRight, ChevronRight as Caret, ChevronsDownUp, ChevronsUpDown, Copy, Loader2, Plus, RefreshCw, Save, Search, ShieldAlert, Terminal, Trash2, X } from "lucide-react";
+import { Activity, Binary, Braces, ChevronDown, ChevronRight, ChevronRight as Caret, ChevronsDownUp, ChevronsUpDown, Copy, Loader2, Plus, Radio, RefreshCw, Save, Search, ShieldAlert, Terminal, Trash2, X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
 import { Button, ConfirmDialog, Field, Modal, PromptDialog, Select, TextInput } from "../../components/ui";
 import { errorMessage, redisApi, type AppError, type Connection, type RedisInfo, type RedisKeyInfo, type RedisKeyValue, type RedisNewKind } from "../../lib/ipc";
 import { PromptHost } from "../ssh/PromptDialogs";
 import { completeCommand, describeCommand, type RedisCmd } from "./commands";
+import { DecodeDialog, isBinaryValue, toRawValue } from "./Decode";
 import { RedisMonitor } from "./Monitor";
+import { RedisPubSub } from "./PubSub";
 
 /** 后端把 hash / zset 的平铺数组转成 [字段, 值] / [成员, 分数] 对；RESP3 下 hash 可能是对象 */
 function pairs(v: unknown): [string, string][] {
-  if (v && typeof v === "object" && !Array.isArray(v)) return Object.entries(v as Record<string, unknown>).map(([k, x]) => [k, String(x)]);
+  if (v && typeof v === "object" && !Array.isArray(v)) return Object.entries(v as Record<string, unknown>).map(([k, x]) => [k, cellStr(x)]);
   const out: [string, string][] = [];
   if (!Array.isArray(v)) return out;
-  for (let i = 0; i + 1 < v.length; i += 2) out.push([String(v[i]), String(v[i + 1])]);
+  for (let i = 0; i + 1 < v.length; i += 2) out.push([cellStr(v[i]), cellStr(v[i + 1])]);
   return out;
+}
+
+/** 单元格文本：字符串原样；二进制等对象写成 JSON 文本（如 {"$binaryHex":"…"}），不能用 String()，那会变成 [object Object] */
+function cellStr(x: unknown): string {
+  return typeof x === "string" ? x : JSON.stringify(x);
 }
 
 function asList(v: unknown): string[] {
@@ -118,6 +125,9 @@ export function RedisView({ conn, active }: { conn: Connection; active: boolean 
   // 命令行
   const [consoleOpen, setConsoleOpen] = useState(false);
   const [monitorOpen, setMonitorOpen] = useState(false);
+  const [pubsubOpen, setPubsubOpen] = useState(false);
+  /** 正在「解码查看」的值 */
+  const [decoding, setDecoding] = useState<{ raw: string | { $binaryHex: string }; title: string } | null>(null);
   const [lines, setLines] = useState<{ input: string; output: string; failed?: boolean }[]>([]);
   const [cmd, setCmd] = useState("");
   const [hintIdx, setHintIdx] = useState(0);
@@ -477,6 +487,9 @@ export function RedisView({ conn, active }: { conn: Connection; active: boolean 
         >
           <Trash2 size={14} />
         </button>
+        <button className="rounded p-1 text-muted hover:bg-hover disabled:opacity-50" title="发布 / 订阅" aria-label="发布订阅" disabled={status !== "ready"} onClick={() => setPubsubOpen(true)}>
+          <Radio size={14} />
+        </button>
         <button className="rounded p-1 text-muted hover:bg-hover disabled:opacity-50" title="监控（INFO / 慢日志）" aria-label="监控" disabled={status !== "ready"} onClick={() => setMonitorOpen(true)}>
           <Activity size={14} />
         </button>
@@ -661,7 +674,20 @@ export function RedisView({ conn, active }: { conn: Connection; active: boolean 
 
                 {!kv && <div className="text-[12px] text-muted">读取中…</div>}
                 {kv && kv.type === "none" && <div className="text-[12px] text-muted">键不存在（可能已被删除或过期）</div>}
-                {kv && kv.type === "string" && (
+                {kv && kv.type === "string" && isBinaryValue(kv.value) && (
+                  <div className="flex flex-col gap-2 text-[12px]" data-binary-value>
+                    <div className="rounded bg-amber-400/15 px-2 py-1.5 text-amber-800">
+                      这个值是二进制（{(kv.value.$binaryHex.length / 2).toLocaleString()} 字节），不是文本，不能在这里直接编辑——按文本保存会把它写坏。
+                    </div>
+                    <div>
+                      <Button variant="primary" onClick={() => setDecoding({ raw: kv.value as { $binaryHex: string }, title: sel })}>
+                        <Binary size={13} /> 解码查看
+                      </Button>
+                    </div>
+                    <pre className="selectable max-h-40 overflow-auto rounded border border-line bg-panel p-2 font-mono text-[11px] break-all whitespace-pre-wrap text-muted">{kv.value.$binaryHex}</pre>
+                  </div>
+                )}
+                {kv && kv.type === "string" && !isBinaryValue(kv.value) && (
                   <div className="flex h-full min-h-[200px] flex-col gap-2">
                     <div className="flex items-center gap-2 text-[11px]">
                       {draftIsJsonLike && (
@@ -676,6 +702,9 @@ export function RedisView({ conn, active }: { conn: Connection; active: boolean 
                         <Button onClick={() => setDraft(JSON.stringify(JSON.parse(draft)))}>压缩成一行</Button>
                       )}
                       <span className="flex-1" />
+                      <button className="flex items-center gap-1 rounded px-1.5 py-0.5 text-muted hover:bg-hover" title="按 MsgPack / gzip 等方式解码查看（看的是服务器上保存的值，不含未保存的修改）" onClick={() => setDecoding({ raw: String(kv.value ?? ""), title: sel })}>
+                        <Binary size={12} /> 解码查看
+                      </button>
                       <button className="rounded p-0.5 text-muted hover:bg-hover" title="复制值" aria-label="复制值" onClick={() => copyText(draft)}>
                         <Copy size={12} />
                       </button>
@@ -704,6 +733,7 @@ export function RedisView({ conn, active }: { conn: Connection; active: boolean 
                 {kv && kv.type === "hash" && (
                   <Rows
                     cols={["字段", "值"]}
+                    onDecode={(r) => setDecoding({ raw: toRawValue(r[1]), title: `${sel} · ${r[0]}` })}
                     rows={pairs(kv.value)}
                     onEdit={(r) => setEdit({ kind: "hash", a: r[0], b: r[1] })}
                     onDelete={(r) => write(() => redisApi.hashDel(conn.id, sel, r[0]))}
@@ -731,6 +761,7 @@ export function RedisView({ conn, active }: { conn: Connection; active: boolean 
                 {kv && kv.type === "list" && (
                   <Rows
                     cols={["#", "值"]}
+                    onDecode={(r) => setDecoding({ raw: toRawValue(r[1]), title: `${sel} · ${r[0]}` })}
                     rows={asList(kv.value).map((v, i) => [String(i), v])}
                     onEdit={(r) => setEdit({ kind: "list", a: r[1], b: Number(r[0]) })}
                     onDelete={(r) => write(() => redisApi.listRemove(conn.id, sel, Number(r[0])))}
@@ -759,6 +790,7 @@ export function RedisView({ conn, active }: { conn: Connection; active: boolean 
                 {kv && kv.type === "set" && (
                   <Rows
                     cols={["成员"]}
+                    onDecode={(r) => setDecoding({ raw: toRawValue(r[0]), title: `${sel} · ${r[0]}` })}
                     rows={asList(kv.value).map((v) => [v])}
                     onDelete={(r) => write(() => redisApi.setRemove(conn.id, sel, r[0]))}
                     onCopy={(r) => copyText(r[0])}
@@ -780,6 +812,7 @@ export function RedisView({ conn, active }: { conn: Connection; active: boolean 
                 {kv && kv.type === "zset" && (
                   <Rows
                     cols={["成员", "分数"]}
+                    onDecode={(r) => setDecoding({ raw: toRawValue(r[0]), title: `${sel} · ${r[0]}` })}
                     rows={pairs(kv.value)}
                     onEdit={(r) => setEdit({ kind: "zset", a: r[0], b: r[1] })}
                     onDelete={(r) => write(() => redisApi.zsetRemove(conn.id, sel, r[0]))}
@@ -1047,6 +1080,8 @@ export function RedisView({ conn, active }: { conn: Connection; active: boolean 
           }}
         />
       )}
+      {pubsubOpen && <RedisPubSub connId={conn.id} onClose={() => setPubsubOpen(false)} />}
+      {decoding && <DecodeDialog raw={decoding.raw} title={decoding.title} onClose={() => setDecoding(null)} />}
       {monitorOpen && <RedisMonitor connId={conn.id} protectedConn={!!info?.protected} onClose={() => setMonitorOpen(false)} />}
       <PromptHost sessionPrefix={`redis-tunnel-${conn.id}`} visible={active} />
     </div>
@@ -1155,12 +1190,16 @@ function NewKeyDialog(props: {
 }
 
 /** 通用表格：字段 + 值，行内编辑 / 删除 */
+const isBinaryCell = (c: string) => c.startsWith('{"$binaryHex"');
+
 function Rows(props: {
   cols: string[];
   rows: string[][];
   onEdit?: (row: string[]) => void;
   onDelete: (row: string[]) => void;
   onCopy?: (row: string[]) => void;
+  /** 「解码查看」这一行的值 */
+  onDecode?: (row: string[]) => void;
   add: React.ReactNode;
 }) {
   return (
@@ -1187,8 +1226,14 @@ function Rows(props: {
                     {r[j]}
                   </td>
                 ))}
-                <td className="px-2 py-1 text-right">
-                  {props.onEdit && (
+                <td className="px-2 py-1 text-right whitespace-nowrap">
+                  {props.onDecode && (
+                    <button className="mr-2 text-muted hover:text-fg" title="解码查看" onClick={() => props.onDecode!(r)}>
+                      <Binary size={12} />
+                    </button>
+                  )}
+                  {/* 二进制的值不能当文本改（会写坏），只能解码查看 */}
+                  {props.onEdit && !r.some(isBinaryCell) && (
                     <button className="mr-2 text-muted hover:text-fg" title="修改此项" onClick={() => props.onEdit!(r)}>
                       <Save size={12} />
                     </button>
@@ -1206,7 +1251,12 @@ function Rows(props: {
                         <Copy size={12} /> 复制值
                       </MenuItem>
                     )}
-                    {props.onEdit && <MenuItem onSelect={() => props.onEdit!(r)}>修改…</MenuItem>}
+                    {props.onDecode && (
+                      <MenuItem onSelect={() => props.onDecode!(r)}>
+                        <Binary size={12} /> 解码查看…
+                      </MenuItem>
+                    )}
+                    {props.onEdit && !r.some(isBinaryCell) && <MenuItem onSelect={() => props.onEdit!(r)}>修改…</MenuItem>}
                     <MenuItem onSelect={() => props.onDelete(r)} danger>
                       删除此项
                     </MenuItem>

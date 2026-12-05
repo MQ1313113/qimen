@@ -53,7 +53,12 @@ zmodem2 = "0.7"
 argon2 = "0.5"
 roxmltree = "0.20"
 zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
-redis = { version = "1.8.3", default-features = false, features = ["tokio-comp", "connection-manager", "acl", "tls-rustls"] }
+# tokio-rustls-comp：异步连接要有它 TLS 才真的能用（只开 tls-rustls 时一连就报 InvalidClientConfig，2026-12-05 才发现）。
+# tls-rustls-insecure：只是打开「不校验主机名 / 不校验证书」这两个开关的能力（默认仍是完整校验）。
+# 两者都不引入新的 crate；tokio-rustls 在 redis 里是 default-features = false，不会带进 aws-lc-rs。
+redis = { version = "1.8.3", default-features = false, features = ["tokio-comp", "tokio-rustls-comp", "connection-manager", "acl", "tls-rustls", "tls-rustls-insecure"] }
+# Redis 值解码（gzip / zlib）；russh 已经带着它，这里只是直接用
+flate2 = "1"
 mysql_async = { version = "0.37", default-features = false, features = ["minimal-rust", "default-rustls-ring"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream", "gzip"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }

@@ -116,6 +116,7 @@ export function ConnectionDialog({ target, onClose }: { target: ConnectionDialog
     if (layout === "sqlite" && !opt("filePath", "")) return "请填写数据库文件路径";
     if (layout === "jdbc" && !opt("jdbcUrl", "")) return "请填写 JDBC URL";
     if (kind === "redis" && options.mode === "sentinel" && !String(options.sentinelMaster ?? "").trim()) return "哨兵模式要填主节点名称";
+    if (kind === "redis" && options.tls && !!String(options.tlsCertPath ?? "").trim() !== !!String(options.tlsKeyPath ?? "").trim()) return "客户端证书和客户端私钥要一起填（或者都不填）";
     const portNum = port.trim() ? Number(port) : null;
     if (portNum !== null && !(Number.isInteger(portNum) && portNum >= 1 && portNum <= 65535)) return "端口必须是 1–65535 的整数";
 
@@ -390,6 +391,41 @@ export function ConnectionDialog({ target, onClose }: { target: ConnectionDialog
             <Field label="SSL / TLS">
               <Checkbox label="使用 TLS 连接" checked={opt("tls", false)} onChange={(v) => setOpt("tls", v)} />
             </Field>
+            {opt("tls", false) && (
+              <>
+                <Field
+                  label="证书校验"
+                  hint={
+                    opt<string>("tlsVerify", "full") === "none"
+                      ? "只加密，不确认对方是谁：防不了中间人，只建议在内网临时使用"
+                      : tunnelId && opt<string>("tlsVerify", "full") === "full"
+                        ? "经 SSH 隧道时实际连的是本机转发端口，主机名对不上，所以只校验证书链"
+                        : undefined
+                  }
+                >
+                  <Select
+                    value={opt<string>("tlsVerify", "full")}
+                    onChange={(v) => setOpt("tlsVerify", v)}
+                    options={[
+                      { value: "full", label: "完整校验（证书 + 主机名）" },
+                      { value: "chain", label: "只校验证书，不校验主机名" },
+                      { value: "none", label: "不校验（不安全）" },
+                    ]}
+                  />
+                </Field>
+                {opt<string>("tlsVerify", "full") !== "none" && (
+                  <Field label="CA 证书" hint="自签证书或内部 CA 时填（PEM 文件）；留空则用系统信任的根证书">
+                    <FileInput title="选择 CA 证书" value={opt("tlsCaPath", "")} onChange={(v) => setOpt("tlsCaPath", v)} placeholder="/path/to/ca.crt" />
+                  </Field>
+                )}
+                <Field label="客户端证书" hint="服务器要求双向认证时填，证书和私钥要一起填（PEM 文件，私钥不能带口令）">
+                  <span className="flex flex-col gap-1">
+                    <FileInput title="选择客户端证书" value={opt("tlsCertPath", "")} onChange={(v) => setOpt("tlsCertPath", v)} placeholder="客户端证书 client.crt（可留空）" />
+                    <FileInput title="选择客户端私钥" value={opt("tlsKeyPath", "")} onChange={(v) => setOpt("tlsKeyPath", v)} placeholder="客户端私钥 client.key（可留空）" />
+                  </span>
+                </Field>
+              </>
+            )}
             {tunnelField}
           </>
         );

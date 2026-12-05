@@ -862,3 +862,210 @@ test("Redis 监控：INFO 概览（指标换算 / 自动刷新 / 筛选）、慢
   await expect(mon.getByText("10.0.0.3:7002：连接被对方中断")).toBeVisible();
   await expect(mon.locator("[data-slowlog] tbody tr").first()).toContainText("10.0.0.1:7000");
 });
+
+test("Redis 值解码：二进制值不能当文本改、解码查看（自动 / 换格式 / 失败原因）、集合里的值也能解码", async ({ page }) => {
+  type M = { redisDb: Record<number, Record<string, { type: string; value: unknown; ttl: number }>>; redisDecodes?: { data: unknown; format: string }[] };
+  const dlg = page.getByRole("dialog");
+  await page.getByTitle("新建连接").click();
+  await dlg.locator("select").first().selectOption("redis");
+  await dlg.getByPlaceholder("例如：生产-订单库").fill("cache");
+  await dlg.getByPlaceholder("IP 或域名").fill("r.local");
+  await dlg.getByRole("button", { name: "保存" }).click();
+  await page.getByRole("treeitem", { name: /cache/ }).dblclick();
+  await expect(page.getByText("Redis 7.2.4")).toBeVisible();
+  // 放进两个二进制的值：一个字符串键，一个 hash 的字段值
+  await page.evaluate(() => {
+    const d = (window as unknown as { __QIMEN_MOCK__: M }).__QIMEN_MOCK__.redisDb[0];
+    d["blob"] = { type: "string", value: { $binaryHex: "1f8b0800aabbccdd" }, ttl: -1 };
+    d["packed"] = { type: "hash", value: ["plain", "hello", "bin", { $binaryHex: "81a26964cd03e8" }], ttl: -1 };
+  });
+  await page.getByRole("button", { name: "刷新" }).last().click();
+  const tree = page.getByRole("tree", { name: "Redis 键" });
+
+  // 二进制的字符串：不出现文本框和保存按钮（按文本保存会写坏），给出解码入口
+  await tree.getByRole("treeitem", { name: "blob", exact: true }).click();
+  const bin = page.locator("[data-binary-value]");
+  await expect(bin).toContainText("这个值是二进制（8 字节）");
+  await expect(page.locator("textarea")).toHaveCount(0);
+  // 只剩「保存 TTL」那一个（只改过期时间，不碰值）；保存值的按钮没有了
+  await expect(page.getByRole("button", { name: "保存" })).toHaveCount(1);
+  await bin.getByRole("button", { name: "解码查看" }).click();
+  const dec = page.locator("[data-decode]");
+  // 自动识别：gzip 里包着 JSON
+  await expect(dec.locator("[data-decode-steps]")).toHaveText("8 字节 · gzip → JSON");
+  await expect(dec.locator("pre")).toContainText('"from": "gzip"');
+  // 换成十六进制
+  await dec.locator("select").selectOption("hex");
+  await expect(dec.locator("pre")).toContainText("1f 8b 08 00 aa bb cc dd");
+  // 换成解不了的格式：说明原因，不显示旧结果
+  await dec.locator("select").selectOption("msgpack");
+  await expect(dec.locator("[data-decode-error]")).toContainText("不能按 MsgPack 解码");
+  await expect(dec.locator("pre")).toHaveCount(0);
+  await expect(dlg.getByRole("button", { name: "复制解码结果" })).toBeDisabled();
+  await dec.locator("select").selectOption("auto");
+  await expect(dec.locator("pre")).toContainText('"from": "gzip"');
+  await page.screenshot({ path: "e2e/shots/32-redis-decode.png" });
+  // 发给后端的是原始的二进制，不是界面上的文本
+  const sent = await page.evaluate(() => (window as unknown as { __QIMEN_MOCK__: M }).__QIMEN_MOCK__.redisDecodes!.map((d) => [JSON.stringify(d.data), d.format]));
+  expect(sent[0]).toEqual(['{"$binaryHex":"1f8b0800aabbccdd"}', "auto"]);
+  await dlg.getByText("关闭", { exact: true }).click();
+  await expect(dec).toBeHidden();
+
+  // 普通字符串也有解码入口（JSON 自动排版）
+  await tree.getByRole("treeitem", { name: "user", exact: true }).click();
+  await tree.getByRole("treeitem", { name: "user:1", exact: true }).click();
+  await expect(page.locator("textarea")).toBeVisible();
+  await expect(page.getByRole("button", { name: "保存" })).toHaveCount(2);
+  await page.getByRole("button", { name: "解码查看" }).click();
+  await expect(dec.locator("[data-decode-steps]")).toContainText("JSON");
+  await expect(dec.locator("pre")).toContainText('"name": "张三"');
+  await dlg.getByText("关闭", { exact: true }).click();
+
+  // hash：二进制的字段值不再显示成 [object Object]；它不能「修改」，但能解码
+  await tree.getByRole("treeitem", { name: "packed", exact: true }).click();
+  const rows = page.locator("table tbody tr");
+  const binRow = rows.filter({ hasText: "bin" }).filter({ hasText: "$binaryHex" });
+  await expect(binRow).toHaveCount(1);
+  await expect(page.getByText("[object Object]")).toHaveCount(0);
+  await expect(binRow.getByTitle("修改此项")).toHaveCount(0);
+  await expect(rows.filter({ hasText: "plain" }).getByTitle("修改此项")).toHaveCount(1);
+  await binRow.getByTitle("解码查看").click();
+  await expect(dec.locator("[data-decode-steps]")).toHaveText("7 字节 · MsgPack");
+  await expect(dec.locator("pre")).toContainText('"id": 1000');
+  await expect(dlg).toContainText("解码查看 · packed · bin");
+  const last = await page.evaluate(() => JSON.stringify((window as unknown as { __QIMEN_MOCK__: M }).__QIMEN_MOCK__.redisDecodes!.at(-1)!.data));
+  expect(last).toBe('{"$binaryHex":"81a26964cd03e8"}');
+});
+
+test("Redis 发布 / 订阅：订阅频道和模式、实时消息、点开解码、丢弃计数、断开提示、发布、关闭即停止", async ({ page }) => {
+  type M = { redisSubs?: Record<string, { channels: string[]; patterns: string[] }> };
+  const subs = () => page.evaluate(() => Object.values((window as unknown as { __QIMEN_MOCK__: M }).__QIMEN_MOCK__.redisSubs ?? {}));
+  const sim = (fn: string, ...args: unknown[]) => page.evaluate(([f, a]) => (window as unknown as { __QIMEN_PUBSUB__: Record<string, (...x: unknown[]) => unknown> }).__QIMEN_PUBSUB__[f as string](...(a as unknown[])), [fn, args] as const);
+  const dlg = page.getByRole("dialog");
+  await page.getByTitle("新建连接").click();
+  await dlg.locator("select").first().selectOption("redis");
+  await dlg.getByPlaceholder("例如：生产-订单库").fill("cache");
+  await dlg.getByPlaceholder("IP 或域名").fill("r.local");
+  await dlg.getByRole("button", { name: "保存" }).click();
+  await page.getByRole("treeitem", { name: /cache/ }).dblclick();
+  await expect(page.getByText("Redis 7.2.4")).toBeVisible();
+
+  await page.getByRole("button", { name: "发布订阅" }).click();
+  const ps = page.locator("[data-redis-pubsub]");
+  const status = ps.locator("[data-pubsub-status]");
+  const msgs = ps.locator("[data-pubsub-messages] tbody tr");
+  await expect(status).toContainText("没有在订阅");
+  // 没填频道
+  await ps.getByRole("button", { name: "订阅", exact: true }).click();
+  await expect(ps.getByText("请填写要订阅的频道")).toBeVisible();
+  // 服务器拒绝（没权限）：显示原因，不进入订阅状态
+  const input = ps.getByPlaceholder(/频道，多个用空格或逗号分开/);
+  await input.fill("denied");
+  await input.press("Enter");
+  await expect(ps.getByText(/NOPERM/)).toBeVisible();
+  await expect(status).toContainText("没有在订阅");
+
+  // 一个频道 + 一个模式（带 * 的自动按模式订阅）
+  await input.fill("news, order:*");
+  await input.press("Enter");
+  await expect(status).toContainText("正在订阅：news、order:*");
+  expect(await subs()).toEqual([expect.objectContaining({ channels: ["news"], patterns: ["order:*"] })]);
+  await expect(input).toBeDisabled();
+  await expect(ps.getByText("等待消息…")).toBeVisible();
+
+  // 别的客户端发来的消息：新的在上面；模式匹配的带上模式；没订阅的频道收不到
+  await sim("publish", "news", "first");
+  await sim("publish", "order:42", '{"id":42,"paid":true}');
+  await sim("publish", "other", "ignored");
+  await sim("publish", "news", { $binaryHex: "1f8b0800aabb" });
+  await expect(msgs).toHaveCount(3);
+  await expect(msgs.nth(0)).toContainText("0x1f8b0800aabb");
+  await expect(msgs.nth(1)).toContainText("order:42");
+  await expect(msgs.nth(1)).toContainText("order:*");
+  await expect(msgs.nth(2)).toContainText("first");
+  await expect(status).toContainText("已收到 3 条");
+  // 点一行：看完整内容并解码（JSON 自动排版；二进制按识别结果）
+  await msgs.nth(1).click();
+  const dec = page.locator("[data-decode]");
+  await expect(dec.locator("pre")).toContainText('"paid": true');
+  await page.getByRole("dialog").filter({ hasText: "解码查看" }).getByText("关闭", { exact: true }).click();
+  await msgs.nth(0).click();
+  await expect(dec.locator("[data-decode-steps]")).toContainText("gzip → JSON");
+  await page.getByRole("dialog").filter({ hasText: "解码查看" }).getByText("关闭", { exact: true }).click();
+  await expect(dec).toBeHidden();
+
+  // 自己发布：发布到的频道默认是订阅的那个；显示送达了几个订阅者，自己也收到
+  await expect(ps.getByPlaceholder("频道", { exact: true })).toHaveValue("news");
+  await ps.getByPlaceholder("消息内容").fill("hello from qimen");
+  await ps.getByPlaceholder("消息内容").press("Enter");
+  await expect(ps.locator("[data-pubsub-result]")).toHaveText("已送达 1 个订阅者");
+  await expect(msgs).toHaveCount(4);
+  await expect(msgs.nth(0)).toContainText("hello from qimen");
+  await ps.getByPlaceholder("频道", { exact: true }).fill("nobody");
+  await ps.getByRole("button", { name: "发送" }).click();
+  await expect(ps.locator("[data-pubsub-result]")).toContainText("没有订阅者收到");
+
+  // 来得太快被丢弃：如实显示丢了多少
+  await sim("drop", 1200);
+  await expect(status).toContainText("因来得太快丢弃了 1,200 条");
+  await page.screenshot({ path: "e2e/shots/33-redis-pubsub.png" });
+
+  // 停止订阅：之后的消息不再显示；可以改频道重新订阅
+  await ps.getByRole("button", { name: "停止订阅" }).click();
+  await expect(status).toContainText("没有在订阅");
+  expect(await subs()).toEqual([]);
+  await sim("publish", "news", "after stop");
+  await expect(msgs).toHaveCount(4);
+  await expect(input).toBeEnabled();
+  // 清空列表
+  await ps.getByRole("button", { name: "清空列表" }).click();
+  await expect(msgs).toHaveCount(0);
+  await expect(status).toContainText("已收到 0 条");
+
+  // 订阅连接断开：红字说明，状态回到「没有在订阅」，不会悄悄重连
+  await input.fill("news");
+  await input.press("Enter");
+  await expect(status).toContainText("正在订阅：news");
+  await sim("close", "订阅连接已断开（期间的消息收不到了），需要的话请重新订阅");
+  await expect(ps.locator("[data-pubsub-closed]")).toContainText("订阅连接已断开");
+  await expect(status).toContainText("没有在订阅");
+  // 重新订阅后提示消失
+  await input.press("Enter");
+  await expect(status).toContainText("正在订阅：news");
+  await expect(ps.locator("[data-pubsub-closed]")).toHaveCount(0);
+
+  // 关掉面板：订阅随之停止
+  expect(await subs()).toHaveLength(1);
+  await page.keyboard.press("Escape");
+  await expect(ps).toBeHidden();
+  await expect.poll(subs).toEqual([]);
+});
+
+test("Redis 连接表单：TLS 选项（校验级别 / CA / 客户端证书）", async ({ page }) => {
+  const dlg = page.getByRole("dialog");
+  await page.getByTitle("新建连接").click();
+  await dlg.locator("select").first().selectOption("redis");
+  await dlg.getByPlaceholder("例如：生产-订单库").fill("tls-r");
+  await dlg.getByPlaceholder("IP 或域名").fill("r.local");
+  // 没勾 TLS 时不出现证书相关的选项
+  await expect(dlg.getByText("证书校验")).toHaveCount(0);
+  await dlg.getByText("使用 TLS 连接").click();
+  const verify = dlg.getByRole("combobox", { name: /证书校验/ });
+  await expect(verify).toHaveValue("full");
+  await expect(dlg.getByPlaceholder("/path/to/ca.crt")).toBeVisible();
+  // 「不校验」：给出风险说明，CA 一栏不再需要
+  await verify.selectOption("none");
+  await expect(dlg.getByText(/防不了中间人/)).toBeVisible();
+  await expect(dlg.getByPlaceholder("/path/to/ca.crt")).toHaveCount(0);
+  await verify.selectOption("chain");
+  await dlg.getByPlaceholder("/path/to/ca.crt").fill("/etc/ssl/my-ca.crt");
+  // 客户端证书和私钥要成对
+  await dlg.getByPlaceholder(/客户端证书 client.crt/).fill("/etc/ssl/client.crt");
+  await dlg.getByRole("button", { name: "保存" }).click();
+  await expect(dlg.getByText("客户端证书和客户端私钥要一起填（或者都不填）")).toBeVisible();
+  await dlg.getByPlaceholder(/客户端私钥 client.key/).fill("/etc/ssl/client.key");
+  await dlg.getByRole("button", { name: "保存" }).click();
+  await expect(dlg).toBeHidden();
+  const saved = (await mock(page)).connections.find((c) => c.name === "tls-r")!;
+  expect(saved.options).toMatchObject({ tls: true, tlsVerify: "chain", tlsCaPath: "/etc/ssl/my-ca.crt", tlsCertPath: "/etc/ssl/client.crt", tlsKeyPath: "/etc/ssl/client.key" });
+});

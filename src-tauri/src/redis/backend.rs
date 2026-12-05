@@ -35,18 +35,44 @@ const MAX_REDIRECTS: usize = 5;
 const CURSOR_BITS: u32 = 44;
 const CURSOR_MASK: u64 = (1 << CURSOR_BITS) - 1;
 
+/// 服务器证书校验到什么程度
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TlsVerify {
+    /// 证书链 + 主机名（默认）
+    #[default]
+    Full,
+    /// 只校验证书链，不校验主机名（证书是给别的名字签的、或按 IP 连接时用）
+    ChainOnly,
+    /// 什么都不校验（只加密，防不了中间人）
+    None,
+}
+
+/// 已经从文件读进来的证书材料（PEM）
+#[derive(Clone, Default)]
+pub struct TlsMaterial {
+    pub verify: TlsVerify,
+    /// 自己的 CA；填了就只信任它，不再用系统的根证书
+    pub ca: Option<Vec<u8>>,
+    /// 客户端证书和私钥（服务器要求双向认证时）
+    pub client: Option<(Vec<u8>, Zeroizing<Vec<u8>>)>,
+}
+
 /// 怎么连一个节点：认证、TLS、是否走隧道
 #[derive(Clone)]
 pub struct Opener {
     pub username: String,
     pub password: Option<Zeroizing<String>>,
-    pub tls: bool,
+    /// `None` = 不用 TLS
+    pub tls: Option<TlsMaterial>,
     pub forwarder: Option<Forwarder>,
 }
 
 impl Opener {
     fn client(&self, host: &str, port: u16, db: i64, with_auth: bool) -> AppResult<redis::Client> {
-        let addr = if self.tls { ConnectionAddr::TcpTls { host: host.to_string(), port, insecure: false, tls_params: None } } else { ConnectionAddr::Tcp(host.to_string(), port) };
+        let addr = match &self.tls {
+            Some(t) => ConnectionAddr::TcpTls { host: host.to_string(), port, insecure: t.verify == TlsVerify::None, tls_params: None },
+            None => ConnectionAddr::Tcp(host.to_string(), port),
+        };
         let mut auth = RedisConnectionInfo::default().set_db(db);
         if with_auth {
             if !self.username.trim().is_empty() {
@@ -57,7 +83,26 @@ impl Opener {
             }
         }
         let info = ConnectionAddr::into_connection_info(addr).map_err(redis_err)?.set_redis_settings(auth);
-        redis::Client::open(info).map_err(redis_err)
+        let Some(t) = &self.tls else { return redis::Client::open(info).map_err(redis_err) };
+        let mut client = if t.ca.is_some() || t.client.is_some() {
+            let certs = redis::TlsCertificates {
+                client_tls: t.client.as_ref().map(|(cert, key)| redis::ClientTlsConfig { client_cert: cert.clone(), client_key: key.to_vec() }),
+                root_cert: t.ca.clone(),
+            };
+            redis::Client::build_with_tls(info, certs).map_err(|e| AppError::Invalid(format!("证书文件无法使用：{e}")))?
+        } else {
+            redis::Client::open(info).map_err(redis_err)?
+        };
+        // 经 SSH 隧道时实际连的是 127.0.0.1 的转发端口，证书里的主机名一定对不上：只校验证书链。
+        // （redis 库不能把「连接地址」和「校验用的名字」分开指定）
+        let skip_hostname = t.verify == TlsVerify::ChainOnly || (t.verify == TlsVerify::Full && self.forwarder.is_some());
+        if skip_hostname {
+            let info = client.get_connection_info().clone();
+            let mut addr = info.addr().clone();
+            addr.set_danger_accept_invalid_hostnames(true);
+            client = redis::Client::open(info.set_addr(addr)).map_err(redis_err)?;
+        }
+        Ok(client)
     }
 
     /// 实际要连的地址（走隧道时是本地转发端口）
@@ -86,9 +131,24 @@ impl Opener {
         }
         let conn = tokio::time::timeout(CONNECT_TIMEOUT, ConnectionManager::new_with_config(client, config))
             .await
-            .map_err(|_| AppError::Timeout(format!("连接 Redis {host}:{port} 超时")))?
+            .map_err(|_| {
+                // 没开 TLS 的端口收到 TLS 握手不会回应，只会一直等：超时是这种情况下唯一的表现
+                let hint = if self.tls.is_some() { "。已勾选「使用 TLS 连接」：如果这个端口没有启用 TLS，也会表现为超时" } else { "" };
+                AppError::Timeout(format!("连接 Redis {host}:{port} 超时{hint}"))
+            })?
             .map_err(redis_err)?;
         Ok((conn, lease))
+    }
+
+    /// 订阅专用的连接（进入订阅状态后不能执行普通命令，所以单独开一条）
+    pub async fn pubsub(&self, host: &str, port: u16) -> AppResult<(redis::aio::PubSub, Option<TunnelLease>)> {
+        let (h, p, lease) = self.endpoint(host, port).await?;
+        let client = self.client(&h, p, 0, true)?;
+        let ps = tokio::time::timeout(Duration::from_secs(15), client.get_async_pubsub())
+            .await
+            .map_err(|_| AppError::Timeout(format!("连接 Redis {host}:{port} 超时")))?
+            .map_err(redis_err)?;
+        Ok((ps, lease))
     }
 
     /// 连哨兵用的一次性连接。哨兵可能没设密码：先不带密码连，被要求认证时再带上
@@ -691,6 +751,20 @@ impl Backend {
             Backend::Single(s) => vec![format!("{}:{}", s.host, s.port)],
             Backend::Sentinel(s) => vec![format!("{}:{}", s.master.0, s.master.1)],
             Backend::Cluster(c) => c.masters.clone(),
+        }
+    }
+
+    /// 订阅该连到哪里、怎么连：单机就是它自己；哨兵是当前主节点；集群是第一个主节点
+    /// （集群里普通的 PUBLISH 会广播到所有节点，连哪个都收得到）
+    pub fn pubsub_target(&self) -> AppResult<(Opener, String, u16)> {
+        match self {
+            Backend::Single(s) => Ok((s.opener.clone(), s.host.clone(), s.port)),
+            Backend::Sentinel(s) => Ok((s.opener.clone(), s.master.0.clone(), s.master.1)),
+            Backend::Cluster(c) => {
+                let addr = c.masters.first().ok_or_else(|| AppError::Redis("集群里没有可用的主节点".into()))?;
+                let (h, p) = split_addr(addr).ok_or_else(|| AppError::Redis(format!("集群节点地址无效：{addr}")))?;
+                Ok((c.opener.clone(), h.to_string(), p))
+            }
         }
     }
 
