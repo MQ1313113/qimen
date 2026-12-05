@@ -1,5 +1,6 @@
 mod backup;
 mod commands;
+mod conntest;
 mod db;
 mod error;
 mod importer;
@@ -52,6 +53,7 @@ pub fn run() {
             commands::move_connection,
             commands::delete_connection,
             commands::set_secret,
+            conntest::connection_test,
             commands::app_paths,
             commands::import_scan,
             commands::import_apply,
@@ -109,9 +111,21 @@ pub fn run() {
             db::db_edit_info,
             db::db_edit_preview,
             db::db_edit_apply,
+            db::db_design_preview,
+            db::db_design_apply,
+            db::db_create_table_preview,
+            db::db_create_table_apply,
+            db::db_export_table,
+            db::db_export_rows,
+            db::db_import_preview,
+            db::db_import_csv,
+            db::db_transfer_cancel,
             db::db_cancel,
             db::db_history,
             db::db_history_clear,
+            db::db_favorites,
+            db::db_favorite_save,
+            db::db_favorite_delete,
         ])
         .run(tauri::generate_context!())
         .expect("Qimen 启动失败");

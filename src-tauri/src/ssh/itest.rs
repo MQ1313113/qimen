@@ -893,3 +893,25 @@ async fn zmodem_rz_send_and_cancel() {
     assert!(text.contains("已取消"), "{text}");
     assert!(text.contains("STILL_ALIVE"), "{text}");
 }
+
+#[tokio::test]
+#[ignore]
+async fn test_connection_probe() {
+    use crate::conntest::probe_ssh;
+    let s = sshd("", "ed25519");
+    let e = env();
+    // 能登录：成功；指纹提问照常出现（接受但不保存）
+    let asker = Arc::new(ScriptedAsker::new(vec![accept(false)]));
+    let msg = probe_ssh(&[hop("srv", s.port, key_auth("ed25519_plain", None))], &ctx(&e, asker)).await.unwrap();
+    assert_eq!(msg, "登录成功");
+    // 经跳板：消息里带路线
+    let asker = Arc::new(ScriptedAsker::new(vec![accept(false), accept(false)]));
+    let chain = [hop("jump", s.port, key_auth("ed25519_plain", None)), hop("inner", s.port, key_auth("ed25519_plain", None))];
+    let msg = probe_ssh(&chain, &ctx(&e, asker)).await.unwrap();
+    assert_eq!(msg, "登录成功：jump → inner");
+    // 拒绝指纹 / 端口没人听：失败
+    let asker = Arc::new(ScriptedAsker::new(vec![Answer::Cancel]));
+    assert!(probe_ssh(&[hop("srv", s.port, key_auth("ed25519_plain", None))], &ctx(&e, asker)).await.is_err());
+    let asker = Arc::new(ScriptedAsker::new(vec![]));
+    assert!(probe_ssh(&[hop("srv", free_port(), key_auth("ed25519_plain", None))], &ctx(&e, asker)).await.is_err());
+}

@@ -1,0 +1,162 @@
+// 对象列表页：一个库（schema）下所有表和视图的清单——名称、行数、大小、引擎、注释。可筛选、可按列排序。
+import * as ContextMenu from "@radix-ui/react-context-menu";
+import { ArrowDown, ArrowUp, Eye, FileCode2, PencilRuler, Plus, RefreshCw, Search, Table2 } from "lucide-react";
+import { useMemo, useState } from "react";
+
+import { Button } from "../../components/ui";
+import type { DbTable } from "../../lib/ipc";
+
+const menuCls = "min-w-[180px] rounded-md border border-line bg-bg p-1 text-[12px] shadow-lg";
+const itemCls = "flex cursor-default items-center gap-2 rounded px-2 py-1 outline-none data-[highlighted]:bg-accent data-[highlighted]:text-white";
+
+function fmtBytes(n: number | null): string {
+  if (n == null) return "";
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  if (n < 1024 * 1024 * 1024) return `${(n / 1024 / 1024).toFixed(1)} MB`;
+  return `${(n / 1024 / 1024 / 1024).toFixed(2)} GB`;
+}
+
+type SortKey = "name" | "kind" | "rows" | "sizeBytes" | "engine" | "comment";
+const COLUMNS: { key: SortKey; label: string; numeric?: boolean }[] = [
+  { key: "name", label: "名称" },
+  { key: "kind", label: "类型" },
+  { key: "rows", label: "行数（估计）", numeric: true },
+  { key: "sizeBytes", label: "大小", numeric: true },
+  { key: "engine", label: "引擎" },
+  { key: "comment", label: "注释" },
+];
+
+export function ObjectList({
+  schema,
+  tables,
+  readOnly,
+  onOpen,
+  onDesign,
+  onCreate,
+  onRefresh,
+}: {
+  schema: string;
+  tables: DbTable[] | "loading" | undefined;
+  readOnly: boolean;
+  onOpen: (table: DbTable, view: "data" | "structure") => void;
+  onDesign: (table: DbTable) => void;
+  onCreate: () => void;
+  onRefresh: () => void;
+}) {
+  const [q, setQ] = useState("");
+  const [sort, setSort] = useState<{ key: SortKey; desc: boolean }>({ key: "name", desc: false });
+  const list = Array.isArray(tables) ? tables : null;
+
+  const shown = useMemo(() => {
+    if (!list) return [];
+    const needle = q.trim().toLowerCase();
+    const rows = needle ? list.filter((t) => t.name.toLowerCase().includes(needle) || (t.comment ?? "").toLowerCase().includes(needle)) : [...list];
+    const dir = sort.desc ? -1 : 1;
+    rows.sort((a, b) => {
+      const [x, y] = [a[sort.key], b[sort.key]];
+      // 没有值的永远排在最后，不管升序降序
+      if (x == null && y == null) return a.name.localeCompare(b.name);
+      if (x == null) return 1;
+      if (y == null) return -1;
+      const c = typeof x === "number" && typeof y === "number" ? x - y : String(x).localeCompare(String(y), undefined, { numeric: true });
+      return c === 0 ? a.name.localeCompare(b.name) : c * dir;
+    });
+    return rows;
+  }, [list, q, sort]);
+
+  const nTables = list?.filter((t) => t.kind === "table").length ?? 0;
+  const nViews = (list?.length ?? 0) - nTables;
+  const totalBytes = list?.reduce((a, t) => a + (t.sizeBytes ?? 0), 0) ?? 0;
+
+  return (
+    <div className="flex h-full min-h-0 flex-col text-[12px]" data-object-list>
+      <div className="flex h-[30px] shrink-0 items-center gap-2 border-b border-line px-2">
+        <span className="font-mono">{schema}</span>
+        {list && (
+          <span className="text-[11px] text-muted" data-object-summary>
+            {nTables} 张表{nViews ? `，${nViews} 个视图` : ""}
+            {totalBytes ? `，共 ${fmtBytes(totalBytes)}` : ""}
+          </span>
+        )}
+        <span className="flex-1" />
+        <div className="relative w-52">
+          <Search size={13} className="pointer-events-none absolute top-1/2 left-2 -translate-y-1/2 text-muted" />
+          <input value={q} onChange={(e) => setQ(e.target.value)} placeholder="按名称或注释筛选" spellCheck={false} className="h-6 w-full rounded border border-line bg-bg pr-2 pl-7 text-[12px] outline-none focus:border-accent" />
+        </div>
+        {!readOnly && (
+          <Button onClick={onCreate}>
+            <Plus size={12} /> 新建表
+          </Button>
+        )}
+        <button className="rounded p-1 text-muted hover:bg-hover" title="刷新对象列表" aria-label="刷新对象列表" onClick={onRefresh}>
+          <RefreshCw size={13} className={tables === "loading" ? "animate-spin" : ""} />
+        </button>
+      </div>
+      <div className="min-h-0 flex-1 overflow-auto">
+        {!list ? (
+          <div className="p-3 text-muted">读取中…</div>
+        ) : (
+          <table className="w-full border-collapse">
+            <thead className="sticky top-0 z-10 bg-panel text-left text-[11px] text-muted select-none">
+              <tr>
+                {COLUMNS.map((c) => (
+                  <th
+                    key={c.key}
+                    className={`cursor-pointer border-b border-line px-2 py-1 font-medium hover:bg-hover ${c.numeric ? "text-right" : ""}`}
+                    aria-sort={sort.key === c.key ? (sort.desc ? "descending" : "ascending") : "none"}
+                    onClick={() => setSort((s) => (s.key === c.key ? { key: c.key, desc: !s.desc } : { key: c.key, desc: !!c.numeric }))}
+                  >
+                    <span className={`inline-flex items-center gap-1 ${c.numeric ? "flex-row-reverse" : ""}`}>
+                      {c.label}
+                      {sort.key === c.key && (sort.desc ? <ArrowDown size={11} /> : <ArrowUp size={11} />)}
+                    </span>
+                  </th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {shown.map((t) => (
+                <ContextMenu.Root key={t.name}>
+                  <ContextMenu.Trigger asChild>
+                    <tr className="cursor-default border-b border-line/60 hover:bg-hover" data-object={t.name} onDoubleClick={() => onOpen(t, "data")}>
+                      <td className="px-2 py-1">
+                        <span className="flex items-center gap-1.5">
+                          {t.kind === "view" ? <Eye size={13} className="shrink-0 text-muted" /> : <Table2 size={13} className="shrink-0 text-muted" />}
+                          <span className="selectable font-mono">{t.name}</span>
+                        </span>
+                      </td>
+                      <td className="px-2 py-1 text-muted">{t.kind === "view" ? "视图" : "表"}</td>
+                      <td className="px-2 py-1 text-right font-mono">{t.rows == null ? "" : t.rows.toLocaleString()}</td>
+                      <td className="px-2 py-1 text-right font-mono">{fmtBytes(t.sizeBytes)}</td>
+                      <td className="px-2 py-1 text-muted">{t.engine ?? ""}</td>
+                      <td className="selectable max-w-[360px] truncate px-2 py-1" title={t.comment ?? ""}>
+                        {t.comment ?? ""}
+                      </td>
+                    </tr>
+                  </ContextMenu.Trigger>
+                  <ContextMenu.Portal>
+                    <ContextMenu.Content className={menuCls}>
+                      <ContextMenu.Item className={itemCls} onSelect={() => onOpen(t, "data")}>
+                        <Table2 size={12} /> 打开数据
+                      </ContextMenu.Item>
+                      <ContextMenu.Item className={itemCls} onSelect={() => onOpen(t, "structure")}>
+                        <FileCode2 size={12} /> 查看结构
+                      </ContextMenu.Item>
+                      {t.kind === "table" && !readOnly && (
+                        <ContextMenu.Item className={itemCls} onSelect={() => onDesign(t)}>
+                          <PencilRuler size={12} /> 设计表…
+                        </ContextMenu.Item>
+                      )}
+                    </ContextMenu.Content>
+                  </ContextMenu.Portal>
+                </ContextMenu.Root>
+              ))}
+            </tbody>
+          </table>
+        )}
+        {list && shown.length === 0 && <div className="px-3 py-6 text-center text-muted">{list.length === 0 ? "这个库里还没有表" : "没有符合条件的表"}</div>}
+      </div>
+    </div>
+  );
+}

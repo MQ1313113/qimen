@@ -109,22 +109,36 @@ fn hop_from_connection(state: &AppState, c: &Connection) -> AppResult<HopSpec> {
         let vault = state.vault()?;
         state.store()?.get_secret(&vault, &c.id, f)
     };
+    // 只解密这种认证方式用得到的那一项
+    let (password, passphrase) = match opt_str(c, "auth").as_str() {
+        "key" => (None, secret(SecretField::Passphrase)?),
+        "agent" => (None, None),
+        _ => (secret(SecretField::Password)?, None),
+    };
+    let mut hop = hop_from_parts(c, password, passphrase);
+    hop.conn_id = Some(c.id.clone());
+    Ok(hop)
+}
+
+/// 连接设置 + 已经拿到手的凭据 → 一跳的连接参数。`conn_id` 留空（不触发「记住密码」），
+/// 「测试连接」用它来测还没保存的设置。
+pub fn hop_from_parts(c: &Connection, password: Option<Zeroizing<String>>, passphrase: Option<Zeroizing<String>>) -> HopSpec {
     let auth = match opt_str(c, "auth").as_str() {
-        "key" => AuthSpec::Key { path: opt_str(c, "privateKeyPath"), passphrase: secret(SecretField::Passphrase)? },
+        "key" => AuthSpec::Key { path: opt_str(c, "privateKeyPath"), passphrase },
         "agent" => AuthSpec::Agent,
-        "interactive" => AuthSpec::Interactive { saved_password: secret(SecretField::Password)? },
-        _ => AuthSpec::Password { saved: secret(SecretField::Password)? },
+        "interactive" => AuthSpec::Interactive { saved_password: password },
+        _ => AuthSpec::Password { saved: password },
     };
     let keepalive = c.options.get("keepaliveSecs").and_then(|v| v.as_u64()).unwrap_or(DEFAULT_KEEPALIVE_SECS);
-    Ok(HopSpec {
-        conn_id: Some(c.id.clone()),
+    HopSpec {
+        conn_id: None,
         name: c.name.clone(),
         host: c.host.clone(),
         port: c.port.unwrap_or(22),
         username: if c.username.is_empty() { "root".into() } else { c.username.clone() },
         auth,
         keepalive_secs: keepalive,
-    })
+    }
 }
 
 /// 沿 tunnel_id 向上解析出完整跳板链（第一跳在前，目标在最后）

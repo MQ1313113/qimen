@@ -1,4 +1,5 @@
-import { useMemo, useState } from "react";
+import { CircleAlert, CircleCheck, Loader2, PlugZap } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 import { Button, Checkbox, FileInput, Field, KindIcon, Modal, Select, TextInput } from "../../components/ui";
 import type {
@@ -11,9 +12,12 @@ import type {
   Group,
   SecretField,
 } from "../../lib/ipc";
+import { api, errorMessage } from "../../lib/ipc";
 import { DRIVER_LABEL, ENCODINGS, KIND_ORDER, KINDS, SSH_AUTH } from "../../lib/kinds";
 import { isMac } from "../../lib/shortcuts";
 import { useConnections, type SecretChanges } from "../../stores/connections";
+import { usePrompts } from "../../stores/prompts";
+import { PromptHost } from "../ssh/PromptDialogs";
 import { ForwardsEditor } from "./ForwardsEditor";
 
 type Options = Record<string, unknown>;
@@ -61,6 +65,19 @@ export function ConnectionDialog({ target, onClose }: { target: ConnectionDialog
   const [clearSecrets, setClearSecrets] = useState<Partial<Record<SecretField, boolean>>>({});
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // 测试连接：每次测试一个新 ID；结果带着 ID 回来，对不上（期间又点了一次，或改了设置）就丢弃
+  const [test, setTest] = useState<{ id: string; fp: string; state: "running" | "ok" | "fail"; message?: string; elapsedMs?: number } | null>(null);
+  const testSeq = useRef(0);
+  const [dialogId] = useState(() => Math.random().toString(36).slice(2, 10));
+  const liveTest = useRef<string | null>(null);
+  const testBox = useRef<HTMLDivElement>(null);
+  useEffect(
+    () => () => {
+      // 对话框关了：还在等回答的提问（指纹 / 密码）直接取消，后端的测试随之结束
+      if (liveTest.current) usePrompts.getState().dropSession(`conn-test-${liveTest.current}`);
+    },
+    [],
+  );
 
   const opt = <T,>(key: string, fallback: T) => (options[key] as T | undefined) ?? fallback;
   const setOpt = (key: string, value: unknown) => {
@@ -82,25 +99,34 @@ export function ConnectionDialog({ target, onClose }: { target: ConnectionDialog
     [connections, editing?.id],
   );
 
-  const submit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setError(null);
+  // 测试结果只对「测的那一份设置」有效：之后改了主机 / 密码等，旧结果就不再显示，免得误以为新设置也通
+  const formFp = JSON.stringify([kind, host, port, username, driverMode, tunnelId, options, secrets, clearSecrets]);
+  const shownTest = test && test.fp === formFp ? test : null;
+  // 结果条在表单最下面：出现 / 变化时滚到可见（SSH 的表单很长）
+  const shownState = shownTest?.state;
+  useEffect(() => {
+    if (shownState) testBox.current?.scrollIntoView({ block: "nearest" });
+  }, [shownState]);
+
+  /** 校验并组装要提交的设置；有问题时返回给用户看的说明。测试连接不要求先起名字、也不管端口转发 */
+  const buildInput = (forSave: boolean): ConnectionInput | string => {
     const layout = meta.layout;
-    if (!name.trim()) return setError("请填写连接名称");
-    if (layout !== "sqlite" && layout !== "jdbc" && !host.trim()) return setError("请填写主机地址");
-    if (layout === "sqlite" && !opt("filePath", "")) return setError("请填写数据库文件路径");
-    if (layout === "jdbc" && !opt("jdbcUrl", "")) return setError("请填写 JDBC URL");
+    if (forSave && !name.trim()) return "请填写连接名称";
+    if (layout !== "sqlite" && layout !== "jdbc" && !host.trim()) return "请填写主机地址";
+    if (layout === "sqlite" && !opt("filePath", "")) return "请填写数据库文件路径";
+    if (layout === "jdbc" && !opt("jdbcUrl", "")) return "请填写 JDBC URL";
     const portNum = port.trim() ? Number(port) : null;
-    if (portNum !== null && !(Number.isInteger(portNum) && portNum >= 1 && portNum <= 65535))
-      return setError("端口必须是 1–65535 的整数");
+    if (portNum !== null && !(Number.isInteger(portNum) && portNum >= 1 && portNum <= 65535)) return "端口必须是 1–65535 的整数";
 
-    const forwards = (options.forwards as ForwardSpec[] | undefined) ?? [];
-    const badForward = forwards.findIndex((f) => !f.remoteHost || !f.remotePort);
-    if (meta.layout === "ssh" && badForward >= 0) return setError(`第 ${badForward + 1} 条端口转发缺少远程主机或端口`);
-    const ports = forwards.filter((f) => f.bindPort).map((f) => `${f.bindHost}:${f.bindPort}`);
-    if (new Set(ports).size !== ports.length) return setError("端口转发中有重复的本地端口");
+    if (forSave) {
+      const forwards = (options.forwards as ForwardSpec[] | undefined) ?? [];
+      const badForward = forwards.findIndex((f) => !f.remoteHost || !f.remotePort);
+      if (meta.layout === "ssh" && badForward >= 0) return `第 ${badForward + 1} 条端口转发缺少远程主机或端口`;
+      const ports = forwards.filter((f) => f.bindPort).map((f) => `${f.bindHost}:${f.bindPort}`);
+      if (new Set(ports).size !== ports.length) return "端口转发中有重复的本地端口";
+    }
 
-    const input: ConnectionInput = {
+    return {
       groupId: groupId || null,
       kind,
       name: name.trim(),
@@ -112,6 +138,38 @@ export function ConnectionDialog({ target, onClose }: { target: ConnectionDialog
       tunnelId: tunnelId || null,
       options,
     };
+  };
+
+  const runTest = async () => {
+    setError(null);
+    const input = buildInput(false);
+    if (typeof input === "string") return setError(input);
+    const id = `${dialogId}-${++testSeq.current}`;
+    liveTest.current = id;
+    const fp = formFp;
+    setTest({ id, fp, state: "running" });
+    try {
+      const r = await api.testConnection({
+        testId: id,
+        editingId: editing?.id ?? null,
+        input,
+        password: secrets.password || null,
+        passphrase: secrets.passphrase || null,
+        cleared: (["password", "passphrase"] as SecretField[]).filter((f) => clearSecrets[f]),
+      });
+      setTest((t) => (t?.id === id ? { id, fp, state: "ok", message: r.message, elapsedMs: r.elapsedMs } : t));
+    } catch (err) {
+      setTest((t) => (t?.id === id ? { id, fp, state: "fail", message: errorMessage(err) } : t));
+    } finally {
+      if (liveTest.current === id) liveTest.current = null;
+    }
+  };
+
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    const input = buildInput(true);
+    if (typeof input === "string") return setError(input);
     const changes: SecretChanges = {};
     for (const f of ["password", "private_key", "passphrase"] as SecretField[]) {
       if (secrets[f]) changes[f] = secrets[f];
@@ -439,7 +497,11 @@ export function ConnectionDialog({ target, onClose }: { target: ConnectionDialog
       width={520}
       footer={
         <>
+          <Button onClick={runTest} disabled={shownTest?.state === "running" || busy}>
+            {shownTest?.state === "running" ? <Loader2 size={13} className="animate-spin" /> : <PlugZap size={13} />} 测试连接
+          </Button>
           {error && <span className="mr-auto self-center text-[12px] text-danger">{error}</span>}
+          {!error && <span className="mr-auto" />}
           <Button onClick={onClose}>取消</Button>
           <Button variant="primary" type="submit" form="conn-form" disabled={busy}>
             保存
@@ -473,6 +535,29 @@ export function ConnectionDialog({ target, onClose }: { target: ConnectionDialog
         <div className="my-3 border-t border-line" />
         {layoutFields()}
       </form>
+      {shownTest && (
+        <div
+          ref={testBox}
+          role="status"
+          data-test-result={shownTest.state}
+          className={`mt-1 flex items-start gap-1.5 rounded px-2 py-1.5 text-[12px] leading-relaxed ${
+            shownTest.state === "ok" ? "bg-green-500/10 text-green-700" : shownTest.state === "fail" ? "bg-red-500/10 text-danger" : "bg-panel text-muted"
+          }`}
+        >
+          {shownTest.state === "running" ? (
+            <Loader2 size={14} className="mt-0.5 shrink-0 animate-spin" />
+          ) : shownTest.state === "ok" ? (
+            <CircleCheck size={14} className="mt-0.5 shrink-0" />
+          ) : (
+            <CircleAlert size={14} className="mt-0.5 shrink-0" />
+          )}
+          <span className="selectable min-w-0 break-words whitespace-pre-wrap">
+            {shownTest.state === "running" ? "正在连接…" : shownTest.state === "fail" ? `连接失败：${shownTest.message}` : `${shownTest.message}（${shownTest.elapsedMs} ms）`}
+          </span>
+        </div>
+      )}
+      {/* 测试过程中的提问（主机指纹、密码、OTP）显示在这个对话框上面 */}
+      <PromptHost sessionPrefix={`conn-test-${dialogId}-`} visible />
     </Modal>
   );
 }

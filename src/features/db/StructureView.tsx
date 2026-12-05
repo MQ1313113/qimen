@@ -1,4 +1,4 @@
-import { Copy, KeyRound } from "lucide-react";
+import { Copy, KeyRound, PencilRuler } from "lucide-react";
 import { useEffect, useState } from "react";
 
 import { Button } from "../../components/ui";
@@ -6,7 +6,7 @@ import { dbApi, errorMessage, type DbColumnInfo, type DbIndex } from "../../lib/
 import { copyText } from "./DataGrid";
 
 /** 表结构：字段、索引、DDL（只读） */
-export function StructureView({ connId, schema, table }: { connId: string; schema: string; table: string }) {
+export function StructureView({ connId, schema, table, onDesign }: { connId: string; schema: string; table: string; /** 传了就显示「设计表」按钮 */ onDesign?: () => void }) {
   type Loaded = { columns: DbColumnInfo[]; indexes: DbIndex[]; ddl: string };
   const [res, setRes] = useState<{ ok: Loaded } | { error: string } | null>(null);
 
@@ -27,7 +27,15 @@ export function StructureView({ connId, schema, table }: { connId: string; schem
   return (
     <div className="flex h-full min-h-0 flex-col gap-3 overflow-auto p-3 text-[12px]" data-structure>
       <section>
-        <div className="mb-1 text-[11px] font-medium text-muted">字段（{columns.length}）</div>
+        <div className="mb-1 flex items-center text-[11px] font-medium text-muted">
+          字段（{columns.length}）
+          <span className="flex-1" />
+          {onDesign && (
+            <Button onClick={onDesign}>
+              <PencilRuler size={12} /> 设计表
+            </Button>
+          )}
+        </div>
         <div className="overflow-x-auto rounded border border-line">
           <table className="w-full">
             <thead className="bg-panel text-left text-[11px] text-muted">

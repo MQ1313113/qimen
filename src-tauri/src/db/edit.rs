@@ -79,7 +79,7 @@ impl Flavor {
     }
 
     /// (开始, 提交, 回滚)；没有事务的库返回 None
-    fn tx(self) -> Option<(&'static str, &'static str, &'static str)> {
+    pub(super) fn tx(self) -> Option<(&'static str, &'static str, &'static str)> {
         match self {
             Flavor::Mysql => Some(("START TRANSACTION", "COMMIT", "ROLLBACK")),
             Flavor::Pg | Flavor::Sqlite => Some(("BEGIN", "COMMIT", "ROLLBACK")),
@@ -112,7 +112,7 @@ pub fn pick_key(flavor: Flavor, cols: &[ColumnInfo], indexes: &[IndexInfo]) -> R
 }
 
 /// 纯数字写法：可带符号、小数、指数。`inf` / `nan` / 十六进制都不算
-fn is_plain_number(s: &str) -> bool {
+pub(super) fn is_plain_number(s: &str) -> bool {
     let b = s.as_bytes();
     let mut i = 0;
     if i < b.len() && (b[i] == b'-' || b[i] == b'+') {
@@ -147,7 +147,7 @@ fn is_plain_number(s: &str) -> bool {
 }
 
 /// 值 → SQL 字面量
-fn literal(d: &dyn Dialect, v: &J, numeric: bool) -> AppResult<String> {
+pub(super) fn literal(d: &dyn Dialect, v: &J, numeric: bool) -> AppResult<String> {
     Ok(match v {
         J::Null => "NULL".into(),
         J::Bool(b) if numeric => (if *b { "1" } else { "0" }).into(),
@@ -288,7 +288,7 @@ async fn plan(s: &Session, schema: &str, table: &str, edits: &[RowEdit]) -> AppR
     Ok(Plan { flavor, cols, key, statements })
 }
 
-async fn run(s: &Session, sql: &str, schema: &str) -> AppResult<super::ResultSet> {
+pub(super) async fn run(s: &Session, sql: &str, schema: &str) -> AppResult<super::ResultSet> {
     match tokio::time::timeout(EDIT_TIMEOUT, s.driver.execute(sql, Some(schema), 1)).await {
         Ok(r) => r,
         Err(_) => {

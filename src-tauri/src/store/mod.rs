@@ -428,6 +428,54 @@ impl Store {
     }
 }
 
+/// 收藏的查询
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueryFavorite {
+    pub id: i64,
+    pub name: String,
+    pub sql: String,
+    pub updated_at: i64,
+}
+
+impl Store {
+    /// 保存收藏。`overwrite=false` 时同名已存在会报错（让界面先问用户要不要覆盖）。
+    pub fn save_query_favorite(&self, conn_id: &str, name: &str, sql: &str, overwrite: bool) -> AppResult<QueryFavorite> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(AppError::Invalid("收藏的名称不能为空".into()));
+        }
+        if sql.trim().is_empty() {
+            return Err(AppError::Invalid("没有可收藏的 SQL".into()));
+        }
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
+        let existing: Option<i64> = self.db.query_row("SELECT id FROM query_favorites WHERE conn_id = ?1 AND name = ?2", params![conn_id, name], |r| r.get(0)).optional()?;
+        let id = match existing {
+            Some(_) if !overwrite => return Err(AppError::Invalid(format!("已经有一个叫「{name}」的收藏"))),
+            Some(id) => {
+                self.db.execute("UPDATE query_favorites SET sql = ?1, updated_at = ?2 WHERE id = ?3", params![sql, now, id])?;
+                id
+            }
+            None => {
+                self.db.execute("INSERT INTO query_favorites (conn_id, name, sql, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?4)", params![conn_id, name, sql, now])?;
+                self.db.last_insert_rowid()
+            }
+        };
+        Ok(QueryFavorite { id, name: name.to_string(), sql: sql.to_string(), updated_at: now })
+    }
+
+    pub fn list_query_favorites(&self, conn_id: &str) -> AppResult<Vec<QueryFavorite>> {
+        let mut st = self.db.prepare("SELECT id, name, sql, updated_at FROM query_favorites WHERE conn_id = ?1 ORDER BY name COLLATE NOCASE")?;
+        let rows = st.query_map(params![conn_id], |r| Ok(QueryFavorite { id: r.get(0)?, name: r.get(1)?, sql: r.get(2)?, updated_at: r.get(3)? }))?.collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn delete_query_favorite(&self, conn_id: &str, id: i64) -> AppResult<()> {
+        self.db.execute("DELETE FROM query_favorites WHERE conn_id = ?1 AND id = ?2", params![conn_id, id])?;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -521,6 +569,38 @@ mod tests {
         assert_eq!(s.get_connection(&c.id).unwrap().group_id, Some(parent.id.clone()));
         s.delete_group(&parent.id).unwrap();
         assert_eq!(s.get_connection(&c.id).unwrap().group_id, None);
+    }
+
+    #[test]
+    fn query_favorites_save_list_delete() {
+        let s = Store::open_in_memory().unwrap();
+        let a = s.create_connection(&input(ConnectionKind::Mysql, "a")).unwrap();
+        let b = s.create_connection(&input(ConnectionKind::Mysql, "b")).unwrap();
+        let f1 = s.save_query_favorite(&a.id, "  日报  ", "SELECT 1", false).unwrap();
+        assert_eq!(f1.name, "日报", "名称去掉首尾空白");
+        s.save_query_favorite(&a.id, "Alpha", "SELECT 'x;y'\n-- 注释", false).unwrap();
+        s.save_query_favorite(&b.id, "日报", "SELECT 2", false).unwrap();
+        // 同名：不覆盖时报错，内容不变；覆盖时更新内容、ID 不变
+        let e = s.save_query_favorite(&a.id, "日报", "SELECT 9", false).unwrap_err();
+        assert!(matches!(e, AppError::Invalid(ref m) if m.contains("日报")), "{e}");
+        let f2 = s.save_query_favorite(&a.id, "日报", "SELECT 9", true).unwrap();
+        assert_eq!((f2.id, f2.sql.as_str()), (f1.id, "SELECT 9"));
+        // 按名称排序（不分大小写）；各连接互不可见
+        let list = s.list_query_favorites(&a.id).unwrap();
+        assert_eq!(list.iter().map(|f| (f.name.as_str(), f.sql.as_str())).collect::<Vec<_>>(), [("Alpha", "SELECT 'x;y'\n-- 注释"), ("日报", "SELECT 9")]);
+        assert_eq!(s.list_query_favorites(&b.id).unwrap().len(), 1);
+        // 空名称 / 空 SQL 拒绝
+        assert!(s.save_query_favorite(&a.id, "  ", "SELECT 1", false).is_err());
+        assert!(s.save_query_favorite(&a.id, "x", " \n", false).is_err());
+        // 不能用别的连接的 ID 删
+        s.delete_query_favorite(&b.id, f1.id).unwrap();
+        assert_eq!(s.list_query_favorites(&a.id).unwrap().len(), 2);
+        s.delete_query_favorite(&a.id, f1.id).unwrap();
+        assert_eq!(s.list_query_favorites(&a.id).unwrap().len(), 1);
+        // 连接删除时收藏一起删
+        s.delete_connection(&a.id).unwrap();
+        assert!(s.list_query_favorites(&a.id).unwrap().is_empty());
+        assert_eq!(s.list_query_favorites(&b.id).unwrap().len(), 1);
     }
 
     #[test]

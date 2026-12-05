@@ -1209,3 +1209,537 @@ async fn clickhouse_inline_edit_is_insert_only() {
     let r = m.query(id.clone(), "SELECT count() FROM ed.ev".into(), None, false).await.unwrap();
     assert_eq!(cell_str(&r[0].rows[0][0]), "3");
 }
+
+#[tokio::test]
+#[ignore]
+async fn test_connection_probe_reports_version_or_reason() {
+    use crate::conntest::probe_db;
+    let srv = mysqld();
+    let ok = spec(ConnectionKind::Mysql, srv.port, "root", None, None);
+    let msg = probe_db(&ok, "127.0.0.1", srv.port, false).await.unwrap();
+    assert!(msg.starts_with("连接成功：MySQL ") || msg.starts_with("连接成功：MariaDB "), "{msg}");
+    // 密码错 / 库不存在 / 端口没人听：都要报错，并且说得出原因
+    let bad = spec(ConnectionKind::Mysql, srv.port, "root", Some("wrong"), None);
+    let e = probe_db(&bad, "127.0.0.1", srv.port, false).await.unwrap_err();
+    assert!(!e.to_string().is_empty(), "{e}");
+    let nodb = spec(ConnectionKind::Mysql, srv.port, "root", None, Some("no_such_db"));
+    assert!(probe_db(&nodb, "127.0.0.1", srv.port, false).await.is_err());
+    let closed = free_port();
+    assert!(probe_db(&spec(ConnectionKind::Mysql, closed, "root", None, None), "127.0.0.1", closed, false).await.is_err());
+    // 测完不留连接：服务器上只剩查询用的这一条
+    let (m, id) = session(&ok, false, false).await;
+    let r = m.query(id, "SELECT COUNT(*) FROM information_schema.processlist WHERE user = 'root'".into(), None, false).await.unwrap();
+    assert_eq!(cell_str(&r[0].rows[0][0]), "1", "测试连接用过的连接应已关闭");
+}
+
+// ---------------- 导出 / 导入 ----------------
+
+use super::transfer::{CsvOptions, ExportOptions, Format, ImportOptions, parse_csv};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+fn export_opts(format: Format) -> ExportOptions {
+    ExportOptions { format, bom: false, include_ddl: true }
+}
+
+/// 导出 → 再导入的往返，三种带事务的库共用。调用方已建好：
+/// big(id 主键, name, amount)：12,345 行（跨 3 页，走键集翻页）；nokey(a, b)：7 行（没有键，走 OFFSET）；dst：和 big 同结构的空表。
+async fn transfer_scenario(m: &DbManager, ro: &DbManager, prod: &DbManager, schema: &str) {
+    let id = "c".to_string();
+    let sc = schema.to_string();
+    let dir = tempfile::tempdir().unwrap();
+    let never = AtomicBool::new(false);
+    let seen = AtomicU64::new(0);
+    let progress = |n: u64| seen.store(n, Ordering::Relaxed);
+    let count = |t: &'static str| {
+        let (id, sc) = (id.clone(), sc.clone());
+        async move {
+            let r = m.query(id, format!("SELECT COUNT(*) FROM {sc}.{t}"), None, false).await.unwrap();
+            cell_str(&r[0].rows[0][0]).parse::<u64>().unwrap()
+        }
+    };
+
+    // 整表导出 CSV：行数对、顺序按主键、首尾行正确、进度回调到了总数
+    let csv = dir.path().join("big.csv");
+    let out = m.export_table(id.clone(), sc.clone(), "big".into(), None, vec![], csv.to_str().unwrap().into(), export_opts(Format::Csv), &never, &progress).await.unwrap();
+    assert_eq!((out.rows, seen.load(Ordering::Relaxed)), (12_345, 12_345));
+    let rows = parse_csv(&std::fs::read_to_string(&csv).unwrap(), ',').unwrap();
+    assert_eq!(rows.len(), 12_346);
+    assert_eq!(rows[0], ["id", "name", "amount"]);
+    assert_eq!((rows[1][0].as_str(), rows[1][1].as_str()), ("1", "n1, \"q\""));
+    assert_eq!(rows[12_345][0], "12345");
+    // 没有重复、没有遗漏（键集翻页的页边界）
+    let ids: Vec<u64> = rows[1..].iter().map(|r| r[0].parse().unwrap()).collect();
+    assert!(ids.windows(2).all(|w| w[1] == w[0] + 1), "导出的 id 应连续递增");
+    // 第 3 行 amount 是 NULL → 空
+    assert_eq!(rows[3][2], "");
+
+    // 带筛选 + 排序（走 OFFSET 翻页）
+    let f = dir.path().join("filtered.csv");
+    let out = m
+        .export_table(
+            id.clone(),
+            sc.clone(),
+            "big".into(),
+            Some(Sort { column: "id".into(), desc: true }),
+            vec![Filter { column: "id".into(), op: "<=".into(), value: Some("6000".into()) }],
+            f.to_str().unwrap().into(),
+            export_opts(Format::Csv),
+            &never,
+            &progress,
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.rows, 6000);
+    let rows = parse_csv(&std::fs::read_to_string(&f).unwrap(), ',').unwrap();
+    assert_eq!((rows[1][0].as_str(), rows[6000][0].as_str()), ("6000", "1"));
+
+    // 没有键的表
+    let f = dir.path().join("nokey.csv");
+    assert_eq!(m.export_table(id.clone(), sc.clone(), "nokey".into(), None, vec![], f.to_str().unwrap().into(), export_opts(Format::Csv), &never, &progress).await.unwrap().rows, 7);
+
+    // Excel：真的能解开，行数对
+    let x = dir.path().join("big.xlsx");
+    let out = m.export_table(id.clone(), sc.clone(), "big".into(), None, vec![], x.to_str().unwrap().into(), export_opts(Format::Xlsx), &never, &progress).await.unwrap();
+    assert_eq!(out.rows, 12_345);
+    let mut zip = zip::ZipArchive::new(std::fs::File::open(&x).unwrap()).unwrap();
+    let mut sheet = String::new();
+    std::io::Read::read_to_string(&mut zip.by_name("xl/worksheets/sheet1.xml").unwrap(), &mut sheet).unwrap();
+    assert_eq!(sheet.matches("<row ").count(), 12_346);
+    assert!(sheet.contains(r#"<row r="12346"><c r="A12346"><v>12345</v></c>"#), "最后一行不对");
+
+    // SQL：带建表语句；把 INSERT 改个表名在同一个库里重放，数据逐行一致
+    let q = dir.path().join("big.sql");
+    m.export_table(id.clone(), sc.clone(), "big".into(), None, vec![], q.to_str().unwrap().into(), export_opts(Format::Sql), &never, &progress).await.unwrap();
+    let text = std::fs::read_to_string(&q).unwrap();
+    assert!(text.to_ascii_uppercase().contains("CREATE TABLE"), "应带建表语句");
+    let inserts: Vec<&str> = text.lines().filter(|l| l.starts_with("INSERT INTO ")).collect();
+    assert_eq!(inserts.len(), 12_345);
+    let replay = inserts[..300].join("\n").replace("INSERT INTO `big`", "INSERT INTO `dst`").replace("INSERT INTO \"big\"", "INSERT INTO \"dst\"");
+    let replay = if schema == "main" { replay } else { format!("{}{replay}", if schema == "tr" && text.contains('`') { "USE tr;\n" } else { "SET search_path TO tr;\n" }) };
+    let r = m.query(id.clone(), replay, None, false).await.unwrap();
+    assert!(r.iter().all(|s| s.error.is_none()), "{:?}", r.iter().find_map(|s| s.error.clone()));
+    let diff = m.query(id.clone(), format!("SELECT COUNT(*) FROM {sc}.dst d JOIN {sc}.big b ON b.id = d.id WHERE b.name = d.name AND (b.amount = d.amount OR (b.amount IS NULL AND d.amount IS NULL))"), None, false).await.unwrap();
+    assert_eq!(cell_str(&diff[0].rows[0][0]), "300", "重放出来的数据应和原表逐行一致");
+    m.query(id.clone(), format!("DELETE FROM {sc}.dst WHERE id > 0"), None, false).await.unwrap();
+
+    // 取消：不留任何文件
+    let stop = AtomicBool::new(true);
+    let c = dir.path().join("cancel.csv");
+    let e = m.export_table(id.clone(), sc.clone(), "big".into(), None, vec![], c.to_str().unwrap().into(), export_opts(Format::Csv), &stop, &progress).await.unwrap_err();
+    assert!(matches!(e, AppError::Cancelled), "{e}");
+    assert!(!c.exists() && !dir.path().join("cancel.csv.qimen-part").exists());
+    // 表不存在：报错，也不留文件
+    assert!(m.export_table(id.clone(), sc.clone(), "no_such".into(), None, vec![], c.to_str().unwrap().into(), export_opts(Format::Csv), &never, &progress).await.is_err());
+    assert!(!c.exists() && !dir.path().join("cancel.csv.qimen-part").exists());
+
+    // 查询结果导出
+    let r = m.query(id.clone(), format!("SELECT id, name FROM {sc}.big WHERE id <= 3 ORDER BY id"), None, false).await.unwrap();
+    let f = dir.path().join("result.csv");
+    let out = m.export_rows(id.clone(), "result".into(), r[0].columns.clone(), r[0].rows.clone(), f.to_str().unwrap().into(), export_opts(Format::Csv)).await.unwrap();
+    assert_eq!(out.rows, 3);
+
+    // 导入：把刚导出的 CSV 导进 dst，整表一致
+    let all = |mapping: Vec<Option<&str>>| ImportOptions { csv: CsvOptions { header: true, ..Default::default() }, mapping: mapping.into_iter().map(|c| c.map(str::to_string)).collect(), empty_as_null: true };
+    let map3 = || all(vec![Some("id"), Some("name"), Some("amount")]);
+    seen.store(0, Ordering::Relaxed);
+    let out = m.import_csv(id.clone(), sc.clone(), "dst".into(), csv.to_str().unwrap().into(), map3(), false, &never, &progress).await.unwrap();
+    assert_eq!((out.rows, seen.load(Ordering::Relaxed), count("dst").await), (12_345, 12_345, 12_345));
+    let same = m.query(id.clone(), format!("SELECT COUNT(*) FROM {sc}.dst d JOIN {sc}.big b ON b.id = d.id WHERE b.name = d.name AND (b.amount = d.amount OR (b.amount IS NULL AND d.amount IS NULL))"), None, false).await.unwrap();
+    assert_eq!(cell_str(&same[0].rows[0][0]), "12345", "导入的数据应和原表逐行一致");
+
+    // 再导一次：主键冲突 → 整批回滚，表里还是原来那些
+    let e = m.import_csv(id.clone(), sc.clone(), "dst".into(), csv.to_str().unwrap().into(), map3(), false, &never, &progress).await.unwrap_err();
+    assert!(matches!(e, AppError::Sql(ref t) if t.contains("第 1–200 行") && t.contains("已全部回滚")), "{e}");
+    assert_eq!(count("dst").await, 12_345);
+
+    // 中途才出错（前面几批已经执行）：同样一行不留
+    m.query(id.clone(), format!("DELETE FROM {sc}.dst WHERE id > 0"), None, false).await.unwrap();
+    let bad = dir.path().join("bad.csv");
+    let mut body = String::from("id,name,amount\n");
+    for i in 1..=450 {
+        body.push_str(&format!("{i},x{i},1\n"));
+    }
+    body.push_str("9,dup,1\n");
+    std::fs::write(&bad, body).unwrap();
+    let e = m.import_csv(id.clone(), sc.clone(), "dst".into(), bad.to_str().unwrap().into(), map3(), false, &never, &progress).await.unwrap_err();
+    assert!(matches!(e, AppError::Sql(ref t) if t.contains("第 401–451 行") && t.contains("已全部回滚")), "{e}");
+    assert_eq!(count("dst").await, 0, "前两批也应回滚");
+
+    // 只导部分列、GBK 编码、分号分隔、空当 NULL
+    let gbk = dir.path().join("gbk.csv");
+    let (bytes, _, _) = encoding_rs::GBK.encode("编号;忽略;名称\n1;x;甲 乙\n2;y;\n");
+    std::fs::write(&gbk, bytes).unwrap();
+    let out = m.import_csv(id.clone(), sc.clone(), "dst".into(), gbk.to_str().unwrap().into(), all(vec![Some("id"), None, Some("name")]), false, &never, &progress).await;
+    // name 是 NOT NULL：第 2 行的空名称应被拒绝并回滚
+    assert!(out.is_err());
+    assert_eq!(count("dst").await, 0);
+    let mut o = all(vec![Some("id"), None, Some("name")]);
+    o.empty_as_null = false;
+    assert_eq!(m.import_csv(id.clone(), sc.clone(), "dst".into(), gbk.to_str().unwrap().into(), o, false, &never, &progress).await.unwrap().rows, 2);
+    let r = m.query(id.clone(), format!("SELECT name, amount FROM {sc}.dst ORDER BY id"), None, false).await.unwrap();
+    assert_eq!((cell_str(&r[0].rows[0][0]), r[0].rows[0][1].is_null(), cell_str(&r[0].rows[1][0])), ("甲 乙".to_string(), true, String::new()));
+
+    // 取消：回滚
+    let e = m.import_csv(id.clone(), sc.clone(), "dst".into(), bad.to_str().unwrap().into(), map3(), false, &stop, &progress).await.unwrap_err();
+    assert!(matches!(e, AppError::Cancelled), "{e}");
+    assert_eq!(count("dst").await, 2);
+
+    // 只读拒绝；生产要确认
+    let e = ro.import_csv(id.clone(), sc.clone(), "dst".into(), gbk.to_str().unwrap().into(), map3(), true, &never, &progress).await.unwrap_err();
+    assert!(matches!(e, AppError::Invalid(ref t) if t.contains("只读")), "{e}");
+    let e = prod.import_csv(id.clone(), sc.clone(), "dst".into(), gbk.to_str().unwrap().into(), map3(), false, &never, &progress).await.unwrap_err();
+    assert!(matches!(e, AppError::NeedsConfirm(ref t) if t.contains("2 行")), "{e}");
+    assert_eq!(count("dst").await, 2);
+    // 只读连接可以导出
+    assert!(ro.export_table(id.clone(), sc.clone(), "nokey".into(), None, vec![], dir.path().join("ro.csv").to_str().unwrap().into(), export_opts(Format::Csv), &never, &progress).await.is_ok());
+}
+
+#[tokio::test]
+#[ignore]
+async fn mysql_export_import() {
+    let srv = mysqld();
+    let sp = spec(ConnectionKind::Mysql, srv.port, "root", None, None);
+    let (m, id) = session(&sp, false, false).await;
+    let setup = r#"
+        CREATE DATABASE tr; USE tr;
+        CREATE TABLE big (id INT PRIMARY KEY, name VARCHAR(64) NOT NULL, amount DECIMAL(12,2) NULL);
+        CREATE TABLE dst (id INT PRIMARY KEY, name VARCHAR(64) NOT NULL, amount DECIMAL(12,2) NULL);
+        CREATE TABLE nokey (a INT, b VARCHAR(8));
+        SET SESSION cte_max_recursion_depth = 20000;
+        INSERT INTO big WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 12345)
+          SELECT i, CONCAT('n', i, ', "q"'), IF(i = 3, NULL, i * 1.5) FROM s;
+        INSERT INTO nokey VALUES (1,'a'),(2,'b'),(3,'c'),(4,'d'),(5,'e'),(6,'f'),(7,'g');
+    "#;
+    let sets = m.query(id, setup.into(), None, false).await.unwrap();
+    assert!(sets.iter().all(|s| s.error.is_none()), "{:?}", sets.iter().filter_map(|s| s.error.clone()).collect::<Vec<_>>());
+    let (ro, _) = session(&sp, false, true).await;
+    let (prod, _) = session(&sp, true, false).await;
+    transfer_scenario(&m, &ro, &prod, "tr").await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn postgres_export_import() {
+    let srv = postgres();
+    let sp = spec(ConnectionKind::Postgres, srv.port, "postgres", None, Some("postgres"));
+    let (m, id) = session(&sp, false, false).await;
+    let setup = r#"
+        CREATE SCHEMA tr;
+        CREATE TABLE tr.big (id int PRIMARY KEY, name varchar(64) NOT NULL, amount numeric(12,2));
+        CREATE TABLE tr.dst (id int PRIMARY KEY, name varchar(64) NOT NULL, amount numeric(12,2));
+        CREATE TABLE tr.nokey (a int, b varchar(8));
+        INSERT INTO tr.big SELECT i, 'n' || i || ', "q"', CASE WHEN i = 3 THEN NULL ELSE i * 1.5 END FROM generate_series(1, 12345) AS i;
+        INSERT INTO tr.nokey VALUES (1,'a'),(2,'b'),(3,'c'),(4,'d'),(5,'e'),(6,'f'),(7,'g');
+    "#;
+    let sets = m.query(id, setup.into(), None, false).await.unwrap();
+    assert!(sets.iter().all(|s| s.error.is_none()), "{:?}", sets.iter().filter_map(|s| s.error.clone()).collect::<Vec<_>>());
+    let (ro, _) = session(&sp, false, true).await;
+    let (prod, _) = session(&sp, true, false).await;
+    transfer_scenario(&m, &ro, &prod, "tr").await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn sqlite_export_import() {
+    let (_dir, path) = sqlite_temp();
+    let sp = spec(ConnectionKind::Sqlite, 0, "", None, Some(&path));
+    let (m, id) = session(&sp, false, false).await;
+    let setup = r#"
+        CREATE TABLE big (id INTEGER PRIMARY KEY, name TEXT NOT NULL, amount NUMERIC);
+        CREATE TABLE dst (id INTEGER PRIMARY KEY, name TEXT NOT NULL, amount NUMERIC);
+        CREATE TABLE nokey (a INTEGER, b TEXT);
+        INSERT INTO big WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 12345)
+          SELECT i, 'n' || i || ', "q"', CASE WHEN i = 3 THEN NULL ELSE i * 1.5 END FROM s;
+        INSERT INTO nokey VALUES (1,'a'),(2,'b'),(3,'c'),(4,'d'),(5,'e'),(6,'f'),(7,'g');
+    "#;
+    let sets = m.query(id, setup.into(), None, false).await.unwrap();
+    assert!(sets.iter().all(|s| s.error.is_none()), "{:?}", sets.iter().filter_map(|s| s.error.clone()).collect::<Vec<_>>());
+    let (ro, _) = session(&sp, false, true).await;
+    let (prod, _) = session(&sp, true, false).await;
+    transfer_scenario(&m, &ro, &prod, "main").await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn clickhouse_export_import_without_transactions() {
+    let srv = clickhouse();
+    let (m, id) = session(&spec(ConnectionKind::ClickHouse, srv.port, "default", None, None), false, false).await;
+    let setup = "CREATE DATABASE tr; \
+        CREATE TABLE tr.big (id UInt32, name String, tags Array(String)) ENGINE = MergeTree ORDER BY id; \
+        CREATE TABLE tr.dst (id UInt32, name String) ENGINE = MergeTree ORDER BY id; \
+        INSERT INTO tr.big SELECT number + 1, concat('n', toString(number + 1)), ['a', 'b'] FROM numbers(12345)";
+    let sets = m.query(id.clone(), setup.into(), None, false).await.unwrap();
+    assert!(sets.iter().all(|s| s.error.is_none()), "{:?}", sets.iter().filter_map(|s| s.error.clone()).collect::<Vec<_>>());
+    let dir = tempfile::tempdir().unwrap();
+    let never = AtomicBool::new(false);
+    let progress = |_: u64| {};
+    // ClickHouse 没有唯一键：走 OFFSET 翻页；数组列按 JSON 文本
+    let csv = dir.path().join("big.csv");
+    let out = m.export_table(id.clone(), "tr".into(), "big".into(), Some(Sort { column: "id".into(), desc: false }), vec![], csv.to_str().unwrap().into(), export_opts(Format::Csv), &never, &progress).await.unwrap();
+    assert_eq!(out.rows, 12_345);
+    let rows = parse_csv(&std::fs::read_to_string(&csv).unwrap(), ',').unwrap();
+    assert_eq!((rows.len(), rows[1][2].as_str(), rows[12_345][0].as_str()), (12_346, "[\"a\",\"b\"]", "12345"));
+    let o = ImportOptions { csv: CsvOptions { header: true, ..Default::default() }, mapping: vec![Some("id".into()), Some("name".into()), None], empty_as_null: true };
+    assert_eq!(m.import_csv(id.clone(), "tr".into(), "dst".into(), csv.to_str().unwrap().into(), o.clone(), false, &never, &progress).await.unwrap().rows, 12_345);
+    let r = m.query(id.clone(), "SELECT count(), sum(id) FROM tr.dst".into(), None, false).await.unwrap();
+    assert_eq!((cell_str(&r[0].rows[0][0]), cell_str(&r[0].rows[0][1])), ("12345".to_string(), (12_345u64 * 12_346 / 2).to_string()));
+    // 没有事务：中途失败时前面的批次已经生效，报错里要说清楚有多少行
+    let bad = dir.path().join("bad.csv");
+    let mut body = String::from("id,name,x\n");
+    (1..=250).for_each(|i| body.push_str(&format!("{i},n,\n")));
+    body.push_str("not-a-number,n,\n");
+    std::fs::write(&bad, body).unwrap();
+    let e = m.import_csv(id.clone(), "tr".into(), "dst".into(), bad.to_str().unwrap().into(), o, false, &never, &progress).await.unwrap_err();
+    assert!(matches!(e, AppError::Sql(ref t) if t.contains("第 201–251 行") && t.contains("前 200 行已经导入")), "{e}");
+}
+
+// ---------------- 表设计器 ----------------
+
+use super::design::{ColumnDef, DefaultChange, DesignOp, IndexDef, TableDef};
+
+fn cdef(name: &str, ty: &str) -> ColumnDef {
+    ColumnDef { name: name.into(), type_name: ty.into(), nullable: true, default: None, comment: None, primary: false, auto_increment: false }
+}
+fn alter(name: &str) -> (String, Option<String>, Option<bool>, Option<DefaultChange>, Option<String>) {
+    (name.to_string(), None, None, None, None)
+}
+fn alter_op(a: (String, Option<String>, Option<bool>, Option<DefaultChange>, Option<String>)) -> DesignOp {
+    DesignOp::AlterColumn { name: a.0, type_name: a.1, nullable: a.2, default: a.3, comment: a.4 }
+}
+
+#[tokio::test]
+#[ignore]
+async fn mysql_table_designer() {
+    let srv = mysqld();
+    let sp = spec(ConnectionKind::Mysql, srv.port, "root", None, None);
+    let (m, id) = session(&sp, false, false).await;
+    let (sc, t) = ("dz".to_string(), "items".to_string());
+    m.query(id.clone(), "CREATE DATABASE dz DEFAULT CHARACTER SET utf8mb4; USE dz".into(), None, false).await.unwrap();
+
+    // 新建表：自增主键、注释、默认值、唯一索引
+    let def = TableDef {
+        name: "items".into(),
+        comment: Some("物品".into()),
+        columns: vec![
+            ColumnDef { primary: true, auto_increment: true, nullable: false, ..cdef("id", "int unsigned") },
+            ColumnDef { nullable: false, comment: Some("名称 'x'".into()), ..cdef("name", "varchar(32)") },
+            ColumnDef { default: Some("0.00".into()), ..cdef("price", "decimal(10,2)") },
+            ColumnDef { default: Some("CURRENT_TIMESTAMP".into()), ..cdef("ts", "timestamp") },
+        ],
+        indexes: vec![IndexDef { name: "uq_name".into(), columns: vec!["name".into()], unique: true }],
+    };
+    let preview = m.create_table_preview(id.clone(), sc.clone(), def.clone()).await.unwrap();
+    assert!(m.tables(id.clone(), sc.clone()).await.unwrap().is_empty(), "预览不建表");
+    assert_eq!(m.create_table_apply(id.clone(), sc.clone(), def.clone(), false).await.unwrap(), preview);
+    let tables = m.tables(id.clone(), sc.clone()).await.unwrap();
+    assert_eq!((tables[0].name.as_str(), tables[0].comment.as_deref()), ("items", Some("物品")));
+    let cols = m.columns(id.clone(), sc.clone(), t.clone()).await.unwrap();
+    assert_eq!(cols.iter().map(|c| (c.name.as_str(), c.type_name.as_str(), c.nullable)).collect::<Vec<_>>(), [("id", "int unsigned", false), ("name", "varchar(32)", false), ("price", "decimal(10,2)", true), ("ts", "timestamp", true)]);
+    assert_eq!((cols[0].extra.as_deref(), cols[1].comment.as_deref(), cols[2].default.as_deref()), (Some("auto_increment"), Some("名称 'x'"), Some("0.00")));
+    assert!(m.indexes(id.clone(), sc.clone(), t.clone()).await.unwrap().iter().any(|i| i.name == "uq_name" && i.unique));
+    // 同名再建：报错
+    assert!(m.create_table_apply(id.clone(), sc.clone(), def, false).await.is_err());
+
+    // 准备一列带「非默认字符集 + ON UPDATE」的，验证改别的属性时它们不丢
+    m.query(id.clone(), "ALTER TABLE items ADD COLUMN code varchar(16) CHARACTER SET latin1 COLLATE latin1_bin NOT NULL DEFAULT 'a' COMMENT 'c1', ADD COLUMN upd timestamp NULL DEFAULT NULL ON UPDATE CURRENT_TIMESTAMP; INSERT INTO items (name, code) VALUES ('n1', 'x'), ('n2', 'y')".into(), None, false).await.unwrap();
+    let show = || async { m.ddl(id.clone(), sc.clone(), t.clone()).await.unwrap() };
+
+    let ops = vec![
+        DesignOp::DropIndex { name: "uq_name".into() },
+        // 自增主键改名：自增不能丢
+        DesignOp::RenameColumn { name: "id".into(), to: "item_id".into() },
+        // 只加长：字符集 / 排序规则 / 默认值 / 注释都要原样保留
+        alter_op((.., Some("varchar(64)".to_string()), ..).pipe("code")),
+        // 只改注释：ON UPDATE 不能丢
+        alter_op((.., .., .., .., Some("更新时间".to_string())).pipe5("upd")),
+        // 改名后接着改可空和默认值
+        DesignOp::RenameColumn { name: "name".into(), to: "title".into() },
+        DesignOp::AlterColumn { name: "title".into(), type_name: None, nullable: Some(true), default: Some(DefaultChange::Set { value: "'无题'".into() }), comment: Some("".into()) },
+        DesignOp::AlterColumn { name: "price".into(), type_name: Some("decimal(12,4)".into()), nullable: Some(false), default: Some(DefaultChange::Drop), comment: None },
+        DesignOp::DropColumn { name: "ts".into() },
+        DesignOp::AddColumn { column: ColumnDef { nullable: false, default: Some("7".into()), comment: Some("分".into()), ..cdef("score", "int") } },
+        DesignOp::AddIndex { name: "idx_ts".into(), columns: vec!["title".into(), "score".into()], unique: false },
+    ];
+    let preview = m.design_preview(id.clone(), sc.clone(), t.clone(), ops.clone()).await.unwrap();
+    assert!(show().await.contains("`name`"), "预览不改表");
+    assert_eq!(m.design_apply(id.clone(), sc.clone(), t.clone(), ops, false).await.unwrap(), preview);
+    let ddl = show().await;
+    assert!(ddl.contains("`item_id` int unsigned NOT NULL AUTO_INCREMENT"), "改名后自增应保留：\n{ddl}");
+    assert!(ddl.contains("`code` varchar(64) CHARACTER SET latin1 COLLATE latin1_bin NOT NULL DEFAULT 'a' COMMENT 'c1'"), "只改长度，其余属性应保留：\n{ddl}");
+    assert!(ddl.contains("`upd` timestamp NULL DEFAULT NULL ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间'"), "ON UPDATE 应保留：\n{ddl}");
+    assert!(ddl.contains("`title` varchar(32) DEFAULT '无题'") && !ddl.contains("名称"), "{ddl}");
+    assert!(ddl.contains("`price` decimal(12,4) NOT NULL,"), "{ddl}");
+    assert!(ddl.contains("`score` int NOT NULL DEFAULT '7' COMMENT '分'") && !ddl.contains("`ts`"), "{ddl}");
+    assert!(ddl.contains("KEY `idx_ts` (`title`,`score`)") && !ddl.contains("uq_name"), "{ddl}");
+    // 数据还在，自增还能用
+    m.query(id.clone(), "INSERT INTO items (code, price) VALUES ('z', 1)".into(), None, false).await.unwrap();
+    let r = m.query(id.clone(), "SELECT item_id, title, score FROM items ORDER BY item_id".into(), None, false).await.unwrap();
+    assert_eq!(r[0].rows.iter().map(|x| (cell_str(&x[0]), cell_str(&x[1]), cell_str(&x[2]))).collect::<Vec<_>>(), [("1".into(), "n1".into(), "7".into()), ("2".into(), "n2".into(), "7".into()), ("3".to_string(), "无题".to_string(), "7".to_string())]);
+
+    // MySQL 的结构修改不能回滚：第 2 条失败时第 1 条已经生效，报错里要说清楚
+    let e = m
+        .design_apply(id.clone(), sc.clone(), t.clone(), vec![DesignOp::AddColumn { column: cdef("extra1", "int") }, DesignOp::AddIndex { name: "idx_ts".into(), columns: vec!["score".into()], unique: false }], false)
+        .await
+        .unwrap_err();
+    assert!(matches!(e, AppError::Sql(ref x) if x.contains("第 2 条") && x.contains("前 1 条已经生效")), "{e}");
+    assert!(show().await.contains("`extra1`"));
+
+    // 只读拒绝；生产要确认
+    let (ro, _) = session(&sp, false, true).await;
+    assert!(ro.design_preview(id.clone(), sc.clone(), t.clone(), vec![DesignOp::DropColumn { name: "score".into() }]).await.unwrap_err().to_string().contains("只读"));
+    let (prod, _) = session(&sp, true, false).await;
+    let e = prod.design_apply(id.clone(), sc.clone(), t.clone(), vec![DesignOp::DropColumn { name: "score".into() }], false).await.unwrap_err();
+    assert!(matches!(e, AppError::NeedsConfirm(_)), "{e}");
+    assert!(show().await.contains("`score`"), "未确认不应执行");
+    prod.design_apply(id.clone(), sc.clone(), t.clone(), vec![DesignOp::DropColumn { name: "score".into() }], true).await.unwrap();
+    assert!(!show().await.contains("`score`"));
+}
+
+// 让上面的 alter_op 调用写得短一点：只填用到的那一项
+trait AlterArgs {
+    fn pipe(self, name: &str) -> (String, Option<String>, Option<bool>, Option<DefaultChange>, Option<String>);
+}
+impl AlterArgs for (std::ops::RangeFull, Option<String>, std::ops::RangeFull) {
+    fn pipe(self, name: &str) -> (String, Option<String>, Option<bool>, Option<DefaultChange>, Option<String>) {
+        let mut a = alter(name);
+        a.1 = self.1;
+        a
+    }
+}
+trait AlterArgs5 {
+    fn pipe5(self, name: &str) -> (String, Option<String>, Option<bool>, Option<DefaultChange>, Option<String>);
+}
+impl AlterArgs5 for (std::ops::RangeFull, std::ops::RangeFull, std::ops::RangeFull, std::ops::RangeFull, Option<String>) {
+    fn pipe5(self, name: &str) -> (String, Option<String>, Option<bool>, Option<DefaultChange>, Option<String>) {
+        let mut a = alter(name);
+        a.4 = self.4;
+        a
+    }
+}
+
+#[tokio::test]
+#[ignore]
+async fn postgres_table_designer_is_transactional() {
+    let srv = postgres();
+    let sp = spec(ConnectionKind::Postgres, srv.port, "postgres", None, Some("postgres"));
+    let (m, id) = session(&sp, false, false).await;
+    let (sc, t) = ("dz".to_string(), "items".to_string());
+    m.query(id.clone(), "CREATE SCHEMA dz".into(), None, false).await.unwrap();
+    let def = TableDef {
+        name: "items".into(),
+        comment: Some("物品".into()),
+        columns: vec![
+            ColumnDef { primary: true, nullable: false, ..cdef("id", "bigserial") },
+            ColumnDef { nullable: false, comment: Some("名称 'x'".into()), ..cdef("name", "varchar(32)") },
+            ColumnDef { default: Some("0".into()), ..cdef("price", "numeric(10,2)") },
+        ],
+        indexes: vec![IndexDef { name: "uq_name".into(), columns: vec!["name".into()], unique: true }],
+    };
+    m.create_table_apply(id.clone(), sc.clone(), def, false).await.unwrap();
+    let tables = m.tables(id.clone(), sc.clone()).await.unwrap();
+    assert_eq!((tables[0].name.as_str(), tables[0].comment.as_deref()), ("items", Some("物品")));
+    let cols = m.columns(id.clone(), sc.clone(), t.clone()).await.unwrap();
+    assert_eq!((cols[1].comment.as_deref(), cols[1].nullable, cols[2].default.as_deref()), (Some("名称 'x'"), false, Some("0")));
+    m.query(id.clone(), "INSERT INTO dz.items (name) VALUES ('n1'), ('n2')".into(), None, false).await.unwrap();
+
+    let ops = vec![
+        DesignOp::DropIndex { name: "uq_name".into() },
+        DesignOp::RenameColumn { name: "name".into(), to: "title".into() },
+        DesignOp::AlterColumn { name: "title".into(), type_name: Some("varchar(200)".into()), nullable: Some(true), default: Some(DefaultChange::Set { value: "'无题'".into() }), comment: Some("".into()) },
+        DesignOp::AlterColumn { name: "price".into(), type_name: Some("numeric(12,4)".into()), nullable: Some(false), default: Some(DefaultChange::Drop), comment: Some("价".into()) },
+        DesignOp::AddColumn { column: ColumnDef { nullable: false, default: Some("7".into()), comment: Some("分".into()), ..cdef("score", "int") } },
+        DesignOp::AddIndex { name: "idx_ts".into(), columns: vec!["title".into(), "score".into()], unique: false },
+    ];
+    m.design_apply(id.clone(), sc.clone(), t.clone(), ops, false).await.unwrap();
+    let cols = m.columns(id.clone(), sc.clone(), t.clone()).await.unwrap();
+    let got: Vec<_> = cols.iter().map(|c| (c.name.as_str(), c.type_name.as_str(), c.nullable, c.comment.as_deref())).collect();
+    assert_eq!(got[1].0, "title");
+    assert!(got[1].1.contains("200") && got[1].2 && got[1].3.is_none(), "{got:?}");
+    assert!(got[2].1.contains("12,4") && !got[2].2 && got[2].3 == Some("价") && cols[2].default.is_none(), "{got:?}");
+    assert_eq!((got[3].0, got[3].2, got[3].3, cols[3].default.as_deref()), ("score", false, Some("分"), Some("7")));
+    let idx = m.indexes(id.clone(), sc.clone(), t.clone()).await.unwrap();
+    assert!(idx.iter().any(|i| i.name == "idx_ts" && i.columns == ["title", "score"]) && !idx.iter().any(|i| i.name == "uq_name"), "{idx:?}");
+
+    // 事务：第 2 条失败，第 1 条（加列）也不留；之后连接照常可用
+    let before = m.columns(id.clone(), sc.clone(), t.clone()).await.unwrap();
+    let e = m
+        .design_apply(id.clone(), sc.clone(), t.clone(), vec![DesignOp::AddColumn { column: cdef("extra1", "int") }, DesignOp::AlterColumn { name: "title".into(), type_name: Some("int".into()), nullable: None, default: None, comment: None }], false)
+        .await
+        .unwrap_err();
+    assert!(matches!(e, AppError::Sql(ref x) if x.contains("第 2 条") && x.contains("已回滚")), "{e}");
+    assert_eq!(m.columns(id.clone(), sc.clone(), t.clone()).await.unwrap(), before, "失败后表结构不应有任何变化");
+    assert_eq!(cell_str(&m.query(id.clone(), "SELECT COUNT(*) FROM dz.items".into(), None, false).await.unwrap()[0].rows[0][0]), "2");
+}
+
+#[tokio::test]
+#[ignore]
+async fn sqlite_table_designer() {
+    let (_dir, path) = sqlite_temp();
+    let (m, id) = session(&spec(ConnectionKind::Sqlite, 0, "", None, Some(&path)), false, false).await;
+    let (sc, t) = ("main".to_string(), "items".to_string());
+    let def = TableDef {
+        name: "items".into(),
+        comment: None,
+        columns: vec![ColumnDef { primary: true, auto_increment: true, nullable: false, ..cdef("id", "INTEGER") }, ColumnDef { nullable: false, ..cdef("name", "TEXT") }, ColumnDef { default: Some("0".into()), ..cdef("price", "REAL") }],
+        indexes: vec![IndexDef { name: "uq_name".into(), columns: vec!["name".into()], unique: true }],
+    };
+    m.create_table_apply(id.clone(), sc.clone(), def, false).await.unwrap();
+    assert!(m.ddl(id.clone(), sc.clone(), t.clone()).await.unwrap().contains("PRIMARY KEY AUTOINCREMENT"));
+    m.query(id.clone(), "INSERT INTO items (name) VALUES ('n1')".into(), None, false).await.unwrap();
+    let ops = vec![
+        DesignOp::DropIndex { name: "uq_name".into() },
+        DesignOp::RenameColumn { name: "name".into(), to: "title".into() },
+        DesignOp::DropColumn { name: "price".into() },
+        DesignOp::AddColumn { column: ColumnDef { nullable: false, default: Some("7".into()), ..cdef("score", "INTEGER") } },
+        DesignOp::AddIndex { name: "idx_ts".into(), columns: vec!["title".into(), "score".into()], unique: false },
+    ];
+    m.design_apply(id.clone(), sc.clone(), t.clone(), ops, false).await.unwrap();
+    let cols = m.columns(id.clone(), sc.clone(), t.clone()).await.unwrap();
+    assert_eq!(cols.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["id", "title", "score"]);
+    let idx = m.indexes(id.clone(), sc.clone(), t.clone()).await.unwrap();
+    assert!(idx.iter().any(|i| i.name == "idx_ts") && !idx.iter().any(|i| i.name == "uq_name"), "{idx:?}");
+    let r = m.query(id.clone(), "SELECT id, title, score FROM items".into(), None, false).await.unwrap();
+    assert_eq!((cell_str(&r[0].rows[0][1]), cell_str(&r[0].rows[0][2])), ("n1".to_string(), "7".to_string()));
+    // 改类型：SQLite 做不到，直接说明，不动表
+    let e = m.design_apply(id.clone(), sc.clone(), t.clone(), vec![DesignOp::AlterColumn { name: "title".into(), type_name: Some("INTEGER".into()), nullable: None, default: None, comment: None }], false).await.unwrap_err();
+    assert!(e.to_string().contains("SQLite 不支持"), "{e}");
+    // 事务：第 2 条失败时第 1 条也回滚
+    let e = m.design_apply(id.clone(), sc.clone(), t.clone(), vec![DesignOp::AddColumn { column: cdef("extra1", "TEXT") }, DesignOp::AddIndex { name: "idx_ts".into(), columns: vec!["score".into()], unique: false }], false).await.unwrap_err();
+    assert!(matches!(e, AppError::Sql(ref x) if x.contains("已回滚")), "{e}");
+    assert_eq!(m.columns(id.clone(), sc.clone(), t.clone()).await.unwrap().len(), 3);
+}
+
+#[tokio::test]
+#[ignore]
+async fn clickhouse_table_designer() {
+    let srv = clickhouse();
+    let (m, id) = session(&spec(ConnectionKind::ClickHouse, srv.port, "default", None, None), false, false).await;
+    let (sc, t) = ("dz".to_string(), "ev".to_string());
+    m.query(id.clone(), "CREATE DATABASE dz".into(), None, false).await.unwrap();
+    let def = TableDef {
+        name: "ev".into(),
+        comment: Some("事件".into()),
+        columns: vec![ColumnDef { primary: true, ..cdef("id", "UInt64") }, ColumnDef { comment: Some("名称".into()), ..cdef("name", "String") }, ColumnDef { default: Some("0".into()), ..cdef("n", "UInt8") }],
+        indexes: vec![],
+    };
+    m.create_table_apply(id.clone(), sc.clone(), def, false).await.unwrap();
+    let tables = m.tables(id.clone(), sc.clone()).await.unwrap();
+    assert_eq!((tables[0].engine.as_deref(), tables[0].comment.as_deref()), (Some("MergeTree"), Some("事件")));
+    m.query(id.clone(), "INSERT INTO dz.ev (id, name) VALUES (1, 'a')".into(), None, false).await.unwrap();
+    let ops = vec![
+        DesignOp::RenameColumn { name: "name".into(), to: "title".into() },
+        DesignOp::AlterColumn { name: "title".into(), type_name: Some("Nullable(String)".into()), nullable: None, default: None, comment: Some("标题 'x'".into()) },
+        DesignOp::AlterColumn { name: "n".into(), type_name: Some("UInt32".into()), nullable: None, default: Some(DefaultChange::Set { value: "9".into() }), comment: None },
+        DesignOp::AddColumn { column: ColumnDef { default: Some("'d'".into()), comment: Some("标".into()), ..cdef("tag", "String") } },
+    ];
+    m.design_apply(id.clone(), sc.clone(), t.clone(), ops, false).await.unwrap();
+    let cols = m.columns(id.clone(), sc.clone(), t.clone()).await.unwrap();
+    let got: Vec<_> = cols.iter().map(|c| (c.name.as_str(), c.type_name.as_str(), c.comment.as_deref())).collect();
+    assert_eq!(got, [("id", "UInt64", None), ("title", "Nullable(String)", Some("标题 'x'")), ("n", "UInt32", None), ("tag", "String", Some("标"))]);
+    assert!(cols[2].default.as_deref().is_some_and(|d| d.contains('9')), "{:?}", cols[2].default);
+    m.design_apply(id.clone(), sc.clone(), t.clone(), vec![DesignOp::AlterColumn { name: "n".into(), type_name: None, nullable: None, default: Some(DefaultChange::Drop), comment: None }, DesignOp::DropColumn { name: "tag".into() }], false).await.unwrap();
+    let cols = m.columns(id.clone(), sc.clone(), t.clone()).await.unwrap();
+    assert_eq!((cols.len(), cols[2].default.clone()), (3, None));
+    assert_eq!(cell_str(&m.query(id.clone(), "SELECT title FROM dz.ev".into(), None, false).await.unwrap()[0].rows[0][0]), "a");
+    assert!(m.design_preview(id.clone(), sc.clone(), t.clone(), vec![DesignOp::AddIndex { name: "i".into(), columns: vec!["id".into()], unique: false }]).await.is_err());
+}

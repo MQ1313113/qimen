@@ -45,7 +45,7 @@ const DANGEROUS: &[&str] = &["FLUSHALL", "FLUSHDB", "DEBUG", "SHUTDOWN", "CONFIG
 #[derive(Default)]
 pub struct RedisManager {
     sessions: Mutex<HashMap<String, Arc<Session>>>,
-    tunnels: Arc<TunnelManager>,
+    pub tunnels: Arc<TunnelManager>,
 }
 
 impl RedisManager {
@@ -201,6 +201,31 @@ pub async fn open_session_with(spec: &RedisSpec, tunnel: Option<TunnelLease>, pr
     Ok((Session { conn: AsyncMutex::new(conn), _tunnel: tunnel, protected }, info))
 }
 
+/// 连接设置 → 连接参数（`redis_connect` 和「测试连接」共用）
+pub fn spec_from_connection(c: &crate::model::Connection, password: Option<zeroize::Zeroizing<String>>) -> AppResult<RedisSpec> {
+    if c.kind != ConnectionKind::Redis {
+        return Err(AppError::Invalid(format!("「{}」不是 Redis 连接", c.name)));
+    }
+    if c.host.trim().is_empty() {
+        return Err(AppError::Invalid("Redis 主机地址不能为空".into()));
+    }
+    let mode = opt_str(c, "mode");
+    if mode == "cluster" || mode == "sentinel" {
+        return Err(AppError::Invalid(format!(
+            "{} 模式将在后续版本支持，当前请使用单机模式",
+            if mode == "cluster" { "集群" } else { "哨兵" }
+        )));
+    }
+    Ok(RedisSpec {
+        host: c.host.clone(),
+        port: c.port.unwrap_or(6379),
+        username: c.username.clone(),
+        password,
+        db: c.options.get("db").and_then(|v| v.as_i64()).unwrap_or(0).clamp(0, i64::from(i32::MAX)),
+        tls: c.options.get("tls").and_then(|v| v.as_bool()).unwrap_or(false),
+    })
+}
+
 /// 建立会话（已存在则替换）。密码只在内存里，不写日志。
 #[tauri::command]
 pub async fn redis_connect(
@@ -210,33 +235,13 @@ pub async fn redis_connect(
     conn_id: String,
 ) -> AppResult<RedisInfo> {
     let c = state.store()?.get_connection(&conn_id)?;
-    if c.kind != ConnectionKind::Redis {
-        return Err(AppError::Invalid(format!("「{}」不是 Redis 连接", c.name)));
-    }
-    if c.host.trim().is_empty() {
-        return Err(AppError::Invalid("Redis 主机地址不能为空".into()));
-    }
-    let mode = opt_str(&c, "mode");
-    if mode == "cluster" || mode == "sentinel" {
-        return Err(AppError::Invalid(format!(
-            "{} 模式将在后续版本支持，当前请使用单机模式",
-            if mode == "cluster" { "集群" } else { "哨兵" }
-        )));
-    }
     let password = if c.saved_secrets.contains(&SecretField::Password) {
         let vault = state.vault()?;
         state.store()?.get_secret(&vault, &c.id, SecretField::Password)?
     } else {
         None
     };
-    let spec = RedisSpec {
-        host: c.host.clone(),
-        port: c.port.unwrap_or(6379),
-        username: c.username.clone(),
-        password,
-        db: c.options.get("db").and_then(|v| v.as_i64()).unwrap_or(0).clamp(0, i64::from(i32::MAX)),
-        tls: c.options.get("tls").and_then(|v| v.as_bool()).unwrap_or(false),
-    };
+    let spec = spec_from_connection(&c, password)?;
 
     // 经 SSH 隧道：在本地开一个转发端口，Redis 客户端连 127.0.0.1
     let tunnel = match c.tunnel_id.as_deref() {

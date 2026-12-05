@@ -10,7 +10,9 @@ import {
   Eye,
   FileCode2,
   History,
+  LayoutList,
   Loader2,
+  PencilRuler,
   Play,
   Plus,
   RefreshCw,
@@ -43,8 +45,12 @@ import {
 } from "../../lib/ipc";
 import { PromptHost } from "../ssh/PromptDialogs";
 import { DataGrid, cellText, copyText, type GridEditing } from "./DataGrid";
+import { Favorites } from "./Favorites";
+import { ObjectList } from "./ObjectList";
 import { SqlEditor, type SqlEditorHandle, type SqlSchemaHint } from "./SqlEditor";
 import { StructureView } from "./StructureView";
+import { TableDesigner } from "./TableDesigner";
+import { ExportButton, ImportButton } from "./Transfer";
 
 const TREE_WIDTH_KEY = "qimen.db.treeWidth";
 const menuCls = "min-w-[180px] rounded-md border border-line bg-bg p-1 text-[12px] shadow-lg";
@@ -75,7 +81,9 @@ function fmtRows(n: number | null): string {
 
 type InnerTab =
   | { id: string; type: "table"; schema: string; table: string; kind: "table" | "view"; view: "data" | "structure"; title: string }
-  | { id: string; type: "query"; schema: string | null; title: string };
+  | { id: string; type: "query"; schema: string | null; title: string }
+  /** 一个库下所有表 / 视图的清单 */
+  | { id: string; type: "objects"; schema: string; title: string };
 
 let seq = 0;
 const nid = () => `db-${Date.now().toString(36)}-${++seq}`;
@@ -100,6 +108,10 @@ export function DbView({ conn, active }: { conn: Connection; active: boolean }) 
   /** 有未提交修改的表标签（关闭前要问一句） */
   const [dirtyTabs, setDirtyTabs] = useState<Set<string>>(new Set());
   const [closeAsk, setCloseAsk] = useState<string | null>(null);
+  /** 打开着的表设计器；table 为空 = 新建表 */
+  const [designer, setDesigner] = useState<{ schema: string; table: string | null } | null>(null);
+  /** 表结构改过的次数：变了就让结构页和数据页重新读 */
+  const [structVersion, setStructVersion] = useState(0);
   const guard = useRef(0);
 
   const loadSchemas = useCallback(async () => {
@@ -172,6 +184,15 @@ export function DbView({ conn, active }: { conn: Connection; active: boolean }) 
       return;
     }
     const t: InnerTab = { id: nid(), type: "table", schema, table, kind, view, title: table };
+    setTabs((ts) => [...ts, t]);
+    setActiveTab(t.id);
+  };
+
+  const openObjects = (schema: string) => {
+    const existing = tabs.find((t) => t.type === "objects" && t.schema === schema);
+    if (existing) return setActiveTab(existing.id);
+    if (!tables[schema]) loadTables(schema);
+    const t: InnerTab = { id: nid(), type: "objects", schema, title: schema };
     setTabs((ts) => [...ts, t]);
     setActiveTab(t.id);
   };
@@ -258,21 +279,41 @@ export function DbView({ conn, active }: { conn: Connection; active: boolean }) 
               aria-expanded={open}
               aria-label={s.name}
               tabIndex={0}
-              className="flex h-[24px] cursor-default items-center gap-1 px-2 text-[12px] select-none hover:bg-hover"
+              className="group flex h-[24px] cursor-default items-center gap-1 px-2 text-[12px] select-none hover:bg-hover"
               onClick={() => toggleSchema(s.name)}
             >
               {open ? <ChevronDown size={13} className="shrink-0 text-muted" /> : <ChevronRight size={13} className="shrink-0 text-muted" />}
               <Database size={13} className={`shrink-0 ${s.isSystem ? "text-muted" : "text-accent"}`} />
               <span className={`truncate ${s.isSystem ? "text-muted" : ""} ${info?.currentSchema === s.name ? "font-semibold" : ""}`}>{s.name}</span>
-              {Array.isArray(list) && <span className="ml-auto text-[10px] text-muted">{list.length}</span>}
-              {list === "loading" && <Loader2 size={12} className="ml-auto animate-spin text-muted" />}
+              <span className="flex-1" />
+              <button
+                className="hidden shrink-0 rounded p-0.5 text-muted group-hover:block hover:bg-selected"
+                title="对象列表"
+                aria-label={`${s.name} 的对象列表`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  openObjects(s.name);
+                }}
+              >
+                <LayoutList size={12} />
+              </button>
+              {Array.isArray(list) && <span className="text-[10px] text-muted">{list.length}</span>}
+              {list === "loading" && <Loader2 size={12} className="animate-spin text-muted" />}
             </div>
           </ContextMenu.Trigger>
           <ContextMenu.Portal>
             <ContextMenu.Content className={menuCls}>
+              <MenuItem onSelect={() => openObjects(s.name)}>
+                <LayoutList size={12} /> 对象列表
+              </MenuItem>
               <MenuItem onSelect={() => openQuery(s.name)}>
                 <FileCode2 size={12} /> 在此库新建查询
               </MenuItem>
+              {!info?.readOnly && (
+                <MenuItem onSelect={() => setDesigner({ schema: s.name, table: null })}>
+                  <Plus size={12} /> 新建表…
+                </MenuItem>
+              )}
               <MenuItem onSelect={() => loadTables(s.name)}>
                 <RefreshCw size={12} /> 刷新表列表
               </MenuItem>
@@ -310,6 +351,11 @@ export function DbView({ conn, active }: { conn: Connection; active: boolean }) 
                       <MenuItem onSelect={() => openTable(s.name, t.name, "structure", t.kind)}>
                         <FileCode2 size={12} /> 查看结构
                       </MenuItem>
+                      {t.kind === "table" && !info?.readOnly && (
+                        <MenuItem onSelect={() => setDesigner({ schema: s.name, table: t.name })}>
+                          <PencilRuler size={12} /> 设计表…
+                        </MenuItem>
+                      )}
                       <ContextMenu.Separator className="my-1 h-px bg-line" />
                       <MenuItem onSelect={() => copyText(t.name)}>
                         <Copy size={12} /> 复制表名
@@ -423,9 +469,9 @@ export function DbView({ conn, active }: { conn: Connection; active: boolean }) 
                 }`}
                 onMouseDown={(e) => e.button === 0 && setActiveTab(t.id)}
                 onAuxClick={(e) => e.button === 1 && closeTab(t.id)}
-                title={t.type === "table" ? `${t.schema}.${t.table}` : t.title}
+                title={t.type === "table" ? `${t.schema}.${t.table}` : t.type === "objects" ? `${t.schema} 的对象列表` : t.title}
               >
-                {t.type === "table" ? <Table2 size={12} className="shrink-0 text-muted" /> : <FileCode2 size={12} className="shrink-0 text-muted" />}
+                {t.type === "table" ? <Table2 size={12} className="shrink-0 text-muted" /> : t.type === "objects" ? <LayoutList size={12} className="shrink-0 text-muted" /> : <FileCode2 size={12} className="shrink-0 text-muted" />}
                 <span className="min-w-0 truncate">{t.title}</span>
                 {dirtyTabs.has(t.id) && <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-amber-500" title="有未提交的修改" />}
                 <button
@@ -449,6 +495,8 @@ export function DbView({ conn, active }: { conn: Connection; active: boolean }) 
                     tab={t}
                     protectedConn={!!info?.protected}
                     readOnly={!!info?.readOnly}
+                    structVersion={structVersion}
+                    onDesign={() => setDesigner({ schema: t.schema, table: t.table })}
                     onDirty={(dirty) =>
                       setDirtyTabs((d) => {
                         if (d.has(t.id) === dirty) return d;
@@ -460,6 +508,16 @@ export function DbView({ conn, active }: { conn: Connection; active: boolean }) 
                     }
                     onView={(v) => setTabs((ts) => ts.map((x) => (x.id === t.id ? { ...x, view: v } : x)))}
                     onColumns={(cols) => setColumnCache((c) => ({ ...c, [`${t.schema}.${t.table}`]: cols }))}
+                  />
+                ) : t.type === "objects" ? (
+                  <ObjectList
+                    schema={t.schema}
+                    tables={tables[t.schema]}
+                    readOnly={!!info?.readOnly}
+                    onOpen={(tb, view) => openTable(t.schema, tb.name, view, tb.kind)}
+                    onDesign={(tb) => setDesigner({ schema: t.schema, table: tb.name })}
+                    onCreate={() => setDesigner({ schema: t.schema, table: null })}
+                    onRefresh={() => loadTables(t.schema)}
                   />
                 ) : (
                   <QueryTab conn={conn} schema={t.schema} hint={schemaHint(t.schema)} visible={t.id === activeTab && active} onError={setError} />
@@ -473,6 +531,32 @@ export function DbView({ conn, active }: { conn: Connection; active: boolean }) 
         </div>
       </div>
       <PromptHost sessionPrefix={`db-tunnel-${conn.id}`} visible={active} />
+      {designer && (
+        <TableDesigner
+          connId={conn.id}
+          kind={conn.kind}
+          schema={designer.schema}
+          table={designer.table}
+          protectedConn={!!info?.protected}
+          onClose={() => setDesigner(null)}
+          onDone={(name) => {
+            const { schema, table } = designer;
+            setDesigner(null);
+            setStructVersion((v) => v + 1);
+            loadTables(schema);
+            // 列变了：补全缓存作废；新建的表直接打开结构页
+            setColumnCache((c) => {
+              const n = { ...c };
+              delete n[`${schema}.${name}`];
+              return n;
+            });
+            if (table === null) {
+              setExpanded((s) => new Set(s).add(schema));
+              openTable(schema, name, "structure");
+            }
+          }}
+        />
+      )}
       {closeAsk && (
         <ConfirmDialog
           open
@@ -526,6 +610,8 @@ function TableTab({
   tab,
   protectedConn,
   readOnly,
+  structVersion,
+  onDesign,
   onDirty,
   onView,
   onColumns,
@@ -534,6 +620,8 @@ function TableTab({
   tab: Extract<InnerTab, { type: "table" }>;
   protectedConn: boolean;
   readOnly: boolean;
+  structVersion: number;
+  onDesign: () => void;
   onDirty: (dirty: boolean) => void;
   onView: (v: "data" | "structure") => void;
   onColumns: (cols: string[]) => void;
@@ -546,7 +634,7 @@ function TableTab({
   const [withCount, setWithCount] = useState(true);
   const [tick, setTick] = useState(0);
   // 请求参数的指纹：结果带着自己的指纹回来，指纹不一致就是「加载中」（不在 effect 里同步 setState）
-  const reqKey = JSON.stringify([sort, filters, pageSize, page, withCount, tick]);
+  const reqKey = JSON.stringify([sort, filters, pageSize, page, withCount, tick, structVersion]);
   const [res, setRes] = useState<{ key: string; page?: DbTablePage; error?: string } | null>(null);
   // 父组件每次渲染都会传新的回调；放进 ref 里，避免成为请求 effect 的依赖
   const onColumnsRef = useRef(onColumns);
@@ -578,7 +666,7 @@ function TableTab({
     return () => {
       alive = false;
     };
-  }, [connId, tab.schema, tab.table, tab.view, editable]);
+  }, [connId, tab.schema, tab.table, tab.view, editable, structVersion]);
 
   useEffect(() => {
     if (tab.view !== "data") return;
@@ -760,6 +848,19 @@ function TableTab({
                 <Plus size={12} /> 新增行
               </button>
             )}
+            <ExportButton connId={connId} source={{ type: "table", schema: tab.schema, table: tab.table, sort, filters }} disabled={!set} />
+            {editable && (
+              <ImportButton
+                connId={connId}
+                schema={tab.schema}
+                table={tab.table}
+                protectedConn={protectedConn}
+                transactional={editInfo?.transactional ?? true}
+                disabled={!set || dirty}
+                title={dirty ? "先提交或放弃修改" : undefined}
+                onDone={load}
+              />
+            )}
             <button
               disabled={dirty}
               title={dirty ? "先提交或放弃修改" : undefined}
@@ -776,7 +877,7 @@ function TableTab({
       </div>
 
       {tab.view === "structure" ? (
-        <StructureView connId={connId} schema={tab.schema} table={tab.table} />
+        <StructureView key={structVersion} connId={connId} schema={tab.schema} table={tab.table} onDesign={editable ? onDesign : undefined} />
       ) : (
         <>
           {draftFilters.length > 0 && (
@@ -1066,6 +1167,7 @@ function QueryTab({
         </span>
         <span className="flex-1" />
         {schema && <span className="font-mono text-[11px] text-muted">{schema}</span>}
+        <Favorites connId={conn.id} getSql={() => editor.current?.getValue() ?? ""} onLoad={(sql) => editor.current?.setValue(sql)} />
         <DropdownMenu.Root onOpenChange={(o) => o && loadHistory()}>
           <DropdownMenu.Trigger asChild>
             <button className="rounded p-1 text-muted hover:bg-hover" title="查询历史" aria-label="查询历史">
@@ -1122,6 +1224,9 @@ function QueryTab({
             </button>
           ))}
           <span className="flex-1" />
+          {cur && !cur.error && cur.columns.length > 0 && !running && (
+            <ExportButton connId={conn.id} source={{ type: "rows", name: "result", columns: cur.columns, rows: cur.rows, truncated: cur.truncated }} />
+          )}
           {running && (
             <span className="flex items-center gap-1 text-muted">
               <Loader2 size={11} className="animate-spin" /> 执行中…

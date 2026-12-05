@@ -22,11 +22,13 @@ use crate::store::QueryHistoryItem;
 use crate::tunnel::{TunnelLease, TunnelManager};
 
 pub mod clickhouse;
+pub mod design;
 pub mod edit;
 pub mod guard;
 pub mod mysql;
 pub mod pg;
 pub mod sqlite;
+pub mod transfer;
 pub mod mssql;
 
 #[cfg(all(test, unix))]
@@ -95,7 +97,7 @@ pub struct IndexInfo {
     pub kind: String,
 }
 
-#[derive(Debug, Clone, Serialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Column {
     pub name: String,
@@ -309,6 +311,8 @@ impl Session {
 pub struct DbManager {
     sessions: Mutex<HashMap<String, Arc<Session>>>,
     pub tunnels: Arc<TunnelManager>,
+    /// 正在跑的导出 / 导入任务的取消标志
+    jobs: Mutex<HashMap<String, Arc<std::sync::atomic::AtomicBool>>>,
 }
 
 /// 连接参数（命令层从配置库解出；集成测试直接构造）
@@ -573,44 +577,14 @@ pub async fn db_connect(
     conn_id: String,
 ) -> AppResult<ServerInfo> {
     let c = state.store()?.get_connection(&conn_id)?;
-    if !matches!(c.kind, ConnectionKind::Mysql | ConnectionKind::ClickHouse | ConnectionKind::Postgres | ConnectionKind::Kingbase | ConnectionKind::Sqlite | ConnectionKind::SqlServer) {
-        return Err(AppError::Invalid(format!("{} 的内置驱动将在后续版本提供", c.kind.as_str())));
-    }
-    if c.host.trim().is_empty() && c.kind != ConnectionKind::Sqlite {
-        return Err(AppError::Invalid("主机地址不能为空".into()));
-    }
     let password = if c.saved_secrets.contains(&SecretField::Password) {
         let vault = state.vault()?;
         state.store()?.get_secret(&vault, &c.id, SecretField::Password)?
     } else {
         None
     };
-    let default_port = match c.kind {
-        ConnectionKind::Mysql => 3306,
-        ConnectionKind::ClickHouse => 8123,
-        ConnectionKind::Postgres => 5432,
-        ConnectionKind::Kingbase => 54321,
-        ConnectionKind::SqlServer => 1433,
-        _ => 0,
-    };
-    let database = if c.kind == ConnectionKind::Sqlite {
-        // SQLite: 文件路径可能在 options.database 或 options.filePath，优先 filePath
-        Some(opt_str(&c, "filePath")).filter(|s| !s.trim().is_empty()).or_else(|| Some(opt_str(&c, "database")).filter(|s| !s.trim().is_empty()))
-    } else {
-        Some(opt_str(&c, "database")).filter(|s| !s.trim().is_empty())
-    };
-    let spec = DbSpec {
-        kind: c.kind,
-        host: c.host.trim().to_string(),
-        port: c.port.unwrap_or(default_port),
-        username: c.username.clone(),
-        password,
-        database: database.clone(),
-        tls: {
-            let t = opt_str(&c, "tls");
-            if t.is_empty() { "prefer".into() } else { t }
-        },
-    };
+    let spec = spec_from_connection(&c, password)?;
+    let database = spec.database.clone();
     let tunnel = match c.tunnel_id.as_deref() {
         Some(tid) => {
             let hops = crate::ssh::manager::resolve_chain(&state, tid)?;
@@ -638,6 +612,42 @@ pub async fn db_connect(
     let info = mgr.server_info(&conn_id).await?;
     tracing::info!(conn = %conn_id, product = %info.product, version = %info.version, via_tunnel = info.via_tunnel, "数据库连接就绪");
     Ok(info)
+}
+
+/// 连接设置 → 连接参数（`db_connect` 和「测试连接」共用，保证两边判断一致）
+pub fn spec_from_connection(c: &crate::model::Connection, password: Option<zeroize::Zeroizing<String>>) -> AppResult<DbSpec> {
+    if !matches!(c.kind, ConnectionKind::Mysql | ConnectionKind::ClickHouse | ConnectionKind::Postgres | ConnectionKind::Kingbase | ConnectionKind::Sqlite | ConnectionKind::SqlServer) {
+        return Err(AppError::Invalid(format!("{} 的内置驱动将在后续版本提供", c.kind.as_str())));
+    }
+    if c.host.trim().is_empty() && c.kind != ConnectionKind::Sqlite {
+        return Err(AppError::Invalid("主机地址不能为空".into()));
+    }
+    let default_port = match c.kind {
+        ConnectionKind::Mysql => 3306,
+        ConnectionKind::ClickHouse => 8123,
+        ConnectionKind::Postgres => 5432,
+        ConnectionKind::Kingbase => 54321,
+        ConnectionKind::SqlServer => 1433,
+        _ => 0,
+    };
+    let database = if c.kind == ConnectionKind::Sqlite {
+        // SQLite: 文件路径可能在 options.database 或 options.filePath，优先 filePath
+        Some(opt_str(c, "filePath")).filter(|s| !s.trim().is_empty()).or_else(|| Some(opt_str(c, "database")).filter(|s| !s.trim().is_empty()))
+    } else {
+        Some(opt_str(c, "database")).filter(|s| !s.trim().is_empty())
+    };
+    Ok(DbSpec {
+        kind: c.kind,
+        host: c.host.trim().to_string(),
+        port: c.port.unwrap_or(default_port),
+        username: c.username.clone(),
+        password,
+        database,
+        tls: {
+            let t = opt_str(c, "tls");
+            if t.is_empty() { "prefer".into() } else { t }
+        },
+    })
 }
 
 #[tauri::command]
@@ -745,6 +755,135 @@ pub async fn db_edit_apply(
     Ok(out)
 }
 
+fn record_ddl(state: &AppState, conn_id: &str, statements: &[String], started: std::time::Instant) {
+    // 结构修改也进查询历史，事后能查到改了什么
+    if let Ok(store) = state.store() {
+        let _ = store.add_query_history(conn_id, &format!("{};", statements.join(";\n")), true, started.elapsed().as_millis() as i64, None);
+    }
+}
+
+#[tauri::command]
+pub async fn db_design_preview(mgr: State<'_, DbManager>, conn_id: String, schema: String, table: String, ops: Vec<design::DesignOp>) -> AppResult<Vec<String>> {
+    mgr.design_preview(conn_id, schema, table, ops).await
+}
+
+#[tauri::command]
+pub async fn db_design_apply(
+    state: State<'_, AppState>,
+    mgr: State<'_, DbManager>,
+    conn_id: String,
+    schema: String,
+    table: String,
+    ops: Vec<design::DesignOp>,
+    confirmed: Option<bool>,
+) -> AppResult<Vec<String>> {
+    let started = std::time::Instant::now();
+    let out = mgr.design_apply(conn_id.clone(), schema, table, ops, confirmed.unwrap_or(false)).await?;
+    record_ddl(&state, &conn_id, &out, started);
+    Ok(out)
+}
+
+#[tauri::command]
+pub async fn db_create_table_preview(mgr: State<'_, DbManager>, conn_id: String, schema: String, def: design::TableDef) -> AppResult<Vec<String>> {
+    mgr.create_table_preview(conn_id, schema, def).await
+}
+
+#[tauri::command]
+pub async fn db_create_table_apply(
+    state: State<'_, AppState>,
+    mgr: State<'_, DbManager>,
+    conn_id: String,
+    schema: String,
+    def: design::TableDef,
+    confirmed: Option<bool>,
+) -> AppResult<Vec<String>> {
+    let started = std::time::Instant::now();
+    let out = mgr.create_table_apply(conn_id.clone(), schema, def, confirmed.unwrap_or(false)).await?;
+    record_ddl(&state, &conn_id, &out, started);
+    Ok(out)
+}
+
+/// 导出 / 导入的进度事件（`db://transfer`）
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TransferProgress<'a> {
+    job_id: &'a str,
+    rows: u64,
+}
+
+fn progress_emitter(app: tauri::AppHandle, job_id: String) -> impl Fn(u64) + Send + Sync {
+    use tauri::Emitter;
+    move |rows| {
+        let _ = app.emit("db://transfer", TransferProgress { job_id: &job_id, rows });
+    }
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn db_export_table(
+    app: tauri::AppHandle,
+    mgr: State<'_, DbManager>,
+    job_id: String,
+    conn_id: String,
+    schema: String,
+    table: String,
+    sort: Option<Sort>,
+    filters: Option<Vec<Filter>>,
+    path: String,
+    options: transfer::ExportOptions,
+) -> AppResult<transfer::ExportSummary> {
+    let cancel = mgr.job_begin(&job_id);
+    let progress = progress_emitter(app, job_id.clone());
+    let r = mgr.export_table(conn_id, schema, table, sort, filters.unwrap_or_default(), path, options, &cancel, &progress).await;
+    mgr.job_end(&job_id);
+    r
+}
+
+#[tauri::command]
+pub async fn db_export_rows(
+    mgr: State<'_, DbManager>,
+    conn_id: String,
+    name: String,
+    columns: Vec<Column>,
+    rows: Vec<Vec<J>>,
+    path: String,
+    options: transfer::ExportOptions,
+) -> AppResult<transfer::ExportSummary> {
+    mgr.export_rows(conn_id, name, columns, rows, path, options).await
+}
+
+#[tauri::command]
+pub async fn db_import_preview(path: String, options: Option<transfer::CsvOptions>) -> AppResult<transfer::CsvPreview> {
+    let o = options.unwrap_or_else(|| transfer::CsvOptions { header: true, ..Default::default() });
+    tokio::task::spawn_blocking(move || transfer::csv_preview(&path, &o)).await.map_err(|e| AppError::Internal(format!("读取文件失败：{e}")))?
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn db_import_csv(
+    app: tauri::AppHandle,
+    mgr: State<'_, DbManager>,
+    job_id: String,
+    conn_id: String,
+    schema: String,
+    table: String,
+    path: String,
+    options: transfer::ImportOptions,
+    confirmed: Option<bool>,
+) -> AppResult<transfer::ImportSummary> {
+    let cancel = mgr.job_begin(&job_id);
+    let progress = progress_emitter(app, job_id.clone());
+    let r = mgr.import_csv(conn_id, schema, table, path, options, confirmed.unwrap_or(false), &cancel, &progress).await;
+    mgr.job_end(&job_id);
+    r
+}
+
+/// 取消正在跑的导出 / 导入；任务已经结束时返回 false
+#[tauri::command]
+pub async fn db_transfer_cancel(mgr: State<'_, DbManager>, job_id: String) -> AppResult<bool> {
+    Ok(mgr.job_cancel(&job_id))
+}
+
 #[tauri::command]
 pub async fn db_cancel(mgr: State<'_, DbManager>, conn_id: String) -> AppResult<bool> {
     mgr.cancel(conn_id).await
@@ -753,6 +892,21 @@ pub async fn db_cancel(mgr: State<'_, DbManager>, conn_id: String) -> AppResult<
 #[tauri::command]
 pub async fn db_history(state: State<'_, AppState>, conn_id: String, limit: Option<i64>) -> AppResult<Vec<QueryHistoryItem>> {
     state.store()?.list_query_history(&conn_id, limit.unwrap_or(100))
+}
+
+#[tauri::command]
+pub async fn db_favorites(state: State<'_, AppState>, conn_id: String) -> AppResult<Vec<crate::store::QueryFavorite>> {
+    state.store()?.list_query_favorites(&conn_id)
+}
+
+#[tauri::command]
+pub async fn db_favorite_save(state: State<'_, AppState>, conn_id: String, name: String, sql: String, overwrite: Option<bool>) -> AppResult<crate::store::QueryFavorite> {
+    state.store()?.save_query_favorite(&conn_id, &name, &sql, overwrite.unwrap_or(false))
+}
+
+#[tauri::command]
+pub async fn db_favorite_delete(state: State<'_, AppState>, conn_id: String, id: i64) -> AppResult<()> {
+    state.store()?.delete_query_favorite(&conn_id, id)
 }
 
 #[tauri::command]

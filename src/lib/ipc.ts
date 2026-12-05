@@ -78,6 +78,15 @@ export const api = {
   /** value 为 null 表示清除已保存的值 */
   setSecret: (connId: string, field: SecretField, value: string | null) =>
     invoke<void>("set_secret", { connId, field, value }),
+  /** 用对话框里还没保存的设置真连一次；没填的密码在后端用已保存的那份 */
+  testConnection: (args: {
+    testId: string;
+    editingId: string | null;
+    input: ConnectionInput;
+    password: string | null;
+    passphrase: string | null;
+    cleared: SecretField[];
+  }) => invoke<{ message: string; elapsedMs: number }>("connection_test", args),
   appPaths: () => invoke<{ dataDir: string; logDir: string; configDb: string }>("app_paths"),
 };
 
@@ -471,6 +480,75 @@ export interface DbEditOutcome {
   affected: number;
 }
 
+export interface DbFavorite {
+  id: number;
+  name: string;
+  sql: string;
+  updatedAt: number;
+}
+
+export interface DbColumnDef {
+  name: string;
+  typeName: string;
+  nullable: boolean;
+  /** 默认值表达式原文；null = 没有 */
+  default: string | null;
+  comment: string | null;
+  primary?: boolean;
+  autoIncrement?: boolean;
+}
+
+export type DbDesignOp =
+  | { op: "addColumn"; column: DbColumnDef }
+  | { op: "dropColumn"; name: string }
+  | { op: "renameColumn"; name: string; to: string }
+  /** 只带改了的项；comment 为空字符串表示清空注释 */
+  | { op: "alterColumn"; name: string; typeName?: string; nullable?: boolean; default?: { kind: "set"; value: string } | { kind: "drop" }; comment?: string }
+  | { op: "addIndex"; name: string; columns: string[]; unique: boolean }
+  | { op: "dropIndex"; name: string };
+
+export interface DbTableDef {
+  name: string;
+  comment: string | null;
+  columns: DbColumnDef[];
+  indexes: { name: string; columns: string[]; unique: boolean }[];
+}
+
+export type DbExportFormat = "csv" | "xlsx" | "sql";
+
+export interface DbExportOptions {
+  format: DbExportFormat;
+  /** CSV：文件开头写 UTF-8 BOM */
+  bom?: boolean;
+  /** SQL：带建表语句 */
+  includeDdl?: boolean;
+}
+
+export interface DbExportSummary {
+  path: string;
+  rows: number;
+  bytes: number;
+  elapsedMs: number;
+  note: string | null;
+}
+
+export interface DbCsvPreview {
+  delimiter: string;
+  encoding: string;
+  headers: string[];
+  rows: string[][];
+  totalRows: number;
+}
+
+export interface DbImportOptions {
+  delimiter?: string | null;
+  encoding?: string | null;
+  header: boolean;
+  /** 文件里第 i 列写进表的哪一列；null = 不导入 */
+  mapping: (string | null)[];
+  emptyAsNull: boolean;
+}
+
 export const dbApi = {
   connect: (connId: string) => invoke<DbServerInfo>("db_connect", { connId }),
   close: (connId: string) => invoke<void>("db_close", { connId }),
@@ -502,7 +580,26 @@ export const dbApi = {
   editPreview: (connId: string, schema: string, table: string, edits: DbRowEdit[]) => invoke<string[]>("db_edit_preview", { connId, schema, table, edits }),
   editApply: (connId: string, schema: string, table: string, edits: DbRowEdit[], confirmed = false) =>
     invoke<DbEditOutcome>("db_edit_apply", { connId, schema, table, edits, confirmed }),
+  /** 表设计：只生成 SQL，不执行 */
+  designPreview: (connId: string, schema: string, table: string, ops: DbDesignOp[]) => invoke<string[]>("db_design_preview", { connId, schema, table, ops }),
+  designApply: (connId: string, schema: string, table: string, ops: DbDesignOp[], confirmed = false) => invoke<string[]>("db_design_apply", { connId, schema, table, ops, confirmed }),
+  createTablePreview: (connId: string, schema: string, def: DbTableDef) => invoke<string[]>("db_create_table_preview", { connId, schema, def }),
+  createTableApply: (connId: string, schema: string, def: DbTableDef, confirmed = false) => invoke<string[]>("db_create_table_apply", { connId, schema, def, confirmed }),
+  /** 整表导出（按当前筛选和排序）；进度经事件 `db://transfer` 推送 */
+  exportTable: (jobId: string, connId: string, schema: string, table: string, scope: { sort?: DbSort | null; filters?: DbFilter[] }, path: string, options: DbExportOptions) =>
+    invoke<DbExportSummary>("db_export_table", { jobId, connId, schema, table, sort: scope.sort ?? null, filters: scope.filters ?? [], path, options }),
+  /** 把手里的一份结果集写成文件 */
+  exportRows: (connId: string, name: string, columns: DbColumn[], rows: DbCell[][], path: string, options: DbExportOptions) =>
+    invoke<DbExportSummary>("db_export_rows", { connId, name, columns, rows, path, options }),
+  importPreview: (path: string, options: { delimiter?: string | null; encoding?: string | null; header: boolean }) => invoke<DbCsvPreview>("db_import_preview", { path, options }),
+  importCsv: (jobId: string, connId: string, schema: string, table: string, path: string, options: DbImportOptions, confirmed = false) =>
+    invoke<{ rows: number; elapsedMs: number }>("db_import_csv", { jobId, connId, schema, table, path, options, confirmed }),
+  transferCancel: (jobId: string) => invoke<boolean>("db_transfer_cancel", { jobId }),
   cancel: (connId: string) => invoke<boolean>("db_cancel", { connId }),
   history: (connId: string, limit = 100) => invoke<DbHistoryItem[]>("db_history", { connId, limit }),
   historyClear: (connId: string) => invoke<void>("db_history_clear", { connId }),
+  favorites: (connId: string) => invoke<DbFavorite[]>("db_favorites", { connId }),
+  /** overwrite=false 时同名已存在会报错 */
+  favoriteSave: (connId: string, name: string, sql: string, overwrite = false) => invoke<DbFavorite>("db_favorite_save", { connId, name, sql, overwrite }),
+  favoriteDelete: (connId: string, id: number) => invoke<void>("db_favorite_delete", { connId, id }),
 };

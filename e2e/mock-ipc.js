@@ -44,6 +44,33 @@
   let n = 0;
   const id = () => `id-${++n}`;
   const err = (code, message) => Promise.reject({ code, message });
+  // 表设计的 SQL（只为让界面测试能核对「预览里出现了什么」，不追求和后端逐字一致）
+  const colSql = (c) => `\`${c.name}\` ${c.typeName}${c.nullable && !c.primary ? " NULL" : " NOT NULL"}${c.default ? ` DEFAULT ${c.default}` : ""}${c.autoIncrement ? " AUTO_INCREMENT" : ""}${c.comment ? ` COMMENT '${c.comment}'` : ""}`;
+  const designSql = (schema, table, ops) => {
+    const t = `\`${schema}\`.\`${table}\``;
+    return ops.flatMap((o) => {
+      switch (o.op) {
+        case "dropIndex": return [`DROP INDEX \`${o.name}\` ON ${t}`];
+        case "addIndex": return [`CREATE ${o.unique ? "UNIQUE " : ""}INDEX \`${o.name}\` ON ${t} (${o.columns.map((c) => `\`${c}\``).join(", ")})`];
+        case "dropColumn": return [`ALTER TABLE ${t} DROP COLUMN \`${o.name}\``];
+        case "renameColumn": return [`ALTER TABLE ${t} CHANGE COLUMN \`${o.name}\` \`${o.to}\` …`];
+        case "addColumn": return [`ALTER TABLE ${t} ADD COLUMN ${colSql(o.column)}`];
+        case "alterColumn": {
+          const out = [];
+          const parts = [o.typeName, o.nullable === undefined ? null : o.nullable ? "NULL" : "NOT NULL", o.comment === undefined ? null : `COMMENT '${o.comment}'`].filter(Boolean);
+          if (parts.length) out.push(`ALTER TABLE ${t} MODIFY COLUMN \`${o.name}\` ${parts.join(" ")}`);
+          if (o.default) out.push(`ALTER TABLE ${t} ALTER COLUMN \`${o.name}\` ${o.default.kind === "drop" ? "DROP DEFAULT" : `SET DEFAULT ${o.default.value}`}`);
+          return out;
+        }
+        default: return [];
+      }
+    });
+  };
+  const createSql = (schema, def) => {
+    const pk = def.columns.filter((c) => c.primary).map((c) => `\`${c.name}\``);
+    const lines = [...def.columns.map((c) => `  ${colSql(c)}`), ...(pk.length ? [`  PRIMARY KEY (${pk.join(", ")})`] : [])];
+    return [`CREATE TABLE \`${schema}\`.\`${def.name}\` (\n${lines.join(",\n")}\n)${def.comment ? ` COMMENT='${def.comment}'` : ""}`, ...def.indexes.map((i) => `CREATE ${i.unique ? "UNIQUE " : ""}INDEX \`${i.name}\` ON \`${schema}\`.\`${def.name}\` (${i.columns.map((c) => `\`${c}\``).join(", ")})`)];
+  };
   // 行内编辑的 SQL（MySQL 写法，与后端 db/edit.rs 的规则一致：数字列里的纯数字不加引号）
   const editSql = (db, schema, table, edits) => {
     const t = db.sql[schema][table];
@@ -185,6 +212,17 @@
       db.connections = db.connections.filter((c) => c.id !== id);
       db.connections.forEach((c) => c.tunnelId === id && (c.tunnelId = null));
       delete db.secrets[id];
+    },
+    connection_test: async ({ editingId, input, password, cleared }) => {
+      db.connTests = [...(db.connTests ?? []), { editingId, input, password, cleared }];
+      await new Promise((r) => setTimeout(r, 60));
+      if (input.host.includes("fail")) return err("ssh", "连接被拒绝（端口未开放或被防火墙拦截）");
+      // 没填密码时用已保存的那份（没勾清除）
+      const pw = password ?? (editingId && !cleared.includes("password") ? db.secrets[editingId]?.password : null) ?? null;
+      if (input.host.includes("auth") && pw !== "right") return err("auth_failed", "认证失败：用户名或密码不正确");
+      const via = input.tunnelId ? "，经 SSH 隧道" : "";
+      const message = input.kind === "ssh" ? "登录成功" : input.kind === "redis" ? `连接成功：Redis 7.2.4，db0 有 5 个键${via}` : input.kind === "sqlite" ? "打开成功：SQLite 3.45.0，3 张表 / 视图" : `连接成功：MySQL 8.0.36${via}`;
+      return { message, elapsedMs: 42 };
     },
     set_secret: ({ connId, field, value }) => {
       db.secrets[connId] ??= {};
@@ -482,6 +520,7 @@
               { name: "payload", typeName: "json", nullable: true, default: null, key: null, extra: null, comment: null, numeric: false },
               { name: "blob", typeName: "varbinary", nullable: true, default: null, key: null, extra: null, comment: null, numeric: false },
             ], indexes: [{ name: "PRIMARY", columns: ["id"], unique: true, kind: "BTREE" }], rows: [[1, '{"items":[1,2],"total":9.5}', { $hex: "deadbeef" }], [2, null, null]] },
+            slow_big: { kind: "table", engine: "InnoDB", comment: null, columns: [{ name: "id", typeName: "int", nullable: false, default: null, key: "PRI", extra: null, comment: null, numeric: true }], indexes: [{ name: "PRIMARY", columns: ["id"], unique: true, kind: "BTREE" }], rows: Array.from({ length: 300 }, (_, i) => [i + 1]) },
             logs: { kind: "table", engine: "InnoDB", comment: "没有主键的表", columns: [
               { name: "msg", typeName: "varchar(64)", nullable: true, default: null, key: null, extra: null, comment: null, numeric: false },
               { name: "level", typeName: "int", nullable: true, default: null, key: null, extra: null, comment: null, numeric: true },
@@ -611,9 +650,131 @@
       t.rows = rows;
       return { statements, affected: edits.length };
     },
+    // ---- 表设计：SQL 按 MySQL 写法简单拼；apply 真的改内存里的表 ----
+    db_design_preview: ({ schema, table, ops }) => designSql(schema, table, ops),
+    db_design_apply: ({ connId, schema, table, ops, confirmed }) => {
+      const c = db.connections.find((x) => x.id === connId);
+      if (c?.options?.readOnly) return err("invalid", "参数无效：该连接是只读模式，不能修改表结构（可在连接设置里关闭只读）");
+      const statements = designSql(schema, table, ops);
+      if (c?.env === "prod" && !confirmed) return err("needs_confirm", `生产环境：将修改 ${schema}.${table} 的表结构（${statements.length} 条语句）`);
+      const t = db.sql[schema][table];
+      // 类型写成 boom：模拟服务端拒绝（一条都不生效）
+      if (ops.some((o) => (o.typeName ?? o.column?.typeName) === "boom")) return err("sql", `第 1 条语句没有成功，表结构没有变化。\n原因：[1064] You have an error in your SQL syntax near 'boom'\n${statements[0]}`);
+      db.designs = [...(db.designs ?? []), { schema, table, ops, confirmed: !!confirmed }];
+      const ci = (name) => t.columns.findIndex((x) => x.name === name);
+      for (const o of ops) {
+        if (o.op === "dropIndex") t.indexes = t.indexes.filter((i) => i.name !== o.name);
+        else if (o.op === "addIndex") t.indexes.push({ name: o.name, columns: o.columns, unique: o.unique, kind: "BTREE" });
+        else if (o.op === "dropColumn") { const i = ci(o.name); t.columns.splice(i, 1); t.rows.forEach((r) => r.splice(i, 1)); }
+        else if (o.op === "renameColumn") t.columns[ci(o.name)].name = o.to;
+        else if (o.op === "addColumn") { t.columns.push({ name: o.column.name, typeName: o.column.typeName, nullable: o.column.nullable, default: o.column.default, key: null, extra: null, comment: o.column.comment, numeric: /int|decimal/.test(o.column.typeName) }); t.rows.forEach((r) => r.push(null)); }
+        else if (o.op === "alterColumn") {
+          const col = t.columns[ci(o.name)];
+          if (o.typeName !== undefined) col.typeName = o.typeName;
+          if (o.nullable !== undefined) col.nullable = o.nullable;
+          if (o.comment !== undefined) col.comment = o.comment || null;
+          if (o.default) col.default = o.default.kind === "drop" ? null : o.default.value;
+        }
+      }
+      return statements;
+    },
+    db_create_table_preview: ({ schema, def }) => createSql(schema, def),
+    db_create_table_apply: ({ connId, schema, def, confirmed }) => {
+      const c = db.connections.find((x) => x.id === connId);
+      if (c?.env === "prod" && !confirmed) return err("needs_confirm", `生产环境：将在 ${schema} 里新建表 ${def.name}`);
+      if (db.sql[schema][def.name]) return err("sql", `第 1 条语句没有成功，表结构没有变化。\n原因：[1050] Table '${def.name}' already exists\nCREATE TABLE …`);
+      db.creates = [...(db.creates ?? []), { schema, def }];
+      db.sql[schema][def.name] = {
+        kind: "table", engine: "InnoDB", comment: def.comment,
+        columns: def.columns.map((x) => ({ name: x.name, typeName: x.typeName, nullable: x.nullable, default: x.default, key: x.primary ? "PRI" : null, extra: x.autoIncrement ? "auto_increment" : null, comment: x.comment, numeric: /int|decimal/.test(x.typeName) })),
+        indexes: [...(def.columns.some((x) => x.primary) ? [{ name: "PRIMARY", columns: def.columns.filter((x) => x.primary).map((x) => x.name), unique: true, kind: "BTREE" }] : []), ...def.indexes.map((i) => ({ ...i, kind: "BTREE" }))],
+        rows: [],
+      };
+      return createSql(schema, def);
+    },
+    // ---- 导出 / 导入：不真的读写文件；导出内容记在 db.exports 里供测试核对 ----
+    db_export_table: async ({ jobId, schema, table, sort, filters, path, options }) => {
+      const t = db.sql[schema]?.[table];
+      if (!t) return err("sql", `[1146] Table '${schema}.${table}' doesn't exist`);
+      const ci = (name) => t.columns.findIndex((c) => c.name === name);
+      let rows = [...t.rows];
+      for (const f of filters ?? []) if (f.op === ">=") rows = rows.filter((r) => Number(r[ci(f.column)]) >= Number(f.value));
+      if (sort) { const i = ci(sort.column); rows.sort((a, b) => (a[i] > b[i] ? 1 : a[i] < b[i] ? -1 : 0) * (sort.desc ? -1 : 1)); }
+      db.transferJobs ??= {};
+      db.transferJobs[jobId] = { cancelled: false };
+      // 分几步推进度；table 名含 slow 时放慢，给测试留出点「取消」的时间
+      const steps = table.includes("slow") ? 40 : 2;
+      for (let i = 1; i <= steps; i++) {
+        await new Promise((r) => setTimeout(r, table.includes("slow") ? 100 : 20));
+        if (db.transferJobs[jobId].cancelled) return err("cancelled", "已取消");
+        emit("db://transfer", { jobId, rows: Math.floor((rows.length * i) / steps) });
+      }
+      db.exports = [...(db.exports ?? []), { path, options, schema, table, sort, filters, rows: rows.length, first: rows[0] }];
+      return { path, rows: rows.length, bytes: rows.length * 40, elapsedMs: 1234, note: null };
+    },
+    db_export_rows: ({ name, columns, rows, path, options }) => {
+      db.exports = [...(db.exports ?? []), { path, options, name, columns: columns.map((c) => c.name), rows: rows.length, first: rows[0] }];
+      return { path, rows: rows.length, bytes: rows.length * 40, elapsedMs: 5, note: null };
+    },
+    db_import_preview: ({ path, options }) => {
+      const f = db.csvFiles?.[path];
+      if (!f) return err("invalid", "参数无效：无法读取文件：No such file or directory");
+      const delimiter = options?.delimiter ?? f.delimiter ?? ",";
+      const all = f.text.trim().split("\n").map((l) => l.split(delimiter === "\\t" ? "\t" : delimiter));
+      const width = Math.max(...all.map((r) => r.length));
+      const header = options?.header ?? true;
+      const headers = header ? all[0] : Array.from({ length: width }, (_, i) => `第 ${i + 1} 列`);
+      const rows = header ? all.slice(1) : all;
+      return { delimiter, encoding: options?.encoding ?? f.encoding ?? "UTF-8", headers, rows: rows.slice(0, 50), totalRows: rows.length };
+    },
+    db_import_csv: async ({ jobId, connId, schema, table, path, options, confirmed }) => {
+      const c = db.connections.find((x) => x.id === connId);
+      if (c?.options?.readOnly) return err("invalid", "参数无效：该连接是只读模式，不能导入数据（可在连接设置里关闭只读）");
+      const f = db.csvFiles?.[path];
+      const t = db.sql[schema][table];
+      const d = options.delimiter === "\\t" ? "\t" : options.delimiter;
+      let lines = f.text.trim().split("\n").map((l) => l.split(d));
+      if (options.header) lines = lines.slice(1);
+      if (c?.env === "prod" && !confirmed) return err("needs_confirm", `生产环境：将向 ${schema}.${table} 导入 ${lines.length} 行`);
+      db.imports = [...(db.imports ?? []), { schema, table, path, options, confirmed: !!confirmed }];
+      const ci = (name) => t.columns.findIndex((x) => x.name === name);
+      const added = [];
+      for (let n = 0; n < lines.length; n++) {
+        const row = t.columns.map((col, j) => (col.extra === "auto_increment" ? Math.max(0, ...t.rows.map((r) => Number(r[j]))) + n + 1 : null));
+        options.mapping.forEach((m, i) => {
+          if (!m) return;
+          const v = lines[n][i] ?? "";
+          row[ci(m)] = v === "" && options.emptyAsNull ? null : t.columns[ci(m)].numeric && /^-?\d+(\.\d+)?$/.test(v) ? Number(v) : v;
+        });
+        // name 列出现 boom：模拟服务端报错，整批回滚（一行都不加）
+        if (row.includes("boom")) return err("sql", `第 1–${lines.length} 行数据导入失败：[1062] Duplicate entry 'boom' for key 'uq_name'\n已全部回滚，表里的数据没有变化。`);
+        added.push(row);
+      }
+      await new Promise((r) => setTimeout(r, 30));
+      emit("db://transfer", { jobId, rows: added.length });
+      t.rows.push(...added);
+      return { rows: added.length, elapsedMs: 321 };
+    },
+    db_transfer_cancel: ({ jobId }) => {
+      const j = db.transferJobs?.[jobId];
+      if (j) j.cancelled = true;
+      return !!j;
+    },
     db_cancel: () => { db.dbCancelled = (db.dbCancelled ?? 0) + 1; return true; },
     db_history: ({ connId, limit }) => (db.dbHistory?.[connId] ?? []).slice(0, limit ?? 100),
     db_history_clear: ({ connId }) => void (db.dbHistory[connId] = []),
+    db_favorites: ({ connId }) => [...(db.favorites?.[connId] ?? [])].sort((a, b) => a.name.localeCompare(b.name)),
+    db_favorite_save: ({ connId, name, sql, overwrite }) => {
+      db.favorites ??= {};
+      const list = (db.favorites[connId] ??= []);
+      const old = list.find((f) => f.name === name);
+      if (old && !overwrite) return err("invalid", `参数无效：已经有一个叫「${name}」的收藏`);
+      if (old) return Object.assign(old, { sql, updatedAt: Date.now() });
+      const f = { id: ++n, name, sql, updatedAt: Date.now() };
+      list.push(f);
+      return f;
+    },
+    db_favorite_delete: ({ connId, id }) => void (db.favorites[connId] = (db.favorites?.[connId] ?? []).filter((f) => f.id !== id)),
     app_paths: () => ({ dataDir: "/Users/test/Library/Application Support/com.qimen.app", logDir: "/Users/test/Library/Logs/com.qimen.app", configDb: "/Users/test/Library/Application Support/com.qimen.app/qimen.db" }),
 
     // ---- 插件 ----
@@ -622,7 +783,7 @@
     "plugin:dialog|save": ({ options }) => `/Users/test/Downloads/${(options?.defaultPath ?? "file").split("/").pop()}`,
     "plugin:path|join": ({ paths }) => paths.join("/").replace(/\/+/g, "/"),
     "plugin:dialog|open": ({ options }) =>
-      options?.directory ? "/Users/test/Downloads" : options?.multiple ? ["/Users/test/.ssh/id_ed25519", "/Users/test/b.txt"] : "/Users/test/.ssh/id_ed25519",
+      db.nextOpenPath ? db.nextOpenPath : options?.directory ? "/Users/test/Downloads" : options?.multiple ? ["/Users/test/.ssh/id_ed25519", "/Users/test/b.txt"] : "/Users/test/.ssh/id_ed25519",
     "plugin:event|listen": ({ event, handler }) => {
       if (!listeners.has(event)) listeners.set(event, new Set());
       listeners.get(event).add(handler);

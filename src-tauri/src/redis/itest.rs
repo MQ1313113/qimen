@@ -243,3 +243,16 @@ async fn via_ssh_tunnel() {
     assert_eq!(mgr.tunnels.active().await.len(), 1);
     mgr.close("r".into()).await.unwrap();
 }
+
+#[tokio::test]
+#[ignore]
+async fn test_connection_probe() {
+    use crate::conntest::probe_redis;
+    let srv = redis_server(Some("pw-123"));
+    let msg = probe_redis(&spec(srv.port, Some("pw-123")), None).await.unwrap();
+    assert!(msg.starts_with("连接成功：Redis ") && msg.contains("db0 有 0 个键") && !msg.contains("隧道"), "{msg}");
+    assert!(probe_redis(&spec(srv.port, Some("bad")), None).await.is_err());
+    assert!(probe_redis(&spec(srv.port, None), None).await.is_err());
+    let closed = free_port();
+    assert!(probe_redis(&spec(closed, None), None).await.is_err());
+}

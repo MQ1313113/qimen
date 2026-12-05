@@ -53,6 +53,18 @@ const MIGRATIONS: &[&str] = &[
     );
     CREATE INDEX idx_query_history_conn ON query_history(conn_id, id DESC);
     "#,
+    // v3：收藏的查询（按连接；连接删除时一起删）
+    r#"
+    CREATE TABLE query_favorites (
+        id         INTEGER PRIMARY KEY AUTOINCREMENT,
+        conn_id    TEXT NOT NULL REFERENCES connections(id) ON DELETE CASCADE,
+        name       TEXT NOT NULL,
+        sql        TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        UNIQUE (conn_id, name)
+    );
+    "#,
 ];
 
 pub const LATEST: i64 = MIGRATIONS.len() as i64;
@@ -81,4 +93,36 @@ pub fn run(db: &mut Connection, db_path: Option<&Path>) -> AppResult<()> {
     }
     tx.commit()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 老版本（v2）的库升级到最新：原有数据原样保留，新表可用
+    #[test]
+    fn upgrades_a_v2_database_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("qimen.db");
+        let mut db = Connection::open(&path).unwrap();
+        for (i, sql) in MIGRATIONS.iter().enumerate().take(2) {
+            db.execute_batch(sql).unwrap();
+            db.pragma_update(None, "user_version", (i + 1) as i64).unwrap();
+        }
+        db.execute("INSERT INTO connections (id, kind, name, created_at, updated_at) VALUES ('c1', 'mysql', '老连接', 1, 1)", []).unwrap();
+        db.execute("INSERT INTO query_history (conn_id, sql, ok, elapsed_ms, created_at) VALUES ('c1', 'SELECT 1', 1, 3, 1)", []).unwrap();
+        assert_eq!(current_version(&db).unwrap(), 2);
+
+        run(&mut db, Some(&path)).unwrap();
+        assert_eq!(current_version(&db).unwrap(), LATEST);
+        let name: String = db.query_row("SELECT name FROM connections WHERE id = 'c1'", [], |r| r.get(0)).unwrap();
+        let history: i64 = db.query_row("SELECT COUNT(*) FROM query_history", [], |r| r.get(0)).unwrap();
+        assert_eq!((name.as_str(), history), ("老连接", 1));
+        db.execute("INSERT INTO query_favorites (conn_id, name, sql, created_at, updated_at) VALUES ('c1', 'f', 'SELECT 1', 1, 1)", []).unwrap();
+        // 升级前留了一份备份
+        assert!(dir.path().join("qimen.db.bak-v2").exists());
+        // 再跑一次什么都不做
+        run(&mut db, Some(&path)).unwrap();
+        assert_eq!(current_version(&db).unwrap(), LATEST);
+    }
 }
