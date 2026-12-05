@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use serde_json::json;
 
+use super::edit::{CellValue, RowEdit};
 use super::{DbManager, DbSpec, Filter, Session, Sort, open_driver};
 use crate::error::AppError;
 use crate::model::ConnectionKind;
@@ -976,4 +977,235 @@ async fn mssql_end_to_end() {
     assert_eq!(p.query(pid.clone(), "DELETE FROM qimen_t.items WHERE id = 3".into(), None, false).await.unwrap()[0].affected, Some(1));
 
     let _ = m.query(id.clone(), "DROP TABLE qimen_t.items; DROP SCHEMA qimen_t".into(), None, true).await;
+}
+
+// ---------------- 行内编辑 ----------------
+
+fn cv(column: &str, value: serde_json::Value) -> CellValue {
+    CellValue { column: column.into(), value }
+}
+
+/// 三种带事务的库共用的场景。`m` 普通会话、`ro` 只读会话、`prod` 生产会话，都连到同一个库；
+/// 调用方已建好 people（自增主键）、nokey（没有任何键）、uq（非空唯一索引）三张表，people 里有 3 行。
+async fn edit_scenario(m: &DbManager, ro: &DbManager, prod: &DbManager, schema: &str) {
+    let id = "c".to_string();
+    let sc = schema.to_string();
+    let people = || async {
+        let r = m.query(id.clone(), format!("SELECT id, name, price, note FROM {schema}.people ORDER BY id"), None, false).await.unwrap();
+        assert!(r[0].error.is_none(), "{:?}", r[0].error);
+        r[0].rows.clone()
+    };
+    let before = people().await;
+    assert_eq!(before.len(), 3);
+    // 键值原样用查询返回的单元格（前端就是这么送的）
+    let key = |row: usize| vec![cv("id", before[row][0].clone())];
+
+    // 定位列：主键 / 非空唯一索引 / 没有
+    let info = m.edit_info(id.clone(), sc.clone(), "people".into()).await.unwrap();
+    assert_eq!((info.key_columns.as_slice(), info.can_modify, info.can_insert, info.transactional), (&["id".to_string()][..], true, true, true), "{info:?}");
+    let info = m.edit_info(id.clone(), sc.clone(), "uq".into()).await.unwrap();
+    assert_eq!((info.key_columns.as_slice(), info.can_modify), (&["code".to_string()][..], true), "{info:?}");
+    let info = m.edit_info(id.clone(), sc.clone(), "nokey".into()).await.unwrap();
+    assert!(info.key_columns.is_empty() && !info.can_modify && info.can_insert && info.reason.as_deref().unwrap_or("").contains("主键"), "{info:?}");
+    let info = ro.edit_info(id.clone(), sc.clone(), "people".into()).await.unwrap();
+    assert!(!info.can_modify && !info.can_insert, "{info:?}");
+
+    // 一批：改（含引号 / 分号 / 反斜杠 / 中文 / 置 NULL）、删、增两行
+    let tricky = "o'k; DROP TABLE people; -- \\ \"中文\"";
+    let edits = vec![
+        RowEdit::Delete { key: key(1) },
+        RowEdit::Update { key: key(0), set: vec![cv("name", json!(tricky)), cv("price", serde_json::Value::Null)] },
+        RowEdit::Insert { values: vec![cv("name", json!("new")), cv("price", json!("9.90")), cv("note", json!(""))] },
+        RowEdit::Insert { values: vec![cv("name", json!("only-name"))] },
+    ];
+    let preview = m.edit_preview(id.clone(), sc.clone(), "people".into(), edits.clone()).await.unwrap();
+    assert_eq!(preview.len(), 4);
+    assert!(preview[0].starts_with("DELETE FROM") && preview[1].starts_with("UPDATE") && preview[2].starts_with("INSERT INTO"), "{preview:?}");
+    assert_eq!(people().await, before, "预览不能改数据");
+    let out = m.edit_apply(id.clone(), sc.clone(), "people".into(), edits, false).await.unwrap();
+    assert_eq!((out.statements, out.affected), (preview, 4));
+    let after = people().await;
+    assert_eq!(after.len(), 4, "{after:?}");
+    assert_eq!((cell_str(&after[0][1]), after[0][2].is_null()), (tricky.to_string(), true), "{after:?}");
+    assert_eq!(after[1][0], before[2][0], "第 2 行应已删除");
+    assert_eq!(cell_str(&after[2][1]), "new");
+    assert!(cell_str(&after[2][2]).starts_with("9.9"), "{after:?}");
+    assert_eq!(after[2][3], json!(""), "空字符串不是 NULL");
+    assert_eq!((cell_str(&after[3][1]), after[3][2].is_null(), after[3][3].is_null()), ("only-name".to_string(), true, true));
+
+    // 新值和库里一样：MySQL 报影响 0 行，但这一行还在，应当成功
+    let same = vec![RowEdit::Update { key: key(0), set: vec![cv("name", json!(tricky))] }];
+    m.edit_apply(id.clone(), sc.clone(), "people".into(), same, false).await.unwrap();
+
+    // 第 2 条定位不到行：整批回滚，第 1 条的修改也不留
+    let stable = people().await;
+    let e = m
+        .edit_apply(
+            id.clone(),
+            sc.clone(),
+            "people".into(),
+            vec![RowEdit::Update { key: key(0), set: vec![cv("name", json!("zzz"))] }, RowEdit::Delete { key: vec![cv("id", json!(999_999))] }],
+            false,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(e, AppError::Sql(ref t) if t.contains("第 2 条") && t.contains("已回滚") && t.contains("不存在")), "{e}");
+    assert_eq!(people().await, stable, "失败后不应留下任何修改");
+
+    // 服务端报错（NOT NULL 列置 NULL）：同样整批回滚；之后连接还能正常用（没有卡在事务里）
+    let e = m
+        .edit_apply(
+            id.clone(),
+            sc.clone(),
+            "people".into(),
+            vec![RowEdit::Insert { values: vec![cv("name", json!("ghost"))] }, RowEdit::Update { key: key(0), set: vec![cv("name", serde_json::Value::Null)] }],
+            false,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(e, AppError::Sql(ref t) if t.contains("第 2 条") && t.contains("已回滚")), "{e}");
+    assert_eq!(people().await, stable);
+    m.edit_apply(id.clone(), sc.clone(), "people".into(), vec![RowEdit::Insert { values: vec![] }], false).await.unwrap_err(); // name NOT NULL 且无默认值
+    assert_eq!(people().await, stable);
+
+    // 定位列被换成别的列：拒绝，不执行
+    let e = m.edit_apply(id.clone(), sc.clone(), "people".into(), vec![RowEdit::Delete { key: vec![cv("name", json!("new"))] }], false).await.unwrap_err();
+    assert!(matches!(e, AppError::Invalid(_)), "{e}");
+
+    // 没有键的表：只能新增
+    let e = m.edit_apply(id.clone(), sc.clone(), "nokey".into(), vec![RowEdit::Delete { key: vec![cv("a", json!(1))] }], false).await.unwrap_err();
+    assert!(matches!(e, AppError::Invalid(_)), "{e}");
+    m.edit_apply(id.clone(), sc.clone(), "nokey".into(), vec![RowEdit::Insert { values: vec![cv("a", json!("7")), cv("b", json!("x"))] }], false).await.unwrap();
+    let r = m.query(id.clone(), format!("SELECT a, b FROM {schema}.nokey"), None, false).await.unwrap();
+    assert_eq!(r[0].rows.len(), 1);
+    assert_eq!((cell_str(&r[0].rows[0][0]), cell_str(&r[0].rows[0][1])), ("7".to_string(), "x".to_string()));
+
+    // 用非空唯一索引定位
+    m.edit_apply(id.clone(), sc.clone(), "uq".into(), vec![RowEdit::Update { key: vec![cv("code", json!("a"))], set: vec![cv("v", json!("42"))] }], false).await.unwrap();
+    let r = m.query(id.clone(), format!("SELECT v FROM {schema}.uq WHERE code = 'a'"), None, false).await.unwrap();
+    assert_eq!(cell_str(&r[0].rows[0][0]), "42");
+
+    // 只读连接拒绝；生产连接要确认
+    let one = || vec![RowEdit::Insert { values: vec![cv("name", json!("p"))] }];
+    let e = ro.edit_apply(id.clone(), sc.clone(), "people".into(), one(), true).await.unwrap_err();
+    assert!(matches!(e, AppError::Invalid(ref t) if t.contains("只读")), "{e}");
+    let e = prod.edit_apply(id.clone(), sc.clone(), "people".into(), one(), false).await.unwrap_err();
+    assert!(matches!(e, AppError::NeedsConfirm(_)), "{e}");
+    assert_eq!(people().await, stable, "未确认不应执行");
+    prod.edit_apply(id.clone(), sc.clone(), "people".into(), one(), true).await.unwrap();
+    assert_eq!(people().await.len(), stable.len() + 1);
+}
+
+#[tokio::test]
+#[ignore]
+async fn mysql_inline_edit() {
+    let srv = mysqld();
+    let sp = spec(ConnectionKind::Mysql, srv.port, "root", None, None);
+    let (m, id) = session(&sp, false, false).await;
+    let setup = r#"
+        CREATE DATABASE ed; USE ed;
+        CREATE TABLE people (id INT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(64) NOT NULL, price DECIMAL(10,2) NULL, note TEXT NULL) ENGINE=InnoDB;
+        CREATE TABLE nokey (a INT, b VARCHAR(8));
+        CREATE TABLE uq (code VARCHAR(8) NOT NULL, v INT, UNIQUE KEY uq_code (code));
+        INSERT INTO people (name, price, note) VALUES ('a', 1.50, 'x'), ('b', NULL, NULL), ('c', 3.00, 'z');
+        INSERT INTO uq VALUES ('a', 1), ('b', 2);
+    "#;
+    let sets = m.query(id, setup.into(), None, false).await.unwrap();
+    assert!(sets.iter().all(|s| s.error.is_none()), "{:?}", sets.iter().filter_map(|s| s.error.clone()).collect::<Vec<_>>());
+    let (ro, _) = session(&sp, false, true).await;
+    let (prod, _) = session(&sp, true, false).await;
+    edit_scenario(&m, &ro, &prod, "ed").await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn postgres_inline_edit() {
+    let srv = postgres();
+    let sp = spec(ConnectionKind::Postgres, srv.port, "postgres", None, Some("postgres"));
+    let (m, id) = session(&sp, false, false).await;
+    let setup = r#"
+        CREATE SCHEMA ed;
+        CREATE TABLE ed.people (id serial PRIMARY KEY, name varchar(64) NOT NULL, price numeric(10,2), note text);
+        CREATE TABLE ed.nokey (a int, b varchar(8));
+        CREATE TABLE ed.uq (code varchar(8) NOT NULL UNIQUE, v int);
+        INSERT INTO ed.people (name, price, note) VALUES ('a', 1.50, 'x'), ('b', NULL, NULL), ('c', 3.00, 'z');
+        INSERT INTO ed.uq VALUES ('a', 1), ('b', 2);
+    "#;
+    let sets = m.query(id, setup.into(), None, false).await.unwrap();
+    assert!(sets.iter().all(|s| s.error.is_none()), "{:?}", sets.iter().filter_map(|s| s.error.clone()).collect::<Vec<_>>());
+    let (ro, _) = session(&sp, false, true).await;
+    let (prod, _) = session(&sp, true, false).await;
+    edit_scenario(&m, &ro, &prod, "ed").await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn sqlite_inline_edit() {
+    let (_dir, path) = sqlite_temp();
+    let sp = spec(ConnectionKind::Sqlite, 0, "", None, Some(&path));
+    let (m, id) = session(&sp, false, false).await;
+    let setup = r#"
+        CREATE TABLE people (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, price NUMERIC, note TEXT);
+        CREATE TABLE nokey (a INTEGER, b TEXT);
+        CREATE TABLE uq (code TEXT NOT NULL UNIQUE, v INTEGER);
+        INSERT INTO people (name, price, note) VALUES ('a', 1.5, 'x'), ('b', NULL, NULL), ('c', 3, 'z');
+        INSERT INTO uq VALUES ('a', 1), ('b', 2);
+    "#;
+    let sets = m.query(id.clone(), setup.into(), None, false).await.unwrap();
+    assert!(sets.iter().all(|s| s.error.is_none()), "{:?}", sets.iter().filter_map(|s| s.error.clone()).collect::<Vec<_>>());
+    // 顺带验证：值里带分号的语句不会被拆坏（以前按原始分号拆）
+    let r = m.query(id.clone(), "INSERT INTO nokey VALUES (1, 'a;b'); SELECT b FROM nokey; DELETE FROM nokey WHERE a = 1".into(), None, false).await.unwrap();
+    assert!(r.iter().all(|s| s.error.is_none()), "{:?}", r.iter().filter_map(|s| s.error.clone()).collect::<Vec<_>>());
+    assert_eq!(r[1].rows[0][0], json!("a;b"));
+    let (ro, _) = session(&sp, false, true).await;
+    let (prod, _) = session(&sp, true, false).await;
+    edit_scenario(&m, &ro, &prod, "main").await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn clickhouse_inline_edit_is_insert_only() {
+    let srv = clickhouse();
+    let (m, id) = session(&spec(ConnectionKind::ClickHouse, srv.port, "default", None, None), false, false).await;
+    let sets = m
+        .query(id.clone(), "CREATE DATABASE ed; CREATE TABLE ed.ev (id UInt64, name String, note Nullable(String)) ENGINE = MergeTree ORDER BY id".into(), None, false)
+        .await
+        .unwrap();
+    assert!(sets.iter().all(|s| s.error.is_none()), "{:?}", sets.iter().filter_map(|s| s.error.clone()).collect::<Vec<_>>());
+    let info = m.edit_info(id.clone(), "ed".into(), "ev".into()).await.unwrap();
+    assert!(!info.can_modify && info.can_insert && !info.transactional && info.reason.as_deref().unwrap_or("").contains("ClickHouse"), "{info:?}");
+    let out = m
+        .edit_apply(
+            id.clone(),
+            "ed".into(),
+            "ev".into(),
+            vec![
+                RowEdit::Insert { values: vec![cv("id", json!("1")), cv("name", json!("it's; 中文")), cv("note", serde_json::Value::Null)] },
+                RowEdit::Insert { values: vec![cv("id", json!("2")), cv("name", json!("b"))] },
+            ],
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.affected, 2);
+    let r = m.query(id.clone(), "SELECT id, name, note FROM ed.ev ORDER BY id".into(), None, false).await.unwrap();
+    assert_eq!(r[0].rows.len(), 2, "{:?}", r[0]);
+    assert_eq!((cell_str(&r[0].rows[0][0]), cell_str(&r[0].rows[0][1]), r[0].rows[0][2].is_null()), ("1".to_string(), "it's; 中文".to_string(), true));
+    // 修改 / 删除一律拒绝
+    let e = m.edit_apply(id.clone(), "ed".into(), "ev".into(), vec![RowEdit::Delete { key: vec![cv("id", json!(1))] }], false).await.unwrap_err();
+    assert!(matches!(e, AppError::Invalid(_)), "{e}");
+    // 没有事务：第 2 条失败时第 1 条已经生效，报错里要说清楚
+    let e = m
+        .edit_apply(
+            id.clone(),
+            "ed".into(),
+            "ev".into(),
+            vec![RowEdit::Insert { values: vec![cv("id", json!("3")), cv("name", json!("c"))] }, RowEdit::Insert { values: vec![cv("id", json!("not-a-number"))] }],
+            false,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(e, AppError::Sql(ref t) if t.contains("没有事务") && t.contains("前 1 条已经生效")), "{e}");
+    let r = m.query(id.clone(), "SELECT count() FROM ed.ev".into(), None, false).await.unwrap();
+    assert_eq!(cell_str(&r[0].rows[0][0]), "3");
 }

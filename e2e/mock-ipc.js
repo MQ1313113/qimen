@@ -44,6 +44,29 @@
   let n = 0;
   const id = () => `id-${++n}`;
   const err = (code, message) => Promise.reject({ code, message });
+  // 行内编辑的 SQL（MySQL 写法，与后端 db/edit.rs 的规则一致：数字列里的纯数字不加引号）
+  const editSql = (db, schema, table, edits) => {
+    const t = db.sql[schema][table];
+    const q = (n) => "`" + n + "`";
+    const lit = (v) => {
+      const col = t.columns.find((c) => c.name === v.column);
+      if (v.value === null || v.value === undefined) return "NULL";
+      if (typeof v.value === "number") return String(v.value);
+      if (col?.numeric && /^-?\d+(\.\d+)?$/.test(String(v.value).trim())) return String(v.value).trim();
+      return "'" + String(v.value).replace(/\\/g, "\\\\").replace(/'/g, "\\'") + "'";
+    };
+    const target = `${q(schema)}.${q(table)}`;
+    const where = (key) => key.map((k) => `${q(k.column)} = ${lit(k)}`).join(" AND ");
+    return edits.map((e) =>
+      e.op === "delete"
+        ? `DELETE FROM ${target} WHERE ${where(e.key)}`
+        : e.op === "update"
+          ? `UPDATE ${target} SET ${e.set.map((v) => `${q(v.column)} = ${lit(v)}`).join(", ")} WHERE ${where(e.key)}`
+          : e.values.length
+            ? `INSERT INTO ${target} (${e.values.map((v) => q(v.column)).join(", ")}) VALUES (${e.values.map(lit).join(", ")})`
+            : `INSERT INTO ${target} () VALUES ()`,
+    );
+  };
   const withSecrets = (c) => ({ ...c, savedSecrets: Object.keys(db.secrets[c.id] || {}) });
 
   // ---- 回调 / 事件 / Channel ----
@@ -459,6 +482,10 @@
               { name: "payload", typeName: "json", nullable: true, default: null, key: null, extra: null, comment: null, numeric: false },
               { name: "blob", typeName: "varbinary", nullable: true, default: null, key: null, extra: null, comment: null, numeric: false },
             ], indexes: [{ name: "PRIMARY", columns: ["id"], unique: true, kind: "BTREE" }], rows: [[1, '{"items":[1,2],"total":9.5}', { $hex: "deadbeef" }], [2, null, null]] },
+            logs: { kind: "table", engine: "InnoDB", comment: "没有主键的表", columns: [
+              { name: "msg", typeName: "varchar(64)", nullable: true, default: null, key: null, extra: null, comment: null, numeric: false },
+              { name: "level", typeName: "int", nullable: true, default: null, key: null, extra: null, comment: null, numeric: true },
+            ], indexes: [], rows: [["boot", 1]] },
             v_users: { kind: "view", engine: null, comment: null, columns: [{ name: "id", typeName: "int unsigned", nullable: false, default: null, key: null, extra: null, comment: null, numeric: true }], indexes: [], rows: users.map((r) => [r[0]]) },
           },
           empty_db: {},
@@ -541,6 +568,48 @@
       const ok = out.every((s) => !s.error);
       (db.dbHistory[connId] ??= []).unshift({ id: ++n, sql, ok, elapsedMs: out.reduce((a, s) => a + s.elapsedMs, 0), rows: out.reduce((a, s) => a + (s.affected ?? s.rows.length), 0), createdAt: Date.now() });
       return out;
+    },
+    // ---- 行内编辑：SQL 按 MySQL 写法生成；apply 真的改内存里的行 ----
+    db_edit_info: ({ connId, schema, table }) => {
+      const c = db.connections.find((x) => x.id === connId);
+      if (c?.options?.readOnly) return { keyColumns: [], canModify: false, canInsert: false, transactional: true, reason: "该连接是只读模式" };
+      const pk = db.sql[schema]?.[table]?.indexes.find((i) => i.name === "PRIMARY");
+      return pk
+        ? { keyColumns: pk.columns, canModify: true, canInsert: true, transactional: true, reason: null }
+        : { keyColumns: [], canModify: false, canInsert: true, transactional: true, reason: "这张表没有主键，也没有非空的唯一索引，无法准确定位一行：这里只能新增行，修改和删除请用 SQL" };
+    },
+    db_edit_preview: ({ schema, table, edits }) => editSql(db, schema, table, edits),
+    db_edit_apply: ({ connId, schema, table, edits, confirmed }) => {
+      const c = db.connections.find((x) => x.id === connId);
+      if (c?.options?.readOnly) return err("invalid", "参数无效：该连接是只读模式，不能修改数据（可在连接设置里关闭只读）");
+      const statements = editSql(db, schema, table, edits);
+      if (c?.env === "prod" && !confirmed) return err("needs_confirm", `生产环境：将对 ${schema}.${table} 执行 ${statements.length} 条修改语句`);
+      db.dbEdits = [...(db.dbEdits ?? []), { schema, table, edits, confirmed: !!confirmed }];
+      const t = db.sql[schema][table];
+      const ci = (name) => t.columns.findIndex((x) => x.name === name);
+      const val = (v) => (t.columns[ci(v.column)].numeric && typeof v.value === "string" && /^-?\d+(\.\d+)?$/.test(v.value) ? Number(v.value) : v.value);
+      const match = (key) => (r) => key.every((k) => String(r[ci(k.column)]) === String(k.value));
+      // 先在副本上做，全部成功才换上去（模拟事务）
+      let rows = t.rows.map((r) => [...r]);
+      for (let i = 0; i < edits.length; i++) {
+        const e = edits[i];
+        const fail = (reason) => err("sql", `第 ${i + 1} 条语句没有成功，全部修改已回滚，数据没有变化。\n原因：${reason}\n${statements[i]}`);
+        if (e.op === "insert") {
+          const row = t.columns.map((col, j) => (col.extra === "auto_increment" ? Math.max(0, ...rows.map((r) => Number(r[j]))) + 1 : null));
+          for (const v of e.values) row[ci(v.column)] = val(v);
+          rows.push(row);
+          continue;
+        }
+        const hit = rows.filter(match(e.key));
+        if (hit.length !== 1) return fail("这一行已经不存在（可能被别人删除，或主键被改了）");
+        if (e.op === "delete") rows = rows.filter((r) => r !== hit[0]);
+        else {
+          if (e.set.some((v) => v.value === "boom")) return fail("[1062] Duplicate entry 'boom' for key 'uq_name'");
+          for (const v of e.set) hit[0][ci(v.column)] = val(v);
+        }
+      }
+      t.rows = rows;
+      return { statements, affected: edits.length };
     },
     db_cancel: () => { db.dbCancelled = (db.dbCancelled ?? 0) + 1; return true; },
     db_history: ({ connId, limit }) => (db.dbHistory?.[connId] ?? []).slice(0, limit ?? 100),

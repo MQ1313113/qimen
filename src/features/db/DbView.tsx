@@ -22,16 +22,19 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 
-import { Button, ConfirmDialog, Select, TextInput } from "../../components/ui";
+import { Button, ConfirmDialog, Modal, Select, TextInput } from "../../components/ui";
 import {
   dbApi,
   errorMessage,
   type AppError,
   type Connection,
+  type DbCell,
+  type DbEditInfo,
   type DbFilter,
   type DbFilterOp,
   type DbHistoryItem,
   type DbResultSet,
+  type DbRowEdit,
   type DbSchema,
   type DbServerInfo,
   type DbSort,
@@ -39,7 +42,7 @@ import {
   type DbTablePage,
 } from "../../lib/ipc";
 import { PromptHost } from "../ssh/PromptDialogs";
-import { DataGrid, copyText } from "./DataGrid";
+import { DataGrid, cellText, copyText, type GridEditing } from "./DataGrid";
 import { SqlEditor, type SqlEditorHandle, type SqlSchemaHint } from "./SqlEditor";
 import { StructureView } from "./StructureView";
 
@@ -71,7 +74,7 @@ function fmtRows(n: number | null): string {
 }
 
 type InnerTab =
-  | { id: string; type: "table"; schema: string; table: string; view: "data" | "structure"; title: string }
+  | { id: string; type: "table"; schema: string; table: string; kind: "table" | "view"; view: "data" | "structure"; title: string }
   | { id: string; type: "query"; schema: string | null; title: string };
 
 let seq = 0;
@@ -94,6 +97,9 @@ export function DbView({ conn, active }: { conn: Connection; active: boolean }) 
   });
   /** 查询补全用：表 → 字段（结构页读过的会补进来） */
   const [columnCache, setColumnCache] = useState<Record<string, string[]>>({});
+  /** 有未提交修改的表标签（关闭前要问一句） */
+  const [dirtyTabs, setDirtyTabs] = useState<Set<string>>(new Set());
+  const [closeAsk, setCloseAsk] = useState<string | null>(null);
   const guard = useRef(0);
 
   const loadSchemas = useCallback(async () => {
@@ -158,14 +164,14 @@ export function DbView({ conn, active }: { conn: Connection; active: boolean }) 
     });
   };
 
-  const openTable = (schema: string, table: string, view: "data" | "structure" = "data") => {
+  const openTable = (schema: string, table: string, view: "data" | "structure" = "data", kind: "table" | "view" = "table") => {
     const existing = tabs.find((t) => t.type === "table" && t.schema === schema && t.table === table);
     if (existing && existing.type === "table") {
       setTabs((ts) => ts.map((t) => (t.id === existing.id ? { ...t, view } : t)));
       setActiveTab(existing.id);
       return;
     }
-    const t: InnerTab = { id: nid(), type: "table", schema, table, view, title: table };
+    const t: InnerTab = { id: nid(), type: "table", schema, table, kind, view, title: table };
     setTabs((ts) => [...ts, t]);
     setActiveTab(t.id);
   };
@@ -177,7 +183,18 @@ export function DbView({ conn, active }: { conn: Connection; active: boolean }) 
     setActiveTab(t.id);
   };
 
-  const closeTab = (id: string) => {
+  const closeTab = (id: string, force = false) => {
+    if (!force && dirtyTabs.has(id)) {
+      setActiveTab(id);
+      setCloseAsk(id);
+      return;
+    }
+    setDirtyTabs((d) => {
+      if (!d.has(id)) return d;
+      const n = new Set(d);
+      n.delete(id);
+      return n;
+    });
     setTabs((ts) => {
       const idx = ts.findIndex((t) => t.id === id);
       const next = ts.filter((t) => t.id !== id);
@@ -276,8 +293,8 @@ export function DbView({ conn, active }: { conn: Connection; active: boolean }) 
                       tabIndex={0}
                       className="flex h-[24px] cursor-default items-center gap-1.5 pr-2 pl-7 text-[12px] select-none hover:bg-hover"
                       title={[t.name, t.engine, t.comment, t.rows != null ? `${t.rows} 行` : "", fmtBytes(t.sizeBytes)].filter(Boolean).join("  ·  ")}
-                      onDoubleClick={() => openTable(s.name, t.name)}
-                      onKeyDown={(e) => e.key === "Enter" && openTable(s.name, t.name)}
+                      onDoubleClick={() => openTable(s.name, t.name, "data", t.kind)}
+                      onKeyDown={(e) => e.key === "Enter" && openTable(s.name, t.name, "data", t.kind)}
                     >
                       {t.kind === "view" ? <Eye size={13} className="shrink-0 text-muted" /> : <Table2 size={13} className="shrink-0 text-muted" />}
                       <span className="truncate font-mono">{t.name}</span>
@@ -287,10 +304,10 @@ export function DbView({ conn, active }: { conn: Connection; active: boolean }) 
                   </ContextMenu.Trigger>
                   <ContextMenu.Portal>
                     <ContextMenu.Content className={menuCls}>
-                      <MenuItem onSelect={() => openTable(s.name, t.name, "data")}>
+                      <MenuItem onSelect={() => openTable(s.name, t.name, "data", t.kind)}>
                         <Table2 size={12} /> 打开数据
                       </MenuItem>
-                      <MenuItem onSelect={() => openTable(s.name, t.name, "structure")}>
+                      <MenuItem onSelect={() => openTable(s.name, t.name, "structure", t.kind)}>
                         <FileCode2 size={12} /> 查看结构
                       </MenuItem>
                       <ContextMenu.Separator className="my-1 h-px bg-line" />
@@ -410,6 +427,7 @@ export function DbView({ conn, active }: { conn: Connection; active: boolean }) 
               >
                 {t.type === "table" ? <Table2 size={12} className="shrink-0 text-muted" /> : <FileCode2 size={12} className="shrink-0 text-muted" />}
                 <span className="min-w-0 truncate">{t.title}</span>
+                {dirtyTabs.has(t.id) && <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-amber-500" title="有未提交的修改" />}
                 <button
                   className={`absolute top-1/2 right-1 -translate-y-1/2 rounded p-0.5 hover:bg-hover ${t.id === activeTab ? "" : "hidden group-hover:block"}`}
                   onMouseDown={(e) => e.stopPropagation()}
@@ -430,6 +448,16 @@ export function DbView({ conn, active }: { conn: Connection; active: boolean }) 
                     connId={conn.id}
                     tab={t}
                     protectedConn={!!info?.protected}
+                    readOnly={!!info?.readOnly}
+                    onDirty={(dirty) =>
+                      setDirtyTabs((d) => {
+                        if (d.has(t.id) === dirty) return d;
+                        const n = new Set(d);
+                        if (dirty) n.add(t.id);
+                        else n.delete(t.id);
+                        return n;
+                      })
+                    }
                     onView={(v) => setTabs((ts) => ts.map((x) => (x.id === t.id ? { ...x, view: v } : x)))}
                     onColumns={(cols) => setColumnCache((c) => ({ ...c, [`${t.schema}.${t.table}`]: cols }))}
                   />
@@ -445,11 +473,37 @@ export function DbView({ conn, active }: { conn: Connection; active: boolean }) 
         </div>
       </div>
       <PromptHost sessionPrefix={`db-tunnel-${conn.id}`} visible={active} />
+      {closeAsk && (
+        <ConfirmDialog
+          open
+          title="放弃未提交的修改？"
+          message="这张表里还有没提交的修改，关闭标签后这些修改会丢失（数据库里的数据不受影响）。"
+          confirmText="放弃并关闭"
+          onClose={() => setCloseAsk(null)}
+          onConfirm={async () => closeTab(closeAsk, true)}
+        />
+      )}
     </div>
   );
 }
 
 // ---------------- 表数据 / 结构 ----------------
+
+/** 攒着没提交的改动；只对 `owner` 这一次读到的数据有效 */
+interface Pending {
+  owner: DbTablePage;
+  /** 行号 → 列号 → 新值 */
+  changes: Record<number, Record<number, string | null>>;
+  deleted: number[];
+  /** 新增的行：列号 → 值（没填的列走默认值） */
+  added: Record<number, string | null>[];
+}
+
+function pendingCount(p: Pending | null): number {
+  if (!p) return 0;
+  const changedRows = Object.keys(p.changes).filter((r) => !p.deleted.includes(Number(r))).length;
+  return changedRows + p.deleted.length + p.added.length;
+}
 
 const OPS: { value: DbFilterOp; label: string; needsValue: boolean }[] = [
   { value: "=", label: "=", needsValue: true },
@@ -471,12 +525,16 @@ function TableTab({
   connId,
   tab,
   protectedConn,
+  readOnly,
+  onDirty,
   onView,
   onColumns,
 }: {
   connId: string;
   tab: Extract<InnerTab, { type: "table" }>;
   protectedConn: boolean;
+  readOnly: boolean;
+  onDirty: (dirty: boolean) => void;
   onView: (v: "data" | "structure") => void;
   onColumns: (cols: string[]) => void;
 }) {
@@ -496,8 +554,36 @@ function TableTab({
     onColumnsRef.current = onColumns;
   });
 
+  // 行内编辑
+  const [editInfo, setEditInfo] = useState<DbEditInfo | null>(null);
+  const [pendingState, setPendingState] = useState<Pending | null>(null);
+  const [commit, setCommit] = useState<{ edits: DbRowEdit[]; statements?: string[]; error?: string; busy?: boolean } | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const pending = pendingState && pendingState.owner === res?.page ? pendingState : null;
+  const nPending = pendingCount(pending);
+  const dirty = nPending > 0;
+  const dirtyRef = useRef(dirty);
+  useEffect(() => {
+    dirtyRef.current = dirty;
+  });
+  const editable = tab.kind === "table" && !readOnly;
+
+  useEffect(() => {
+    if (!editable || tab.view !== "data") return;
+    let alive = true;
+    dbApi
+      .editInfo(connId, tab.schema, tab.table)
+      .then((i) => alive && setEditInfo(i))
+      .catch(() => alive && setEditInfo(null));
+    return () => {
+      alive = false;
+    };
+  }, [connId, tab.schema, tab.table, tab.view, editable]);
+
   useEffect(() => {
     if (tab.view !== "data") return;
+    // 有未提交的修改时不重新读（从「结构」切回来不能把改了一半的数据冲掉）
+    if (dirtyRef.current) return;
     let alive = true;
     dbApi
       .tableRows(connId, tab.schema, tab.table, { sort, filters, limit: pageSize, offset: page * pageSize, withCount })
@@ -520,9 +606,106 @@ function TableTab({
   const sql = res?.page?.sql ?? "";
   const error = res?.key === reqKey ? (res?.error ?? null) : null;
 
-  const rows = set?.rows ?? [];
+  const baseRows = set?.rows ?? [];
+  const cols = set?.columns ?? [];
+  const setPending = (f: (p: Pending) => Pending) => {
+    const owner = res?.page;
+    if (!owner) return;
+    const next = f(pending ?? { owner, changes: {}, deleted: [], added: [] });
+    setPendingState(next);
+    setNotice(null);
+    onDirty(pendingCount(next) > 0);
+  };
+  const discard = () => {
+    setPendingState(null);
+    onDirty(false);
+  };
+  // 显示用的行：已有的行套上改动，后面接新增的行
+  const rows: DbCell[][] = pending
+    ? [
+        ...baseRows.map((row, r) => {
+          const ch = pending.changes[r];
+          return ch ? row.map((v, c) => (c in ch ? ch[c] : v)) : row;
+        }),
+        ...pending.added.map((a) => cols.map((_, c) => (c in a ? a[c] : null))),
+      ]
+    : baseRows;
+  const grid: GridEditing | undefined =
+    editable && editInfo && (editInfo.canModify || editInfo.canInsert)
+      ? {
+          canModify: editInfo.canModify,
+          rowState: (r) => (r >= baseRows.length ? "new" : pending?.deleted.includes(r) ? "deleted" : undefined),
+          isChanged: (r, c) => (r >= baseRows.length ? c in (pending?.added[r - baseRows.length] ?? {}) : c in (pending?.changes[r] ?? {})),
+          onChange: (r, c, value) =>
+            setPending((p) => {
+              if (r >= baseRows.length) {
+                const i = r - baseRows.length;
+                return { ...p, added: p.added.map((a, j) => (j === i ? { ...a, [c]: value } : a)) };
+              }
+              const orig = baseRows[r]?.[c] ?? null;
+              const row = { ...(p.changes[r] ?? {}) };
+              // 改回原值就不算改动
+              if ((orig === null && value === null) || (orig !== null && value !== null && cellText(orig) === value)) delete row[c];
+              else row[c] = value;
+              const changes = { ...p.changes };
+              if (Object.keys(row).length) changes[r] = row;
+              else delete changes[r];
+              return { ...p, changes };
+            }),
+          onToggleDelete: (r) =>
+            setPending((p) => {
+              if (r >= baseRows.length) return { ...p, added: p.added.filter((_, j) => j !== r - baseRows.length) };
+              return { ...p, deleted: p.deleted.includes(r) ? p.deleted.filter((x) => x !== r) : [...p.deleted, r] };
+            }),
+        }
+      : undefined;
+
+  const buildEdits = (): DbRowEdit[] => {
+    if (!pending || !editInfo) return [];
+    const keyIdx = editInfo.keyColumns.map((k) => cols.findIndex((c) => c.name === k));
+    const keyOf = (r: number) => editInfo.keyColumns.map((k, i) => ({ column: k, value: baseRows[r]?.[keyIdx[i]] ?? null }));
+    const out: DbRowEdit[] = [];
+    // 先删、再改、最后增：腾出唯一值再插入
+    for (const r of [...pending.deleted].sort((a, b) => a - b)) out.push({ op: "delete", key: keyOf(r) });
+    for (const [rs, ch] of Object.entries(pending.changes)) {
+      const r = Number(rs);
+      if (pending.deleted.includes(r)) continue;
+      out.push({ op: "update", key: keyOf(r), set: Object.entries(ch).map(([c, v]) => ({ column: cols[Number(c)].name, value: v })) });
+    }
+    for (const a of pending.added) out.push({ op: "insert", values: Object.entries(a).map(([c, v]) => ({ column: cols[Number(c)].name, value: v })) });
+    return out;
+  };
+
+  const startCommit = () => {
+    const edits = buildEdits();
+    if (!edits.length) return;
+    setCommit({ edits });
+    dbApi
+      .editPreview(connId, tab.schema, tab.table, edits)
+      .then((statements) => setCommit((c) => (c && c.edits === edits ? { ...c, statements } : c)))
+      .catch((e) => setCommit((c) => (c && c.edits === edits ? { ...c, error: errorMessage(e) } : c)));
+  };
+
+  const applyCommit = async () => {
+    if (!commit?.statements) return;
+    const { edits } = commit;
+    setCommit({ ...commit, busy: true, error: undefined });
+    try {
+      // 用户已经在这个预览框里看过 SQL 并点了执行，生产连接不再弹第二次
+      const out = await dbApi.editApply(connId, tab.schema, tab.table, edits, true);
+      setCommit(null);
+      setPendingState(null);
+      dirtyRef.current = false;
+      onDirty(false);
+      setNotice(`已提交 ${out.statements.length} 条语句，影响 ${out.affected} 行`);
+      setTick((t) => t + 1);
+    } catch (e) {
+      setCommit((c) => (c ? { ...c, busy: false, error: errorMessage(e) } : c));
+    }
+  };
+
   const from = page * pageSize + 1;
-  const to = page * pageSize + rows.length;
+  const to = page * pageSize + baseRows.length;
   const hasNext = set?.truncated ?? false;
 
   const applyFilters = () => {
@@ -531,7 +714,15 @@ function TableTab({
   };
 
   return (
-    <div className="flex h-full min-h-0 flex-col">
+    <div
+      className="flex h-full min-h-0 flex-col"
+      onKeyDown={(e) => {
+        if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s" && dirty && !commit) {
+          e.preventDefault();
+          startCommit();
+        }
+      }}
+    >
       <div className="flex h-[30px] shrink-0 items-center gap-1 border-b border-line px-2 text-[12px]">
         <span className="font-mono text-muted">
           {tab.schema}.<span className="text-fg">{tab.table}</span>
@@ -545,13 +736,39 @@ function TableTab({
         <span className="flex-1" />
         {tab.view === "data" && (
           <>
+            {dirty && (
+              <span className="flex items-center gap-1" data-pending>
+                <span className="text-[11px] text-amber-700">{nPending} 处修改未提交</span>
+                <Button variant="primary" onClick={startCommit}>
+                  提交
+                </Button>
+                <Button onClick={discard}>放弃</Button>
+                <span className="mx-1 h-4 w-px bg-line" />
+              </span>
+            )}
+            {grid && editInfo && !editInfo.canModify && (
+              <span className="text-[11px] text-muted" title={editInfo.reason ?? ""} data-edit-hint>
+                只能新增行
+              </span>
+            )}
+            {grid && editInfo?.canInsert && (
+              <button
+                className="flex items-center gap-1 rounded px-2 py-0.5 text-[11px] text-muted hover:bg-hover disabled:opacity-50"
+                disabled={!set}
+                onClick={() => setPending((p) => ({ ...p, added: [...p.added, {}] }))}
+              >
+                <Plus size={12} /> 新增行
+              </button>
+            )}
             <button
-              className={`rounded px-2 py-0.5 text-[11px] ${draftFilters.length ? "text-accent" : "text-muted"} hover:bg-hover`}
+              disabled={dirty}
+              title={dirty ? "先提交或放弃修改" : undefined}
+              className={`rounded px-2 py-0.5 text-[11px] ${draftFilters.length ? "text-accent" : "text-muted"} hover:bg-hover disabled:opacity-50`}
               onClick={() => setDraftFilters((d) => (d.length ? d : [{ column: set?.columns[0]?.name ?? "", op: "=", value: "" }]))}
             >
               筛选{filters.length ? `（${filters.length}）` : ""}
             </button>
-            <button className="rounded p-1 text-muted hover:bg-hover" title="刷新" aria-label="刷新数据" onClick={load} disabled={loading}>
+            <button className="rounded p-1 text-muted hover:bg-hover disabled:opacity-50" title={dirty ? "先提交或放弃修改" : "刷新"} aria-label="刷新数据" onClick={load} disabled={loading || dirty}>
               <RefreshCw size={13} className={loading ? "animate-spin" : ""} />
             </button>
           </>
@@ -602,10 +819,11 @@ function TableTab({
                 <Button onClick={() => setDraftFilters((d) => [...d, { column: set?.columns[0]?.name ?? "", op: "=", value: "" }])}>
                   <Plus size={12} /> 条件
                 </Button>
-                <Button variant="primary" onClick={applyFilters}>
+                <Button variant="primary" disabled={dirty} onClick={applyFilters}>
                   应用
                 </Button>
                 <Button
+                  disabled={dirty}
                   onClick={() => {
                     setDraftFilters([]);
                     setFilters([]);
@@ -623,16 +841,30 @@ function TableTab({
             </div>
           )}
           {error && <div className="border-b border-line bg-red-500/10 px-3 py-1 text-[12px] text-danger">{error}</div>}
+          {notice && !dirty && (
+            <div className="flex items-center border-b border-line bg-green-500/10 px-3 py-1 text-[12px] text-green-700" data-edit-notice>
+              <span className="flex-1">{notice}</span>
+              <button onClick={() => setNotice(null)} aria-label="关闭提示">
+                <X size={12} />
+              </button>
+            </div>
+          )}
           <div className="min-h-0 flex-1">
             {set ? (
               <DataGrid
                 columns={set.columns}
                 rows={rows}
                 sort={sort}
-                onSort={(s) => {
-                  setSort(s);
-                  setPage(0);
-                }}
+                // 有未提交的修改时不让排序（排序会重新读数据）
+                onSort={
+                  dirty
+                    ? undefined
+                    : (s) => {
+                        setSort(s);
+                        setPage(0);
+                      }
+                }
+                edit={grid}
                 insertTable={`\`${tab.schema}\`.\`${tab.table}\``}
                 rowOffset={page * pageSize}
                 emptyText={filters.length ? "没有符合条件的行" : "空表"}
@@ -643,24 +875,25 @@ function TableTab({
           </div>
           {/* 分页条 */}
           <div className="flex h-[28px] shrink-0 items-center gap-2 border-t border-line bg-panel px-2 text-[11px] text-muted" data-pager>
-            <Button disabled={page === 0 || loading} onClick={() => setPage((p) => Math.max(0, p - 1))}>
+            <Button disabled={page === 0 || loading || dirty} onClick={() => setPage((p) => Math.max(0, p - 1))}>
               上一页
             </Button>
-            <Button disabled={!hasNext || loading} onClick={() => setPage((p) => p + 1)}>
+            <Button disabled={!hasNext || loading || dirty} onClick={() => setPage((p) => p + 1)}>
               下一页
             </Button>
             <span data-range>
-              {rows.length ? `第 ${from}–${to} 行` : "0 行"}
+              {baseRows.length ? `第 ${from}–${to} 行` : "0 行"}
               {total != null ? `，共 ${total.toLocaleString()} 行` : ""}
             </span>
             <span className="flex-1" />
             <label className="flex items-center gap-1">
-              <input type="checkbox" checked={withCount} onChange={(e) => setWithCount(e.target.checked)} /> 统计总数
+              <input type="checkbox" checked={withCount} disabled={dirty} onChange={(e) => setWithCount(e.target.checked)} /> 统计总数
             </label>
             <span className="w-24">
               <Select
                 value={String(pageSize)}
                 onChange={(v) => {
+                  if (dirty) return;
                   setPageSize(Number(v));
                   setPage(0);
                 }}
@@ -670,6 +903,55 @@ function TableTab({
             {protectedConn && <span className="text-danger">生产</span>}
           </div>
         </>
+      )}
+
+      {commit && (
+        <Modal
+          open
+          onOpenChange={(o) => !o && !commit.busy && setCommit(null)}
+          title={`提交修改 · ${tab.schema}.${tab.table}`}
+          width={680}
+          footer={
+            <>
+              <Button disabled={commit.busy} onClick={() => setCommit(null)}>
+                取消
+              </Button>
+              {commit.statements && (
+                <Button onClick={() => copyText(commit.statements!.join(";\n") + ";")}>
+                  <Copy size={13} /> 复制 SQL
+                </Button>
+              )}
+              <Button variant={protectedConn ? "danger" : "primary"} disabled={!commit.statements || commit.busy} onClick={applyCommit}>
+                {commit.busy ? "执行中…" : `执行 ${commit.statements?.length ?? ""} 条语句`}
+              </Button>
+            </>
+          }
+        >
+          <div className="text-[12px] leading-relaxed" data-commit>
+            {protectedConn && (
+              <div className="mb-2 flex items-center gap-1 rounded bg-danger/15 px-2 py-1 text-danger">
+                <ShieldAlert size={13} /> 这是生产环境的连接，请逐条核对下面的语句。
+              </div>
+            )}
+            <div className="mb-1 text-muted">
+              {editInfo?.transactional === false
+                ? "这个库没有事务：语句逐条执行，中途失败时前面的已经生效。"
+                : "下面的语句会在一个事务里执行：任何一条失败，全部回滚。"}
+            </div>
+            {commit.statements ? (
+              <pre className="selectable max-h-[46vh] overflow-auto rounded border border-line bg-panel p-2 font-mono text-[12px] whitespace-pre-wrap break-all">
+                {commit.statements.map((s) => s + ";").join("\n")}
+              </pre>
+            ) : !commit.error ? (
+              <div className="text-muted">正在生成 SQL…</div>
+            ) : null}
+            {commit.error && (
+              <div className="selectable mt-2 rounded bg-red-500/10 px-2 py-1 font-mono whitespace-pre-wrap text-danger" data-commit-error>
+                {commit.error}
+              </div>
+            )}
+          </div>
+        </Modal>
       )}
     </div>
   );

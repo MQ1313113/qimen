@@ -44,6 +44,9 @@ impl Dialect for PgDialect {
         ) || t.starts_with("numeric(")
             || t.starts_with("decimal(")
     }
+    fn hex_literal(&self, hex: &str) -> String {
+        format!("'\\x{hex}'::bytea")
+    }
 }
 
 static DIALECT: PgDialect = PgDialect;

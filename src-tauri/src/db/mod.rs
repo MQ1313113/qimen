@@ -22,6 +22,7 @@ use crate::store::QueryHistoryItem;
 use crate::tunnel::{TunnelLease, TunnelManager};
 
 pub mod clickhouse;
+pub mod edit;
 pub mod guard;
 pub mod mysql;
 pub mod pg;
@@ -162,6 +163,10 @@ pub trait Dialect: Send + Sync {
         sql
     }
     fn is_numeric_type(&self, type_name: &str) -> bool;
+    /// 二进制字面量（`hex` 已确认只含十六进制字符）
+    fn hex_literal(&self, hex: &str) -> String {
+        format!("X'{hex}'")
+    }
 
     /// 筛选条件 → WHERE 子句（不含 WHERE 关键字）；`numeric` 用来决定值要不要加引号
     fn where_clause(&self, filters: &[Filter], numeric: &dyn Fn(&str) -> bool) -> AppResult<String> {
@@ -287,11 +292,13 @@ pub struct Session {
     pub read_only: bool,
     /// 当前默认库（USE 切换）
     pub schema: Mutex<Option<String>>,
+    /// 普通查询拿读锁（互不阻塞）；行内编辑提交拿写锁，保证事务期间没有别的语句混进同一条连接
+    pub gate: tokio::sync::RwLock<()>,
 }
 
 impl Session {
     pub fn new(driver: Driver, tunnel: Option<TunnelLease>, protected: bool, read_only: bool, schema: Option<String>) -> Self {
-        Self { driver, _tunnel: tunnel, protected, read_only, schema: Mutex::new(schema) }
+        Self { driver, _tunnel: tunnel, protected, read_only, schema: Mutex::new(schema), gate: tokio::sync::RwLock::new(()) }
     }
     fn current_schema(&self) -> Option<String> {
         self.schema.lock().ok().and_then(|s| s.clone())
@@ -455,6 +462,7 @@ impl DbManager {
                 guard::Class::Dangerous(_) => {}
             }
         }
+        let _gate = s.gate.read().await;
         let mut out = Vec::new();
         for st in statements {
             let schema = s.current_schema();
@@ -506,6 +514,7 @@ impl DbManager {
             base.push_str(&where_sql);
         }
         let sql = d.page_sql(&base, sort.as_ref(), limit + 1, offset);
+        let _gate = s.gate.read().await;
         let mut set = s.driver.execute(&sql, Some(&schema), limit + 1).await?;
         if set.rows.len() > limit {
             set.rows.truncate(limit);
@@ -705,6 +714,35 @@ pub async fn db_table_rows(
         with_count.unwrap_or(true),
     )
     .await
+}
+
+#[tauri::command]
+pub async fn db_edit_info(mgr: State<'_, DbManager>, conn_id: String, schema: String, table: String) -> AppResult<edit::EditInfo> {
+    mgr.edit_info(conn_id, schema, table).await
+}
+
+#[tauri::command]
+pub async fn db_edit_preview(mgr: State<'_, DbManager>, conn_id: String, schema: String, table: String, edits: Vec<edit::RowEdit>) -> AppResult<Vec<String>> {
+    mgr.edit_preview(conn_id, schema, table, edits).await
+}
+
+#[tauri::command]
+pub async fn db_edit_apply(
+    state: State<'_, AppState>,
+    mgr: State<'_, DbManager>,
+    conn_id: String,
+    schema: String,
+    table: String,
+    edits: Vec<edit::RowEdit>,
+    confirmed: Option<bool>,
+) -> AppResult<edit::EditOutcome> {
+    let started = std::time::Instant::now();
+    let out = mgr.edit_apply(conn_id.clone(), schema, table, edits, confirmed.unwrap_or(false)).await?;
+    // 网格里提交的修改也进查询历史，事后能查到改了什么
+    if let Ok(store) = state.store() {
+        let _ = store.add_query_history(&conn_id, &format!("{};", out.statements.join(";\n")), true, started.elapsed().as_millis() as i64, Some(out.affected as i64));
+    }
+    Ok(out)
 }
 
 #[tauri::command]

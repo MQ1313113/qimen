@@ -62,6 +62,9 @@ impl Dialect for MssqlDialect {
             "int" | "bigint" | "smallint" | "tinyint" | "bit" | "decimal" | "numeric" | "money" | "smallmoney" | "float" | "real"
         )
     }
+    fn hex_literal(&self, hex: &str) -> String {
+        format!("0x{hex}")
+    }
 }
 
 pub fn map_err(e: tiberius::error::Error) -> AppError {

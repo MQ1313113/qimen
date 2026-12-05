@@ -36,6 +36,51 @@ impl Dialect for SqliteDialect {
 
 static DIALECT: SqliteDialect = SqliteDialect;
 
+/// 按分号拆语句，但不拆引号（'…' "…" `…` […]）和注释（-- … / /* … */）里的分号。
+/// SQLite 的字符串没有反斜杠转义，引号写两遍表示引号本身——两个相邻的引号段正好等价，不用特殊处理。
+fn split_sql(sql: &str) -> Vec<&str> {
+    let b = sql.as_bytes();
+    let mut out = Vec::new();
+    let (mut start, mut i) = (0, 0);
+    while i < b.len() {
+        match b[i] {
+            q @ (b'\'' | b'"' | b'`') => {
+                i += 1;
+                while i < b.len() && b[i] != q {
+                    i += 1;
+                }
+            }
+            b'[' => {
+                while i < b.len() && b[i] != b']' {
+                    i += 1;
+                }
+            }
+            b'-' if b.get(i + 1) == Some(&b'-') => {
+                while i < b.len() && b[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if b.get(i + 1) == Some(&b'*') => {
+                i += 2;
+                while i < b.len() && !(b[i] == b'*' && b.get(i + 1) == Some(&b'/')) {
+                    i += 1;
+                }
+                i += 1;
+            }
+            b';' => {
+                out.push(&sql[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if start < b.len() {
+        out.push(&sql[start..]);
+    }
+    out.into_iter().map(str::trim).filter(|s| !s.is_empty()).collect()
+}
+
 fn map_err(e: rusqlite::Error) -> AppError {
     use rusqlite::Error;
     match e {
@@ -248,7 +293,7 @@ impl SqliteDriver {
     fn execute_sync(conn: &Connection, sql: &str, limit: usize) -> AppResult<ResultSet> {
         let started = Instant::now();
         // 多语句按分号拆，逐条执行；遇错即停（后续不跑）
-        let stmts: Vec<&str> = sql.split(';').map(str::trim).filter(|s| !s.is_empty()).collect();
+        let stmts = split_sql(sql);
         if stmts.is_empty() {
             return Ok(ResultSet {
                 statement: sql.to_string(),
@@ -350,6 +395,20 @@ fn cell_json(v: rusqlite::types::ValueRef) -> J {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn split_sql_respects_quotes_and_comments() {
+        assert_eq!(
+            split_sql("INSERT INTO t VALUES ('a;b', 'it''s; ok'); SELECT \"x;y\", [c;d], `e;f`;"),
+            ["INSERT INTO t VALUES ('a;b', 'it''s; ok')", "SELECT \"x;y\", [c;d], `e;f`"]
+        );
+        // 反斜杠不是转义：'C:\' 到第二个引号就结束了
+        assert_eq!(split_sql(r"SELECT 'C:\'; SELECT 2"), [r"SELECT 'C:\'", "SELECT 2"]);
+        assert_eq!(split_sql("SELECT 1 -- a;b\n; /* c;d */ SELECT 2"), ["SELECT 1 -- a;b", "/* c;d */ SELECT 2"]);
+        assert_eq!(split_sql("SELECT '没闭合; 的引号"), ["SELECT '没闭合; 的引号"]);
+        assert!(split_sql(" ;; \n").is_empty());
+        assert_eq!(split_sql("UPDATE t SET a = '中文；;' WHERE id = 1"), ["UPDATE t SET a = '中文；;' WHERE id = 1"]);
+    }
 
     #[test]
     fn dialect_quotes() {

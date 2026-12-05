@@ -1,5 +1,5 @@
 import * as ContextMenu from "@radix-ui/react-context-menu";
-import { ArrowDown, ArrowUp, Copy } from "lucide-react";
+import { ArrowDown, ArrowUp, Copy, Pencil, Trash2, Undo2 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
 import { Button, Modal } from "../../components/ui";
@@ -12,9 +12,9 @@ const OVERSCAN = 8;
 const menuCls = "min-w-[180px] rounded-md border border-line bg-bg p-1 text-[12px] shadow-lg";
 const itemCls = "flex cursor-default items-center gap-2 rounded px-2 py-1 outline-none data-[highlighted]:bg-accent data-[highlighted]:text-white";
 
-function MenuItem({ children, onSelect }: { children: ReactNode; onSelect: () => void }) {
+function MenuItem({ children, onSelect, danger }: { children: ReactNode; onSelect: () => void; danger?: boolean }) {
   return (
-    <ContextMenu.Item className={itemCls} onSelect={onSelect}>
+    <ContextMenu.Item className={`${itemCls} ${danger ? "text-danger" : ""}`} onSelect={onSelect}>
       {children}
     </ContextMenu.Item>
   );
@@ -78,6 +78,28 @@ function defaultWidth(c: DbColumn, sample: DbCell[]): number {
   return Math.min(320, Math.max(90, 24 + max * 7.2));
 }
 
+/** 行内编辑：改动由调用方攒着（`rows` 里已经是改过的值），网格只负责交互 */
+export interface GridEditing {
+  /** 已有的行能不能改 / 删（没有主键的表只能新增） */
+  canModify: boolean;
+  rowState: (r: number) => "new" | "deleted" | undefined;
+  /** 这个格子有没有未提交的改动（新增行里表示「填过值」） */
+  isChanged: (r: number, c: number) => boolean;
+  onChange: (r: number, c: number, value: string | null) => void;
+  /** 已有的行：标记删除 / 取消标记；新增的行：直接去掉 */
+  onToggleDelete: (r: number) => void;
+}
+
+/** 能直接在格子里改的值：文本、数字、布尔、NULL（二进制和数组 / 对象不行） */
+function isEditableValue(v: DbCell): boolean {
+  return v === null || typeof v === "string" || typeof v === "number" || typeof v === "boolean";
+}
+
+/** 多行或很长的文本不能放进单行输入框（换行会丢），改用弹框里的多行编辑 */
+function needsBigEditor(v: DbCell): boolean {
+  return typeof v === "string" && (v.length > 200 || /[\r\n]/.test(v));
+}
+
 export interface DataGridProps {
   columns: DbColumn[];
   rows: DbCell[][];
@@ -89,12 +111,14 @@ export interface DataGridProps {
   /** 行号起始（分页时显示真实行号） */
   rowOffset?: number;
   emptyText?: string;
+  /** 传了就能行内编辑 */
+  edit?: GridEditing;
 }
 
 /**
  * 虚拟滚动数据网格：只渲染可见行；列宽可拖；点表头排序；双击单元格看完整值；右键复制。
  */
-export function DataGrid({ columns, rows, sort, onSort, insertTable, rowOffset = 0, emptyText = "没有数据" }: DataGridProps) {
+export function DataGrid({ columns, rows, sort, onSort, insertTable, rowOffset = 0, emptyText = "没有数据", edit }: DataGridProps) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const [scrollTop, setScrollTop] = useState(0);
   const [viewportH, setViewportH] = useState(400);
@@ -113,6 +137,41 @@ export function DataGrid({ columns, rows, sort, onSort, insertTable, rowOffset =
   const sel = selState?.key === colKey ? selState : null;
   const setSel = (v: { r: number; c: number } | null) => setSelState(v ? { key: colKey, ...v } : null);
   const [detail, setDetail] = useState<{ r: number; c: number } | null>(null);
+  const [editing, setEditing] = useState<{ r: number; c: number; text: string } | null>(null);
+  const [draft, setDraft] = useState<{ r: number; c: number; text: string } | null>(null);
+
+  const canEdit = (r: number, c: number) => {
+    if (!edit) return false;
+    const st = edit.rowState(r);
+    if (st === "deleted") return false;
+    if (st === "new") return true;
+    return edit.canModify && isEditableValue(rows[r]?.[c] ?? null);
+  };
+  // Enter / Esc / Tab 自己处理了提交或放弃；随后输入框卸载可能再触发一次 blur，要跳过
+  const skipBlur = useRef(false);
+  const closeDetail = () => {
+    setDetail(null);
+    setDraft(null);
+  };
+  const beginEdit = (r: number, c: number) => {
+    skipBlur.current = false;
+    const v = rows[r]?.[c] ?? null;
+    if (needsBigEditor(v)) {
+      setSel({ r, c });
+      setDetail({ r, c });
+      return;
+    }
+    setSel({ r, c });
+    setEditing({ r, c, text: cellText(v) });
+  };
+  const commitEdit = (e: { r: number; c: number; text: string }) => {
+    const v = rows[e.r]?.[e.c] ?? null;
+    setEditing(null);
+    // 原来是 NULL、什么都没填：不算改动（要空字符串可以用右键菜单）
+    if (v === null && e.text === "") return;
+    if (v !== null && cellText(v) === e.text) return;
+    edit?.onChange(e.r, e.c, e.text);
+  };
 
   useEffect(() => {
     const el = scrollRef.current;
@@ -124,6 +183,13 @@ export function DataGrid({ columns, rows, sort, onSort, insertTable, rowOffset =
   }, []);
 
   const total = rows.length;
+  // 新增行出现在最后：滚到底让它可见
+  const lastIsNew = total > 0 && edit?.rowState(total - 1) === "new";
+  const prevTotal = useRef(total);
+  useEffect(() => {
+    if (lastIsNew && total > prevTotal.current && scrollRef.current) scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+    prevTotal.current = total;
+  }, [total, lastIsNew]);
   const start = Math.max(0, Math.floor(scrollTop / ROW_H) - OVERSCAN);
   const end = Math.min(total, Math.ceil((scrollTop + viewportH) / ROW_H) + OVERSCAN);
   const template = useMemo(() => ["48px", ...widths.map((w) => `${w}px`)].join(" "), [widths]);
@@ -182,7 +248,11 @@ export function DataGrid({ columns, rows, sort, onSort, insertTable, rowOffset =
     else if (e.key === "ArrowUp") move(-1, 0);
     else if (e.key === "ArrowLeft") move(0, -1);
     else if (e.key === "ArrowRight") move(0, 1);
-    else if (e.key === "Enter") setDetail(sel);
+    else if (e.key === "Enter" || e.key === "F2") {
+      e.preventDefault();
+      if (canEdit(sel.r, sel.c)) beginEdit(sel.r, sel.c);
+      else setDetail(sel);
+    }
   };
 
   const sortIcon = (name: string) =>
@@ -212,6 +282,22 @@ export function DataGrid({ columns, rows, sort, onSort, insertTable, rowOffset =
     }
     return v === null ? "NULL" : typeof v === "object" ? JSON.stringify(v, null, 2) : String(v);
   }, [detail, detailValue]);
+
+  const detailEditable = !!detail && canEdit(detail.r, detail.c);
+  // 草稿只属于当前打开的那个格子（换格子自动作废，不用 effect 清）
+  const detailDraft = detail && draft && draft.r === detail.r && draft.c === detail.c ? draft.text : null;
+  // 当前内容是 JSON 且还没排版：给一个「格式化」按钮（要用户自己点，不擅自改动内容）
+  const detailCurrent = detailDraft ?? (typeof detailValue === "string" ? detailValue : "");
+  const detailPretty = (() => {
+    const t = detailCurrent.trim();
+    if (!detailEditable || !(t.startsWith("{") || t.startsWith("["))) return null;
+    try {
+      const p = JSON.stringify(JSON.parse(t), null, 2);
+      return p === detailCurrent ? null : p;
+    } catch {
+      return null;
+    }
+  })();
 
   return (
     <div className="flex h-full min-h-0 flex-col text-[12px]" data-grid>
@@ -268,29 +354,85 @@ export function DataGrid({ columns, rows, sort, onSort, insertTable, rowOffset =
                   <div
                     role="row"
                     aria-rowindex={r + 1}
-                    className={`grid border-b border-line/60 ${sel?.r === r ? "bg-selected/40" : r % 2 ? "bg-panel/40" : ""} hover:bg-hover`}
+                    data-row-state={edit?.rowState(r)}
+                    className={`grid border-b border-line/60 ${
+                      edit?.rowState(r) === "deleted"
+                        ? "bg-red-500/15 text-muted line-through"
+                        : edit?.rowState(r) === "new"
+                          ? "bg-green-500/15"
+                          : sel?.r === r
+                            ? "bg-selected/40"
+                            : r % 2
+                              ? "bg-panel/40"
+                              : ""
+                    } hover:bg-hover`}
                     style={{ gridTemplateColumns: template, height: ROW_H }}
                   >
                     <div className="flex items-center justify-center border-r border-line/60 font-mono text-[11px] text-muted">{rowOffset + r + 1}</div>
                     {columns.map((c, ci) => {
                       const v = row[ci] ?? null;
                       const selected = sel?.r === r && sel?.c === ci;
+                      const changed = !!edit?.isChanged(r, ci);
+                      const isNewRow = edit?.rowState(r) === "new";
+                      if (editing && editing.r === r && editing.c === ci) {
+                        return (
+                          <div key={ci} role="gridcell" className="border-r border-line/60">
+                            <input
+                              autoFocus
+                              aria-label={`编辑 ${c.name}`}
+                              spellCheck={false}
+                              value={editing.text}
+                              onChange={(e) => setEditing({ r, c: ci, text: e.target.value })}
+                              onFocus={(e) => e.currentTarget.select()}
+                              onBlur={() => {
+                                if (skipBlur.current) skipBlur.current = false;
+                                else commitEdit(editing);
+                              }}
+                              onKeyDown={(e) => {
+                                e.stopPropagation();
+                                if (e.key === "Enter") {
+                                  e.preventDefault();
+                                  skipBlur.current = true;
+                                  commitEdit(editing);
+                                  scrollRef.current?.focus();
+                                } else if (e.key === "Escape") {
+                                  e.preventDefault();
+                                  skipBlur.current = true;
+                                  setEditing(null);
+                                  scrollRef.current?.focus();
+                                } else if (e.key === "Tab") {
+                                  e.preventDefault();
+                                  skipBlur.current = true;
+                                  commitEdit(editing);
+                                  const nc = ci + (e.shiftKey ? -1 : 1);
+                                  if (nc >= 0 && nc < columns.length && canEdit(r, nc)) beginEdit(r, nc);
+                                  else scrollRef.current?.focus();
+                                }
+                              }}
+                              className={`h-full w-full bg-bg px-2 outline-none ring-2 ring-accent ring-inset ${c.numeric ? "text-right font-mono" : ""}`}
+                            />
+                          </div>
+                        );
+                      }
                       return (
                         <div
                           key={ci}
                           role="gridcell"
                           aria-selected={selected}
+                          data-changed={changed && !isNewRow ? "" : undefined}
                           className={`flex items-center overflow-hidden border-r border-line/60 px-2 whitespace-nowrap ${c.numeric ? "justify-end font-mono" : ""} ${
                             selected ? "ring-1 ring-accent ring-inset" : ""
-                          }`}
+                          } ${changed && !isNewRow ? "bg-amber-400/30" : ""}`}
                           onMouseDown={() => {
                             setSel({ r, c: ci });
                             scrollRef.current?.focus();
                           }}
-                          onDoubleClick={() => setDetail({ r, c: ci })}
+                          onDoubleClick={() => (canEdit(r, ci) ? beginEdit(r, ci) : setDetail({ r, c: ci }))}
                           title={cellText(v)}
                         >
-                          {v === null ? (
+                          {isNewRow && !changed ? (
+                            <span className="text-muted/60 italic">默认值</span>
+                          ) : v === null ? (
                             <span className="text-muted/70 italic">NULL</span>
                           ) : isHex(v) ? (
                             <span className="truncate font-mono text-muted">{cellText(v)}</span>
@@ -315,7 +457,30 @@ export function DataGrid({ columns, rows, sort, onSort, insertTable, rowOffset =
                     <MenuItem onSelect={() => copyText(rowsToJson(columns, rows))}>复制全部为 JSON</MenuItem>
                     {insertTable && <MenuItem onSelect={() => copyText(rowsToInsert(insertTable, columns, rows))}>复制全部为 INSERT</MenuItem>}
                     <ContextMenu.Separator className="my-1 h-px bg-line" />
-                    <MenuItem onSelect={() => setDetail({ r, c: sel?.r === r ? sel.c : 0 })}>查看完整值…</MenuItem>
+                    <MenuItem onSelect={() => setDetail({ r, c: sel?.r === r ? sel.c : 0 })}>{canEdit(r, sel?.r === r ? sel.c : 0) ? "查看 / 编辑完整值…" : "查看完整值…"}</MenuItem>
+                    {edit && (edit.canModify || edit.rowState(r) === "new") && (
+                      <>
+                        <ContextMenu.Separator className="my-1 h-px bg-line" />
+                        {sel?.r === r && canEdit(r, sel.c) && (
+                          <>
+                            <MenuItem onSelect={() => beginEdit(r, sel.c)}>
+                              <Pencil size={12} /> 修改单元格
+                            </MenuItem>
+                            <MenuItem onSelect={() => edit.onChange(r, sel.c, null)}>设为 NULL</MenuItem>
+                            <MenuItem onSelect={() => edit.onChange(r, sel.c, "")}>设为空字符串</MenuItem>
+                          </>
+                        )}
+                        {edit.rowState(r) === "deleted" ? (
+                          <MenuItem onSelect={() => edit.onToggleDelete(r)}>
+                            <Undo2 size={12} /> 恢复这一行
+                          </MenuItem>
+                        ) : (
+                          <MenuItem danger onSelect={() => edit.onToggleDelete(r)}>
+                            <Trash2 size={12} /> {edit.rowState(r) === "new" ? "去掉这一行" : "删除这一行"}
+                          </MenuItem>
+                        )}
+                      </>
+                    )}
                   </ContextMenu.Content>
                 </ContextMenu.Portal>
               </ContextMenu.Root>
@@ -328,22 +493,49 @@ export function DataGrid({ columns, rows, sort, onSort, insertTable, rowOffset =
       {detail && (
         <Modal
           open
-          onOpenChange={(o) => !o && setDetail(null)}
+          onOpenChange={(o) => !o && closeDetail()}
           title={`${columns[detail.c]?.name ?? ""}  ·  第 ${rowOffset + detail.r + 1} 行`}
           width={640}
           footer={
             <>
-              <Button onClick={() => copyText(detailText)}>
+              <Button onClick={() => copyText(detailDraft ?? detailText)}>
                 <Copy size={13} /> 复制
               </Button>
-              <Button variant="primary" onClick={() => setDetail(null)}>
+              {detailEditable && detailPretty !== null && (
+                <Button onClick={() => setDraft({ r: detail.r, c: detail.c, text: detailPretty })}>格式化 JSON</Button>
+              )}
+              {detailEditable && (
+                <Button
+                  disabled={detailDraft === null}
+                  onClick={() => {
+                    if (detailDraft !== null) edit?.onChange(detail.r, detail.c, detailDraft);
+                    closeDetail();
+                  }}
+                >
+                  应用修改
+                </Button>
+              )}
+              <Button variant="primary" onClick={closeDetail}>
                 关闭
               </Button>
             </>
           }
         >
-          <div className="mb-1 text-[11px] text-muted">{columns[detail.c]?.typeName}</div>
-          <pre className="selectable max-h-[60vh] overflow-auto rounded border border-line bg-panel p-2 font-mono text-[12px] whitespace-pre-wrap break-all">{detailText}</pre>
+          <div className="mb-1 text-[11px] text-muted">
+            {columns[detail.c]?.typeName}
+            {detailEditable && " · 可以直接在下面修改，点「应用修改」后和其他改动一起提交"}
+          </div>
+          {detailEditable ? (
+            <textarea
+              aria-label="完整值"
+              spellCheck={false}
+              className="selectable h-[50vh] w-full resize-none rounded border border-line bg-panel p-2 font-mono text-[12px] outline-none focus:border-accent"
+              value={detailDraft ?? (detailValue === null ? "" : cellText(detailValue))}
+              onChange={(e) => setDraft({ r: detail.r, c: detail.c, text: e.target.value })}
+            />
+          ) : (
+            <pre className="selectable max-h-[60vh] overflow-auto rounded border border-line bg-panel p-2 font-mono text-[12px] whitespace-pre-wrap break-all">{detailText}</pre>
+          )}
         </Modal>
       )}
     </div>

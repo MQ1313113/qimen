@@ -117,7 +117,7 @@
 | P0 | 选中节点后主区显示**对象列表页**（Navicat 式：表名、行数、大小、引擎、注释） |
 | P0 | 双击表打开数据网格：筛选栏、排序、分页、虚拟滚动；复制为 CSV/JSON/INSERT |
 | P0 | SQL 编辑器：高亮、基于元数据的补全、执行选中/当前语句、多结果集、执行计划 |
-| P1 | 网格行内编辑，**提交前显示待执行 SQL**（TablePlus 式 ⌘S/Ctrl+S 提交） |
+| P1 ✅ | 网格行内编辑，**提交前显示待执行 SQL**（TablePlus 式 ⌘S/Ctrl+S 提交）；一个事务、逐条核对影响 1 行；无主键的表和 ClickHouse 只能新增 |
 | P1 | 表设计器（字段/索引/外键 GUI 编辑，生成 ALTER 预览） |
 | P1 | 导出 CSV/Excel/SQL、导入 CSV；查询历史、收藏 |
 | P1 | 生产库危险语句二次确认（无 WHERE 的 UPDATE/DELETE、DROP、TRUNCATE） |

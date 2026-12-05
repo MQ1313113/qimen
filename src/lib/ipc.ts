@@ -446,6 +446,31 @@ export interface DbHistoryItem {
   createdAt: number;
 }
 
+/** 这张表能不能在网格里改，以及用哪些列定位一行 */
+export interface DbEditInfo {
+  keyColumns: string[];
+  canModify: boolean;
+  canInsert: boolean;
+  /** 提交是否在事务里（失败全部回滚） */
+  transactional: boolean;
+  reason: string | null;
+}
+
+export interface DbEditValue {
+  column: string;
+  value: DbCell;
+}
+
+export type DbRowEdit =
+  | { op: "update"; key: DbEditValue[]; set: DbEditValue[] }
+  | { op: "insert"; values: DbEditValue[] }
+  | { op: "delete"; key: DbEditValue[] };
+
+export interface DbEditOutcome {
+  statements: string[];
+  affected: number;
+}
+
 export const dbApi = {
   connect: (connId: string) => invoke<DbServerInfo>("db_connect", { connId }),
   close: (connId: string) => invoke<void>("db_close", { connId }),
@@ -472,6 +497,11 @@ export const dbApi = {
       offset: opts.offset ?? 0,
       withCount: opts.withCount ?? true,
     }),
+  editInfo: (connId: string, schema: string, table: string) => invoke<DbEditInfo>("db_edit_info", { connId, schema, table }),
+  /** 只生成 SQL，不执行 */
+  editPreview: (connId: string, schema: string, table: string, edits: DbRowEdit[]) => invoke<string[]>("db_edit_preview", { connId, schema, table, edits }),
+  editApply: (connId: string, schema: string, table: string, edits: DbRowEdit[], confirmed = false) =>
+    invoke<DbEditOutcome>("db_edit_apply", { connId, schema, table, edits, confirmed }),
   cancel: (connId: string) => invoke<boolean>("db_cancel", { connId }),
   history: (connId: string, limit = 100) => invoke<DbHistoryItem[]>("db_history", { connId, limit }),
   historyClear: (connId: string) => invoke<void>("db_history_clear", { connId }),
