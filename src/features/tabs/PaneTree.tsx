@@ -2,6 +2,7 @@ import { useMemo } from "react";
 
 import type { OpenTarget } from "../../lib/ipc";
 import { useTabs, type Layout, type Tab } from "../../stores/tabs";
+import { useBroadcast } from "../ssh/broadcast";
 import { TerminalView } from "../ssh/TerminalView";
 
 interface Rect {
@@ -57,6 +58,8 @@ export function PaneLayer({ tabs, activeId, titleOf }: { tabs: Tab[]; activeId: 
   }, [tabs]);
 
   const allPanes = useMemo(() => [...placements.byPane.keys()].sort(), [placements]);
+  const live = useBroadcast((s) => s.live);
+  const liveScope = useBroadcast((s) => s.scope);
 
   const startDrag = (e: React.MouseEvent<HTMLDivElement>, tabId: string, sep: Placement["separators"][number]) => {
     e.preventDefault();
@@ -89,6 +92,9 @@ export function PaneLayer({ tabs, activeId, titleOf }: { tabs: Tab[]; activeId: 
         const active = tab.id === activeId;
         const focused = tab.focusedPane === pane.id;
         // 可合并的其他标签（排除自己）
+        // 「同步键盘输入」开着、这个窗格在范围内、范围里不止它一个：标出来，让人一眼知道敲的键会到这里
+        const inScope = liveScope === "all" ? allPanes.length : liveScope === "tab" && tab.id === activeId ? Object.keys(tab.panes).length : 0;
+        const receiving = live && inScope > 1;
         const others = tabs.filter((t) => t.id !== tab.id).map((t) => ({ id: t.id, title: titleOf(t.connId, t.adhoc), panes: Object.keys(t.panes).length }));
         return (
           <div
@@ -100,8 +106,10 @@ export function PaneLayer({ tabs, activeId, titleOf }: { tabs: Tab[]; activeId: 
             data-pane-id={pane.id}
             data-tab-id={tab.id}
             data-focused={focused || undefined}
+            data-broadcasting={receiving || undefined}
           >
-            <div className={`h-full w-full ${multi && focused ? "ring-1 ring-accent ring-inset" : ""}`}>
+            {receiving && <div className="pointer-events-none absolute right-4 bottom-2 z-10 rounded bg-danger px-1.5 py-0.5 text-[10px] font-medium text-white shadow">同步输入中</div>}
+            <div className={`h-full w-full ${receiving ? "ring-2 ring-danger ring-inset" : multi && focused ? "ring-1 ring-accent ring-inset" : ""}`}>
               <TerminalView
                 tabId={pane.id}
                 target={target}

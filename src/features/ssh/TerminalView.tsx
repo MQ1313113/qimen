@@ -19,6 +19,7 @@ import { getSettings, useSettings } from "../../stores/settings";
 import { useTabs } from "../../stores/tabs";
 import { useTransfers } from "../../stores/transfers";
 import { ConnectionDialog } from "../connections/ConnectionDialog";
+import { broadcastFrom, registerSender } from "./broadcast";
 import { PromptHost } from "./PromptDialogs";
 import { SftpPanel } from "./SftpPanel";
 import { resolveTheme } from "./terminalSettings";
@@ -341,9 +342,16 @@ export function TerminalView({
     searchRef.current = search;
     fit.fit();
 
+    // 登记发送口：撰写栏和「同步键盘输入」经它把数据直接写进这个会话
+    const unregister = registerSender(tabId, {
+      send: (data) => void sshApi.write(sessionRef.current, data).catch(() => {}),
+      connected: () => phaseRef.current === "connected",
+    });
     term.onData((data) => {
       if (phaseRef.current === "connected") {
         sshApi.write(sessionRef.current, data).catch(() => {});
+        // 开着「同步键盘输入」时，同样的键也发给范围内的其他终端
+        broadcastFrom(tabId, data);
       } else if (phaseRef.current === "closed") {
         if (countdownTimer.current !== null) {
           // 倒计时中按任意键：取消自动重连，改为手动
@@ -413,6 +421,7 @@ export function TerminalView({
     connect();
 
     return () => {
+      unregister();
       cancelCountdown();
       media.removeEventListener("change", onScheme);
       el.removeEventListener("contextmenu", onContext);

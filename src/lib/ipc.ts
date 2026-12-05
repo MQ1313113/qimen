@@ -168,6 +168,22 @@ export const sshApi = {
   answer: (promptId: string, answer: Answer) => invoke<boolean>("ssh_answer", { promptId, answer }),
 };
 
+// ---------- 命令片段 ----------
+
+export interface Snippet {
+  id: number;
+  name: string;
+  content: string;
+  updatedAt: number;
+}
+
+export const snippetApi = {
+  list: () => invoke<Snippet[]>("snippet_list"),
+  /** id 为 null = 新建 */
+  save: (id: number | null, name: string, content: string) => invoke<Snippet>("snippet_save", { id, name, content }),
+  remove: (id: number) => invoke<void>("snippet_delete", { id }),
+};
+
 // ---------- SFTP ----------
 
 export interface SftpEntry {

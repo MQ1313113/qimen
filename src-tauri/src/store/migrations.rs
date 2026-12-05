@@ -65,6 +65,16 @@ const MIGRATIONS: &[&str] = &[
         UNIQUE (conn_id, name)
     );
     "#,
+    // v4：命令片段（终端撰写栏里取用；全局的，不属于某个连接）
+    r#"
+    CREATE TABLE snippets (
+        id         INTEGER PRIMARY KEY AUTOINCREMENT,
+        name       TEXT NOT NULL UNIQUE,
+        content    TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+    );
+    "#,
 ];
 
 pub const LATEST: i64 = MIGRATIONS.len() as i64;
@@ -105,6 +115,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("qimen.db");
         let mut db = Connection::open(&path).unwrap();
+        // 只建到 v2，模拟老版本留下的库
         for (i, sql) in MIGRATIONS.iter().enumerate().take(2) {
             db.execute_batch(sql).unwrap();
             db.pragma_update(None, "user_version", (i + 1) as i64).unwrap();
@@ -119,6 +130,7 @@ mod tests {
         let history: i64 = db.query_row("SELECT COUNT(*) FROM query_history", [], |r| r.get(0)).unwrap();
         assert_eq!((name.as_str(), history), ("老连接", 1));
         db.execute("INSERT INTO query_favorites (conn_id, name, sql, created_at, updated_at) VALUES ('c1', 'f', 'SELECT 1', 1, 1)", []).unwrap();
+        db.execute("INSERT INTO snippets (name, content, created_at, updated_at) VALUES ('s', 'uptime', 1, 1)", []).unwrap();
         // 升级前留了一份备份
         assert!(dir.path().join("qimen.db.bak-v2").exists());
         // 再跑一次什么都不做

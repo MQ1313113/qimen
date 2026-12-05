@@ -1,6 +1,7 @@
 import { Settings } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 
+import { useBroadcast } from "./features/ssh/broadcast";
 import { ConnectionDialog } from "./features/connections/ConnectionDialog";
 import { ConnectionTree } from "./features/connections/ConnectionTree";
 import { QuickOpen } from "./features/connections/QuickOpen";
@@ -61,6 +62,8 @@ export default function App() {
     // 分屏：有其他标签时弹出选择菜单；只有一个标签时直接同一连接再开一个
     "mod+d": () => openSplit("row"),
     "mod+shift+d": () => openSplit("col"),
+    // 撰写栏（多终端发送 / 命令片段）
+    "mod+shift+b": () => useBroadcast.getState().setOpen(!useBroadcast.getState().open),
     "mod+]": () => tabs.cycleFocus(1),
     "mod+[": () => tabs.cycleFocus(-1),
     "ctrl+tab": () => tabs.cycle(1),

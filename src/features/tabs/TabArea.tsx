@@ -1,4 +1,4 @@
-import { X } from "lucide-react";
+import { Megaphone, X } from "lucide-react";
 
 import { ConfirmDialog, KindIcon } from "../../components/ui";
 import type { Connection, ConnectionKind } from "../../lib/ipc";
@@ -8,6 +8,8 @@ import { useConnections } from "../../stores/connections";
 import { tabStatus, useTabs, type Tab } from "../../stores/tabs";
 import { DbView } from "../db/DbView";
 import { RedisView } from "../redis/RedisView";
+import { useBroadcast } from "../ssh/broadcast";
+import { ComposeBar } from "../ssh/ComposeBar";
 
 /** 已有内置驱动的数据库类型 */
 const DB_KINDS: ConnectionKind[] = ["mysql", "click_house", "postgres", "kingbase", "sqlite", "sql_server"];
@@ -28,6 +30,9 @@ export function TabArea() {
     return c?.kind === "ssh" || (!t.connId && !!t.adhoc);
   };
   const sshTabs = tabs.filter(isSshTab);
+  const composeOpen = useBroadcast((s) => s.open);
+  const setComposeOpen = useBroadcast((s) => s.setOpen);
+  const activeIsSsh = sshTabs.some((t) => t.id === activeId);
 
   if (tabs.length === 0) return <Welcome />;
 
@@ -44,7 +49,8 @@ export function TabArea() {
 
   return (
     <div className="flex h-full flex-col">
-      <div className="flex h-[34px] shrink-0 items-end overflow-x-auto border-b border-line bg-panel" role="tablist">
+      <div className="flex h-[34px] shrink-0 border-b border-line bg-panel">
+      <div className="flex min-w-0 flex-1 items-end overflow-x-auto" role="tablist">
         {tabs.map((t) => {
           const c = t.connId ? byId.get(t.connId) : undefined;
           const kind: ConnectionKind | undefined = c?.kind ?? (t.adhoc ? "ssh" : undefined);
@@ -84,6 +90,18 @@ export function TabArea() {
           );
         })}
       </div>
+        {activeIsSsh && (
+          <button
+            className={`mx-1 my-auto shrink-0 rounded p-1 hover:bg-hover ${composeOpen ? "text-accent" : "text-muted"}`}
+            title={`撰写栏：把命令发到多个终端 / 命令片段（${formatShortcut("mod+shift+b")}）`}
+            aria-label="撰写栏"
+            aria-pressed={composeOpen}
+            onClick={() => setComposeOpen(!composeOpen)}
+          >
+            <Megaphone size={14} />
+          </button>
+        )}
+      </div>
       <div className="relative min-h-0 flex-1">
         {/* 所有 SSH 窗格放在同一层（切换标签只隐藏，合并 / 拆出不重建终端） */}
         <div className="absolute inset-0">
@@ -116,6 +134,7 @@ export function TabArea() {
           );
         })}
       </div>
+      {composeOpen && activeIsSsh && <ComposeBar />}
       <ConfirmDialog
         open={confirmCloseId !== null}
         title="关闭会话"

@@ -106,7 +106,7 @@
 | P0 | 跳板机（多跳）、本地端口转发 |
 | P0 | **终端左侧 SFTP 侧栏，跟随终端当前目录**（MobaXterm 式），拖拽上传下载、传输队列 |
 | P1 ✅ | **rz/sz（ZMODEM）** |
-| P1 | 多会话命令广播（Xshell 撰写栏 / MobaXterm MultiExec）、命令片段 |
+| P1 ✅ | 多会话命令广播（撰写栏：发到当前窗格 / 当前标签 / 所有终端；同步键盘输入）、命令片段（2026-12-05） |
 | P1 ✅ | 会话导入：`~/.ssh/config`、Xshell `.xsh`、MobaXterm `.mxtsessions` |
 | P2 | 远程/动态转发（SOCKS）、服务器资源监控小面板、X11 转发、Telnet、串口 |
 

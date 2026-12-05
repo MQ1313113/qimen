@@ -250,6 +250,16 @@
       const message = input.kind === "ssh" ? "登录成功" : input.kind === "redis" ? (rmode === "cluster" ? `连接成功：Redis 7.2.4 集群，3 个主节点，共 5 个键${via}` : rmode === "sentinel" ? `连接成功：Redis 7.2.4，当前主节点 10.0.0.9:6379，db0 有 5 个键${via}` : `连接成功：Redis 7.2.4，db0 有 5 个键${via}`) : input.kind === "sqlite" ? "打开成功：SQLite 3.45.0，3 张表 / 视图" : `连接成功：MySQL 8.0.36${via}`;
       return { message, elapsedMs: 42 };
     },
+    snippet_list: () => [...(db.snippets ?? [])].sort((a, b) => a.name.localeCompare(b.name)),
+    snippet_save: ({ id: sid, name, content }) => {
+      db.snippets ??= [];
+      if (db.snippets.some((x) => x.name === name.trim() && x.id !== sid)) return err("invalid", `参数无效：已经有一个叫「${name.trim()}」的片段`);
+      if (sid != null) return Object.assign(db.snippets.find((x) => x.id === sid), { name: name.trim(), content, updatedAt: Date.now() });
+      const sn = { id: ++n, name: name.trim(), content, updatedAt: Date.now() };
+      db.snippets.push(sn);
+      return sn;
+    },
+    snippet_delete: ({ id: sid }) => void (db.snippets = (db.snippets ?? []).filter((x) => x.id !== sid)),
     set_secret: ({ connId, field, value }) => {
       db.secrets[connId] ??= {};
       if (value === null) delete db.secrets[connId][field];
@@ -263,6 +273,8 @@
     },
     ssh_write: ({ sessionId, data }) => {
       db.sshWrites.push(data);
+      // 按会话记录（广播测试要知道每个会话各收到了什么）
+      (db.sshWriteLog ??= []).push({ sessionId, data });
       const s = sessions.get(sessionId);
       if (!s) return err("not_found", "会话不存在");
       // 回显；回车时模拟执行

@@ -428,6 +428,59 @@ impl Store {
     }
 }
 
+/// 命令片段
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Snippet {
+    pub id: i64,
+    pub name: String,
+    pub content: String,
+    pub updated_at: i64,
+}
+
+impl Store {
+    pub fn list_snippets(&self) -> AppResult<Vec<Snippet>> {
+        let mut st = self.db.prepare("SELECT id, name, content, updated_at FROM snippets ORDER BY name COLLATE NOCASE")?;
+        let rows = st.query_map([], |r| Ok(Snippet { id: r.get(0)?, name: r.get(1)?, content: r.get(2)?, updated_at: r.get(3)? }))?.collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// `id` 为空 = 新建；否则修改那一条。名称不能和别的片段重复
+    pub fn save_snippet(&self, id: Option<i64>, name: &str, content: &str) -> AppResult<Snippet> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(AppError::Invalid("片段的名称不能为空".into()));
+        }
+        if content.trim().is_empty() {
+            return Err(AppError::Invalid("片段的内容不能为空".into()));
+        }
+        let clash: Option<i64> = self.db.query_row("SELECT id FROM snippets WHERE name = ?1", params![name], |r| r.get(0)).optional()?;
+        if clash.is_some() && clash != id {
+            return Err(AppError::Invalid(format!("已经有一个叫「{name}」的片段")));
+        }
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
+        let id = match id {
+            Some(id) => {
+                let n = self.db.execute("UPDATE snippets SET name = ?1, content = ?2, updated_at = ?3 WHERE id = ?4", params![name, content, now, id])?;
+                if n == 0 {
+                    return Err(AppError::NotFound("这个片段已经被删除".into()));
+                }
+                id
+            }
+            None => {
+                self.db.execute("INSERT INTO snippets (name, content, created_at, updated_at) VALUES (?1, ?2, ?3, ?3)", params![name, content, now])?;
+                self.db.last_insert_rowid()
+            }
+        };
+        Ok(Snippet { id, name: name.to_string(), content: content.to_string(), updated_at: now })
+    }
+
+    pub fn delete_snippet(&self, id: i64) -> AppResult<()> {
+        self.db.execute("DELETE FROM snippets WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+}
+
 /// 收藏的查询
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -569,6 +622,28 @@ mod tests {
         assert_eq!(s.get_connection(&c.id).unwrap().group_id, Some(parent.id.clone()));
         s.delete_group(&parent.id).unwrap();
         assert_eq!(s.get_connection(&c.id).unwrap().group_id, None);
+    }
+
+    #[test]
+    fn snippets_save_list_delete() {
+        let s = Store::open_in_memory().unwrap();
+        let a = s.save_snippet(None, "  看负载 ", "uptime").unwrap();
+        assert_eq!(a.name, "看负载");
+        // 内容原样保存（多行、引号、制表符、行尾空白都不动）
+        let multi = "cd /var/log\ntail -n 50 'app log'.txt\t \n";
+        let b = s.save_snippet(None, "Tail", multi).unwrap();
+        assert_eq!(s.list_snippets().unwrap().iter().map(|x| (x.name.as_str(), x.content.as_str())).collect::<Vec<_>>(), [("Tail", multi), ("看负载", "uptime")]);
+        // 重名：新建和改名都拒绝；改自己（名字不变）可以
+        assert!(matches!(s.save_snippet(None, "看负载", "w").unwrap_err(), AppError::Invalid(ref m) if m.contains("看负载")));
+        assert!(s.save_snippet(Some(b.id), "看负载", "w").is_err());
+        let a2 = s.save_snippet(Some(a.id), "看负载", "uptime; w").unwrap();
+        assert_eq!((a2.id, a2.content.as_str()), (a.id, "uptime; w"));
+        // 空的拒绝；改一个不存在的报错
+        assert!(s.save_snippet(None, " ", "x").is_err());
+        assert!(s.save_snippet(None, "x", " \n").is_err());
+        assert!(matches!(s.save_snippet(Some(9999), "y", "z").unwrap_err(), AppError::NotFound(_)));
+        s.delete_snippet(a.id).unwrap();
+        assert_eq!(s.list_snippets().unwrap().len(), 1);
     }
 
     #[test]

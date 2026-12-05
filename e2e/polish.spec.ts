@@ -1069,3 +1069,256 @@ test("Redis 连接表单：TLS 选项（校验级别 / CA / 客户端证书）",
   const saved = (await mock(page)).connections.find((c) => c.name === "tls-r")!;
   expect(saved.options).toMatchObject({ tls: true, tlsVerify: "chain", tlsCaPath: "/etc/ssl/my-ca.crt", tlsCertPath: "/etc/ssl/client.crt", tlsKeyPath: "/etc/ssl/client.key" });
 });
+
+// ---------------- 撰写栏 / 同步键盘输入 / 命令片段 ----------------
+
+type WriteLog = { sessionIds: string[]; sshWriteLog?: { sessionId: string; data: string }[] };
+/** 每个会话各收到了什么（按建立连接的先后排列） */
+const received = (page: Page) =>
+  page.evaluate(() => {
+    const m = (window as unknown as { __QIMEN_MOCK__: WriteLog }).__QIMEN_MOCK__;
+    const by: Record<string, string> = {};
+    for (const w of m.sshWriteLog ?? []) by[w.sessionId] = (by[w.sessionId] ?? "") + w.data;
+    return m.sessionIds.map((id) => by[id] ?? "");
+  });
+const clearReceived = (page: Page) => page.evaluate(() => void ((window as unknown as { __QIMEN_MOCK__: WriteLog }).__QIMEN_MOCK__.sshWriteLog = []));
+
+test("撰写栏：发到当前窗格 / 当前标签 / 所有终端；同步键盘输入有醒目标记，关掉撰写栏即停止", async ({ page }) => {
+  // 三个会话：a 和 b 并在同一个标签里，c 单独一个标签
+  await quickConnect(page, "a.local");
+  await quickConnect(page, "b.local");
+  await page.locator('[data-pane-id][data-tab-id]:visible button[aria-label="左右分屏"]').click();
+  await page.getByRole("menu").getByRole("menuitem", { name: /a\.local/ }).click();
+  await expect(page.locator("[data-pane-id]:visible")).toHaveCount(2);
+  await quickConnect(page, "c.local");
+  await page.getByRole("tab", { name: /b\.local（2）/ }).click();
+  await expect(connectedVisible(page)).toHaveCount(2);
+
+  // 打开撰写栏：默认发到当前标签的所有窗格
+  const bar = page.locator("[data-compose-bar]");
+  await expect(bar).toHaveCount(0);
+  await page.getByRole("button", { name: "撰写栏" }).click();
+  const input = bar.getByLabel("要发送的命令");
+  await expect(input).toBeFocused();
+  const note = bar.locator("[data-compose-note]");
+  await expect(note).toHaveText("会发到 2 个终端");
+  await input.fill("uptime");
+  await input.press("Enter");
+  await expect(note).toHaveText("已发送到 2 个终端");
+  await expect(input).toHaveValue("");
+  expect(await received(page)).toEqual(["uptime\r", "uptime\r", ""]);
+
+  // 当前窗格：只有一个会话收到
+  await clearReceived(page);
+  await bar.locator("select").selectOption("pane");
+  await expect(note).toHaveText("会发到 1 个终端");
+  await input.fill("whoami");
+  await input.press("Enter");
+  await expect(note).toHaveText("已发送到 1 个终端");
+  expect((await received(page)).filter((x) => x === "whoami\r")).toHaveLength(1);
+  expect((await received(page)).filter((x) => x === "")).toHaveLength(2);
+
+  // 所有终端（包括别的标签里的）；多行：Shift+回车换行，发送时每行后面一个回车
+  await clearReceived(page);
+  await bar.locator("select").selectOption("all");
+  await expect(note).toHaveText("会发到 3 个终端");
+  await input.fill("cd /tmp");
+  await input.press("Shift+Enter");
+  await page.keyboard.type("ls -l");
+  await expect(input).toHaveValue("cd /tmp\nls -l");
+  await bar.getByRole("button", { name: "发送" }).click();
+  await expect(note).toHaveText("已发送到 3 个终端");
+  expect(await received(page)).toEqual(["cd /tmp\rls -l\r", "cd /tmp\rls -l\r", "cd /tmp\rls -l\r"]);
+  // 空的不发
+  await clearReceived(page);
+  await input.fill("   ");
+  await input.press("Enter");
+  expect(await received(page)).toEqual(["", "", ""]);
+  await input.fill("");
+
+  // 同步键盘输入：范围内的窗格标红，撰写栏变红并写明发到几个终端
+  await expect(page.locator("[data-broadcasting]")).toHaveCount(0);
+  await bar.getByLabel("同步键盘输入").check();
+  await expect(page.locator("[data-broadcasting]:visible")).toHaveCount(2);
+  await expect(page.locator("[data-broadcasting]:visible").first()).toContainText("同步输入中");
+  await expect(note).toContainText("正在同步键盘输入");
+  await expect(note).toContainText("3 个终端");
+  await page.screenshot({ path: "e2e/shots/34-compose-live.png" });
+  // 在一个终端里敲键：三个会话都收到
+  await page.locator(".xterm:visible").first().click();
+  await page.keyboard.type("ls");
+  await page.keyboard.press("Enter");
+  await expect.poll(() => received(page)).toEqual(["ls\r", "ls\r", "ls\r"]);
+  // 范围改成当前标签：别的标签里的 c 不再收到
+  await clearReceived(page);
+  await bar.locator("select").selectOption("tab");
+  await expect(bar.getByLabel("同步键盘输入")).toBeChecked();
+  await page.locator(".xterm:visible").first().click();
+  await page.keyboard.type("x");
+  await expect.poll(() => received(page)).toEqual(["x", "x", ""]);
+  // 范围改成当前窗格：同步自动关掉（没有别的终端可同步）
+  await bar.locator("select").selectOption("pane");
+  await expect(bar.getByLabel("同步键盘输入")).not.toBeChecked();
+  await expect(bar.getByLabel("同步键盘输入")).toBeDisabled();
+  await expect(page.locator("[data-broadcasting]")).toHaveCount(0);
+
+  // 关掉撰写栏：同步一定停止（看不到开关时不能还在往别的终端发）
+  await bar.locator("select").selectOption("all");
+  await bar.getByLabel("同步键盘输入").check();
+  await expect(page.locator("[data-broadcasting]:visible")).toHaveCount(2);
+  await bar.getByRole("button", { name: "关闭撰写栏" }).click();
+  await expect(bar).toHaveCount(0);
+  await expect(page.locator("[data-broadcasting]")).toHaveCount(0);
+  await clearReceived(page);
+  await page.locator(".xterm:visible").first().click();
+  await page.keyboard.type("y");
+  await expect.poll(async () => (await received(page)).filter((x) => x === "y").length).toBe(1);
+  expect((await received(page)).filter((x) => x === "")).toHaveLength(2);
+  // 重新打开时同步是关着的；Esc 也能关掉撰写栏
+  await page.getByRole("button", { name: "撰写栏" }).click();
+  await expect(bar.getByLabel("同步键盘输入")).not.toBeChecked();
+  await bar.getByLabel("要发送的命令").press("Escape");
+  await expect(bar).toHaveCount(0);
+
+  // 终端自己回给程序的应答不转发（否则别的终端里会出现乱码）；用户按的键要转发
+  const rules = await page.evaluate(() => {
+    const b = (window as unknown as { __QIMEN_BROADCAST__: { isTerminalReport: (s: string) => boolean; toWire: (s: string) => string } }).__QIMEN_BROADCAST__;
+    const E = "\u001b";
+    return {
+      reports: [`${E}[?1;2c`, `${E}[>0;276;0c`, `${E}[24;80R`, `${E}[0n`, `${E}[I`, `${E}[O`, `${E}]11;rgb:0000/0000/0000\u0007`, `${E}]10;rgb:ffff/ffff/ffff${E}\\`, `${E}P1$r0m${E}\\`, `${E}[<0;10;5M`, `${E}[<0;10;5m`, `${E}[M !!`].map(b.isTerminalReport),
+      keys: ["a", "\r", "\u0003", `${E}`, `${E}[A`, `${E}OA`, `${E}[15~`, `${E}[1;5C`, `${E}b`, `${E}[200~pasted text${E}[201~`, "中文", `${E}[Z`].map(b.isTerminalReport),
+      wire: [b.toWire("a"), b.toWire("a\r\nb\n\n"), b.toWire("  x  "), b.toWire("a\n\nb")],
+    };
+  });
+  expect(rules.reports.every(Boolean)).toBe(true);
+  expect(rules.keys.some(Boolean)).toBe(false);
+  expect(rules.wire).toEqual(["a\r", "a\rb\r", "  x  \r", "a\r\rb\r"]);
+});
+
+test("撰写栏：发到多个终端且含生产环境时先确认；同步键盘输入同理", async ({ page }) => {
+  await quickConnect(page, "a.local");
+  // 一个标了「生产环境」的已保存连接
+  await page.getByTitle("新建连接").click();
+  const dlg = page.getByRole("dialog");
+  await dlg.getByPlaceholder("例如：生产-订单库").fill("prod-web");
+  await dlg.getByPlaceholder("IP 或域名").fill("p.local");
+  await dlg.getByText("生产环境（危险操作需二次确认）").click();
+  await dlg.getByRole("button", { name: "保存" }).click();
+  await page.getByRole("treeitem", { name: /prod-web/ }).dblclick();
+  await page.getByRole("button", { name: "接受并保存" }).click();
+  await expect(connectedVisible(page)).toHaveCount(1);
+
+  await page.getByRole("button", { name: "撰写栏" }).click();
+  const bar = page.locator("[data-compose-bar]");
+  const input = bar.getByLabel("要发送的命令");
+  // 只发到生产这一个终端：不用确认（和直接在终端里敲一样）
+  await input.fill("uptime");
+  await input.press("Enter");
+  await expect(bar.locator("[data-compose-note]")).toHaveText("已发送到 1 个终端");
+  expect(await received(page)).toEqual(["", "uptime\r"]);
+
+  // 发到所有终端（2 个，其中 1 个生产）：先确认；取消就不发，输入框里的内容还在
+  await clearReceived(page);
+  await bar.locator("select").selectOption("all");
+  await input.fill("systemctl restart nginx");
+  await input.press("Enter");
+  const confirm = page.getByRole("dialog").filter({ hasText: "发送到多个终端（含生产环境）" });
+  await expect(confirm).toContainText("同时发到 2 个终端，其中 1 个是生产环境");
+  await expect(confirm).toContainText("systemctl restart nginx");
+  await confirm.getByRole("button", { name: "取消" }).click();
+  expect(await received(page)).toEqual(["", ""]);
+  await expect(input).toHaveValue("systemctl restart nginx");
+  await bar.getByRole("button", { name: "发送" }).click();
+  await confirm.getByRole("button", { name: "继续" }).click();
+  await expect(bar.locator("[data-compose-note]")).toHaveText("已发送到 2 个终端");
+  expect(await received(page)).toEqual(["systemctl restart nginx\r", "systemctl restart nginx\r"]);
+  await expect(input).toHaveValue("");
+
+  // 同步键盘输入：范围里有生产环境时，打开前先确认
+  await bar.getByLabel("同步键盘输入").click();
+  const live = page.getByRole("dialog").filter({ hasText: "同步键盘输入（含生产环境）" });
+  await expect(live).toContainText("其中 1 个是生产环境");
+  await live.getByRole("button", { name: "取消" }).click();
+  await expect(bar.getByLabel("同步键盘输入")).not.toBeChecked();
+  await bar.getByLabel("同步键盘输入").click();
+  await live.getByRole("button", { name: "继续" }).click();
+  await expect(bar.getByLabel("同步键盘输入")).toBeChecked();
+});
+
+test("命令片段：新建 / 重名 / 编辑 / 删除；点一下填进输入框，发送按钮直接发", async ({ page }) => {
+  await quickConnect(page, "a.local");
+  await page.getByRole("button", { name: "撰写栏" }).click();
+  const bar = page.locator("[data-compose-bar]");
+  const input = bar.getByLabel("要发送的命令");
+  const menu = page.locator("[data-snippets]");
+  const mgr = page.locator("[data-snippet-manager]");
+  const dlg = page.getByRole("dialog");
+
+  await bar.getByRole("button", { name: "片段" }).click();
+  await expect(menu).toContainText("还没有片段");
+  // 输入框是空的：没有「存为片段」这一项
+  await expect(menu.getByRole("menuitem", { name: /把输入框里的内容存为片段/ })).toHaveCount(0);
+  await menu.getByRole("menuitem", { name: "管理片段…" }).click();
+  await expect(mgr).toContainText("还没有片段");
+
+  // 新建一个多行的片段
+  await dlg.getByRole("button", { name: "新建片段" }).click();
+  await expect(dlg.getByRole("button", { name: "保存" })).toBeDisabled();
+  await dlg.getByPlaceholder("例如：看磁盘占用").fill("看日志");
+  await dlg.getByLabel("片段内容").fill("cd /var/log\ntail -n 20 app.log");
+  await dlg.getByRole("button", { name: "保存" }).click();
+  await expect(mgr.locator("[data-snippet]")).toHaveCount(1);
+  // 重名：说明原因，停在编辑页
+  await dlg.getByRole("button", { name: "新建片段" }).click();
+  await dlg.getByPlaceholder("例如：看磁盘占用").fill("看日志");
+  await dlg.getByLabel("片段内容").fill("x");
+  await dlg.getByRole("button", { name: "保存" }).click();
+  await expect(mgr.getByText("已经有一个叫「看日志」的片段")).toBeVisible();
+  await dlg.getByPlaceholder("例如：看磁盘占用").fill("看负载");
+  await dlg.getByLabel("片段内容").fill("uptime");
+  await dlg.getByRole("button", { name: "保存" }).click();
+  await expect(mgr.locator("[data-snippet]")).toHaveCount(2);
+  // 编辑
+  await mgr.getByRole("button", { name: "编辑「看负载」" }).click();
+  await expect(dlg.getByLabel("片段内容")).toHaveValue("uptime");
+  await dlg.getByLabel("片段内容").fill("uptime; w");
+  await dlg.getByRole("button", { name: "保存" }).click();
+  await expect(mgr.locator('[data-snippet="看负载"]')).toContainText("uptime; w");
+  await dlg.getByRole("button", { name: "完成" }).click();
+  await expect(mgr).toHaveCount(0);
+
+  // 点片段：只填进输入框，不发送；回车才发，多行逐行执行
+  await clearReceived(page);
+  await bar.getByRole("button", { name: "片段" }).click();
+  await expect(menu.getByRole("menuitem")).toHaveCount(3); // 两个片段 + 「管理片段…」
+  await menu.getByRole("menuitem", { name: /看日志/ }).click();
+  await expect(input).toHaveValue("cd /var/log\ntail -n 20 app.log");
+  await expect(input).toBeFocused();
+  expect(await received(page)).toEqual([""]);
+  await input.press("Enter");
+  expect(await received(page)).toEqual(["cd /var/log\rtail -n 20 app.log\r"]);
+  // 右边的发送按钮：直接发，不动输入框
+  await clearReceived(page);
+  await input.fill("draft");
+  await bar.getByRole("button", { name: "片段" }).click();
+  await page.getByRole("button", { name: "直接发送「看负载」" }).click();
+  await expect.poll(() => received(page)).toEqual(["uptime; w\r"]);
+  await expect(input).toHaveValue("draft");
+  await page.keyboard.press("Escape");
+
+  // 把输入框里的内容存为片段
+  await input.fill("df -h");
+  await bar.getByRole("button", { name: "片段" }).click();
+  await menu.getByRole("menuitem", { name: /把输入框里的内容存为片段/ }).click();
+  await expect(dlg.getByLabel("片段内容")).toHaveValue("df -h");
+  await dlg.getByPlaceholder("例如：看磁盘占用").fill("磁盘");
+  await dlg.getByRole("button", { name: "保存" }).click();
+  await expect(mgr.locator("[data-snippet]")).toHaveCount(3);
+  // 删除
+  await mgr.getByRole("button", { name: "删除「看日志」" }).click();
+  await expect(mgr.locator("[data-snippet]")).toHaveCount(2);
+  await page.screenshot({ path: "e2e/shots/35-snippets.png" });
+  await dlg.getByRole("button", { name: "完成" }).click();
+  const names = await page.evaluate(() => (window as unknown as { __QIMEN_MOCK__: { snippets: { name: string; content: string }[] } }).__QIMEN_MOCK__.snippets.map((s) => [s.name, s.content]));
+  expect(names.sort()).toEqual([["看负载", "uptime; w"], ["磁盘", "df -h"]].sort());
+});

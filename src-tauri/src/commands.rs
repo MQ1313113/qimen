@@ -106,6 +106,21 @@ pub async fn set_secret(
     }
 }
 
+#[tauri::command]
+pub async fn snippet_list(state: State<'_, AppState>) -> AppResult<Vec<crate::store::Snippet>> {
+    state.store()?.list_snippets()
+}
+
+#[tauri::command]
+pub async fn snippet_save(state: State<'_, AppState>, id: Option<i64>, name: String, content: String) -> AppResult<crate::store::Snippet> {
+    state.store()?.save_snippet(id, &name, &content)
+}
+
+#[tauri::command]
+pub async fn snippet_delete(state: State<'_, AppState>, id: i64) -> AppResult<()> {
+    state.store()?.delete_snippet(id)
+}
+
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppPaths {
