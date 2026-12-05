@@ -2,6 +2,7 @@ mod backup;
 mod commands;
 mod conntest;
 mod db;
+mod deploy;
 mod error;
 mod importer;
 mod jdbc_bridge;

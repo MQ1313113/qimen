@@ -74,6 +74,8 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 rustls-pki-types = "1"
 webpki-roots = "1"
 hex = "0.4"
+# 部署包清单 pack.toml（tauri 的构建依赖里本来就有它）
+toml = "1"
 
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration

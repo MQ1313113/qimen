@@ -1,0 +1,476 @@
+//! 部署引擎的传输层：经已建立的 SSH 连接在节点上执行脚本、推送文件。
+//!
+//! 对应原来 bash 版的 `rsh / rscript / rpush_dir`，几条规矩：
+//! - **脚本和变量都经标准输入送进 `bash -s`**，命令行里只有 `bash -s -- <参数>`：密码不会出现在节点的进程列表里。
+//! - 整段脚本包在 `{ … }` 里：bash 会先把它读完再执行，脚本里读标准输入的命令（`docker exec -i`、`cat`）
+//!   拿到的是文件结尾，不会把后半段脚本吃掉。
+//! - 取消 / 超时会**真的结束节点上的进程**（连同子进程），不是只断开通道：不带终端的 exec 断开后，
+//!   远程进程往往还在跑。
+//! - 非 root 账号走 `sudo -n`（免密 sudo）；需要输密码时直接报错说明，不会卡住等输入。
+
+use std::path::Path;
+use std::time::Duration;
+
+use russh::ChannelMsg;
+use tokio_util::sync::CancellationToken;
+
+use crate::error::{AppError, AppResult};
+use crate::ssh::client::Link;
+
+/// 单行输出的长度上限：超过的部分丢掉（防止没有换行的输出把内存撑爆）
+const MAX_LINE: usize = 64 * 1024;
+/// 脚本已经退出、但输出通道还没关（比如它留了个后台进程占着标准输出）时，最多再等这么久
+const DRAIN_AFTER_EXIT: Duration = Duration::from_secs(2);
+/// 脚本开头报告自己进程号的那一行的前缀（不会给调用方看到）
+const PID_MARK: &str = "\u{1}QIMEN-PID ";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Stream {
+    Out,
+    Err,
+}
+
+/// 一次脚本执行的请求
+pub struct Script<'a> {
+    pub body: &'a str,
+    /// 位置参数（`$1 $2 …`）。会出现在节点的进程列表里，**不要放密码**
+    pub args: &'a [String],
+    /// 环境变量：和脚本一起经标准输入送过去，不进命令行
+    pub env: &'a [(String, String)],
+    pub sudo: bool,
+    pub timeout: Duration,
+}
+
+/// 脚本怎么结束的
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Exit {
+    /// 退出码；被信号结束或连接中断时没有
+    pub code: Option<u32>,
+    pub signal: Option<String>,
+}
+
+impl Exit {
+    pub fn ok(&self) -> bool {
+        self.code == Some(0)
+    }
+}
+
+/// 单引号包起来，可以安全地拼进 shell 命令
+pub fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+fn is_env_name(s: &str) -> bool {
+    let mut it = s.chars();
+    matches!(it.next(), Some(c) if c.is_ascii_alphabetic() || c == '_') && it.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// 送进 `bash -s` 标准输入的全部内容：报告进程号 → 导出变量 → 脚本本体
+fn stdin_payload(s: &Script<'_>) -> AppResult<Vec<u8>> {
+    let mut out = String::with_capacity(s.body.len() + 256);
+    out.push_str("printf '\\001QIMEN-PID %s\\n' \"$$\"\n");
+    for (k, v) in s.env {
+        if !is_env_name(k) {
+            return Err(AppError::Invalid(format!("变量名不合法：{k}")));
+        }
+        if v.contains('\0') {
+            return Err(AppError::Invalid(format!("变量 {k} 的值里有空字符")));
+        }
+        out.push_str(&format!("export {k}={}\n", sh_quote(v)));
+    }
+    // 先读完再执行；开头的 `:` 保证脚本为空时花括号里也有一条命令
+    out.push_str("{\n:\n");
+    out.push_str(&s.body.replace("\r\n", "\n"));
+    out.push_str("\n}\n");
+    Ok(out.into_bytes())
+}
+
+fn command_line(sudo: bool, args: &[String]) -> String {
+    let mut cmd = String::from(if sudo { "sudo -n bash -s --" } else { "bash -s --" });
+    for a in args {
+        cmd.push(' ');
+        cmd.push_str(&sh_quote(a));
+    }
+    cmd
+}
+
+/// 把一块块到达的字节切成行
+#[derive(Default)]
+struct LineBuf {
+    buf: Vec<u8>,
+    /// 当前这一行已经超长，后面的内容丢到换行为止
+    overflow: bool,
+}
+
+impl LineBuf {
+    fn push(&mut self, data: &[u8], mut emit: impl FnMut(&str)) {
+        for &b in data {
+            if b == b'\n' {
+                self.flush(&mut emit);
+            } else if self.buf.len() < MAX_LINE {
+                self.buf.push(b);
+            } else {
+                self.overflow = true;
+            }
+        }
+    }
+
+    fn flush(&mut self, emit: &mut impl FnMut(&str)) {
+        if self.buf.is_empty() && !self.overflow {
+            // 空行也要原样给出去（日志里的空行是有意义的），但流结束时的「什么都没有」不算一行
+            emit("");
+            return;
+        }
+        if self.buf.last() == Some(&b'\r') {
+            self.buf.pop();
+        }
+        let mut line = String::from_utf8_lossy(&self.buf).into_owned();
+        if self.overflow {
+            line.push_str(" …（这一行太长，后面的已省略）");
+        }
+        emit(&line);
+        self.buf.clear();
+        self.overflow = false;
+    }
+
+    fn finish(&mut self, mut emit: impl FnMut(&str)) {
+        if !self.buf.is_empty() || self.overflow {
+            self.flush(&mut emit);
+        }
+    }
+}
+
+/// 结束节点上的进程和它的所有子进程（先子后父）。另开一个通道执行，尽力而为
+async fn kill_remote(link: &Link, pid: u32, sudo: bool) {
+    let script = format!("kt() {{ for c in $(pgrep -P \"$1\" 2>/dev/null); do kt \"$c\"; done; kill -TERM \"$1\" 2>/dev/null; }}; kt {pid}");
+    let cmd = if sudo { format!("sudo -n sh -c {}", sh_quote(&script)) } else { format!("sh -c {}", sh_quote(&script)) };
+    let run = async {
+        let mut ch = link.target().channel_open_session().await?;
+        ch.exec(true, cmd).await?;
+        while let Some(m) = ch.wait().await {
+            if matches!(m, ChannelMsg::Close) {
+                break;
+            }
+        }
+        Ok::<_, russh::Error>(())
+    };
+    if !matches!(tokio::time::timeout(Duration::from_secs(10), run).await, Ok(Ok(()))) {
+        tracing::warn!(pid, "没能结束节点上的进程（连接已断或超时）");
+    }
+}
+
+/// 发命令 + 标准输入，读完输出，返回退出状态。`on_data` 收到的是原始字节
+async fn exec(
+    link: &Link,
+    cmd: String,
+    stdin: Vec<u8>,
+    sudo: bool,
+    timeout: Duration,
+    cancel: &CancellationToken,
+    on_line: &mut (dyn FnMut(Stream, &str) + Send),
+) -> AppResult<Exit> {
+    let ch = link.target().channel_open_session().await?;
+    ch.exec(true, cmd).await?;
+    let (mut rd, wr) = ch.split();
+    // 写标准输入放到单独的任务里：对端一上来就失败（比如 sudo 要密码）时不读输入，
+    // 在这里等着写完会和下面「读输出」互相卡死
+    let writer = tokio::spawn(async move {
+        if wr.data(&stdin[..]).await.is_ok() {
+            let _ = wr.eof().await;
+        }
+    });
+
+    let (mut out, mut err) = (LineBuf::default(), LineBuf::default());
+    let mut pid: Option<u32> = None;
+    let mut exit = Exit { code: None, signal: None };
+    let mut sudo_needs_password = false;
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut drain_until: Option<tokio::time::Instant> = None;
+
+    let stopped: Option<AppError> = loop {
+        let wake = drain_until.map_or(deadline, |d| d.min(deadline));
+        tokio::select! {
+            _ = cancel.cancelled() => break Some(AppError::Cancelled),
+            _ = tokio::time::sleep_until(wake) => {
+                if drain_until.is_some() {
+                    break None;
+                }
+                break Some(AppError::Timeout(format!("脚本运行超过 {} 秒，已中止", timeout.as_secs())));
+            }
+            msg = rd.wait() => match msg {
+                Some(ChannelMsg::Data { data }) => out.push(&data, |l| match l.strip_prefix(PID_MARK) {
+                    Some(p) if pid.is_none() => pid = p.trim().parse().ok(),
+                    _ => on_line(Stream::Out, l),
+                }),
+                Some(ChannelMsg::ExtendedData { data, ext: 1 }) => err.push(&data, |l| {
+                    if sudo && l.starts_with("sudo:") && (l.contains("password is required") || l.contains("a terminal is required")) {
+                        sudo_needs_password = true;
+                    }
+                    on_line(Stream::Err, l)
+                }),
+                Some(ChannelMsg::ExitStatus { exit_status }) => {
+                    exit.code = Some(exit_status);
+                    drain_until = Some(tokio::time::Instant::now() + DRAIN_AFTER_EXIT);
+                }
+                Some(ChannelMsg::ExitSignal { signal_name, .. }) => {
+                    exit.signal = Some(format!("{signal_name:?}"));
+                    drain_until = Some(tokio::time::Instant::now() + DRAIN_AFTER_EXIT);
+                }
+                Some(ChannelMsg::Close) | None => break None,
+                _ => {}
+            }
+        }
+    };
+    writer.abort();
+    out.finish(|l| {
+        if !l.starts_with(PID_MARK) {
+            on_line(Stream::Out, l)
+        }
+    });
+    err.finish(|l| on_line(Stream::Err, l));
+
+    if let Some(e) = stopped {
+        if let Some(pid) = pid {
+            kill_remote(link, pid, sudo).await;
+        }
+        return Err(e);
+    }
+    if sudo_needs_password {
+        return Err(AppError::Ssh("这个账号执行 sudo 需要输入密码。部署需要 root 权限：请给它配置免密 sudo，或改用 root 账号连接".into()));
+    }
+    if exit.code.is_none() && exit.signal.is_none() {
+        return Err(AppError::Ssh("连接中断，不知道脚本有没有执行完".into()));
+    }
+    Ok(exit)
+}
+
+/// 在节点上执行一段脚本，输出按行交给 `on_line`
+pub async fn run_script(link: &Link, s: &Script<'_>, cancel: &CancellationToken, on_line: &mut (dyn FnMut(Stream, &str) + Send)) -> AppResult<Exit> {
+    exec(link, command_line(s.sudo, s.args), stdin_payload(s)?, s.sudo, s.timeout, cancel, on_line).await
+}
+
+// ---------------- 推送文件 ----------------
+
+/// 要推到节点上的一个文件
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileEntry {
+    /// 相对路径，用 `/` 分隔
+    pub path: String,
+    pub data: Vec<u8>,
+    pub mode: u32,
+}
+
+fn safe_rel_path(p: &str) -> bool {
+    !p.is_empty() && !p.starts_with('/') && !p.contains('\0') && p.split('/').all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+}
+
+/// 读出本地目录下的全部普通文件（递归；不跟随符号链接；跳过 macOS 的 `.DS_Store` 和 `._*`）
+pub fn read_tree(dir: &Path) -> AppResult<Vec<FileEntry>> {
+    fn walk(base: &Path, dir: &Path, out: &mut Vec<FileEntry>) -> AppResult<()> {
+        let mut entries: Vec<_> = std::fs::read_dir(dir)?.collect::<Result<_, _>>()?;
+        entries.sort_by_key(|e| e.file_name());
+        for e in entries {
+            let name = e.file_name();
+            let name = name.to_str().ok_or_else(|| AppError::Invalid(format!("文件名不是 UTF-8：{}", e.path().display())))?;
+            if name == ".DS_Store" || name.starts_with("._") {
+                continue;
+            }
+            let ft = e.file_type()?;
+            if ft.is_dir() {
+                walk(base, &e.path(), out)?;
+            } else if ft.is_file() {
+                let rel = e.path().strip_prefix(base).expect("在 base 之下").components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/");
+                #[cfg(unix)]
+                let mode = {
+                    use std::os::unix::fs::PermissionsExt;
+                    e.metadata()?.permissions().mode() & 0o777
+                };
+                // Windows 没有可执行位：脚本一律按可执行推上去
+                #[cfg(not(unix))]
+                let mode = if rel.ends_with(".sh") { 0o755 } else { 0o644 };
+                out.push(FileEntry { path: rel, data: std::fs::read(e.path())?, mode });
+            }
+        }
+        Ok(())
+    }
+    if !dir.is_dir() {
+        return Err(AppError::NotFound(format!("目录不存在：{}", dir.display())));
+    }
+    let mut out = Vec::new();
+    walk(dir, dir, &mut out)?;
+    Ok(out)
+}
+
+/// 打成 tar（ustar 格式，自己拼：只有普通文件，父目录由解包的一方自动建）
+pub fn tar_bytes(files: &[FileEntry]) -> AppResult<Vec<u8>> {
+    fn octal(field: &mut [u8], v: u64) {
+        let s = format!("{:0width$o}", v, width = field.len() - 1);
+        field[..s.len()].copy_from_slice(s.as_bytes());
+    }
+    let mut out = Vec::with_capacity(files.iter().map(|f| f.data.len() + 1024).sum::<usize>() + 1024);
+    for f in files {
+        if !safe_rel_path(&f.path) {
+            return Err(AppError::Invalid(format!("文件路径不合法：{}", f.path)));
+        }
+        // 名字最长 100 字节；更长的在某个 `/` 处拆成「前缀（≤155）+ 名字（≤100）」
+        let bytes = f.path.as_bytes();
+        let (prefix, name) = if bytes.len() <= 100 {
+            (&bytes[..0], bytes)
+        } else {
+            let cut = (0..bytes.len())
+                .rfind(|&i| bytes[i] == b'/' && i <= 155 && bytes.len() - i - 1 <= 100)
+                .ok_or_else(|| AppError::Invalid(format!("文件路径太长，打不进 tar：{}", f.path)))?;
+            (&bytes[..cut], &bytes[cut + 1..])
+        };
+        let mut h = [0u8; 512];
+        h[..name.len()].copy_from_slice(name);
+        octal(&mut h[100..108], u64::from(f.mode & 0o7777));
+        octal(&mut h[108..116], 0);
+        octal(&mut h[116..124], 0);
+        octal(&mut h[124..136], f.data.len() as u64);
+        // 修改时间固定为 0：同样的内容打出来的包逐字节相同（便于比对）；解包后的时间无关紧要
+        octal(&mut h[136..148], 0);
+        h[156] = b'0';
+        h[257..263].copy_from_slice(b"ustar\0");
+        h[263..265].copy_from_slice(b"00");
+        h[345..345 + prefix.len()].copy_from_slice(prefix);
+        // 校验和：把校验和字段当成 8 个空格来算
+        h[148..156].copy_from_slice(b"        ");
+        let sum: u32 = h.iter().map(|&b| u32::from(b)).sum();
+        let s = format!("{sum:06o}\0 ");
+        h[148..156].copy_from_slice(s.as_bytes());
+        out.extend_from_slice(&h);
+        out.extend_from_slice(&f.data);
+        out.resize(out.len().div_ceil(512) * 512, 0);
+    }
+    out.extend_from_slice(&[0u8; 1024]);
+    Ok(out)
+}
+
+/// 把一组文件推到节点的 `dest` 目录下（已有的同名文件被覆盖，别的文件不动）
+pub async fn push_files(link: &Link, files: &[FileEntry], dest: &str, sudo: bool, timeout: Duration, cancel: &CancellationToken) -> AppResult<()> {
+    if !dest.starts_with('/') || dest.contains('\0') || dest.contains('\n') {
+        return Err(AppError::Invalid(format!("目标目录必须是绝对路径：{dest}")));
+    }
+    let tar = tar_bytes(files)?;
+    // 目录名作为参数传给 sh（$1），不拼进脚本文本
+    let inner = "mkdir -p \"$1\" && tar -C \"$1\" -xf - --no-same-owner";
+    let cmd = format!("{}sh -c {} sh {}", if sudo { "sudo -n " } else { "" }, sh_quote(inner), sh_quote(dest));
+    let mut errors = Vec::new();
+    let exit = exec(link, cmd, tar, sudo, timeout, cancel, &mut |s, l| {
+        if s == Stream::Err && !l.trim().is_empty() && errors.len() < 20 {
+            errors.push(l.to_string());
+        }
+    })
+    .await?;
+    if exit.ok() {
+        Ok(())
+    } else {
+        Err(AppError::Ssh(format!("推送文件到 {dest} 失败：{}", if errors.is_empty() { format!("退出码 {:?}", exit.code) } else { errors.join("；") })))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quoting_survives_every_special_character() {
+        assert_eq!(sh_quote("abc"), "'abc'");
+        assert_eq!(sh_quote("it's"), "'it'\\''s'");
+        assert_eq!(sh_quote(""), "''");
+        // 真的交给 sh 跑一遍：原样回来才算数
+        for s in ["a b", "$(id)", "`id`", "a'b\"c", "x;rm -rf /", "行\n二", "\\", "!*?[]{}~#&|<>"] {
+            let out = std::process::Command::new("sh").arg("-c").arg(format!("printf %s {}", sh_quote(s))).output().unwrap();
+            assert_eq!(String::from_utf8_lossy(&out.stdout), s);
+        }
+    }
+
+    #[test]
+    fn payload_keeps_secrets_out_of_the_command_line() {
+        let args = vec!["up".to_string(), "it's".to_string()];
+        let env = vec![("DB_PASSWORD".to_string(), "p@ss'w0rd $x".to_string())];
+        let s = Script { body: "echo hi\r\necho bye", args: &args, env: &env, sudo: true, timeout: Duration::from_secs(1) };
+        let cmd = command_line(s.sudo, s.args);
+        assert_eq!(cmd, "sudo -n bash -s -- 'up' 'it'\\''s'");
+        assert!(!cmd.contains("p@ss"));
+        let payload = String::from_utf8(stdin_payload(&s).unwrap()).unwrap();
+        assert!(payload.contains("export DB_PASSWORD='p@ss'\\''w0rd $x'\n"));
+        // 脚本整体包在花括号里，Windows 换行已转掉
+        assert!(payload.ends_with("{\n:\necho hi\necho bye\n}\n"), "{payload}");
+        // 变量名不合法（可能被用来注入）直接拒绝
+        let bad = vec![("A B".to_string(), "x".to_string())];
+        assert!(stdin_payload(&Script { env: &bad, ..s }).is_err());
+    }
+
+    #[test]
+    fn line_buffer_handles_chunks_blank_lines_crlf_and_overlong_lines() {
+        let mut got = Vec::new();
+        let mut b = LineBuf::default();
+        b.push(b"hel", |l| got.push(l.to_string()));
+        b.push(b"lo\r\n\nwor", |l| got.push(l.to_string()));
+        b.push(b"ld", |l| got.push(l.to_string()));
+        assert_eq!(got, ["hello", ""]);
+        b.finish(|l| got.push(l.to_string()));
+        assert_eq!(got, ["hello", "", "world"]);
+        // 流结束时没有残留就不多出一行
+        b.finish(|l| got.push(l.to_string()));
+        assert_eq!(got.len(), 3);
+
+        let mut got = Vec::new();
+        let long = vec![b'x'; MAX_LINE + 500];
+        b.push(&long, |l| got.push(l.to_string()));
+        b.push(b"\nnext\n", |l| got.push(l.to_string()));
+        assert_eq!(got.len(), 2);
+        assert!(got[0].len() < MAX_LINE + 100 && got[0].ends_with("已省略）"));
+        assert_eq!(got[1], "next");
+    }
+
+    #[test]
+    fn tar_is_readable_by_the_system_tar() {
+        let long_dir = "d".repeat(60);
+        let long_path = format!("{long_dir}/{long_dir}/文件-{}.conf", "n".repeat(40));
+        assert!(long_path.len() > 100);
+        let files = vec![
+            FileEntry { path: "run.sh".into(), data: b"#!/bin/sh\necho hi\n".to_vec(), mode: 0o755 },
+            FileEntry { path: "conf/a/空.txt".into(), data: Vec::new(), mode: 0o600 },
+            FileEntry { path: "conf/big.bin".into(), data: (0..2000u32).map(|i| (i % 251) as u8).collect(), mode: 0o644 },
+            FileEntry { path: long_path.clone(), data: b"x=1\n".to_vec(), mode: 0o644 },
+        ];
+        let tar = tar_bytes(&files).unwrap();
+        assert_eq!(tar.len() % 512, 0);
+        // 同样的输入打出来逐字节相同
+        assert_eq!(tar, tar_bytes(&files).unwrap());
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut child = std::process::Command::new("tar").args(["-xf", "-", "-C"]).arg(dir.path()).stdin(std::process::Stdio::piped()).spawn().unwrap();
+        std::io::Write::write_all(child.stdin.as_mut().unwrap(), &tar).unwrap();
+        assert!(child.wait_with_output().unwrap().status.success());
+        // 解出来再读回去，内容和权限都一样
+        let mut back = read_tree(dir.path()).unwrap();
+        back.sort_by(|a, b| a.path.cmp(&b.path));
+        let mut want = files.clone();
+        want.sort_by(|a, b| a.path.cmp(&b.path));
+        assert_eq!(back, want);
+
+        // 不安全的路径一律拒绝
+        for p in ["/etc/passwd", "../x", "a/../b", "a//b", ""] {
+            assert!(tar_bytes(&[FileEntry { path: p.into(), data: vec![], mode: 0o644 }]).is_err(), "{p}");
+        }
+        // 长到拆不开的路径报错，而不是悄悄截断
+        assert!(tar_bytes(&[FileEntry { path: "x".repeat(120), data: vec![], mode: 0o644 }]).is_err());
+    }
+
+    #[test]
+    fn read_tree_skips_mac_junk() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("sub")).unwrap();
+        std::fs::write(dir.path().join(".DS_Store"), b"junk").unwrap();
+        std::fs::write(dir.path().join("sub/._x"), b"junk").unwrap();
+        std::fs::write(dir.path().join("sub/x"), b"ok").unwrap();
+        let got: Vec<String> = read_tree(dir.path()).unwrap().into_iter().map(|f| f.path).collect();
+        assert_eq!(got, ["sub/x"]);
+        assert!(read_tree(&dir.path().join("nope")).is_err());
+    }
+}

@@ -1,0 +1,970 @@
+//! 部署包：一个目录 = `pack.toml`（清单）+ 节点侧脚本和静态文件。
+//!
+//! 新增一个产品只写包，不改 Rust。所以清单的校验要严：写错的地方在加载时就用中文指出来，
+//! 不认识的字段直接报错（悄悄忽略的话，写错字段名的人会以为它生效了）。
+
+use std::collections::{BTreeMap, HashSet};
+use std::path::{Path, PathBuf};
+
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+
+use crate::error::{AppError, AppResult};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct Pack {
+    #[serde(rename = "pack")]
+    pub meta: Meta,
+    #[serde(default, rename = "param")]
+    pub params: Vec<Param>,
+    #[serde(default, rename = "role")]
+    pub roles: Vec<Role>,
+    #[serde(default, rename = "probe")]
+    pub probes: Vec<Probe>,
+    #[serde(default, rename = "step")]
+    pub steps: Vec<Step>,
+    #[serde(default, rename = "command")]
+    pub commands: Vec<Command>,
+    /// 包所在的目录（加载时填，不在清单里）
+    #[serde(skip)]
+    pub dir: PathBuf,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct Meta {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    #[serde(default)]
+    pub description: String,
+    /// 在哪些系统上端到端验证过；空着的包在界面上标「未经真机验证」
+    #[serde(default)]
+    pub verified: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ParamKind {
+    String,
+    Int,
+    Bool,
+    Password,
+    Enum,
+    Text,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct Param {
+    /// 变量名，原样作为环境变量交给节点脚本
+    pub key: String,
+    pub label: String,
+    #[serde(rename = "type")]
+    pub kind: ParamKind,
+    #[serde(default)]
+    pub default: Option<String>,
+    #[serde(default)]
+    pub required: bool,
+    /// 值必须整体匹配的正则
+    #[serde(default)]
+    pub pattern: Option<String>,
+    #[serde(default)]
+    pub min: Option<i64>,
+    #[serde(default)]
+    pub max: Option<i64>,
+    #[serde(default)]
+    pub options: Vec<String>,
+    #[serde(default)]
+    pub group: Option<String>,
+    #[serde(default)]
+    pub hint: Option<String>,
+    /// 留空时自动生成一次：`password:24` / `hex:32` / `alnum:8`（冒号后是长度）
+    #[serde(default)]
+    pub generate: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FieldKind {
+    String,
+    Int,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct RoleField {
+    pub key: String,
+    pub label: String,
+    #[serde(rename = "type")]
+    pub kind: FieldKind,
+    #[serde(default)]
+    pub required: bool,
+    /// 同角色的节点之间不能重复（如 keeper 编号）
+    #[serde(default)]
+    pub unique: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct Role {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub min: usize,
+    #[serde(default)]
+    pub max: Option<usize>,
+    /// 数量必须是奇数（投票类组件）
+    #[serde(default)]
+    pub odd: bool,
+    #[serde(default, rename = "field")]
+    pub fields: Vec<RoleField>,
+}
+
+/// 探测：节点脚本。退出码 0 = 健康；1 = 不健康（标准输出是原因）；其他（含超时）= 查不出来
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct Probe {
+    pub id: String,
+    pub label: String,
+    pub script: String,
+    #[serde(default = "d30")]
+    pub timeout: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Mode {
+    /// 逐台执行，一台失败就停
+    Serial,
+    /// 同时执行，全部跑完再看结果
+    #[default]
+    Parallel,
+    /// 逐台执行，每台做完要过 `gate` 探测才动下一台
+    Rolling,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Action {
+    /// 在节点上执行脚本
+    Run,
+    /// 把包里的一个目录推到节点
+    Push,
+    /// 反复探测直到健康
+    Wait,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct Step {
+    pub id: String,
+    pub label: String,
+    /// 在哪些角色的节点上执行；空 = 所有节点
+    #[serde(default)]
+    pub on: Vec<String>,
+    #[serde(default)]
+    pub mode: Mode,
+    pub action: Action,
+    #[serde(default)]
+    pub script: Option<String>,
+    /// 脚本的位置参数，可写 `${参数名}`（会出现在节点的进程列表里，密码类参数不允许）
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub src: Option<String>,
+    /// 推送的目标目录，可写 `${参数名}`
+    #[serde(default)]
+    pub dest: Option<String>,
+    #[serde(default)]
+    pub probe: Option<String>,
+    /// 单台节点的超时（秒）；wait 是「最多等多久」
+    #[serde(default = "d600")]
+    pub timeout: u64,
+    /// 动手之前先在所有目标节点上做的只读检查（探测）：有一台没通过就一台都不动
+    #[serde(default)]
+    pub precheck: Option<String>,
+    /// 滚动时每做完一台必须通过的探测
+    #[serde(default)]
+    pub gate: Option<String>,
+    #[serde(default = "d300", alias = "gate_timeout")]
+    pub gate_timeout: u64,
+    /// 滚动时每台通过 gate 后再多等几秒
+    #[serde(default)]
+    pub settle: u64,
+    /// wait / gate 两次探测之间隔几秒
+    #[serde(default = "d3")]
+    pub interval: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct Command {
+    pub id: String,
+    pub label: String,
+    pub steps: Vec<String>,
+    #[serde(default)]
+    pub hint: Option<String>,
+    /// 危险命令（停止、销毁、升级）：执行前要用户确认
+    #[serde(default)]
+    pub danger: bool,
+    /// 确认框里的说明
+    #[serde(default)]
+    pub confirm: Option<String>,
+    /// 这条命令自己的参数（如升级的镜像）
+    #[serde(default, rename = "param")]
+    pub params: Vec<Param>,
+}
+
+fn d3() -> u64 {
+    3
+}
+fn d30() -> u64 {
+    30
+}
+fn d300() -> u64 {
+    300
+}
+fn d600() -> u64 {
+    600
+}
+
+fn is_id(s: &str) -> bool {
+    let mut it = s.chars();
+    matches!(it.next(), Some(c) if c.is_ascii_lowercase()) && it.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
+
+fn is_param_key(s: &str) -> bool {
+    let mut it = s.chars();
+    matches!(it.next(), Some(c) if c.is_ascii_uppercase()) && it.all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+}
+
+/// 包内的相对路径：不能是绝对路径，不能往上跳
+fn is_inner_path(s: &str) -> bool {
+    !s.is_empty() && !s.starts_with('/') && !s.contains('\\') && s.split('/').all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+}
+
+/// `${NAME}` 里出现的名字
+pub fn placeholders(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = s;
+    while let Some(i) = rest.find("${") {
+        rest = &rest[i + 2..];
+        match rest.find('}') {
+            Some(j) => {
+                out.push(rest[..j].to_string());
+                rest = &rest[j + 1..];
+            }
+            None => break,
+        }
+    }
+    out
+}
+
+/// 把 `${NAME}` 换成值；没有这个名字时报错（不会留着占位符原样发出去）
+pub fn substitute(s: &str, vars: &[(String, String)]) -> AppResult<String> {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(i) = rest.find("${") {
+        out.push_str(&rest[..i]);
+        let after = &rest[i + 2..];
+        let j = after.find('}').ok_or_else(|| AppError::Invalid(format!("「{s}」里的 ${{ 没有配对的 }}")))?;
+        let name = &after[..j];
+        let v = vars.iter().find(|(k, _)| k == name).ok_or_else(|| AppError::Invalid(format!("「{s}」引用了不存在的参数 {name}")))?;
+        out.push_str(&v.1);
+        rest = &after[j + 1..];
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
+fn check_generate(spec: &str) -> bool {
+    match spec.split_once(':') {
+        Some((kind, n)) => matches!(kind, "password" | "hex" | "alnum") && n.parse::<usize>().is_ok_and(|n| (4..=128).contains(&n)),
+        None => false,
+    }
+}
+
+fn check_params(params: &[Param], seen: &mut HashSet<String>, scope: &str, errs: &mut Vec<String>) {
+    for p in params {
+        let at = format!("{scope}参数 {}", p.key);
+        if !is_param_key(&p.key) {
+            errs.push(format!("{at}：参数名只能用大写字母、数字、下划线，且以字母开头"));
+        }
+        if p.key.starts_with("QIMEN_") {
+            errs.push(format!("{at}：QIMEN_ 开头的名字留给引擎自己用"));
+        }
+        if !seen.insert(p.key.clone()) {
+            errs.push(format!("{at}：参数名重复"));
+        }
+        if p.label.trim().is_empty() {
+            errs.push(format!("{at}：缺少 label（表单上显示的名字）"));
+        }
+        if p.kind == ParamKind::Enum && p.options.is_empty() {
+            errs.push(format!("{at}：enum 类型必须给出 options"));
+        }
+        if p.kind != ParamKind::Enum && !p.options.is_empty() {
+            errs.push(format!("{at}：只有 enum 类型才能写 options"));
+        }
+        if (p.min.is_some() || p.max.is_some()) && p.kind != ParamKind::Int {
+            errs.push(format!("{at}：min / max 只对 int 类型有意义"));
+        }
+        if let (Some(a), Some(b)) = (p.min, p.max)
+            && a > b
+        {
+            errs.push(format!("{at}：min 比 max 大"));
+        }
+        if let Some(pat) = &p.pattern
+            && Regex::new(&format!("^(?:{pat})$")).is_err()
+        {
+            errs.push(format!("{at}：pattern 不是合法的正则表达式"));
+        }
+        if let Some(g) = &p.generate {
+            if !matches!(p.kind, ParamKind::Password | ParamKind::String) {
+                errs.push(format!("{at}：generate 只能用在 password / string 类型上"));
+            }
+            if !check_generate(g) {
+                errs.push(format!("{at}：generate 要写成 password:24、hex:32 或 alnum:8 这样（长度 4～128）"));
+            }
+            if p.default.is_some() {
+                errs.push(format!("{at}：generate 和 default 不能同时写"));
+            }
+        }
+        if p.kind == ParamKind::Password && p.default.is_some() {
+            errs.push(format!("{at}：密码不能在清单里写默认值（包是明文文件）"));
+        }
+        // 默认值本身也要过一遍这个参数的规则
+        if let Some(d) = &p.default
+            && let Err(e) = check_value(p, d)
+        {
+            errs.push(format!("{at}：默认值不合规——{e}"));
+        }
+    }
+}
+
+/// 一个值是否符合参数的类型和约束。返回给用户看的原因
+pub fn check_value(p: &Param, v: &str) -> Result<(), String> {
+    if v.contains('\0') {
+        return Err("不能包含空字符".into());
+    }
+    if p.kind != ParamKind::Text && v.contains('\n') {
+        return Err("不能换行".into());
+    }
+    match p.kind {
+        ParamKind::Int => {
+            let n: i64 = v.parse().map_err(|_| "必须是整数".to_string())?;
+            if p.min.is_some_and(|m| n < m) || p.max.is_some_and(|m| n > m) {
+                return Err(match (p.min, p.max) {
+                    (Some(a), Some(b)) => format!("必须在 {a}～{b} 之间"),
+                    (Some(a), None) => format!("不能小于 {a}"),
+                    (None, Some(b)) => format!("不能大于 {b}"),
+                    (None, None) => unreachable!(),
+                });
+            }
+        }
+        ParamKind::Bool => {
+            if !matches!(v, "true" | "false") {
+                return Err("必须是 true 或 false".into());
+            }
+        }
+        ParamKind::Enum => {
+            if !p.options.iter().any(|o| o == v) {
+                return Err(format!("只能是：{}", p.options.join(" / ")));
+            }
+        }
+        ParamKind::String | ParamKind::Password | ParamKind::Text => {}
+    }
+    if let Some(pat) = &p.pattern
+        && let Ok(re) = Regex::new(&format!("^(?:{pat})$"))
+        && !re.is_match(v)
+    {
+        return Err(p.hint.clone().unwrap_or_else(|| format!("格式不对（要求：{pat}）")));
+    }
+    Ok(())
+}
+
+impl Pack {
+    /// 读入并校验一个包。校验不过时把所有问题一次列出来
+    pub fn load(dir: &Path) -> AppResult<Pack> {
+        let file = dir.join("pack.toml");
+        let text = std::fs::read_to_string(&file).map_err(|e| AppError::Invalid(format!("读不了 {}：{e}", file.display())))?;
+        let mut pack: Pack = toml::from_str(&text).map_err(|e| AppError::Invalid(format!("pack.toml 格式有误：{e}")))?;
+        pack.dir = dir.to_path_buf();
+        let errs = pack.problems();
+        if errs.is_empty() { Ok(pack) } else { Err(AppError::Invalid(format!("部署包「{}」的清单有 {} 处问题：\n{}", pack.meta.id, errs.len(), errs.join("\n")))) }
+    }
+
+    pub fn role(&self, id: &str) -> Option<&Role> {
+        self.roles.iter().find(|r| r.id == id)
+    }
+    pub fn probe(&self, id: &str) -> Option<&Probe> {
+        self.probes.iter().find(|p| p.id == id)
+    }
+    pub fn step(&self, id: &str) -> Option<&Step> {
+        self.steps.iter().find(|s| s.id == id)
+    }
+    pub fn command(&self, id: &str) -> Option<&Command> {
+        self.commands.iter().find(|c| c.id == id)
+    }
+
+    /// 密码类参数的名字（全局的和各命令自己的）
+    pub fn secret_keys(&self) -> HashSet<&str> {
+        self.params.iter().chain(self.commands.iter().flat_map(|c| &c.params)).filter(|p| p.kind == ParamKind::Password).map(|p| p.key.as_str()).collect()
+    }
+
+    fn file_problem(&self, rel: &str, want_dir: bool) -> Option<String> {
+        if !is_inner_path(rel) {
+            return Some(format!("路径「{rel}」必须是包内的相对路径（不能以 / 开头，不能有 ..）"));
+        }
+        let p = self.dir.join(rel);
+        match (want_dir, p.is_dir(), p.is_file()) {
+            (true, true, _) | (false, _, true) => None,
+            (true, ..) => Some(format!("包里没有目录「{rel}」")),
+            (false, ..) => Some(format!("包里没有文件「{rel}」")),
+        }
+    }
+
+    /// 清单里的全部问题（空 = 没问题）
+    pub fn problems(&self) -> Vec<String> {
+        let mut errs = Vec::new();
+        let m = &self.meta;
+        if !is_id(&m.id) {
+            errs.push("[pack] id 只能用小写字母、数字、连字符，且以字母开头".into());
+        }
+        if m.name.trim().is_empty() {
+            errs.push("[pack] 缺少 name".into());
+        }
+        if m.version.trim().is_empty() {
+            errs.push("[pack] 缺少 version".into());
+        }
+
+        let mut keys = HashSet::new();
+        check_params(&self.params, &mut keys, "", &mut errs);
+        let global_keys = keys.clone();
+        let secrets = self.secret_keys();
+
+        let mut seen = HashSet::new();
+        for r in &self.roles {
+            let at = format!("角色 {}", r.id);
+            if !is_id(&r.id) {
+                errs.push(format!("{at}：id 只能用小写字母、数字、连字符，且以字母开头"));
+            }
+            if !seen.insert(&r.id) {
+                errs.push(format!("{at}：id 重复"));
+            }
+            if r.max.is_some_and(|max| max < r.min) {
+                errs.push(format!("{at}：max 比 min 小"));
+            }
+            let mut fseen = HashSet::new();
+            for f in &r.fields {
+                if !is_id(&f.key) {
+                    errs.push(format!("{at} 的字段 {}：名字只能用小写字母、数字、连字符", f.key));
+                }
+                if !fseen.insert(&f.key) {
+                    errs.push(format!("{at} 的字段 {}：重复", f.key));
+                }
+            }
+        }
+        // 同名字段在不同角色里类型要一致（节点表里它们占同一列）
+        let mut kinds: BTreeMap<&str, FieldKind> = BTreeMap::new();
+        for f in self.roles.iter().flat_map(|r| &r.fields) {
+            if *kinds.entry(&f.key).or_insert(f.kind) != f.kind {
+                errs.push(format!("字段 {} 在不同角色里类型不一样", f.key));
+            }
+        }
+        if self.roles.is_empty() {
+            errs.push("至少要定义一个角色（[[role]]）".into());
+        }
+
+        let mut seen = HashSet::new();
+        for p in &self.probes {
+            let at = format!("探测 {}", p.id);
+            if !is_id(&p.id) {
+                errs.push(format!("{at}：id 只能用小写字母、数字、连字符，且以字母开头"));
+            }
+            if !seen.insert(&p.id) {
+                errs.push(format!("{at}：id 重复"));
+            }
+            if let Some(e) = self.file_problem(&p.script, false) {
+                errs.push(format!("{at}：{e}"));
+            }
+            if p.timeout == 0 {
+                errs.push(format!("{at}：timeout 不能是 0"));
+            }
+        }
+
+        let all_keys: HashSet<&str> = self.params.iter().chain(self.commands.iter().flat_map(|c| &c.params)).map(|p| p.key.as_str()).collect();
+        let mut seen = HashSet::new();
+        for s in &self.steps {
+            let at = format!("步骤 {}", s.id);
+            if !is_id(&s.id) {
+                errs.push(format!("{at}：id 只能用小写字母、数字、连字符，且以字母开头"));
+            }
+            if !seen.insert(&s.id) {
+                errs.push(format!("{at}：id 重复"));
+            }
+            for r in &s.on {
+                if self.role(r).is_none() {
+                    errs.push(format!("{at}：on 里的角色 {r} 没有定义"));
+                }
+            }
+            if s.timeout == 0 {
+                errs.push(format!("{at}：timeout 不能是 0"));
+            }
+            let extra = |name: &str, present: bool, errs: &mut Vec<String>| {
+                if present {
+                    errs.push(format!("{at}：{name} 对这种 action 没有意义"));
+                }
+            };
+            match s.action {
+                Action::Run => {
+                    match &s.script {
+                        Some(f) => errs.extend(self.file_problem(f, false).map(|e| format!("{at}：{e}"))),
+                        None => errs.push(format!("{at}：action = \"run\" 必须写 script")),
+                    }
+                    extra("src / dest", s.src.is_some() || s.dest.is_some(), &mut errs);
+                    extra("probe", s.probe.is_some(), &mut errs);
+                }
+                Action::Push => {
+                    match &s.src {
+                        Some(f) => errs.extend(self.file_problem(f, true).map(|e| format!("{at}：{e}"))),
+                        None => errs.push(format!("{at}：action = \"push\" 必须写 src（包内目录）")),
+                    }
+                    match &s.dest {
+                        Some(d) if d.starts_with('/') || d.starts_with("${") => {}
+                        Some(_) => errs.push(format!("{at}：dest 必须是绝对路径")),
+                        None => errs.push(format!("{at}：action = \"push\" 必须写 dest（节点上的目标目录）")),
+                    }
+                    extra("script / args", s.script.is_some() || !s.args.is_empty(), &mut errs);
+                    extra("probe", s.probe.is_some(), &mut errs);
+                }
+                Action::Wait => {
+                    match &s.probe {
+                        Some(p) if self.probe(p).is_none() => errs.push(format!("{at}：探测 {p} 没有定义")),
+                        Some(_) => {}
+                        None => errs.push(format!("{at}：action = \"wait\" 必须写 probe")),
+                    }
+                    extra("script / args", s.script.is_some() || !s.args.is_empty(), &mut errs);
+                    extra("src / dest", s.src.is_some() || s.dest.is_some(), &mut errs);
+                }
+            }
+            if s.mode == Mode::Rolling && s.action != Action::Run {
+                errs.push(format!("{at}：mode = \"rolling\" 只能配 action = \"run\""));
+            }
+            if s.gate.is_some() && s.mode != Mode::Rolling {
+                errs.push(format!("{at}：gate 只在 mode = \"rolling\" 时有意义"));
+            }
+            if s.settle > 0 && s.mode != Mode::Rolling {
+                errs.push(format!("{at}：settle 只在 mode = \"rolling\" 时有意义"));
+            }
+            for (name, p) in [("precheck", &s.precheck), ("gate", &s.gate)] {
+                if let Some(p) = p
+                    && self.probe(p).is_none()
+                {
+                    errs.push(format!("{at}：{name} 指向的探测 {p} 没有定义"));
+                }
+            }
+            for text in s.args.iter().chain(s.dest.iter()) {
+                for name in placeholders(text) {
+                    if !all_keys.contains(name.as_str()) {
+                        errs.push(format!("{at}：引用了不存在的参数 {name}"));
+                    } else if secrets.contains(name.as_str()) {
+                        errs.push(format!("{at}：密码类参数 {name} 不能放进 args / dest（会出现在节点的进程列表里）；脚本里直接用环境变量 ${name}"));
+                    }
+                }
+            }
+        }
+
+        let mut seen = HashSet::new();
+        for c in &self.commands {
+            let at = format!("命令 {}", c.id);
+            if !is_id(&c.id) {
+                errs.push(format!("{at}：id 只能用小写字母、数字、连字符，且以字母开头"));
+            }
+            if !seen.insert(&c.id) {
+                errs.push(format!("{at}：id 重复"));
+            }
+            if c.steps.is_empty() {
+                errs.push(format!("{at}：steps 不能为空"));
+            }
+            let own: HashSet<&str> = c.params.iter().map(|p| p.key.as_str()).collect();
+            for sid in &c.steps {
+                match self.step(sid) {
+                    None => errs.push(format!("{at}：步骤 {sid} 没有定义")),
+                    // 步骤引用了别的命令才有的参数：这条命令跑到它时会拿不到值
+                    Some(s) => {
+                        for name in s.args.iter().chain(s.dest.iter()).flat_map(|t| placeholders(t)) {
+                            if all_keys.contains(name.as_str()) && !global_keys.contains(&name) && !own.contains(name.as_str()) {
+                                errs.push(format!("{at}：步骤 {sid} 用到了参数 {name}，但这条命令没有定义它"));
+                            }
+                        }
+                    }
+                }
+            }
+            // 命令自己的参数不能和全局参数重名；不同命令之间可以重名
+            let mut k = global_keys.clone();
+            check_params(&c.params, &mut k, &format!("{at} 的"), &mut errs);
+        }
+        if self.commands.is_empty() {
+            errs.push("至少要定义一条命令（[[command]]）".into());
+        }
+        errs
+    }
+
+    /// 节点表里字段的列顺序：按角色、字段的声明顺序，同名的只占一列
+    pub fn field_columns(&self) -> Vec<&str> {
+        let mut cols: Vec<&str> = Vec::new();
+        for f in self.roles.iter().flat_map(|r| &r.fields) {
+            if !cols.contains(&f.key.as_str()) {
+                cols.push(&f.key);
+            }
+        }
+        cols
+    }
+
+    /// 检查节点清单：角色数量、奇偶、字段。返回全部问题
+    pub fn check_nodes(&self, nodes: &[NodeSpec]) -> Vec<String> {
+        let mut errs = Vec::new();
+        if nodes.is_empty() {
+            errs.push("还没有选节点".into());
+        }
+        let mut hosts = HashSet::new();
+        for n in nodes {
+            if !hosts.insert(&n.host) {
+                errs.push(format!("主机 {} 出现了多次；同一台主机担任多个角色时，在一行里勾多个角色", n.host));
+            }
+            if n.roles.is_empty() {
+                errs.push(format!("{} 还没有指派角色", n.host));
+            }
+            for r in &n.roles {
+                let Some(role) = self.role(r) else {
+                    errs.push(format!("{}：这个包里没有角色 {r}", n.host));
+                    continue;
+                };
+                for f in &role.fields {
+                    match n.fields.get(&f.key).map(|v| v.trim()).filter(|v| !v.is_empty()) {
+                        None if f.required => errs.push(format!("{}：担任「{}」必须填「{}」", n.host, role.label, f.label)),
+                        None => {}
+                        Some(v) if f.kind == FieldKind::Int && v.parse::<u32>().is_err() => errs.push(format!("{}：「{}」必须是非负整数", n.host, f.label)),
+                        // 字段会拼进一张用空白分列的表里交给节点脚本
+                        Some(v) if v.chars().any(|c| c.is_whitespace()) || v == "-" => errs.push(format!("{}：「{}」不能含空白，也不能是单独一个 -", n.host, f.label)),
+                        Some(_) => {}
+                    }
+                }
+            }
+        }
+        for role in &self.roles {
+            let members: Vec<&NodeSpec> = nodes.iter().filter(|n| n.roles.contains(&role.id)).collect();
+            let c = members.len();
+            if c < role.min {
+                errs.push(format!("「{}」至少要 {} 台，现在 {c} 台", role.label, role.min));
+            }
+            if role.max.is_some_and(|m| c > m) {
+                errs.push(format!("「{}」最多 {} 台，现在 {c} 台", role.label, role.max.unwrap_or_default()));
+            }
+            if role.odd && c > 0 && c.is_multiple_of(2) {
+                errs.push(format!("「{}」的台数必须是奇数，现在 {c} 台", role.label));
+            }
+            for f in role.fields.iter().filter(|f| f.unique) {
+                let mut seen = HashSet::new();
+                for n in &members {
+                    if let Some(v) = n.fields.get(&f.key).map(|v| v.trim()).filter(|v| !v.is_empty())
+                        && !seen.insert(v)
+                    {
+                        errs.push(format!("「{}」的「{}」重复：{v}", role.label, f.label));
+                    }
+                }
+            }
+        }
+        errs
+    }
+
+    /// 把用户填的值整理成最终的参数表（补默认值、逐个校验）。`command` 给出时连同它自己的参数一起。
+    /// 出错时返回全部问题。标了 `generate` 又没填的参数**不在这里生成**（生成一次后要存起来，由上层负责）
+    pub fn resolve_params(&self, command: Option<&str>, input: &BTreeMap<String, String>) -> Result<Vec<(String, String)>, Vec<String>> {
+        let own = command.and_then(|c| self.command(c)).map(|c| c.params.as_slice()).unwrap_or_default();
+        let mut errs = Vec::new();
+        let mut out = Vec::new();
+        for p in self.params.iter().chain(own) {
+            let given = input.get(&p.key).filter(|v| !v.is_empty());
+            let v = match (given, &p.default) {
+                (Some(v), _) => v.clone(),
+                (None, Some(d)) => d.clone(),
+                (None, None) if p.required || p.generate.is_some() => {
+                    errs.push(format!("「{}」不能为空", p.label));
+                    continue;
+                }
+                (None, None) => String::new(),
+            };
+            if !v.is_empty()
+                && let Err(e) = check_value(p, &v)
+            {
+                errs.push(format!("「{}」{e}", p.label));
+            }
+            out.push((p.key.clone(), v));
+        }
+        let known: HashSet<&str> = self.params.iter().chain(own).map(|p| p.key.as_str()).collect();
+        for k in input.keys().filter(|k| !known.contains(k.as_str())) {
+            errs.push(format!("这个包没有参数 {k}"));
+        }
+        if errs.is_empty() { Ok(out) } else { Err(errs) }
+    }
+}
+
+/// 用户在界面上选的一个节点：哪台主机、担任什么角色、各角色要的字段
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NodeSpec {
+    pub host: String,
+    pub roles: Vec<String>,
+    #[serde(default)]
+    pub fields: BTreeMap<String, String>,
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    pub(crate) const DEMO: &str = r#"
+[pack]
+id = "demo"
+name = "演示包"
+version = "0.1.0"
+
+[[param]]
+key = "BASE_DIR"
+label = "部署目录"
+type = "string"
+default = "/opt/demo"
+pattern = "/[A-Za-z0-9_./-]+"
+hint = "必须是绝对路径"
+
+[[param]]
+key = "ADMIN_PASSWORD"
+label = "管理员密码"
+type = "password"
+generate = "password:24"
+
+[[param]]
+key = "HTTP_PORT"
+label = "端口"
+type = "int"
+default = "8123"
+min = 1
+max = 65535
+
+[[param]]
+key = "TIER"
+label = "规格"
+type = "enum"
+options = ["small", "large"]
+default = "small"
+
+[[role]]
+id = "data"
+label = "数据节点"
+min = 2
+[[role.field]]
+key = "shard"
+label = "分片号"
+type = "int"
+required = true
+
+[[role]]
+id = "keeper"
+label = "协调节点"
+min = 1
+odd = true
+[[role.field]]
+key = "kid"
+label = "编号"
+type = "int"
+required = true
+unique = true
+
+[[probe]]
+id = "alive"
+label = "存活"
+script = "remote/alive.sh"
+
+[[step]]
+id = "push"
+label = "分发文件"
+action = "push"
+src = "remote"
+dest = "${BASE_DIR}/remote"
+
+[[step]]
+id = "start"
+label = "启动"
+on = ["data"]
+action = "run"
+script = "remote/start.sh"
+args = ["${HTTP_PORT}"]
+
+[[step]]
+id = "restart"
+label = "滚动重启"
+on = ["data"]
+mode = "rolling"
+action = "run"
+script = "remote/start.sh"
+precheck = "alive"
+gate = "alive"
+settle = 1
+
+[[step]]
+id = "upgrade"
+label = "换镜像"
+on = ["data"]
+action = "run"
+script = "remote/start.sh"
+args = ["${IMAGE}"]
+
+[[command]]
+id = "install"
+label = "安装"
+steps = ["push", "start"]
+
+[[command]]
+id = "restart"
+label = "滚动重启"
+steps = ["restart"]
+danger = true
+
+[[command]]
+id = "upgrade"
+label = "升级"
+steps = ["upgrade"]
+danger = true
+[[command.param]]
+key = "IMAGE"
+label = "新镜像"
+type = "string"
+required = true
+"#;
+
+    pub(crate) fn write_pack(toml: &str, files: &[(&str, &str)]) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("pack.toml"), toml).unwrap();
+        for (path, body) in files {
+            let p = dir.path().join(path);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, body).unwrap();
+        }
+        dir
+    }
+
+    fn demo() -> (tempfile::TempDir, Pack) {
+        let dir = write_pack(DEMO, &[("remote/alive.sh", "exit 0\n"), ("remote/start.sh", "echo start\n")]);
+        let pack = Pack::load(dir.path()).unwrap();
+        (dir, pack)
+    }
+
+    fn node(host: &str, roles: &[&str], fields: &[(&str, &str)]) -> NodeSpec {
+        NodeSpec { host: host.into(), roles: roles.iter().map(|r| r.to_string()).collect(), fields: fields.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect() }
+    }
+
+    #[test]
+    fn loads_a_valid_pack() {
+        let (_d, pack) = demo();
+        assert_eq!(pack.meta.id, "demo");
+        assert_eq!(pack.steps.len(), 4);
+        assert_eq!(pack.step("start").unwrap().mode, Mode::Parallel);
+        assert_eq!(pack.step("restart").unwrap().gate_timeout, 300);
+        assert_eq!(pack.field_columns(), ["shard", "kid"]);
+        assert_eq!(pack.secret_keys().into_iter().collect::<Vec<_>>(), ["ADMIN_PASSWORD"]);
+    }
+
+    /// 改坏清单里的一处，加载时要用中文指出来
+    #[test]
+    fn every_mistake_is_reported_in_plain_words() {
+        let cases: &[(&str, &str, &str)] = &[
+            ("id = \"demo\"", "id = \"Demo Pack\"", "[pack] id 只能用小写字母"),
+            ("key = \"BASE_DIR\"", "key = \"base_dir\"", "参数名只能用大写字母"),
+            ("key = \"BASE_DIR\"", "key = \"QIMEN_DIR\"", "留给引擎自己用"),
+            ("key = \"HTTP_PORT\"", "key = \"BASE_DIR\"", "参数名重复"),
+            ("default = \"8123\"", "default = \"abc\"", "默认值不合规——必须是整数"),
+            ("default = \"8123\"", "default = \"70000\"", "必须在 1～65535 之间"),
+            ("default = \"small\"", "default = \"huge\"", "只能是：small / large"),
+            ("options = [\"small\", \"large\"]", "", "enum 类型必须给出 options"),
+            ("generate = \"password:24\"", "generate = \"uuid\"", "generate 要写成"),
+            ("generate = \"password:24\"", "default = \"123456\"", "密码不能在清单里写默认值"),
+            ("script = \"remote/alive.sh\"", "script = \"remote/nope.sh\"", "包里没有文件「remote/nope.sh」"),
+            ("script = \"remote/alive.sh\"", "script = \"../../etc/passwd\"", "必须是包内的相对路径"),
+            ("on = [\"data\"]\naction = \"run\"\nscript = \"remote/start.sh\"\nargs = [\"${HTTP_PORT}\"]", "on = [\"nope\"]\naction = \"run\"\nscript = \"remote/start.sh\"", "角色 nope 没有定义"),
+            ("src = \"remote\"", "src = \"missing\"", "包里没有目录「missing\""),
+            ("dest = \"${BASE_DIR}/remote\"", "dest = \"relative/dir\"", "dest 必须是绝对路径"),
+            ("dest = \"${BASE_DIR}/remote\"", "dest = \"${NOPE}/x\"", "引用了不存在的参数 NOPE"),
+            ("dest = \"${BASE_DIR}/remote\"", "dest = \"/opt/${ADMIN_PASSWORD}\"", "密码类参数 ADMIN_PASSWORD 不能放进 args / dest"),
+            ("precheck = \"alive\"", "precheck = \"ghost\"", "precheck 指向的探测 ghost 没有定义"),
+            ("mode = \"rolling\"", "mode = \"serial\"", "gate 只在 mode = \"rolling\" 时有意义"),
+            ("steps = [\"push\", \"start\"]", "steps = [\"push\", \"boom\"]", "步骤 boom 没有定义"),
+            ("steps = [\"push\", \"start\"]", "steps = [\"push\", \"upgrade\"]", "步骤 upgrade 用到了参数 IMAGE，但这条命令没有定义它"),
+            ("steps = [\"restart\"]", "steps = []", "steps 不能为空"),
+        ];
+        for (from, to, want) in cases {
+            assert!(DEMO.contains(from), "测试用例过期了：{from}");
+            let dir = write_pack(&DEMO.replacen(from, to, 1), &[("remote/alive.sh", ""), ("remote/start.sh", "")]);
+            let err = Pack::load(dir.path()).err().unwrap_or_else(|| panic!("改成 {to} 应该报错")).to_string();
+            assert!(err.contains(want.trim_end_matches('"')), "改成 {to}：\n{err}\n应包含：{want}");
+        }
+        // 写错字段名不会被悄悄忽略
+        let dir = write_pack(&DEMO.replacen("settle = 1", "setle = 1", 1), &[("remote/alive.sh", ""), ("remote/start.sh", "")]);
+        let err = Pack::load(dir.path()).unwrap_err().to_string();
+        assert!(err.contains("setle"), "{err}");
+        // 没有 pack.toml
+        assert!(Pack::load(tempfile::tempdir().unwrap().path()).is_err());
+    }
+
+    #[test]
+    fn node_inventory_rules() {
+        let (_d, pack) = demo();
+        let good = vec![node("10.0.0.1", &["data", "keeper"], &[("shard", "1"), ("kid", "1")]), node("10.0.0.2", &["data"], &[("shard", "1")])];
+        assert_eq!(pack.check_nodes(&good), Vec::<String>::new());
+
+        let has = |nodes: &[NodeSpec], want: &str| {
+            let errs = pack.check_nodes(nodes);
+            assert!(errs.iter().any(|e| e.contains(want)), "{errs:?} 应包含 {want}");
+        };
+        has(&[], "还没有选节点");
+        has(&good[..1], "「数据节点」至少要 2 台，现在 1 台");
+        has(&[good[0].clone(), good[0].clone()], "出现了多次");
+        has(&[node("a", &[], &[])], "还没有指派角色");
+        has(&[node("a", &["proxy"], &[])], "没有角色 proxy");
+        has(&[node("a", &["data"], &[])], "必须填「分片号」");
+        has(&[node("a", &["data"], &[("shard", "x")])], "必须是非负整数");
+        // 协调节点必须奇数台、编号不能重复
+        let two = vec![node("a", &["data", "keeper"], &[("shard", "1"), ("kid", "1")]), node("b", &["data", "keeper"], &[("shard", "1"), ("kid", "1")])];
+        has(&two, "台数必须是奇数，现在 2 台");
+        has(&two, "「编号」重复：1");
+    }
+
+    #[test]
+    fn params_get_defaults_and_validation() {
+        let (_d, pack) = demo();
+        let input = |pairs: &[(&str, &str)]| pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<BTreeMap<_, _>>();
+        let ok = pack.resolve_params(Some("install"), &input(&[("ADMIN_PASSWORD", "s3cret-pass")])).unwrap();
+        assert_eq!(ok, [("BASE_DIR", "/opt/demo"), ("ADMIN_PASSWORD", "s3cret-pass"), ("HTTP_PORT", "8123"), ("TIER", "small")].map(|(k, v)| (k.to_string(), v.to_string())));
+
+        let errs = pack.resolve_params(Some("upgrade"), &input(&[("BASE_DIR", "relative"), ("HTTP_PORT", "0"), ("TIER", "x"), ("NOPE", "1")])).unwrap_err();
+        for want in ["「部署目录」必须是绝对路径", "「管理员密码」不能为空", "「端口」必须在 1～65535 之间", "「规格」只能是", "「新镜像」不能为空", "没有参数 NOPE"] {
+            assert!(errs.iter().any(|e| e.contains(want)), "{errs:?} 应包含 {want}");
+        }
+        // 命令自己的参数只在那条命令里有
+        let with = pack.resolve_params(Some("upgrade"), &input(&[("ADMIN_PASSWORD", "x"), ("IMAGE", "ch:25.8")])).unwrap();
+        assert!(with.contains(&("IMAGE".to_string(), "ch:25.8".to_string())));
+        assert!(pack.resolve_params(Some("install"), &input(&[("ADMIN_PASSWORD", "x"), ("IMAGE", "ch:25.8")])).is_err());
+    }
+
+    #[test]
+    fn substitution_never_leaves_a_placeholder_behind() {
+        let vars = vec![("A".to_string(), "1".to_string()), ("B_C".to_string(), "x y".to_string())];
+        assert_eq!(substitute("/opt/${A}/${B_C}/end", &vars).unwrap(), "/opt/1/x y/end");
+        assert_eq!(substitute("plain", &vars).unwrap(), "plain");
+        assert!(substitute("${NOPE}", &vars).is_err());
+        assert!(substitute("${A", &vars).is_err());
+        assert_eq!(placeholders("${A}-${B_C}-$X-${"), ["A", "B_C"]);
+    }
+}
