@@ -372,7 +372,7 @@ pub fn tunnel_forwarder(
 ) -> Forwarder {
     Arc::new(move |host: String, port: u16| {
         let (tunnels, tunnel_id, hops) = (tunnels.clone(), tunnel_id.clone(), hops.clone());
-        let ctx = ConnectCtx { session_id: session_id.clone(), known_hosts: known_hosts.clone(), asker: asker.clone(), save_secret: None, progress: Arc::new(|_: String| {}) };
+        let ctx = ConnectCtx { session_id: session_id.clone(), forwarded: None, known_hosts: known_hosts.clone(), asker: asker.clone(), save_secret: None, progress: Arc::new(|_: String| {}) };
         Box::pin(async move { tunnels.forward(&tunnel_id, &host, port, || connect_chain(&hops, &ctx)).await })
     })
 }

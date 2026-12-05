@@ -590,6 +590,7 @@ pub async fn db_connect(
             let hops = crate::ssh::manager::resolve_chain(&state, tid)?;
             let ctx = ConnectCtx {
                 session_id: format!("db-tunnel-{conn_id}"),
+                forwarded: None,
                 known_hosts: ssh.known_hosts.clone(),
                 asker: ssh.asker.clone(),
                 save_secret: None,

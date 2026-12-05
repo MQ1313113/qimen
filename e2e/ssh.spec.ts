@@ -151,3 +151,54 @@ test("端口转发：编辑器校验、保存，打开终端后显示转发状�
   await expectTerm(page, "端口转发 127.0.0.1:6380 → 127.0.0.1:6379 未启动");
   await page.screenshot({ path: "e2e/shots/9-forwards-status.png" });
 });
+
+test("远程转发与动态转发：连接设置里配置、校验；打开终端后显示状态和失败原因", async ({ page }) => {
+  const dlg = page.getByRole("dialog");
+  await page.getByTitle("新建连接").click();
+  await dlg.getByPlaceholder("例如：生产-订单库").fill("tunnel-web");
+  await dlg.getByPlaceholder("IP 或域名").fill("web.local");
+  // 远程转发：默认本机目标端口为空，保存时拦住
+  await dlg.getByRole("button", { name: "添加远程转发" }).click();
+  await dlg.getByPlaceholder("80").fill("");
+  await dlg.getByRole("button", { name: "保存" }).click();
+  await expect(dlg.getByText("第 1 条远程转发缺少本机目标（地址或端口）")).toBeVisible();
+  // 填上：服务器上 8080（故意和第二条重复）→ 本机 80
+  // 一行里是：地址下拉框、服务器端口、本机主机、本机端口
+  const r = dlg.locator('[aria-label="删除远程转发"]').first().locator("xpath=..");
+  await r.locator("input").nth(0).fill("8080");
+  await r.locator("input").nth(1).fill("127.0.0.1");
+  await r.locator("input").nth(2).fill("80");
+  // 再加一条：端口留空（服务器分配）→ 本机 3000
+  await dlg.getByRole("button", { name: "添加远程转发" }).click();
+  const r2 = dlg.locator('[aria-label="删除远程转发"]').nth(1).locator("xpath=..");
+  await r2.locator("input").nth(1).fill("127.0.0.1");
+  await r2.locator("input").nth(2).fill("3000");
+  // 第二条改成和第一条一样的服务器端口：提示重复
+  await r2.locator("input").nth(0).fill("8080");
+  await dlg.getByRole("button", { name: "保存" }).click();
+  await expect(dlg.getByText("远程转发中有重复的服务器端口")).toBeVisible();
+  await r2.locator("input").nth(0).fill("");
+  // 动态转发：勾上后默认 127.0.0.1:1080
+  await dlg.getByText(/启用 SOCKS5 代理/).click();
+  await expect(dlg.getByText("代理地址 socks5://127.0.0.1:1080")).toBeVisible();
+  await page.screenshot({ path: "e2e/shots/36-tunnel-settings.png" });
+  await dlg.getByRole("button", { name: "保存" }).click();
+  await expect(dlg).toBeHidden();
+  const saved = (await mock(page)).connections.find((c) => c.name === "tunnel-web")!;
+  expect(saved.options.remoteForwards).toEqual([
+    { bindHost: "127.0.0.1", bindPort: 8080, localHost: "127.0.0.1", localPort: 80 },
+    { bindHost: "127.0.0.1", bindPort: 0, localHost: "127.0.0.1", localPort: 3000 },
+  ]);
+  expect(saved.options.socks).toEqual({ bindHost: "127.0.0.1", bindPort: 1080 });
+
+  // 打开终端：状态条里三种转发都在；被占用的那条显示 ✕ 和原因
+  await page.getByRole("treeitem", { name: /tunnel-web/ }).dblclick();
+  await page.getByRole("button", { name: "接受并保存" }).click();
+  await expect(page.getByText("已连接", { exact: true })).toBeVisible();
+  const bar = page.locator("[data-pane-id]:visible");
+  await expect(bar.getByText("服务器 127.0.0.1:8080 → 本机 127.0.0.1:80")).toBeVisible();
+  await expect(bar.getByText("✕ 服务器 127.0.0.1:8080 → 本机 127.0.0.1:80")).toHaveAttribute("title", /端口被占用/);
+  await expect(bar.getByText("服务器 127.0.0.1:41000 → 本机 127.0.0.1:3000")).toBeVisible();
+  await expect(bar.getByText("SOCKS 1080")).toHaveAttribute("title", "本机 SOCKS5 代理：socks5://127.0.0.1:1080");
+  await page.screenshot({ path: "e2e/shots/37-tunnel-status.png" });
+});

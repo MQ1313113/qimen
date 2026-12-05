@@ -201,6 +201,25 @@
           error: i === 0 ? null : `本地端口 ${f.bindHost}:${f.bindPort} 已被占用`,
         })),
       });
+    // 远程转发 / SOCKS：服务器上监听的端口由「服务器分配」时给个假端口；端口 8080 模拟被占用
+    const remote = conn?.options?.remoteForwards ?? [];
+    const socks = conn?.options?.socks;
+    if (remote.length || socks) {
+      const items = [];
+      for (const f of remote) {
+        const busy = f.bindPort === 8080;
+        const serverPort = f.bindPort || 41000;
+        items.push({
+          label: `服务器 ${f.bindHost}:${serverPort} → 本机 ${f.localHost}:${f.localPort}`,
+          localPort: null,
+          error: busy ? `服务器无法在 ${f.bindHost}:${f.bindPort} 上监听：端口被占用` : null,
+          kind: "remote",
+          serverPort: busy ? null : serverPort,
+        });
+      }
+      if (socks) items.push({ label: `SOCKS5 ${socks.bindHost}:${socks.bindPort}`, localPort: socks.bindPort || 1080, error: null, kind: "socks", serverPort: null });
+      ev({ type: "forwards", items });
+    }
     ev({ type: "connected", route: host, banner: null });
     pushChannel(output, bytes(`Welcome to ${host}\r\n\x1b[32mroot@${host}\x1b[0m:~# `));
   }

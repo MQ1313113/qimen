@@ -55,6 +55,9 @@ pub type SecretSaver = Arc<dyn Fn(&str, SecretField, &str) + Send + Sync>;
 
 pub struct ConnectCtx {
     pub session_id: String,
+    /// 服务器转发回来的连接交给谁（远程转发）。连接时就要给：之后服务器每转来一个连接，
+    /// SSH 层的回调会直接问它。不设的话一律拒绝（默认拒绝比默认放行安全）
+    pub forwarded: Option<Arc<crate::tunnel::ForwardRouter>>,
     pub known_hosts: Arc<KnownHosts>,
     pub asker: Arc<dyn Asker>,
     pub save_secret: Option<SecretSaver>,
@@ -116,6 +119,7 @@ pub struct Client {
     host: String,
     port: u16,
     session_id: String,
+    forwarded: Option<Arc<crate::tunnel::ForwardRouter>>,
     known_hosts: Arc<KnownHosts>,
     asker: Arc<dyn Asker>,
     rejected: Arc<Mutex<Option<AppError>>>,
@@ -128,6 +132,24 @@ impl client::Handler for Client {
     async fn auth_banner(&mut self, banner: &str, _session: &mut client::Session) -> Result<(), Self::Error> {
         if let Ok(mut b) = self.banner.lock() {
             *b = Some(banner.to_string());
+        }
+        Ok(())
+    }
+
+    /// 远程转发：服务器上有连接进来时把它交出去（连本机目标）。没配置的时候拒绝
+    async fn server_channel_open_forwarded_tcpip(
+        &mut self,
+        channel: russh::Channel<russh::client::Msg>,
+        _connected_address: &str,
+        connected_port: u32,
+        _originator_address: &str,
+        _originator_port: u32,
+        reply: russh::client::ChannelOpenHandle,
+        _session: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        match &self.forwarded {
+            Some(router) => router.handle(channel, reply, connected_port),
+            None => reply.reject(russh::ChannelOpenFailure::AdministrativelyProhibited).await,
         }
         Ok(())
     }
@@ -225,6 +247,8 @@ pub async fn connect_chain(hops: &[HopSpec], ctx: &ConnectCtx) -> AppResult<Link
             host: hop.host.clone(),
             port: hop.port,
             session_id: ctx.session_id.clone(),
+            // 只有最后一跳（真正连的那台）才会把连接转回来
+            forwarded: if i + 1 == hops.len() { ctx.forwarded.clone() } else { None },
             known_hosts: ctx.known_hosts.clone(),
             asker: ctx.asker.clone(),
             rejected: rejected.clone(),

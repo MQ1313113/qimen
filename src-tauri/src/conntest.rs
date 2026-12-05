@@ -153,6 +153,7 @@ pub async fn connection_test(
     };
     let ctx = ConnectCtx {
         session_id: format!("conn-test-{test_id}"),
+        forwarded: None,
         known_hosts: ssh.known_hosts.clone(),
         asker: ssh.asker.clone(),
         save_secret: None,

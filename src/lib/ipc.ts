@@ -109,6 +109,26 @@ export interface ForwardStatus {
   label: string;
   localPort: number | null;
   error: string | null;
+  /** local / remote / socks */
+  kind: "local" | "remote" | "socks";
+  /** 远程转发：服务器上实际监听的端口 */
+  serverPort?: number | null;
+}
+
+/** 远程转发：在服务器上监听，转到本机 */
+export interface RemoteForwardSpec {
+  bindHost: string;
+  /** 0 = 服务器分配 */
+  bindPort: number;
+  localHost: string;
+  localPort: number;
+}
+
+/** 动态转发（SOCKS5） */
+export interface SocksSpec {
+  bindHost: string;
+  /** 0 = 随机分配 */
+  bindPort: number;
 }
 
 export type SessionEvent =

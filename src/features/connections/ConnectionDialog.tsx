@@ -9,6 +9,8 @@ import type {
   DriverMode,
   Env,
   ForwardSpec,
+  RemoteForwardSpec,
+  SocksSpec,
   Group,
   SecretField,
 } from "../../lib/ipc";
@@ -19,6 +21,7 @@ import { useConnections, type SecretChanges } from "../../stores/connections";
 import { usePrompts } from "../../stores/prompts";
 import { PromptHost } from "../ssh/PromptDialogs";
 import { ForwardsEditor } from "./ForwardsEditor";
+import { RemoteForwardsEditor, SocksEditor } from "./RemoteForwards";
 
 type Options = Record<string, unknown>;
 
@@ -126,6 +129,15 @@ export function ConnectionDialog({ target, onClose }: { target: ConnectionDialog
       if (meta.layout === "ssh" && badForward >= 0) return `第 ${badForward + 1} 条端口转发缺少远程主机或端口`;
       const ports = forwards.filter((f) => f.bindPort).map((f) => `${f.bindHost}:${f.bindPort}`);
       if (new Set(ports).size !== ports.length) return "端口转发中有重复的本地端口";
+      if (meta.layout === "ssh") {
+        const remote = (options.remoteForwards as RemoteForwardSpec[] | undefined) ?? [];
+        const bad = remote.findIndex((f) => !f.localPort || !f.localHost);
+        if (bad >= 0) return `第 ${bad + 1} 条远程转发缺少本机目标（地址或端口）`;
+        const keys = remote.filter((f) => f.bindPort).map((f) => `${f.bindHost}:${f.bindPort}`);
+        if (new Set(keys).size !== keys.length) return "远程转发中有重复的服务器端口";
+        const socks = options.socks as SocksSpec | null | undefined;
+        if (socks && socks.bindPort === 0 && socks.bindHost !== "127.0.0.1" && socks.bindHost !== "0.0.0.0") return "SOCKS 代理的监听地址无效";
+      }
     }
 
     return {
@@ -337,6 +349,22 @@ export function ConnectionDialog({ target, onClose }: { target: ConnectionDialog
                   onChange={(v) => setOpt("forwards", v)}
                 />
                 <span className="text-[11px] text-muted">打开终端时自动建立，关闭终端时停止。本地端口留空则自动分配。</span>
+              </div>
+            </div>
+            <div className="mb-2.5 grid grid-cols-[96px_1fr] items-start gap-2">
+              <span className="pt-1.5 text-right text-[12px] text-muted">远程转发</span>
+              <div className="flex flex-col gap-1">
+                <RemoteForwardsEditor
+                  value={opt<RemoteForwardSpec[]>("remoteForwards", [])}
+                  onChange={(v) => setOpt("remoteForwards", v)}
+                />
+                <span className="text-[11px] text-muted">在服务器上开一个端口，连到它的连接会转到本机。服务器上的端口留空则由服务器分配。</span>
+              </div>
+            </div>
+            <div className="mb-2.5 grid grid-cols-[96px_1fr] items-start gap-2">
+              <span className="pt-1.5 text-right text-[12px] text-muted">动态转发</span>
+              <div>
+                <SocksEditor value={opt<SocksSpec | null>("socks", null) || null} onChange={(v) => setOpt("socks", v)} />
               </div>
             </div>
           </>

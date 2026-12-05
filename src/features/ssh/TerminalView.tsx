@@ -494,10 +494,25 @@ export function TerminalView({
             className={`selectable rounded px-1.5 py-0.5 font-mono ${
               f.error ? "bg-danger/15 text-danger" : "bg-green-500/15 text-green-700 dark:text-green-400"
             }`}
-            title={f.error ?? `本机端口 ${f.localPort} 已转发到服务器侧的 ${f.label.split(" → ")[1]}`}
+            title={
+              f.error ??
+              (f.kind === "remote"
+                ? `服务器上的端口${f.serverPort ? ` ${f.serverPort}` : ""} 已转发到本机`
+                : f.kind === "socks"
+                  ? `本机 SOCKS5 代理：socks5://127.0.0.1:${f.localPort}`
+                  : `本机端口 ${f.localPort} 已转发到服务器侧的 ${f.label.split(" → ")[1]}`)
+            }
           >
             {f.error ? "✕ " : ""}
-            {f.localPort ? f.label.replace(/:\d+ →/, `:${f.localPort} →`) : f.label}
+            {f.kind === "remote"
+              ? f.label
+              : f.kind === "socks"
+                ? f.localPort
+                  ? `SOCKS ${f.localPort}`
+                  : f.label
+                : f.localPort
+                  ? f.label.replace(/:\d+ →/, `:${f.localPort} →`)
+                  : f.label}
           </span>
         ))}
         <span className="ml-auto flex items-center gap-1">

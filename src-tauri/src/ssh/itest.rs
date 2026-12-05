@@ -125,6 +125,7 @@ pub(crate) fn env() -> Env {
 pub(crate) fn ctx(env: &Env, asker: Arc<ScriptedAsker>) -> ConnectCtx {
     ConnectCtx {
         session_id: "test".into(),
+        forwarded: None,
         known_hosts: env.kh.clone(),
         asker,
         save_secret: None,
@@ -914,4 +915,142 @@ async fn test_connection_probe() {
     assert!(probe_ssh(&[hop("srv", s.port, key_auth("ed25519_plain", None))], &ctx(&e, asker)).await.is_err());
     let asker = Arc::new(ScriptedAsker::new(vec![]));
     assert!(probe_ssh(&[hop("srv", free_port(), key_auth("ed25519_plain", None))], &ctx(&e, asker)).await.is_err());
+}
+
+// ---------------- 远程转发 / 动态转发（SOCKS5） ----------------
+
+/// 等某个条件成立。必须异步等待：要等的事情（转发取消、监听关闭）由本进程的异步任务完成，
+/// 测试运行时是单线程的，同步阻塞着等，那些任务根本没机会跑
+async fn wait_async(what: &str, secs: u64, mut ok: impl FnMut() -> bool) {
+    for _ in 0..secs * 20 {
+        if ok() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("等待超时：{what}");
+}
+
+#[tokio::test]
+#[ignore]
+async fn remote_forward_listens_on_the_server_and_reaches_local() {
+    use crate::tunnel::{ForwardRouter, start_remote_forward};
+    let echo = echo_server().await;
+    let s = sshd("", "ed25519");
+    let e = env();
+    let router = ForwardRouter::new();
+    let mut c = ctx(&e, Arc::new(ScriptedAsker::new(vec![accept(true)])));
+    c.forwarded = Some(router.clone());
+    let link = Arc::new(connect_chain(&[hop("srv", s.port, key_auth("ed25519_plain", None))], &c).await.unwrap());
+
+    // 让服务器分配端口：真正连的是服务器上那个端口，数据回到本机的 echo 服务
+    let f = start_remote_forward(link.clone(), "127.0.0.1", 0, "127.0.0.1", echo, &router).await.unwrap();
+    assert_ne!(f.server_port, 0);
+    assert_eq!(roundtrip(f.server_port as u16, b"hello-remote").await, b"hello-remote");
+    // 多个连接同时走
+    let (a, b) = tokio::join!(roundtrip(f.server_port as u16, b"aaaa"), roundtrip(f.server_port as u16, b"bbbb"));
+    assert_eq!((a, b), (b"aaaa".to_vec(), b"bbbb".to_vec()));
+
+    // 指定端口：服务器就监听那个端口
+    let wanted = free_port();
+    let f2 = start_remote_forward(link.clone(), "127.0.0.1", wanted as u32, "127.0.0.1", echo, &router).await.unwrap();
+    assert_eq!(f2.server_port, wanted as u32);
+    assert_eq!(roundtrip(wanted, b"fixed").await, b"fixed");
+
+    // 本机目标不可达：这条连接被关掉，但转发本身还在（下一个连接能正常走）
+    let dead = free_port();
+    let f3 = start_remote_forward(link.clone(), "127.0.0.1", 0, "127.0.0.1", dead, &router).await.unwrap();
+    assert!(tokio::time::timeout(Duration::from_secs(10), async {
+        use tokio::io::AsyncReadExt;
+        let mut tcp = tokio::net::TcpStream::connect(("127.0.0.1", f3.server_port as u16)).await.unwrap();
+        let mut one = [0u8; 1];
+        matches!(tcp.read(&mut one).await, Ok(0) | Err(_))
+    })
+    .await
+    .unwrap());
+
+    // 丢掉句柄：服务器停止监听
+    let random_port = f.server_port as u16;
+    drop(f);
+    drop(f3);
+    wait_async("服务器停止监听", 10, || std::net::TcpStream::connect(("127.0.0.1", random_port)).is_err()).await;
+    // 另一个还在
+    assert_eq!(roundtrip(wanted, b"still").await, b"still");
+    drop(f2);
+    wait_async("第二个也停了", 10, || std::net::TcpStream::connect(("127.0.0.1", wanted)).is_err()).await;
+
+    // 服务器不允许端口转发：说清楚原因
+    let locked = sshd("AllowTcpForwarding no", "ed25519");
+    let e2 = env();
+    let mut c2 = ctx(&e2, Arc::new(ScriptedAsker::new(vec![accept(true)])));
+    c2.forwarded = Some(router.clone());
+    let link2 = Arc::new(connect_chain(&[hop("srv", locked.port, key_auth("ed25519_plain", None))], &c2).await.unwrap());
+    let err = start_remote_forward(link2, "127.0.0.1", 0, "127.0.0.1", echo, &router).await.err().unwrap().to_string();
+    assert!(err.contains("AllowTcpForwarding") || err.contains("禁止"), "{err}");
+}
+
+#[tokio::test]
+#[ignore]
+async fn socks5_tunnels_through_the_ssh_connection() {
+    use crate::tunnel::start_socks;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let s = sshd("", "ed25519");
+    let e = env();
+    let link = Arc::new(connect_chain(&[hop("srv", s.port, key_auth("ed25519_plain", None))], &ctx(&e, Arc::new(ScriptedAsker::new(vec![accept(true)])))).await.unwrap());
+    let socks = start_socks(link.clone(), "127.0.0.1", 0).await.unwrap();
+    let port = socks.local_addr.port();
+
+    // 完整的一次 SOCKS5：握手、CONNECT 到服务器自己的 22 端口（域名地址），拿到 SSH banner
+    let mut tcp = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    tcp.write_all(&[5, 2, 0, 1]).await.unwrap();
+    let mut method = [0u8; 2];
+    tcp.read_exact(&mut method).await.unwrap();
+    assert_eq!(method, [5, 0]);
+    let mut req = vec![5, 1, 0, 3, 9];
+    req.extend(b"localhost");
+    req.extend((s.port).to_be_bytes());
+    tcp.write_all(&req).await.unwrap();
+    let mut ok = [0u8; 10];
+    tcp.read_exact(&mut ok).await.unwrap();
+    assert_eq!(ok[0], 5);
+    assert_eq!(ok[1], 0, "应该连上了");
+    let mut banner = [0u8; 8];
+    tokio::time::timeout(Duration::from_secs(10), tcp.read_exact(&mut banner)).await.unwrap().unwrap();
+    assert!(banner.starts_with(b"SSH-2.0"));
+
+    // 目标不可达：回「连接失败」
+    let dead = free_port();
+    let mut tcp = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    tcp.write_all(&[5, 1, 0]).await.unwrap();
+    let mut method = [0u8; 2];
+    tcp.read_exact(&mut method).await.unwrap();
+    let mut req = vec![5, 1, 0, 1, 127, 0, 0, 1];
+    req.extend((dead).to_be_bytes());
+    tcp.write_all(&req).await.unwrap();
+    let mut reply = [0u8; 10];
+    tcp.read_exact(&mut reply).await.unwrap();
+    assert_eq!(reply[1], 5, "应为「连接被拒」");
+
+    // 只提供用户名密码认证的客户端：拒绝
+    let mut tcp = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    tcp.write_all(&[5, 1, 2]).await.unwrap();
+    let mut method = [0u8; 2];
+    tcp.read_exact(&mut method).await.unwrap();
+    assert_eq!(method, [5, 0xFF]);
+
+    // 不支持的命令（BIND）：回 7
+    let mut tcp = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    tcp.write_all(&[5, 1, 0]).await.unwrap();
+    let mut method = [0u8; 2];
+    tcp.read_exact(&mut method).await.unwrap();
+    let req = vec![5, 2, 0, 1, 127, 0, 0, 1, 0, 22];
+    tcp.write_all(&req).await.unwrap();
+    let mut reply = [0u8; 10];
+    tcp.read_exact(&mut reply).await.unwrap();
+    assert_eq!(reply[1], 7);
+
+    // 丢掉句柄：本地停止监听
+    drop(socks);
+    wait_async("SOCKS 停止监听", 10, || std::net::TcpStream::connect(("127.0.0.1", port)).is_err()).await;
 }

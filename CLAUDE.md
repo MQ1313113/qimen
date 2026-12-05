@@ -8,7 +8,7 @@
 - 用户要求：技术和功能实现都要「**最好、最兼容、最稳定**」。选型时优先兼容老服务端、优先稳定版本。
 - 交互参考：SSH 学 Xshell / MobaXterm；数据库和 Redis 学 Navicat / TablePlus。
 - 完整方案见 `docs/design.md`（当前 v0.6）。里程碑：M0 骨架 ✅ → M1 SSH ✅（终端 / 端口转发 / SFTP / 分屏 / rz-sz / 导入 / 备份 / 设置页）→ M2 Redis → M3 DB 第一批 → M4 DB 第二批 + JDBC 桥 → M5 打磨。
-- M1 收尾时用户点名补齐的功能已全部完成（2026-12-01）；多会话命令广播和命令片段已完成（2026-12-05）。M5 剩余：会话恢复、远程 / 动态转发、签名公证、自动更新。
+- M1 收尾时用户点名补齐的功能已全部完成（2026-12-01）；多会话命令广播和命令片段已完成（2026-12-05）；远程转发（服务器上监听 → 本机）和动态转发（本地 SOCKS5）已完成（2026-12-05）。M5 剩余：会话恢复、签名公证、自动更新。
 - M2 Redis：单机模式已可用（键树 / 类型化编辑 / 命令行 / 经 SSH 隧道，2026-12-01）。第一批体验功能已补（新建键、JSON 格式化、右键菜单、TTL 倒计时、大 key 截断提示与字段筛选、按模式批量删除、命令行补全、生产保护、MEMORY USAGE）。**集群和哨兵已支持（2026-12-05，在本机真实的哨兵组和 3 主 3 从集群上测过，含故障切换）**。**INFO 监控面板和慢日志已完成（2026-12-05，`redis/monitor.rs` + `src/features/redis/Monitor.tsx`）**：按数据节点取（`Backend::on_each_node`，集群是每个主节点），某个节点取不到只影响它自己那一行；指标换算在前端做；清空慢日志在生产连接上要确认。**Pub/Sub、值解码器、TLS 自定义证书已完成（2026-12-05）**；MONITOR、Protobuf 解码、读从节点还没做。
 - M3 数据库第一批代码已收齐（2026-12-02）：框架 + **MySQL / MariaDB、ClickHouse、PostgreSQL / 人大金仓、SQLite、SQL Server 已可用**（对象树、数据网格排序 / 分页 / 筛选、结构页、SQL 编辑器 CodeMirror 6、多结果集、取消、历史、只读模式、生产保护）。PostgreSQL 走 PG 协议（PKG 驱动 + rustls），一个连接绑定一个库，「库」列表展示的是该库下的 schema；DDL 由系统目录拼出（PG 没有 SHOW CREATE TABLE）。SQL Server 走 TDS 协议（tiberius + 系统 TLS 库），**还没在真实 SQL Server 上跑过集成测试**（本机无 Docker，测试用 `QIMEN_MSSQL=host,port,user,password[,db]` 指向现成服务器）；**行内编辑、导出（CSV / Excel / SQL）、导入 CSV、表设计器（含新建表）、查询收藏、对象列表页已完成（2026-12-05）**；外键 / 主键变更 / 列顺序留后。查询收藏存在配置库 `query_favorites` 表（迁移 v3，按连接、连接删除时级联删），**不在 `.qimen-backup` 备份里**（查询历史也不在）。
 - **M3.5 部署编排（脚本已入库并修过缺陷；下一步是真机验证，之后才做引擎）**：五套集群部署脚本在仓库 `cluster/`（ClickHouse、EMQX、MQ〔Kafka / RocketMQ / RabbitMQ〕、MySQL、Redis）。`cluster/*.tar.gz` 是用户给的原始压缩包，**不要改**（离线回归拿它做对照）；用户自己的原件在 `../服务器底座脚本构建/服务器底座脚本构建/`。2026-12-05 已逐个修缺陷，并配了离线回归 `cluster/tests/run-all.sh`（不连任何主机）。**五套都还没在真实 Linux 节点上跑过**：需要用户提供 3～4 台测试机（本机 Docker 不可用）。方案是「部署包 + 通用引擎」（见 `docs/design.md` §5.5，v0.6 已按实际代码修订）：控制机侧逻辑用 Rust 重做（Windows 可用、复用 russh / 凭据库 / 跳板），节点侧保持 bash 并**在节点上渲染**（目前只有 MySQL 是节点渲染，其余四套迁移时要把渲染代码挪到节点侧）；后续新增产品只写 `pack.toml` + 节点脚本，不改 Rust。首批包顺序 ClickHouse → EMQX / MQ → Redis → MySQL。`cluster/` 目前没有提交进 git（是否提交待用户决定）。
@@ -65,6 +65,13 @@ npm run build:mac          # macOS Universal .app + .dmg
 - russh：加密后端用 `ring`（不用 aws-lc-rs，Windows 不需装 CMake/NASM）；russh-sftp 开 `raw-string`（路径按字节，GBK 文件名才正确）。
 - 私钥：`ssh::client::decode_key` 先交给 russh，失败再经 `keyfix` 把显式曲线参数的 ECDSA PKCS#8 转标准格式。
 - 分屏：所有 SSH 窗格由 `PaneLayer` 在同一层渲染、key 固定为窗格 ID；标签只决定窗格的位置和可见性。合并 / 拆出标签时窗格不卸载、会话不重连。**不要**改回按标签分别渲染。
+- 远程转发 / 动态转发（`tunnel/mod.rs` 的 `ForwardRouter` / `start_remote_forward` / `start_socks`，2026-12-05）：
+  - 远程转发要在**连接时**把 `ForwardRouter` 交给 SSH 层（`ConnectCtx.forwarded` 只给最后一跳），服务器之后转来的连接走 Handler 的 `server_channel_open_forwarded_tcpip` → 路由器按服务器端口找到本机目标。没配置的一律拒绝（默认拒绝比默认放行安全）。
+  - **先连本机目标，连上了才接受通道**；连不上直接 `reject(ConnectFailed)`，客户端立刻断开。反过来（先接受再默默丢掉）客户端会一直等——这是踩过的坑。
+  - 取消：`RemoteForward` 丢弃时先从路由器摘掉，再异步 `cancel_tcpip_forward`。测试里等这件事必须用异步等待（测试运行时单线程，同步阻塞会让任务根本没机会跑）。
+  - OpenSSH 对「不允许转发」和「绑定失败」都只回一句笼统的拒绝，`start_remote_forward` 里按经验归类成中文说明。
+  - SOCKS5：只做 CONNECT + 无认证（不实现 BIND / UDP 中转；客户端只给用户名密码认证时回 0xFF）；域名原样交给服务器解析（内网域名也能用）；IPv6 按 RFC 5952 压缩写法。协议解析是纯函数（`tunnel::socks`），有单元测试。
+  - 连接设置里是 `options.remoteForwards`（数组）和 `options.socks`（对象或 null）。
 - 多终端广播（`src/features/ssh/broadcast.ts` + `ComposeBar.tsx`，2026-12-05）：每个终端窗格挂载时登记一个「发送口」，广播就是对范围内每个已连接的窗格各调一次，直接写进各自的会话（不经过别的终端的输入处理，不会来回转发）。撰写栏（标签栏右侧的喇叭按钮 / `mod+shift+b`）发整条命令；「同步键盘输入」在 `term.onData` 里转发按键。几条不能破的规则：**关掉撰写栏一定停止同步**（看不到开关时不能还在往别的终端发）；范围内的窗格要有红框和标记；发到多个终端且含生产环境、或打开同步时范围里有生产环境，都要先确认；`isTerminalReport()` 挑出终端自己回给程序的应答（设备属性、光标位置、焦点、OSC / DCS、鼠标上报）不转发，否则别的终端里会出现乱码——xterm 的这些应答和键盘输入走同一个出口。命令片段存配置库 `snippets` 表（迁移 v4，全局的），也不在 `.qimen-backup` 里。
 - 终端焦点：任何「把焦点还给终端」的逻辑都要先过 `userTypingElsewhere()`，否则会抢走快速连接栏 / 对话框里的输入（曾导致间歇性 UI 测试失败）。
 - 弹框（`Prompt`）新增类型时三处同步：`ssh/prompt.rs`、`lib/ipc.ts` 的 `Prompt`、`PromptDialogs.tsx` 的 switch。

@@ -85,6 +85,23 @@ impl SshManager {
 }
 
 /// 连接设置里的端口转发列表；格式不对的条目跳过
+/// 连接设置里的远程转发（存于 options.remoteForwards）
+fn remote_forward_specs(c: &Connection) -> Vec<crate::tunnel::RemoteForwardSpec> {
+    c.options
+        .get("remoteForwards")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|x| serde_json::from_value(x.clone()).ok()).collect())
+        .unwrap_or_default()
+}
+
+fn socks_spec(c: &Connection) -> Option<crate::tunnel::SocksSpec> {
+    let v = c.options.get("socks")?;
+    if v.is_null() || v == &serde_json::Value::Bool(false) {
+        return None;
+    }
+    serde_json::from_value(v.clone()).ok().filter(|s: &crate::tunnel::SocksSpec| s.bind_port != 0)
+}
+
 fn forward_specs(c: &Connection) -> Vec<ForwardSpec> {
     c.options
         .get("forwards")
@@ -187,12 +204,12 @@ pub async fn ssh_open(
     rows: u32,
     output: IpcChannel<InvokeResponseBody>,
 ) -> AppResult<()> {
-    let (hops, encoding, forwards) = match &target {
+    let (hops, encoding, forwards, remote_forwards, socks) = match &target {
         OpenTarget::Saved { conn_id } => {
             let hops = resolve_chain(&state, conn_id)?;
             let c = state.store()?.get_connection(conn_id)?;
             let enc = opt_str(&c, "encoding");
-            (hops, if enc.is_empty() { "UTF-8".to_string() } else { enc }, forward_specs(&c))
+            (hops, if enc.is_empty() { "UTF-8".to_string() } else { enc }, forward_specs(&c), remote_forward_specs(&c), socks_spec(&c))
         }
         OpenTarget::Adhoc { host, port, username } => {
             if host.trim().is_empty() {
@@ -207,7 +224,7 @@ pub async fn ssh_open(
                 auth: AuthSpec::Password { saved: None },
                 keepalive_secs: DEFAULT_KEEPALIVE_SECS,
             };
-            (vec![hop], "UTF-8".to_string(), Vec::new())
+            (vec![hop], "UTF-8".to_string(), Vec::new(), Vec::new(), None)
         }
     };
 
@@ -225,8 +242,11 @@ pub async fn ssh_open(
         }
     });
     let progress_events = events.clone();
+    // 远程转发：连接时就给 SSH 层这个路由器，服务器转回来的连接由它连到本机目标
+    let router = tunnel::ForwardRouter::new();
     let ctx = ConnectCtx {
         session_id: session_id.clone(),
+        forwarded: Some(router.clone()),
         known_hosts: ssh.known_hosts.clone(),
         asker: ssh.asker.clone(),
         save_secret: Some(save_secret),
@@ -250,6 +270,7 @@ pub async fn ssh_open(
     // 内层 panic 或被中止（用户在连接阶段关闭标签）都只影响本会话。
     let inner = tokio::spawn({
         let (events, flow, link_slot) = (events.clone(), flow.clone(), link_slot.clone());
+        let (router, remote_forwards, socks) = (router.clone(), remote_forwards.clone(), socks.clone());
         async move {
             let link = match client::connect_chain(&hops, &ctx).await {
                 Ok(l) => Arc::new(l),
@@ -259,16 +280,43 @@ pub async fn ssh_open(
                 *s = Some(link.clone());
             }
             // 端口转发与会话同生命周期：_running 在会话结束时丢弃，监听随之关闭
-            let _running = if forwards.is_empty() {
-                Vec::new()
+            let (mut running, mut items) = if forwards.is_empty() {
+                (Vec::new(), Vec::new())
             } else {
-                let (running, items) = tunnel::start_forwards(link.clone(), &forwards).await;
-                for it in items.iter().filter(|i| i.error.is_some()) {
-                    tracing::warn!("端口转发 {} 启动失败：{:?}", it.label, it.error);
-                }
-                events(SessionEvent::Forwards { items });
-                running
+                tunnel::start_forwards(link.clone(), &forwards).await
             };
+            // 远程转发（服务器上监听 → 本机）和动态转发（本地 SOCKS5）
+            let mut remote = Vec::new();
+            if !remote_forwards.is_empty() {
+                let (r, s) = tunnel::start_remote_forwards(link.clone(), &remote_forwards, &router).await;
+                remote = r;
+                items.extend(s);
+            }
+            let _socks = match &socks {
+                None => None,
+                Some(sp) => {
+                    let label = sp.label();
+                    match tunnel::start_socks(link.clone(), sp.bind_host.trim(), sp.bind_port).await {
+                        Ok(f) => {
+                            items.push(tunnel::ForwardStatus { label, local_port: Some(f.local_addr.port()), error: None, kind: "socks".into(), server_port: None });
+                            Some(f)
+                        }
+                        Err(e) => {
+                            items.push(tunnel::ForwardStatus { label, local_port: None, error: Some(e.to_string()), kind: "socks".into(), server_port: None });
+                            None
+                        }
+                    }
+                }
+            };
+            for it in items.iter().filter(|i| i.error.is_some()) {
+                tracing::warn!("端口 / 转发 {} 启动失败：{:?}", it.label, it.error);
+            }
+            if !items.is_empty() {
+                events(SessionEvent::Forwards { items });
+            }
+            // 远程转发的句柄也要活到会话结束（丢弃时会请服务器停止监听）
+            let _remote = remote;
+            running.append(&mut Vec::new());
             let r = session::run_shell(link.clone(), opts, output, events, flow, rx).await;
             link.disconnect().await;
             r
