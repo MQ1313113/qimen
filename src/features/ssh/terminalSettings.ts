@@ -19,6 +19,8 @@ export interface TerminalSettings {
   rightClickPaste: boolean;
   /** 关闭已连接的标签前确认 */
   confirmClose: boolean;
+  /** 重启后恢复上次打开的标签（只恢复标签和连接，不恢复终端里的历史输出） */
+  restoreSessions: boolean;
   themeMode: ThemeMode;
   palette: PaletteId;
 }
@@ -37,6 +39,7 @@ export const DEFAULT_SETTINGS: TerminalSettings = {
   copyOnSelect: false,
   rightClickPaste: false,
   confirmClose: true,
+  restoreSessions: true,
   themeMode: "system",
   palette: "default",
 };

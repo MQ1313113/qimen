@@ -32,6 +32,26 @@ export interface Tab {
   focusedPane: string;
 }
 
+/** 会话恢复用的快照（存 localStorage）：只存标签的结构和连接，不存任何输出 */
+export type LayoutTemplate = { type: "leaf"; i: number } | { type: "split"; dir: "row" | "col"; ratio: number; a: LayoutTemplate; b: LayoutTemplate };
+export interface TabsSnapshot {
+  v: 1;
+  activeIndex: number;
+  tabs: { connIds: string[]; layout: LayoutTemplate }[];
+}
+
+const SNAP_KEY = "qimen.tabs.snapshot";
+
+function templateOf(layout: Layout, order: string[]): LayoutTemplate {
+  if (layout.type === "leaf") return { type: "leaf", i: order.indexOf(layout.paneId) };
+  return { type: "split", dir: layout.dir, ratio: layout.ratio, a: templateOf(layout.a, order), b: templateOf(layout.b, order) };
+}
+
+function layoutOf(t: LayoutTemplate, ids: string[]): Layout {
+  if (t.type === "leaf") return { type: "leaf", paneId: ids[t.i] };
+  return { type: "split", dir: t.dir, ratio: t.ratio, a: layoutOf(t.a, ids), b: layoutOf(t.b, ids) };
+}
+
 interface TabsState {
   tabs: Tab[];
   activeId: string | null;
@@ -66,6 +86,26 @@ interface TabsState {
   /** 当前标签里按顺序切到下一个 / 上一个窗格 */
   cycleFocus: (delta: 1 | -1) => void;
   setRatio: (tabId: string, path: number[], ratio: number) => void;
+
+  /** 当前打开的标签 → 快照（只含已保存的连接；快速连接的密码可能没存，不恢复） */
+  snapshot: () => TabsSnapshot | null;
+  /** 按快照重建标签（新的窗格 / 标签 ID，连接保持不变，挂载后自动重连） */
+  restore: (snap: TabsSnapshot) => void;
+}
+
+/** 读取上次的快照；没有或格式不对时返回 null */
+export function loadSnapshot(): TabsSnapshot | null {
+  try {
+    const v = JSON.parse(localStorage.getItem(SNAP_KEY) ?? "null") as TabsSnapshot | null;
+    if (!v || v.v !== 1 || !Array.isArray(v.tabs)) return null;
+    return v;
+  } catch {
+    return null;
+  }
+}
+
+export function clearSnapshot() {
+  localStorage.removeItem(SNAP_KEY);
 }
 
 let seq = 0;
@@ -302,5 +342,50 @@ export const useTabs = create<TabsState>((set, get) => {
     },
 
     setRatio: (tabId, path, ratio) => patchTab(tabId, (tab) => ({ ...tab, layout: setRatioAt(tab.layout, path, ratio) })),
+
+    snapshot: () => {
+      const { tabs, activeId } = get();
+      const out: TabsSnapshot["tabs"] = [];
+      for (const t of tabs) {
+        const order = paneOrder(t.layout);
+        const connIds = order.map((id) => t.panes[id]?.connId ?? null);
+        // 有快速连接（或连接已删除）的标签不存：恢复时连不上，还会丢标签
+        if (connIds.some((c) => !c)) continue;
+        out.push({ connIds: connIds as string[], layout: templateOf(t.layout, order) });
+      }
+      if (out.length === 0) return null;
+      const activeIndex = tabs.findIndex((t) => t.id === activeId);
+      return { v: 1, activeIndex: Math.max(0, activeIndex), tabs: out };
+    },
+
+    restore: (snap) => {
+      const tabs: Tab[] = snap.tabs.map((t) => {
+        const panes: Record<string, Pane> = {};
+        const ids = t.connIds.map((connId) => {
+          const p: Pane = { id: newId("pane"), connId, status: "idle" };
+          panes[p.id] = p;
+          return p.id;
+        });
+        return { id: newId("tab"), connId: t.connIds[0] ?? null, panes, layout: layoutOf(t.layout, ids), focusedPane: ids[0] };
+      });
+      if (tabs.length === 0) return;
+      set({ tabs, activeId: tabs[Math.min(snap.activeIndex, tabs.length - 1)]?.id ?? null });
+    },
   };
+});
+
+// ---------------- 会话恢复：把打开的标签记下来 ----------------
+
+let saveTimer: ReturnType<typeof setTimeout> | undefined;
+useTabs.subscribe(() => {
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(() => {
+    if (!useSettings.getState().terminal.restoreSessions) {
+      clearSnapshot();
+      return;
+    }
+    const snap = useTabs.getState().snapshot();
+    if (snap) localStorage.setItem(SNAP_KEY, JSON.stringify(snap));
+    else localStorage.removeItem(SNAP_KEY);
+  }, 300);
 });

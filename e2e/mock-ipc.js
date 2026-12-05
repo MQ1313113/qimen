@@ -43,6 +43,18 @@
   };
   let n = 0;
   const id = () => `id-${++n}`;
+  // 连接 / 分组 / 凭据存在 localStorage 里：真实的配置库刷新后还在，测试「重启后恢复标签」要能重建同样的连接
+  const DB_KEY = "__QIMEN_MOCK_DB__";
+  try {
+    const saved = JSON.parse(localStorage.getItem(DB_KEY) ?? "null");
+    if (saved) {
+      db.groups = saved.groups ?? [];
+      db.connections = saved.connections ?? [];
+      db.secrets = saved.secrets ?? {};
+      n = saved.n ?? 0;
+    }
+  } catch {}
+  const persist = () => localStorage.setItem(DB_KEY, JSON.stringify({ groups: db.groups, connections: db.connections, secrets: db.secrets, n }));
   const err = (code, message) => Promise.reject({ code, message });
   // 表设计的 SQL（只为让界面测试能核对「预览里出现了什么」，不追求和后端逐字一致）
   const colSql = (c) => `\`${c.name}\` ${c.typeName}${c.nullable && !c.primary ? " NULL" : " NOT NULL"}${c.default ? ` DEFAULT ${c.default}` : ""}${c.autoIncrement ? " AUTO_INCREMENT" : ""}${c.comment ? ` COMMENT '${c.comment}'` : ""}`;
@@ -956,7 +968,9 @@
       // Channel 参数按 Tauri 的序列化方式转成 "__CHANNEL__:id"
       const a = { ...(args || {}) };
       for (const [k, v] of Object.entries(a)) if (v && typeof v === "object" && "toJSON" in v && v.id) a[k] = v.toJSON();
-      return h(a);
+      const r = await h(a);
+      if (/connection|group|backup|import/.test(cmd)) persist();
+      return r;
     },
   };
 })();

@@ -10,12 +10,13 @@ import { SettingsDialog } from "./features/settings/SettingsDialog";
 import { TabArea } from "./features/tabs/TabArea";
 import { formatShortcut, inTerminal, useShortcuts } from "./lib/shortcuts";
 import { useConnections } from "./stores/connections";
-import { useTabs } from "./stores/tabs";
+import { loadSnapshot, useTabs } from "./stores/tabs";
+import { useSettings } from "./stores/settings";
 
 const SIDEBAR_KEY = "qimen.sidebarWidth";
 
 export default function App() {
-  const { load, connections, toast, setToast } = useConnections();
+  const { load, connections, loaded, toast, setToast } = useConnections();
   const tabs = useTabs();
   const [quickOpen, setQuickOpen] = useState(false);
   const [newConn, setNewConn] = useState(false);
@@ -26,6 +27,20 @@ export default function App() {
   useEffect(() => {
     load();
   }, [load]);
+
+  // 恢复上次打开的标签：等连接列表加载完再做（只做一次；StrictMode 双挂载时也不会恢复两遍）。
+  // 只恢复仍然存在的连接；被删掉的连接所在标签直接跳过
+  const restored = useRef(false);
+  useEffect(() => {
+    if (restored.current || !loaded || tabs.tabs.length > 0) return;
+    restored.current = true;
+    if (!useSettings.getState().terminal.restoreSessions) return;
+    const snap = loadSnapshot();
+    if (!snap) return;
+    const alive = new Set(connections.map((c) => c.id));
+    const usable = snap.tabs.filter((t) => t.connIds.every((id) => alive.has(id)));
+    if (usable.length > 0) useTabs.getState().restore({ ...snap, tabs: usable });
+  }, [loaded, connections, tabs.tabs.length]);
 
   useEffect(() => {
     if (!toast) return;
