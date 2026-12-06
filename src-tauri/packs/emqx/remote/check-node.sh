@@ -26,6 +26,11 @@ if [ "${QIMEN_LAYOUT:-}" = local ]; then LOCAL=1; fi
 lb_count=$(printf '%s\n' "${QIMEN_NODES:-}" | awk '$3 ~ /(^|,)lb(,|$)/ { n++ } END { print n + 0 }')
 proto_ports="${MQTT_PORT:-1883}"
 is_yes "${ENABLE_WS:-true}" && proto_ports="$proto_ports ${WS_PORT:-8083}"
+# 选了证书：多出 TLS 的两个端口
+if [ -n "${TLS_CERT:-}" ]; then
+  proto_ports="$proto_ports ${MQTTS_PORT:-8883}"
+  is_yes "${ENABLE_WS:-true}" && proto_ports="$proto_ports ${WSS_PORT:-8084}"
+fi
 ports=""
 if my_role emqx; then
   is_yes "${DIRECT_LISTENER:-true}" && ports="$ports $proto_ports"

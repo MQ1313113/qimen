@@ -14,6 +14,8 @@ STAGE="$BASE_DIR/.incoming"
 { [ -f "$STAGE/docker-compose.yml" ] && [ -f "$STAGE/.env" ]; } || die "暂存目录不完整（缺 docker-compose.yml 或 .env），部署目录未改动"
 
 chmod 700 "$BASE_DIR"
+# 这次的配置里没有证书（TLS 关掉了）：以前放进去的证书和私钥不留着
+if [ ! -d "$STAGE/emqx/certs" ]; then rm -rf "$BASE_DIR/emqx/certs"; fi
 tar -C "$STAGE" -cf - . | tar -C "$BASE_DIR" -xf - --no-same-owner
 chmod 600 "$BASE_DIR/.env"
 if [ -d "$BASE_DIR/emqx" ]; then chown -R "$EMQX_UID:$EMQX_UID" "$BASE_DIR/emqx"; chmod -R u=rwX,go= "$BASE_DIR/emqx"; fi

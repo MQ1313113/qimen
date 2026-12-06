@@ -597,10 +597,13 @@ impl Pack {
             for r in c.on.iter().filter(|r| self.role(r).is_none()) {
                 errs.push(format!("{at}：on 里的角色 {r} 没有定义"));
             }
-            for k in c.when.iter().chain(c.unless.iter()).chain(c.value.iter().flat_map(|v| placeholders(v)).collect::<Vec<_>>().iter()) {
+            // 值里不能出现密码和文件（文件是本机路径，对服务器没有意义）；
+            // when / unless 只看「有没有值」，文件类型的可以用（选了证书才占 TLS 端口），密码不行（算占用时不解密）
+            let in_value: Vec<String> = c.value.iter().flat_map(|v| placeholders(v)).collect();
+            for (k, cond) in c.when.iter().chain(c.unless.iter()).map(|k| (k, true)).chain(in_value.iter().map(|k| (k, false))) {
                 match self.params.iter().find(|p| &p.key == k) {
                     None => errs.push(format!("{at}：引用了不存在的参数 {k}")),
-                    Some(p) if matches!(p.kind, ParamKind::Password | ParamKind::File) => errs.push(format!("{at}：不能引用密码或文件类型的参数 {k}")),
+                    Some(p) if p.kind == ParamKind::Password || (p.kind == ParamKind::File && !cond) => errs.push(format!("{at}：不能引用密码或文件类型的参数 {k}")),
                     Some(_) => {}
                 }
             }
@@ -1510,6 +1513,17 @@ label = "多机集群"
             assert!(base.contains(from), "{from}");
             let e = load(&base.replacen(from, to, 1)).unwrap_err();
             assert!(e.contains(want), "把 {from:?} 换成 {to:?} 应该报「{want}」，实际：{e}");
+        }
+        // 占用声明的 when / unless 只看「有没有值」：文件类型的参数可以用（选了证书才占 TLS 端口）；
+        // 值里仍然不许出现文件，密码两处都不许
+        let anchor = "[[layout]]\nid = \"single\"";
+        let with = |claim: &str| base.replacen(anchor, &format!("[[param]]\nkey = \"CERT\"\nlabel = \"证书\"\ntype = \"file\"\n\n[[claim]]\nkind = \"port\"\n{claim}\n\n{anchor}"), 1);
+        let ok = load(&with("value = \"8883\"\nwhen = \"CERT\"")).unwrap();
+        assert_eq!(ok.claims.last().unwrap().when.as_deref(), Some("CERT"));
+        load(&with("value = \"8883\"\nunless = \"CERT\"")).unwrap();
+        for (claim, want) in [("value = \"${CERT}\"", "不能引用密码或文件类型的参数 CERT"), ("value = \"8883\"\nwhen = \"PW\"", "不能引用密码或文件类型的参数 PW"), ("value = \"8883\"\nunless = \"PW\"", "不能引用密码或文件类型的参数 PW")] {
+            let e = load(&with(claim)).unwrap_err();
+            assert!(e.contains(want), "{claim:?} 应该报「{want}」，实际：{e}");
         }
     }
 

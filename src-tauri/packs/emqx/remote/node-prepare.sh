@@ -39,9 +39,13 @@ if [ "$FROM_ENV" = 1 ]; then
   role_() { case ",$ROLES," in *",$1,"*) return 0 ;; esac; return 1; }
   base=${UPSTREAM_PORT_BASE:-20000}
   lb_count=$(printf '%s\n' "${QIMEN_NODES:-}" | awk '$3 ~ /(^|,)lb(,|$)/ { n++ } END { print n + 0 }')
-  # 对外的接入端口（这一版没有 TLS：只有 MQTT，以及开着的话 WebSocket）
+  # 对外的接入端口：MQTT，开着的话 WebSocket；选了证书再加上它们的 TLS 版
   proto_ports="${MQTT_PORT:-1883}"
   yes_ "${ENABLE_WS:-true}" && proto_ports="$proto_ports ${WS_PORT:-8083}"
+  if [ -n "${TLS_CERT:-}" ]; then
+    proto_ports="$proto_ports ${MQTTS_PORT:-8883}"
+    yes_ "${ENABLE_WS:-true}" && proto_ports="$proto_ports ${WSS_PORT:-8084}"
+  fi
   if role_ emqx; then
     yes_ "${DIRECT_LISTENER:-true}" && PUBLIC_PORTS="$PUBLIC_PORTS $proto_ports"
     [ "$lb_count" -eq 0 ] && PUBLIC_PORTS="$PUBLIC_PORTS ${DASHBOARD_PORT:-18083}"

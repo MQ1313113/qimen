@@ -67,6 +67,14 @@ for ((i = 0; i < NODE_COUNT; i++)); do
   fi
 done
 
+# ---------- TLS：证书和私钥要一起选 ----------
+if [ -n "${TLS_CERT:-}" ] && [ -z "${TLS_KEY:-}" ]; then bad "选了 TLS 证书却没有选私钥：两样要一起选"; fi
+if [ -z "${TLS_CERT:-}" ] && { [ -n "${TLS_KEY:-}" ] || [ -n "${TLS_CA:-}" ]; }; then bad "选了私钥或 CA 证书，却没有选 TLS 证书"; fi
+if is_yes "${TLS_VERIFY_PEER:-false}"; then
+  [ -n "${TLS_CERT:-}" ] || bad "打开了「要求客户端证书」，但没有选 TLS 证书"
+  [ -n "${TLS_CA:-}" ] || bad "打开了「要求客户端证书」，就必须选 CA 证书"
+fi
+
 # ---------- 端口：不能重复，也不能落在端口池里 ----------
 base=${UPSTREAM_PORT_BASE:-20000}
 ports="${MQTT_PORT:-} ${MQTTS_PORT:-8883} ${WS_PORT:-} ${WSS_PORT:-8084} ${DASHBOARD_PORT:-} ${LB_STATS_PORT:-} ${DIST_PORT:-} ${RPC_PORT:-}"
@@ -74,7 +82,7 @@ for p in $ports "$base"; do is_uint "$p" || bad "端口配置非法：$p"; done
 if [ $errs -eq 0 ]; then
   pool_end=$((base + 400))
   dup=$(echo $ports | tr ' ' '\n' | sort | uniq -d | tr '\n' ' ')
-  [ -z "${dup// /}" ] || bad "端口重复：${dup}（8883 / 8084 留给以后的 TLS 接入，也不能占用）"
+  [ -z "${dup// /}" ] || bad "端口重复：${dup}（MQTT TLS 和 WebSocket TLS 的端口没开 TLS 时也留着，不能占用）"
   for p in $ports; do
     if [ "$p" -ge "$base" ] && [ "$p" -lt "$pool_end" ]; then bad "端口 $p 落在端口池 $base-$((pool_end - 1)) 内，请调整「内部端口池起点」"; fi
   done

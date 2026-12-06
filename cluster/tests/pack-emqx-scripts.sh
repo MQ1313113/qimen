@@ -139,6 +139,7 @@ base_env() {
 10.0.0.22 22 lb -"
   export QIMEN_NODE_HOST=10.0.0.11 QIMEN_NODE_ROLES=emqx
   unset FAKE_CONTAINER FAKE_UP FAKE_RUNNING FAKE_API_CODE FAKE_NO_SYNC FAKE_MQTT_OPEN FAKE_MQTT_DOWN FAKE_STATS IMAGE
+  unset TLS_CERT TLS_KEY TLS_CA TLS_VERIFY_PEER
   rm -f "$STATE"/*; : >"$CALLS"
 }
 # 标准输入给空的：引擎执行节点脚本时就是这样，脚本不该等着读它
@@ -286,6 +287,78 @@ expect "完整时同步进去" 0 "配置已同步" run remote/apply.sh
 grep -q "^chown -R 1000:1000 $TMP/base/emqx$" "$CALLS" && ok "emqx 目录属主改成容器里的用户（1000）" || bad "没有设置 emqx 目录的属主"
 expect "没有暂存目录时说明原因" 1 "找不到暂存目录" run remote/apply.sh
 expect "部署目录是相对路径被拒绝" 1 "必须是绝对路径" with BASE_DIR=relative 'run remote/apply.sh'
+
+echo "== TLS 证书（用户自己提供的） =="
+base_env
+expect "选了证书没选私钥" 1 "选了 TLS 证书却没有选私钥" with TLS_CERT=a.crt 'run remote/check-inventory.sh'
+expect "只选了私钥" 1 "却没有选 TLS 证书" with TLS_KEY=a.key 'run remote/check-inventory.sh'
+expect "要求客户端证书却没有 CA" 1 "就必须选 CA 证书" with TLS_CERT=a.crt TLS_KEY=a.key TLS_VERIFY_PEER=true 'run remote/check-inventory.sh'
+expect "证书和私钥都选了：通过" 0 "" with EMQX_LICENSE=lic-key-123 TLS_CERT=a.crt TLS_KEY=a.key 'run remote/check-inventory.sh'
+expect "没选证书：检查那一步什么都不做" 0 "不开 TLS 接入" run remote/certs.sh
+expect "检查那一步也拦「只选了私钥」" 1 "证书」和「私钥」要一起选" with TLS_KEY=a.key 'run remote/certs.sh'
+
+if command -v openssl >/dev/null 2>&1; then
+  C="$TMP/pki"; mkdir -p "$C" "$TMP/base/.certs/cert" "$TMP/base/.certs/key" "$TMP/base/.certs/ca"
+  mkcert() { # <名字> <天数> [签发者的名字]
+    openssl req -newkey rsa:2048 -nodes -keyout "$C/$1.key" -out "$C/$1.csr" -subj "/CN=$1.example.com" >/dev/null 2>&1
+    if [ -n "${3:-}" ]; then
+      printf 'subjectAltName=DNS:%s.example.com,IP:10.0.0.100\n' "$1" >"$C/$1.ext"
+      openssl x509 -req -in "$C/$1.csr" -CA "$C/$3.crt" -CAkey "$C/$3.key" -CAcreateserial -days "$2" -extfile "$C/$1.ext" -out "$C/$1.crt" >/dev/null 2>&1
+    else
+      openssl x509 -req -in "$C/$1.csr" -signkey "$C/$1.key" -days "$2" -out "$C/$1.crt" >/dev/null 2>&1
+    fi
+  }
+  mkcert ca 3650; mkcert mqtt 365 ca; mkcert other 365 ca; mkcert soon 10 ca; mkcert self 365
+  cat "$C/mqtt.crt" "$C/ca.crt" >"$C/fullchain.pem"
+  openssl pkey -in "$C/mqtt.key" -aes256 -passout pass:secret123 -out "$C/locked.key" 2>/dev/null
+  openssl x509 -in "$C/mqtt.crt" -outform DER -out "$C/mqtt.der" 2>/dev/null
+  # 过期的证书：有效期从过去开始、已经结束（老版本的 openssl 没有 -not_after，做不出来就跳过那一项）
+  openssl x509 -req -in "$C/mqtt.csr" -CA "$C/ca.crt" -CAkey "$C/ca.key" -CAcreateserial -not_before 20200101000000Z -not_after 20200201000000Z -out "$C/expired.crt" >/dev/null 2>&1 || rm -f "$C/expired.crt"
+  put() { cp "$C/$1" "$TMP/base/.certs/cert/$1"; cp "$C/$2" "$TMP/base/.certs/key/$2"; if [ -n "${3:-}" ]; then cp "$C/$3" "$TMP/base/.certs/ca/$3"; fi; }
+  tls() { local c=$1 k=$2 ca=${3:-}; shift; shift; [ $# -gt 0 ] && shift; put "$c" "$k" "$ca"; with TLS_CERT="$c" TLS_KEY="$k" TLS_CA="$ca" "$@" 'run remote/certs.sh'; }
+
+  echo "  （本机的 openssl：$(openssl version)）"
+  expect "带中间证书的完整链 + 配对的私钥：通过" 0 "证书检查通过" tls fullchain.pem mqtt.key
+  out=$(tls fullchain.pem mqtt.key 2>&1)
+  printf '%s' "$out" | grep -q "mqtt.example.com" && printf '%s' "$out" | grep -q "到期：" && printf '%s' "$out" | grep -q "DNS:mqtt.example.com, IP Address:10.0.0.100" && printf '%s' "$out" | grep -q "有 2 张证书" \
+    && ok "报出证书是给谁的、哪天到期、适用于哪些域名和 IP" || bad "证书的概况没有报全：${out}"
+  expect "只有 1 张证书（不是自签的）：提醒要用完整链，但不拦" 0 "带中间证书的那份" tls mqtt.crt mqtt.key
+  out=$(tls self.crt self.key 2>&1); rc=$?
+  [ "$rc" = 0 ] && ! printf '%s' "$out" | grep -q "带中间证书的那份" && ok "自己签自己的证书：不提醒缺中间证书" || bad "自签证书不该提醒缺中间证书：${out}"
+  expect "私钥是别的证书的：拒绝" 1 "证书和私钥不是一对" tls fullchain.pem other.key
+  expect "私钥带口令：拒绝并告诉怎么去掉" 1 "私钥带着口令" tls fullchain.pem locked.key
+  expect "证书和私钥选反了：拒绝" 1 "不是 PEM 格式的证书" tls mqtt.key mqtt.crt
+  expect "证书是二进制的 DER 格式：拒绝" 1 "得先转成 PEM" tls mqtt.der mqtt.key
+  expect "10 天后到期：提醒，但不拦" 0 "30 天内到期" tls soon.crt soon.key
+  if [ -f "$C/expired.crt" ]; then expect "已经过期：拒绝" 1 "证书已经过期" tls expired.crt mqtt.key; else echo "  [跳过] 本机的 openssl 做不出过期证书"; fi
+  expect "双向认证带 CA：通过" 0 "证书检查通过" tls fullchain.pem mqtt.key ca.crt TLS_VERIFY_PEER=true
+  expect "双向认证没给 CA：拒绝" 1 "就必须选 CA 证书" tls fullchain.pem mqtt.key "" TLS_VERIFY_PEER=true
+  expect "CA 文件不是证书：拒绝" 1 "「CA 证书」那个文件不是 PEM 格式的证书" tls fullchain.pem mqtt.key mqtt.key
+  expect "文件没传上来：说明原因" 1 "找不到传上来的文件" with TLS_CERT=nope.crt TLS_KEY=mqtt.key 'run remote/certs.sh'
+  # 没有 openssl 的节点：只做看得出来的检查
+  NO="$TMP/no-openssl"; mkdir -p "$NO"; for t in bash grep cat sed; do ln -sf "$(command -v $t)" "$NO/$t"; done
+  put fullchain.pem mqtt.key; cp "$C/locked.key" "$TMP/base/.certs/key/"
+  expect "节点没有 openssl：说明没法进一步检查，不拦" 0 "没有 openssl" with PATH="$NO" TLS_CERT=fullchain.pem TLS_KEY=mqtt.key 'run remote/certs.sh'
+  expect "没有 openssl 时带口令的私钥照样拦得住" 1 "私钥带着口令" with PATH="$NO" TLS_CERT=fullchain.pem TLS_KEY=locked.key 'run remote/certs.sh'
+  grep -q "docker\|chown\|systemctl" "$CALLS" && bad "检查证书不该动任何东西" || ok "检查证书只读，不动任何东西"
+else
+  echo "  [跳过] 本机没有 openssl，证书检查的用例没有跑"
+fi
+
+echo "== 开了 TLS 之后的端口和旧证书 =="
+base_env; export QIMEN_NODE_ROLES=lb QIMEN_NODE_HOST=10.0.0.21
+grep -q 'MQTTS_PORT:-8883' "$PACK/remote/check-node.sh" && grep -q 'MQTTS_PORT:-8883' "$PACK/remote/node-prepare.sh" && ok "检查节点、放行防火墙都把 TLS 端口算进去了" || bad "TLS 端口没有进检查 / 防火墙"
+awk '/^id = "localize"$/{f=1} f && /^args = /{print; exit}' "$PACK/pack.toml" | grep -q '"?TLS_CERT:lb:${MQTTS_PORT}", "?TLS_CERT:lb:${WSS_PORT}"' && ok "单机集群：选了证书才把 TLS 端口映射出来" || bad "单机集群没有按条件映射 TLS 端口"
+for c in install reconfigure; do
+  awk -v c="$c" '$0 == "id = \"" c "\"" {f=1} f && /^steps = /{print; exit}' "$PACK/pack.toml" | grep -q '"cert-upload", "key-upload", "ca-upload", "certs", "render"' && ok "${c}：先传证书、检查，再生成配置" || bad "${c} 的步骤里证书没有排在生成配置之前"
+done
+base_env
+mkdir -p "$TMP/base/emqx/certs" "$TMP/base/.incoming/emqx"; echo OLDKEY >"$TMP/base/emqx/certs/key.pem"; : >"$TMP/base/.incoming/docker-compose.yml"; : >"$TMP/base/.incoming/.env"; echo conf >"$TMP/base/.incoming/emqx/emqx.conf"
+expect "这次的配置不带证书（TLS 关了）" 0 "配置已同步" run remote/apply.sh
+[ ! -e "$TMP/base/emqx/certs" ] && ok "以前放进去的证书和私钥清掉了" || bad "TLS 关掉之后旧私钥还留在节点上"
+mkdir -p "$TMP/base/.incoming/emqx/certs"; echo NEWKEY >"$TMP/base/.incoming/emqx/certs/key.pem"; : >"$TMP/base/.incoming/docker-compose.yml"; : >"$TMP/base/.incoming/.env"
+expect "这次的配置带证书" 0 "配置已同步" run remote/apply.sh
+[ "$(cat "$TMP/base/emqx/certs/key.pem")" = NEWKEY ] && [ "$(stat -f %Lp "$TMP/base/emqx/certs/key.pem" 2>/dev/null || stat -c %a "$TMP/base/emqx/certs/key.pem")" = 600 ] && ok "证书放进部署目录，别人读不了" || bad "证书没有放好或者权限不对"
 
 echo
 if [ "$failn" -eq 0 ]; then

@@ -152,6 +152,15 @@ base_env; export QIMEN_NODE_HOST=172.30.71.14 QIMEN_SUFFIX=-4 QIMEN_NODE_ROLES=p
 expect "入口节点：端口映射到服务器上" 0 "对外的端口（服务器端口:节点端口）：8123:8123 9000:9000 18405:8405" run remote/local.sh compose proxy:8123 proxy:9000 proxy:18405:8405 proxy:8123 ch:9363
 [ "$(y services net ports)" = '["8123:8123", "9000:9000", "18405:8405"]' ] && ok "只映射自己担任的角色的端口；重复的不重复写；可以指定服务器上用另一个端口" || bad "端口映射不对：$(y services net ports)"
 
+base_env; export QIMEN_NODE_HOST=172.30.71.14 QIMEN_SUFFIX=-4 QIMEN_NODE_ROLES=proxy
+expect "带条件的端口：参数有值才映射" 0 "对外的端口（服务器端口:节点端口）：8123:8123 8443:8443" with TLS_CERT=site.pem OFF_FLAG=false 'run remote/local.sh compose proxy:8123 ?TLS_CERT:proxy:8443 ?NOT_SET:proxy:9440 ?OFF_FLAG:proxy:9441 ?TLS_CERT:ch:9999'
+[ "$(y services net ports)" = '["8123:8123", "8443:8443"]' ] && ok "参数没值、是 false、不是自己角色的都不映射" || bad "带条件的端口映射不对：$(y services net ports)"
+base_env; export QIMEN_NODE_HOST=172.30.71.14 QIMEN_SUFFIX=-4 QIMEN_NODE_ROLES=proxy
+expect "带条件的写法里参数名不对" 1 "参数名不对" run remote/local.sh compose '?TLS-CERT;x:proxy:8443'
+expect "带条件的写法缺了后半截" 1 "要写成「?参数名:角色:端口」" run remote/local.sh compose '?TLS_CERT'
+expect "条件成立时后半截照样要检查" 1 "端口写法不对" with TLS_CERT=a.pem 'run remote/local.sh compose ?TLS_CERT:proxy:84x3'
+cmp -s "$F" <(printf '%s' "$COMPOSE") && ok "带条件的写法被拒绝时文件没有动" || bad "带条件的写法被拒绝时不该改文件"
+
 base_env
 expect "节点地址不在内部网段里" 1 "不在内部网段 172.30.71.0/24 里" with QIMEN_NODE_HOST=10.0.0.11 'run remote/local.sh compose'
 expect "节点地址占了网关的位置" 1 "最后一段要在 2～254 之间" with QIMEN_NODE_HOST=172.30.71.1 'run remote/local.sh compose'

@@ -23,8 +23,9 @@ done
 : "${EMQX_LICENSE:=}" "${ALLOW_CIDR:=}" "${ALLOW_ANONYMOUS:=false}" "${ENABLE_WS:=true}" "${DIRECT_LISTENER:=true}"
 : "${VIP:=}" "${VIP_IFACE:=}" "${VIP_ROUTER_ID:=52}" "${VRRP_PASS:=}" "${UPSTREAM_POOL_SIZE:=}"
 : "${MAX_CONN_PER_NODE:=}" "${CONN_RATE_PER_NODE:=}" "${MQTTS_PORT:=8883}" "${WSS_PORT:=8084}"
-# TLS 接入（8883 / 8084）这一版还不支持：证书要从控制机传到节点，引擎还没有「附件」。这里恒为空
-TLS_CERT_DIR=""
+# TLS 接入（8883 / 8084）：用户自己提供证书，引擎把它们传到 <部署目录>/.certs/{cert,key,ca}/ 下（文件名不变）。
+# 选了证书 = 打开 TLS；`certs.sh` 那一步已经检查过它们能用
+: "${TLS_CERT:=}" "${TLS_KEY:=}" "${TLS_CA:=}" "${TLS_VERIFY_PEER:=false}"
 
 # ---------- 节点清单 ----------
 N_IP=(); N_ROLES=(); N_TYPE=(); NODE_COUNT=0
@@ -63,7 +64,7 @@ count_words() { echo $#; }
 count_role() { # shellcheck disable=SC2046
   count_words $(idx_with_role "$1"); }
 is_yes() { case "$1" in yes|y|true|1) return 0 ;; esac; return 1; }
-tls_enabled() { [ -n "$TLS_CERT_DIR" ]; }
+tls_enabled() { [ -n "$TLS_CERT" ]; }
 
 # ---------- 各节点的硬件（采集步骤给的） ----------
 HW_C=(); HW_M=()
@@ -226,6 +227,27 @@ listeners.$proto.$name {
   }
 EOF
   case $proto in
+    ssl|wss)
+      cat <<EOF
+  ssl_options {
+    certfile = "$CERT_MOUNT/cert.pem"
+    keyfile = "$CERT_MOUNT/key.pem"
+EOF
+      if [ -n "$TLS_CA" ]; then echo "    cacertfile = \"$CERT_MOUNT/cacert.pem\""; fi
+      if is_yes "$TLS_VERIFY_PEER"; then
+        echo "    verify = verify_peer"; echo "    fail_if_no_peer_cert = true"
+      else
+        echo "    verify = verify_none"
+      fi
+      cat <<'EOF'
+    versions = [tlsv1.3, tlsv1.2]
+    handshake_timeout = 15s
+    hibernate_after = 5s
+  }
+EOF
+      ;;
+  esac
+  case $proto in
     ws|wss)
       cat <<'EOF'
   websocket {
@@ -352,6 +374,18 @@ EOF
   fi
 
   ( umask 077; printf '%s:%s\n' "$API_KEY" "$API_SECRET" >"$out/emqx/api_keys.txt" )
+  if tls_enabled; then
+    # 传上来的文件叫什么都行，放进容器时统一成固定的名字
+    local src="${BASE_DIR%/}/.certs"
+    [ -n "$TLS_KEY" ] || die "选了证书却没有选私钥"
+    { [ -s "$src/cert/$TLS_CERT" ] && [ -s "$src/key/$TLS_KEY" ]; } || die "节点上找不到传上来的证书或私钥（${src}）"
+    if [ -n "$TLS_CA" ] && [ ! -s "$src/ca/$TLS_CA" ]; then die "节点上找不到传上来的 CA 证书（${src}/ca）"; fi
+    mkdir -p "$out/emqx/certs"
+    ( umask 077
+      cat "$src/cert/$TLS_CERT" >"$out/emqx/certs/cert.pem"
+      cat "$src/key/$TLS_KEY" >"$out/emqx/certs/key.pem"
+      if [ -n "$TLS_CA" ]; then cat "$src/ca/$TLS_CA" >"$out/emqx/certs/cacert.pem"; fi )
+  fi
   echo "$T_NOFILE" >"$out/emqx/.nofile"
 }
 
