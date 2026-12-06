@@ -1087,7 +1087,7 @@ required = true
             ids.push(pack.meta.id.clone());
         }
         ids.sort();
-        assert_eq!(ids, ["clickhouse", "emqx", "kafka", "rocketmq"]);
+        assert_eq!(ids, ["clickhouse", "emqx", "kafka", "rabbitmq", "rocketmq"]);
     }
 
     /// EMQX 包：节点清单的规则

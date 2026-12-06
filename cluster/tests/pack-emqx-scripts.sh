@@ -141,7 +141,8 @@ base_env() {
   unset FAKE_CONTAINER FAKE_UP FAKE_RUNNING FAKE_API_CODE FAKE_NO_SYNC FAKE_MQTT_OPEN FAKE_MQTT_DOWN FAKE_STATS IMAGE
   rm -f "$STATE"/*; : >"$CALLS"
 }
-run() { bash "$PACK/$1" "${@:2}"; }
+# 标准输入给空的：引擎执行节点脚本时就是这样，脚本不该等着读它
+run() { bash "$PACK/$1" "${@:2}" </dev/null; }
 with() { ( for kv in "${@:1:$#-1}"; do export "$kv"; done; eval "${@: -1}" ); }
 
 echo "== 校验节点和参数 =="

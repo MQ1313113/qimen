@@ -110,7 +110,8 @@ base_env() {
     FAKE_MASTER_broker_a FAKE_SYNC_broker_a FAKE_MASTER_broker_b FAKE_SYNC_broker_b
   rm -rf "$TMP/base"; mkdir -p "$TMP/base"; rm -f "$STATE"/*; : >"$CALLS"
 }
-run() { bash "$PACK/$1" "${@:2}"; }
+# 标准输入给空的：引擎执行节点脚本时就是这样，脚本不该等着读它
+run() { bash "$PACK/$1" "${@:2}" </dev/null; }
 with() { ( for kv in "${@:1:$#-1}"; do export "$kv"; done; eval "${@: -1}" ); }
 as() { echo "QIMEN_NODE_HOST=$1 QIMEN_NODE_ROLES=$2"; }
 

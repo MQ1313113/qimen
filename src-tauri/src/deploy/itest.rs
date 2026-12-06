@@ -611,10 +611,11 @@ async fn builtin_packs_reconfigure_through_the_engine() {
 
     // （包、这台节点的角色、角色字段、同步后部署目录里应该有的文件）
     type Case = (&'static str, &'static [&'static str], &'static [(&'static str, &'static str)], &'static [&'static str]);
-    let cases: [Case; 4] = [
+    let cases: [Case; 5] = [
         ("emqx", &["emqx"], &[], &["emqx/emqx.conf", "emqx/api_keys.txt", "docker-compose.yml", ".env", ".hardware"]),
         ("kafka", &["controller", "broker", "ui"], &[("node-id", "1"), ("rack", "az1")], &["kafka/server.properties", "kafka/start.sh", "kafka/admin.properties", "kafka/jmx_prometheus_javaagent.jar", "docker-compose.yml", ".env"]),
         ("rocketmq", &["namesrv", "broker", "grpc", "dashboard"], &[("group", "broker-a")], &["rocketmq/namesrv.conf", "rocketmq/broker.conf", "rocketmq/rmq-proxy.json", "rocketmq/start.sh", "rocketmq/tools.yml", "dashboard/users.properties", "docker-compose.yml", ".env"]),
+        ("rabbitmq", &["rabbit"], &[], &["rabbitmq/rabbitmq.conf", "rabbitmq/definitions.json", "rabbitmq/enabled_plugins", "docker-compose.yml", ".env"]),
         ("clickhouse", &["ch", "keeper"], &[("shard", "1"), ("replica", "1"), ("keeper-id", "1")], &["clickhouse/config.d/cluster.xml", "clickhouse/users.d/users.xml", "keeper/keeper_config.xml", "docker-compose.yml", ".env", "sql/smoke_test.sql"]),
     ];
     for (id, roles, fields, files) in cases {
@@ -632,6 +633,9 @@ async fn builtin_packs_reconfigure_through_the_engine() {
             input.insert(p.key.clone(), super::generate_secret(p.generate.as_deref().unwrap()).unwrap());
         }
         input.insert("BASE_DIR".into(), base.to_str().unwrap().into());
+        // 数据目录也指到临时目录：RabbitMQ 的同步步骤会往里写节点间 Cookie
+        let data = work.path().join(id).join("data");
+        input.insert("DATA_DIR".into(), data.to_str().unwrap().into());
         // BASE_DIR 的格式校验不认空格和临时目录里的字符：这里直接走引擎，不经过表单校验
         let mut params: Vec<(String, String)> = pack.params.iter().map(|p| (p.key.clone(), input.get(&p.key).cloned().or_else(|| p.default.clone()).unwrap_or_default())).collect();
         let secret = params.iter().find(|(k, _)| k == "DASHBOARD_PASSWORD" || k == "DEFAULT_PASSWORD" || k == "ADMIN_PASSWORD").unwrap().1.clone();
@@ -697,6 +701,26 @@ async fn builtin_packs_reconfigure_through_the_engine() {
                 // 没有入口节点：没有 haproxy，也没有端口池监听
                 assert!(!base.join("haproxy").exists() && !conf.contains("listeners.tcp.lb0"));
                 assert!(lines.iter().any(|l| l.contains("校验通过：EMQX 1 台（core 1），入口 0 台；种子节点 10.0.0.11")), "{lines:?}");
+            }
+            "rabbitmq" => {
+                let conf = std::fs::read_to_string(base.join("rabbitmq/rabbitmq.conf")).unwrap();
+                assert!(conf.contains("cluster_formation.classic_config.nodes.1 = rabbit@10.0.0.11") && conf.contains("cluster_partition_handling = pause_minority"), "{}", &conf[..400.min(conf.len())]);
+                // 单节点：仲裁队列副本数自动降为 1；16GB 的 60%
+                assert!(conf.contains("target_group_size = 1") && conf.contains("vm_memory_high_watermark.absolute = 9830MB"), "{conf}");
+                let defs = std::fs::read_to_string(base.join("rabbitmq/definitions.json")).unwrap();
+                let v: serde_json::Value = serde_json::from_str(&defs).unwrap_or_else(|e| panic!("账号定义文件不是合法的 JSON：{e}\n{defs}"));
+                assert_eq!(v["users"].as_array().unwrap().len(), 3);
+                assert!(!defs.contains(&secret), "账号定义文件里不该有明文密码");
+                // 节点间 Cookie 写到了数据目录，内容就是参数里的值，权限 400
+                let cookie_path = data.join("data/.erlang.cookie");
+                assert_eq!(std::fs::read_to_string(&cookie_path).unwrap(), *input.get("ERLANG_COOKIE").unwrap());
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    assert_eq!(std::fs::metadata(&cookie_path).unwrap().permissions().mode() & 0o777, 0o400);
+                }
+                assert!(!lines.iter().any(|l| l.contains(input.get("ERLANG_COOKIE").unwrap().as_str())), "输出里出现了节点间 Cookie");
+                assert!(lines.iter().any(|l| l.contains("校验通过：rabbit 1 台，入口 0 台；仲裁队列副本数 1")), "{lines:?}");
             }
             "rocketmq" => {
                 let conf = std::fs::read_to_string(base.join("rocketmq/broker.conf")).unwrap();
