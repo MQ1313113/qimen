@@ -214,7 +214,20 @@ export function DeployEditor({ editing, packs, onClose, onSaved }: { editing: De
               </Field>
             </div>
             <div className="mb-1 ml-[104px] text-[11px] text-muted" data-preset-roles>
-              这台服务器上会装：{preset.roles.map((r) => pack.roles.find((x) => x.id === r)?.label ?? r).join("、")}（按「{layout?.label}」自动安排，不用自己指派）
+              {layout && layout.nodes.length > 1 ? (
+                <>
+                  这台服务器上会起 {layout.nodes.length} 个节点（按「{layout.label}」自动安排，不用自己指派）：
+                  {layout.nodes.map((n, i) => (
+                    <span key={i} className="block">
+                      节点 {i + 1}：{n.roles.map((r) => pack.roles.find((x) => x.id === r)?.label ?? r).join("、")}
+                    </span>
+                  ))}
+                </>
+              ) : (
+                <>
+                  这台服务器上会装：{preset.roles.map((r) => pack.roles.find((x) => x.id === r)?.label ?? r).join("、")}（按「{layout?.label}」自动安排，不用自己指派）
+                </>
+              )}
             </div>
           </>
         )}
@@ -316,7 +329,7 @@ export function DeployEditor({ editing, packs, onClose, onSaved }: { editing: De
                 「{layout.label}」下这几项由 Qimen 定好，不用填：{Object.keys(layout.params).map((k) => pack.params.find((p) => p.key === k)?.label ?? k).join("、")}
               </div>
             )}
-            {grouped(pack.params.filter((p) => !(layout && p.key in layout.params))).map(({ group, items }) => (
+            {grouped(pack.params.filter((p) => !(layout && p.key in layout.params) && (p.layouts.length === 0 || p.layouts.includes(layoutId)))).map(({ group, items }) => (
               <section key={group}>
                 <h3 className="mt-4 mb-2 font-semibold">{group}</h3>
                 <div className="grid grid-cols-2 gap-x-6">

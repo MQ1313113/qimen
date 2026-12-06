@@ -737,6 +737,8 @@ export interface DeployParam {
   hint: string | null;
   /** 留空时自动生成一次（如 password:24） */
   generate: string | null;
+  /** 只在这些部署方式下用得着（别的方式下表单里不显示）；空 = 都用 */
+  layouts: string[];
 }
 
 export interface DeployRoleField {
@@ -781,8 +783,8 @@ export interface DeployLayout {
   hint: string | null;
   /** 这种方式下固定的参数（表单里不让填） */
   params: Record<string, string>;
-  /** 预设的节点：有的话用户只挑一台服务器，角色和字段照它来 */
-  nodes: { roles: string[]; fields: Record<string, string> }[];
+  /** 预设的节点：有的话用户只挑一台服务器，角色和字段照它来。不止一个 = 这一台服务器上起多个节点 */
+  nodes: { roles: string[]; fields: Record<string, string>; address: string | null; params: Record<string, string> }[];
 }
 
 export interface DeployPack {

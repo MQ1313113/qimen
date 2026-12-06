@@ -33,6 +33,13 @@ esac
 case ",${QIMEN_NODE_ROLES:-}," in
   *,proxy,*) ports="$ports ${PROXY_HTTP_PORT:-8123} ${PROXY_TCP_PORT:-9000} ${PROXY_STATS_PORT:-8405}" ;;
 esac
+# 单机集群：节点的端口都在各自的内部地址上，服务器上只占入口（proxy）映射出来的那几个
+if [ "${QIMEN_LAYOUT:-}" = local ]; then
+  ports=""
+  case ",${QIMEN_NODE_ROLES:-}," in
+    *,proxy,*) ports="${PROXY_HTTP_PORT:-8123} ${PROXY_TCP_PORT:-9000} ${PROXY_STATS_PORT:-8405}" ;;
+  esac
+fi
 used=""
 for p in $(echo $ports | tr ' ' '\n' | sort -nu); do
   if ss -ltn 2>/dev/null | awk 'NR>1{print $4}' | grep -qE ":${p}$"; then used="$used $p"; fi

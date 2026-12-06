@@ -611,3 +611,58 @@ test("部署方式：单节点只挑一台服务器，角色自动安排、固�
   await expect(draft.locator("[data-deploy-problems]")).toContainText("还没有选节点");
   await expect(draft.getByRole("button", { name: "安装" })).toBeDisabled();
 });
+
+test("部署方式：单机集群——一台服务器上起多个节点，各有内部地址；内部网段只在这种方式下出现", async ({ page }) => {
+  await newSshConn(page, "box-1", "10.0.0.41");
+  await openDeploy(page);
+  await workspace(page).getByRole("button", { name: "新建部署" }).first().click();
+  const dlg = page.getByRole("dialog", { name: "新建部署" });
+  await dlg.getByLabel("部署名称").fill("测试用 ClickHouse 集群");
+  // 多机集群、单节点下没有「内部网段」这个参数
+  await expect(dlg.getByLabel("内部网段")).toHaveCount(0);
+  await dlg.getByRole("radio", { name: "单节点" }).click();
+  await expect(dlg.getByLabel("内部网段")).toHaveCount(0);
+  await dlg.getByRole("radio", { name: "单机集群" }).click();
+  await expect(dlg.getByLabel("内部网段")).toHaveValue("172.30.71");
+  await expect(dlg).toContainText("对外只开入口的端口");
+  // 只挑一台服务器；上面会起哪几个节点写得明明白白
+  await expect(dlg.locator("[data-deploy-nodes]")).toHaveCount(0);
+  const roles = dlg.locator("[data-preset-roles]");
+  await expect(roles).toContainText("这台服务器上会起 4 个节点");
+  await expect(roles).toContainText("节点 1：数据节点、协调节点");
+  await expect(roles).toContainText("节点 3：协调节点");
+  await expect(roles).toContainText("节点 4：入口节点");
+  await dlg.locator("[data-deploy-single] select").selectOption({ label: "box-1（10.0.0.41）" });
+  await dlg.getByLabel("内部网段").fill("172.31.5");
+  await page.screenshot({ path: "e2e/shots/23-deploy-local.png" });
+  await dlg.getByRole("button", { name: "保存" }).click();
+  await expect(dlg).toBeHidden();
+
+  const saved = ((await mock(page)).deployments as unknown as { name: string; layout: string; params: Record<string, string>; nodes: { roles: string[] }[] }[]).find((d) => d.name === "测试用 ClickHouse 集群")!;
+  expect(saved.layout).toBe("local");
+  expect(saved.nodes).toHaveLength(1);
+  expect(saved.params.LOCAL_SUBNET).toBe("172.31.5");
+
+  // 安装：四个节点都在这一台服务器上，名字带序号；输出里是各自的内部地址
+  const detail = page.locator('[data-deployment="测试用 ClickHouse 集群"]');
+  await expect(detail.locator("header")).toContainText("单机集群 · 1 台服务器");
+  await expect(detail.locator("[data-deploy-problems]")).toHaveCount(0);
+  await detail.getByRole("button", { name: "安装" }).click();
+  await expect(runPanel(page)).toHaveAttribute("data-deploy-run", "ok");
+  const chips = step(page, "connect").locator("[data-node-state='ok']");
+  await expect(chips).toHaveCount(4);
+  await expect(chips.nth(0)).toHaveText("box-1 #1");
+  await expect(chips.nth(3)).toHaveText("box-1 #4");
+  // 入口那一步只在第 4 个节点上做
+  await expect(step(page, "up-proxy").locator("[data-node-state='ok']")).toHaveText("box-1 #4");
+  await expect(log(page)).toContainText("[box-1 #2] [up-ch] 在 172.31.5.12 上执行");
+  await expect(log(page)).toContainText("[box-1 #4] [up-proxy] 在 172.31.5.14 上执行");
+  // 输出可以按节点筛（不是按服务器）：只看第 2 个节点
+  await chips.nth(1).click();
+  await expect(log(page)).toContainText("[box-1 #2]");
+  await expect(log(page)).not.toContainText("[box-1 #4]");
+  await expect(detail.locator("select").last().locator("option")).toHaveText(["全部服务器", "box-1 #1", "box-1 #2", "box-1 #3", "box-1 #4"]);
+  // 执行记录里也是带序号的名字
+  await detail.getByRole("button", { name: "执行记录" }).click();
+  await expect(page.locator("[data-run-record]").first()).toContainText("4 台");
+});

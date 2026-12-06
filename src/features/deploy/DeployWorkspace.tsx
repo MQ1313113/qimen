@@ -403,14 +403,22 @@ function RunPanel({ run, deployment }: { run: DeployRun; deployment: Deployment 
   const past = run.history;
   const nameOf = useMemo(() => {
     const m = new Map(connections.map((c) => [c.id, c.name]));
-    // 以前的记录：连接可能已经改名或删掉了，退回到当时记下的名字
-    return (id: string) => m.get(id) ?? past?.nodeNames[id] ?? id;
+    // 以前的记录：连接可能已经改名或删掉了，退回到当时记下的名字。
+    // 一台服务器上起了多个节点时，节点 ID 是「连接 ID#序号」：显示成「连接名 #序号」
+    return (id: string) => {
+      const [conn, k] = id.split("#");
+      const name = m.get(conn);
+      return name ? (k ? `${name} #${k}` : name) : (past?.nodeNames[id] ?? id);
+    };
   }, [connections, past]);
   const reveal = async () => {
     if (!past) return;
     const { revealItemInDir } = await import("@tauri-apps/plugin-opener");
     await revealItemInDir(past.path).catch(() => {});
   };
+  // 可以按哪些节点筛输出：以这次执行里实际出现的节点为准（单机集群时一台服务器上有好几个节点）
+  const seen = [...new Set(run.steps.flatMap((st) => st.nodes))];
+  const nodeIds = past ? Object.keys(past.nodeNames) : seen.length > 0 ? seen : deployment.nodes.map((n) => n.connId);
   const [only, setOnly] = useState("");
   const lines = only ? run.lines.filter((l) => l.node === only) : run.lines;
 
@@ -510,7 +518,7 @@ function RunPanel({ run, deployment }: { run: DeployRun; deployment: Deployment 
         <div className="flex h-8 shrink-0 items-center gap-2 border-b border-line px-3 text-muted">
           <span>输出</span>
           <span className="w-44">
-            <Select value={only} onChange={setOnly} options={[{ value: "", label: "全部服务器" }, ...(past ? Object.keys(past.nodeNames) : deployment.nodes.map((n) => n.connId)).map((id) => ({ value: id, label: nameOf(id) }))]} />
+            <Select value={only} onChange={setOnly} options={[{ value: "", label: "全部服务器" }, ...nodeIds.map((id) => ({ value: id, label: nameOf(id) }))]} />
           </span>
           <span className="ml-auto text-[11px]">
             {lines.length} 行{run.dropped > 0 && `（更早的 ${run.dropped} 行已省略）`}

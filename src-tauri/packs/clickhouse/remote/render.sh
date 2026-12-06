@@ -668,6 +668,16 @@ else
   mem=$(awk '/MemTotal/{print int($2/1024)}' /proc/meminfo)
 fi
 
+# 单机集群：几个 ClickHouse 节点挤在一台服务器上，内存和 CPU 按节点数平分（不然每个都以为整台机器归自己）
+if [ "${QIMEN_LAYOUT:-}" = local ]; then
+  # shellcheck disable=SC2046
+  set -- $(idx_with_role ch)
+  if [ $# -gt 1 ]; then
+    cores=$((cores / $#)); mem=$((mem / $#))
+    if [ "$cores" -lt 1 ]; then cores=1; fi
+  fi
+fi
+
 has_role ch && render_clickhouse "$OUT" "$cores" "$mem"
 has_role keeper && render_keeper "$OUT"
 if has_role proxy; then

@@ -8,10 +8,10 @@ die() { echo "$*" >&2; exit 1; }
 
 [ -f "${BASE_DIR:?}/sql/smoke_test.sql" ] || die "找不到 $BASE_DIR/sql/smoke_test.sql（请先执行渲染和分发）"
 echo "执行冒烟测试（在 ${QIMEN_NODE_HOST} 上发起）"
-docker exec -i ch-server clickhouse-client --multiquery <"$BASE_DIR/sql/smoke_test.sql"
+docker exec -i "ch-server${QIMEN_SUFFIX:-}" clickhouse-client --multiquery <"$BASE_DIR/sql/smoke_test.sql"
 
 # 本节点执行；带上 --host 时连到别的 ch 节点（容器里的 client 已有账号密码和端口）
-q() { local sql=$1; shift; docker exec -i ch-server clickhouse-client --query "$sql" "$@"; }
+q() { local sql=$1; shift; docker exec -i "ch-server${QIMEN_SUFFIX:-}" clickhouse-client --query "$sql" "$@"; }
 ch_hosts() { echo "${QIMEN_NODES:-}" | awk -v s="${1:-}" '$3 ~ /(^|,)ch(,|$)/ && (s == "" || $4 == s) {print $1}'; }
 
 total=$(q "SELECT count() FROM chcluster_smoke.events")

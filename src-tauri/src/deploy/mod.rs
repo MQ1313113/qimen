@@ -24,8 +24,8 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, State};
 use tokio_util::sync::CancellationToken;
 
-use self::pack::{NodeSpec, Pack, Param, ParamKind};
-use self::runner::{Connector, Emit, Event, Node, NodeState, Run};
+use self::pack::{Layout, NodeSpec, Pack, Param, ParamKind, substitute};
+use self::runner::{Connector, Emit, Event, Node, NodeState, Run, conn_of};
 use crate::commands::AppState;
 use crate::error::{AppError, AppResult};
 use crate::model::ConnectionKind;
@@ -232,12 +232,19 @@ pub fn save(state: &AppState, mgr: &DeployManager, id: Option<&str>, mut input: 
         errs.push(format!("部署包「{}」不支持部署方式 {}", pack.meta.name, input.layout));
     }
     if let Some(layout) = pack.layout(&input.layout).filter(|l| !l.nodes.is_empty()) {
-        if input.nodes.len() > layout.nodes.len() {
+        if input.nodes.len() > 1 {
             errs.push(format!("「{}」只用一台服务器，现在选了 {} 台", layout.label, input.nodes.len()));
         }
-        for (node, preset) in input.nodes.iter_mut().zip(&layout.nodes) {
-            node.roles = preset.roles.clone();
-            node.fields = preset.fields.clone();
+        // 存下来的只是「哪台服务器」；上面装什么由预设决定（执行时展开）。这里记下角色只为了列表里看着明白
+        if let Some(node) = input.nodes.first_mut() {
+            let mut roles: Vec<String> = Vec::new();
+            for r in layout.nodes.iter().flat_map(|n| &n.roles) {
+                if !roles.contains(r) {
+                    roles.push(r.clone());
+                }
+            }
+            node.roles = roles;
+            node.fields = if layout.nodes.len() == 1 { layout.nodes[0].fields.clone() } else { BTreeMap::new() };
         }
         // 这种方式下固定的参数不存（执行时以包里的为准）：以后包里改了固定值，老部署跟着走
         input.params.retain(|k, _| !layout.params.contains_key(k));
@@ -429,7 +436,26 @@ pub fn prepare(state: &AppState, mgr: &DeployManager, deploy_id: &str, command: 
             sudo: !(conn.username.is_empty() || conn.username == "root"),
             roles: n.roles.clone(),
             fields: n.fields.clone(),
+            params: Vec::new(),
         });
+    }
+    // 单节点 / 单机集群：用户挑的那一台服务器，按包里的预设展开成一个或几个节点
+    if let Some(l) = layout.filter(|l| !l.nodes.is_empty()) {
+        if nodes.len() > 1 {
+            errs.push(format!("「{}」只用一台服务器，现在选了 {} 台", l.label, nodes.len()));
+        }
+        // 参数没解析出来时（上面已经报过错）展开不了：先按一个都没有处理，不再多报一条看不懂的
+        nodes = match nodes.first() {
+            Some(base) if !params.is_empty() => match preset_nodes(l, base, &params) {
+                Ok(v) => v,
+                Err(e) => {
+                    errs.push(e.to_string());
+                    Vec::new()
+                }
+            },
+            Some(base) => vec![base.clone()],
+            None => Vec::new(),
+        };
     }
     let specs: Vec<NodeSpec> = nodes.iter().map(|n| NodeSpec { host: n.host.clone(), roles: n.roles.clone(), fields: n.fields.clone() }).collect();
     errs.extend(pack.check_nodes(&specs));
@@ -439,6 +465,38 @@ pub fn prepare(state: &AppState, mgr: &DeployManager, deploy_id: &str, command: 
     } else {
         Err(AppError::Invalid(errs.join("\n")))
     }
+}
+
+/// 按部署方式的预设，把用户挑的那一台服务器（`base`）展开成节点。
+/// 预设了多个节点时，它们都在这一台服务器上：节点 ID 是「连接 ID#序号」，地址和各自的参数取自预设
+pub fn preset_nodes(layout: &Layout, base: &Node, params: &[(String, String)]) -> AppResult<Vec<Node>> {
+    let many = layout.nodes.len() > 1;
+    layout
+        .nodes
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let k = i + 1;
+            let host = match &p.address {
+                Some(a) => substitute(a, params)?.trim().to_string(),
+                None => base.host.clone(),
+            };
+            if host.is_empty() || host.chars().any(|c| c.is_whitespace()) {
+                return Err(AppError::Invalid(format!("「{}」第 {k} 个节点的地址不能为空，也不能含空白", layout.label)));
+            }
+            let overrides = p.params.iter().map(|(key, v)| Ok((key.clone(), substitute(v, params)?))).collect::<AppResult<Vec<_>>>()?;
+            Ok(Node {
+                id: if many { format!("{}#{k}", base.id) } else { base.id.clone() },
+                name: if many { format!("{} #{k}", base.name) } else { base.name.clone() },
+                host,
+                ssh_port: base.ssh_port,
+                sudo: base.sudo,
+                roles: p.roles.clone(),
+                fields: p.fields.clone(),
+                params: overrides,
+            })
+        })
+        .collect()
 }
 
 // ---------------- 执行 ----------------
@@ -525,13 +583,18 @@ pub async fn execute(mgr: &DeployManager, known_hosts: Arc<KnownHosts>, asker: A
                 save_secret: None,
                 progress: Arc::new(|_: String| {}),
             };
-            let connected = tokio::select! {
-                _ = cancel.cancelled() => Err(AppError::Cancelled),
-                r = connect_chain(&prepared.hops[&node.id], &ctx) => r,
+            // 同一台服务器上的几个节点共用一条连接
+            let shared = prepared.nodes[..i].iter().find(|n| conn_of(&n.id) == conn_of(&node.id)).and_then(|n| links.get(&n.id).cloned());
+            let connected = match shared {
+                Some(link) => Ok(link),
+                None => tokio::select! {
+                    _ = cancel.cancelled() => Err(AppError::Cancelled),
+                    r = connect_chain(&prepared.hops[conn_of(&node.id)], &ctx) => r.map(Arc::new),
+                },
             };
             match connected {
                 Ok(link) => {
-                    links.insert(node.id.clone(), Arc::new(link));
+                    links.insert(node.id.clone(), link);
                     report(NodeState::Ok, None);
                 }
                 Err(e) => {
@@ -559,7 +622,14 @@ pub async fn execute(mgr: &DeployManager, known_hosts: Arc<KnownHosts>, asker: A
     }
     .await;
 
+    // 共用的连接只断一次
+    let mut unique: Vec<Arc<Link>> = Vec::new();
     for link in links.values() {
+        if !unique.iter().any(|l| Arc::ptr_eq(l, link)) {
+            unique.push(link.clone());
+        }
+    }
+    for link in unique {
         link.disconnect().await;
     }
     match &outcome {

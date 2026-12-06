@@ -35,6 +35,18 @@ pub struct Node {
     pub sudo: bool,
     pub roles: Vec<String>,
     pub fields: BTreeMap<String, String>,
+    /// 只对这个节点生效的参数值（同一台服务器上放多个节点时，各节点的部署目录、数据目录要错开）
+    pub params: Vec<(String, String)>,
+}
+
+/// 节点 ID 里连接的那一段。同一台服务器上放多个节点时，节点 ID 是「连接 ID#序号」
+pub fn conn_of(node_id: &str) -> &str {
+    node_id.split('#').next().unwrap_or(node_id)
+}
+
+/// 节点在它那台服务器上的序号（「连接 ID#序号」里的序号）；一台服务器只放一个节点时没有
+pub fn instance_of(node_id: &str) -> Option<&str> {
+    node_id.split_once('#').map(|(_, k)| k)
 }
 
 /// 拿到某个节点的 SSH 连接（实现方负责复用，同一个节点不要每次都重连）
@@ -147,11 +159,32 @@ impl Run {
             .join("\n")
     }
 
+    /// 这个节点看到的参数：整个部署的参数，再盖上只对它生效的那几项
+    fn params_for(&self, node: &Node) -> Vec<(String, String)> {
+        let mut out = self.params.clone();
+        for (k, v) in &node.params {
+            match out.iter_mut().find(|(key, _)| key == k) {
+                Some(slot) => slot.1 = v.clone(),
+                None => out.push((k.clone(), v.clone())),
+            }
+        }
+        out
+    }
+
+    /// 有没有哪台服务器上放了不止一个节点
+    fn colocated(&self) -> bool {
+        self.nodes.iter().any(|n| instance_of(&n.id).is_some())
+    }
+
     /// 交给节点脚本的环境变量：包的参数原样 + 引擎提供的 QIMEN_*。
     /// 「文件」类型的参数给的是文件名（本机的目录对节点没有意义，也不该泄露出去）
     fn env_for(&self, node: &Node) -> Vec<(String, String)> {
         let files = self.pack.file_keys();
-        let mut env: Vec<(String, String)> = self.params.iter().map(|(k, v)| if files.contains(k.as_str()) { (k.clone(), file_name_of(v).unwrap_or_default()) } else { (k.clone(), v.clone()) }).collect();
+        let mut env: Vec<(String, String)> = self.params_for(node).into_iter().map(|(k, v)| if files.contains(k.as_str()) { (k, file_name_of(&v).unwrap_or_default()) } else { (k, v) }).collect();
+        // 同一台服务器上的第几个节点：容器名之类要靠它错开（QIMEN_SUFFIX 形如 -2；只有一个节点时两个都是空的）
+        let instance = instance_of(&node.id).unwrap_or_default();
+        env.push(("QIMEN_INSTANCE".to_string(), instance.to_string()));
+        env.push(("QIMEN_SUFFIX".to_string(), if instance.is_empty() { String::new() } else { format!("-{instance}") }));
         let index = self.nodes.iter().position(|n| n.id == node.id).unwrap_or(0);
         env.extend([
             ("QIMEN_PACK_ID".to_string(), self.pack.meta.id.clone()),
@@ -215,10 +248,11 @@ impl Run {
         Ok(roll_order(targets, &ids, &step.order_last))
     }
 
-    /// 这一步要不要做：`when` 指定的参数为空（或 false）时跳过
+    /// 这一步要不要做：`when` 指定的参数为空（或 false）时跳过；写了 `layouts` 的只在那几种部署方式下做
     fn applies(&self, step: &Step) -> bool {
         let set = |k: &str| self.params.iter().find(|(key, _)| key == k).is_some_and(|(_, v)| !v.is_empty() && v != "false");
-        step.when.as_deref().is_none_or(set) && !step.unless.as_deref().is_some_and(set)
+        let layout = self.params.iter().find(|(k, _)| k == "QIMEN_LAYOUT").map_or(super::pack::LAYOUT_CLUSTER, |(_, v)| v.as_str());
+        (step.layouts.is_empty() || step.layouts.iter().any(|l| l == layout)) && step.when.as_deref().is_none_or(set) && !step.unless.as_deref().is_some_and(set)
     }
 
     fn check_cancel(&self) -> AppResult<()> {
@@ -354,7 +388,7 @@ impl Run {
             Action::Run => {
                 let rel = step.script.as_deref().unwrap_or_default();
                 let script = self.read_script(rel)?;
-                let args = step.args.iter().map(|a| substitute(a, &self.params)).collect::<AppResult<Vec<_>>>()?;
+                let args = step.args.iter().map(|a| substitute(a, &self.params_for(node))).collect::<AppResult<Vec<_>>>()?;
                 match self.exec(step, node, &script, &args, Duration::from_secs(step.timeout)).await? {
                     0 => Ok(()),
                     code => Err(AppError::Ssh(format!("脚本 {rel} 失败（退出码 {code}）"))),
@@ -362,7 +396,7 @@ impl Run {
             }
             Action::Push => {
                 let files = transport::read_tree(&self.pack.dir.join(step.src.as_deref().unwrap_or_default()))?;
-                let dest = substitute(step.dest.as_deref().unwrap_or_default(), &self.params)?;
+                let dest = substitute(step.dest.as_deref().unwrap_or_default(), &self.params_for(node))?;
                 let link = (self.connector)(node.clone()).await?;
                 transport::push_files(&link, &files, &dest, node.sudo, Duration::from_secs(step.timeout), &self.cancel).await
             }
@@ -375,7 +409,7 @@ impl Run {
                     return Ok(());
                 }
                 let name = file_name_of(local).ok_or_else(|| AppError::Invalid(format!("文件名不合法：{local}")))?;
-                let dest = substitute(step.dest.as_deref().unwrap_or_default(), &self.params)?;
+                let dest = substitute(step.dest.as_deref().unwrap_or_default(), &self.params_for(node))?;
                 let link = (self.connector)(node.clone()).await?;
                 // 进度：每 10% 说一声
                 let (emit, step_id, node_id, shown) = (self.emit.clone(), step.id.clone(), node.id.clone(), name.clone());
@@ -440,7 +474,9 @@ impl Run {
                 self.precheck(step, probe, &targets).await?;
             }
         }
-        match step.mode {
+        // 同一台服务器上放了多个节点：本来可以同时做的步骤也一个一个来（同时装 Docker、同时改内核参数会打架）
+        let mode = if step.mode == Mode::Parallel && self.colocated() { Mode::Serial } else { step.mode };
+        match mode {
             Mode::Parallel => {
                 let results = join_all(targets.iter().map(|n| self.on_node(step, n))).await;
                 let mut failed = Vec::new();
@@ -454,7 +490,7 @@ impl Run {
                 if failed.is_empty() { Ok(()) } else { Err(AppError::Ssh(format!("「{}」在 {} 台节点上失败——{}", step.label, failed.len(), failed.join("；")))) }
             }
             Mode::Serial | Mode::Rolling => {
-                let ordered = if step.mode == Mode::Rolling { self.rolling_order(step, &targets).await? } else { targets.clone() };
+                let ordered = if mode == Mode::Rolling { self.rolling_order(step, &targets).await? } else { targets.clone() };
                 let targets = ordered;
                 for (i, n) in targets.iter().enumerate() {
                     self.check_cancel()?;
@@ -524,7 +560,7 @@ mod tests {
         let mut step = Step {
             id: "s".into(), label: "l".into(), on: vec![], mode: Mode::Parallel, action: Action::Run, script: Some("x".into()),
             args: vec![], src: None, dest: None, file: None, probe: None, timeout: 1, precheck: None, gate: None, gate_timeout: 1, settle: 0, interval: 1,
-            single: false, when: Some("VIP".into()), unless: None, collect: None, order: None, order_last: vec![],
+            single: false, when: Some("VIP".into()), unless: None, collect: None, order: None, order_last: vec![], layouts: vec![],
         };
         assert!(!run(&[("VIP", "")]).applies(&step));
         assert!(!run(&[]).applies(&step));
@@ -534,6 +570,14 @@ mod tests {
         assert!(run(&[("ENABLED", "true")]).applies(&step));
         step.when = None;
         assert!(run(&[]).applies(&step));
+        // layouts：只在列出的部署方式下做；没有 QIMEN_LAYOUT 时按多机集群算
+        step.layouts = vec!["local".into()];
+        assert!(!run(&[]).applies(&step));
+        assert!(!run(&[("QIMEN_LAYOUT", "cluster")]).applies(&step));
+        assert!(run(&[("QIMEN_LAYOUT", "local")]).applies(&step));
+        step.layouts = vec!["single".into(), "cluster".into()];
+        assert!(run(&[]).applies(&step) && !run(&[("QIMEN_LAYOUT", "local")]).applies(&step));
+        step.layouts.clear();
         // unless 正好相反
         step.unless = Some("VIP".into());
         assert!(run(&[("VIP", "")]).applies(&step));
@@ -543,7 +587,7 @@ mod tests {
 
     #[test]
     fn rolling_order_puts_leaders_and_unknowns_last() {
-        let node = |h: &str| Node { id: h.into(), name: h.into(), host: h.into(), ssh_port: 22, sudo: false, roles: vec![], fields: BTreeMap::new() };
+        let node = |h: &str| Node { id: h.into(), name: h.into(), host: h.into(), ssh_port: 22, sudo: false, roles: vec![], fields: BTreeMap::new(), params: vec![] };
         let all: Vec<Node> = ["a", "b", "c", "d", "e"].into_iter().map(node).collect();
         let targets: Vec<&Node> = all.iter().collect();
         let ids = [Some("follower".to_string()), Some("leader".to_string()), None, Some("follower".to_string()), Some("standalone".to_string())];

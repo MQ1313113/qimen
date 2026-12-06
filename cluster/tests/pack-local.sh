@@ -1,0 +1,206 @@
+#!/usr/bin/env bash
+# 离线测试「单机集群」用的通用脚本 remote/local.sh（建内部网络、把 compose 文件改成单机集群的样子），
+# 以及 ClickHouse 包里跟着部署方式变的几处（预检查和状态里用哪个地址、哪些端口）。docker / ip / ss 是假的。
+# 不连任何主机。证明不了真实 Docker 网络的行为（那要真机）。
+#
+# 用法：/bin/bash cluster/tests/pack-local.sh
+#       QIMEN_TEST_PACK=<副本目录> 可以指到一份改过的 ClickHouse 包副本上，验证测试本身抓得到问题
+set -uo pipefail
+
+ROOT=$(cd "$(dirname "$0")/../.." && pwd)
+PACKS="$ROOT/src-tauri/packs"
+PACK=${QIMEN_TEST_PACK:-"$PACKS/clickhouse"}
+TMP=$(mktemp -d "${TMPDIR:-/tmp}/qimen-local.XXXXXX")
+TMP=$(cd "$TMP" && pwd -P)
+trap 'rm -rf "$TMP"' EXIT
+
+pass=0 failn=0
+ok() { echo "  [ OK ] $*"; pass=$((pass + 1)); }
+bad() { echo "  [FAIL] $*" >&2; failn=$((failn + 1)); }
+expect() {
+  local what=$1 want=$2 text=$3 out rc; shift 3
+  out=$("$@" 2>&1); rc=$?
+  if [ "$rc" != "$want" ]; then bad "${what}：退出码 ${rc}，期望 ${want}"; printf '%s\n' "$out" | head -5 | sed 's/^/        /'; return; fi
+  if [ -n "$text" ] && ! printf '%s' "$out" | grep -qF -- "$text"; then bad "${what}：输出里没有「${text}」"; printf '%s\n' "$out" | head -5 | sed 's/^/        /'; return; fi
+  ok "$what"
+}
+
+echo "== 有单机集群的包里，local.sh 内容相同 =="
+n=0
+for p in emqx kafka rocketmq rabbitmq; do
+  [ -f "$PACKS/$p/remote/local.sh" ] || continue
+  n=$((n + 1))
+  cmp -s "$PACKS/clickhouse/remote/local.sh" "$PACKS/$p/remote/local.sh" && ok "$p 和 clickhouse 的一字不差" || bad "$p 的 local.sh 和 clickhouse 的不一样"
+done
+echo "  （另外 ${n} 个包里有 local.sh）"
+
+# ---------------- 假命令 ----------------
+BIN="$TMP/bin"; mkdir -p "$BIN"
+export STATE="$TMP/state" CALLS="$TMP/calls.log"
+cat >"$BIN/docker" <<'EOF'
+#!/bin/bash
+# 已有的网络：$STATE/net-<名字>（内容是网段）
+echo "docker $*" >>"$CALLS"
+case "$1 ${2:-}" in
+  "network inspect") f="$STATE/net-${@: -1}"; [ -f "$f" ] || exit 1; cat "$f"; exit 0 ;;
+  "network create") [ -z "${FAKE_CREATE_FAIL:-}" ] || exit 1
+    name="${@: -1}"; sub=""; while [ $# -gt 0 ]; do [ "$1" = --subnet ] && sub=$2; shift; done
+    echo "$sub" >"$STATE/net-$name"; echo id; exit 0 ;;
+  "ps -q") [ -z "${FAKE_OURS:-}" ] || echo abc; exit 0 ;;
+  "ps -a") echo "  ch-server-2：Up 3 minutes (healthy)"; exit 0 ;;
+  "--version ") echo "Docker version 27.3.1, build x"; exit 0 ;;
+  "exec -i") echo "复制表 3 张，只读 0 张，最大延迟 0 秒，最大队列 0"; exit 0 ;;
+esac
+exit 0
+EOF
+cat >"$BIN/ip" <<'EOF'
+#!/bin/bash
+[ -z "${FAKE_IP_FAIL:-}" ] || exit 1
+printf 'default via 10.0.0.1 dev eth0\n10.0.0.0/24 dev eth0 proto kernel scope link src 10.0.0.11\n172.17.0.0/16 dev docker0 proto kernel scope link src 172.17.0.1\n%s\n' "${FAKE_ROUTE:-}"
+EOF
+cat >"$BIN/ss" <<'EOF'
+#!/bin/bash
+echo "State Recv-Q Send-Q Local Address:Port Peer Address:Port"
+for p in ${FAKE_BUSY:-}; do echo "LISTEN 0 128 0.0.0.0:$p 0.0.0.0:*"; done
+EOF
+printf '#!/bin/bash\necho 8\n' >"$BIN/nproc"
+cat >"$BIN/timeout" <<'EOF'
+#!/bin/bash
+# 假 timeout：记下 bash -c 里要连的地址，按「Keeper 是 follower」回答
+echo "probe ${@: -1}" >>"$CALLS"
+echo "Mode: follower"
+EOF
+chmod +x "$BIN"/*
+export PATH="$BIN:$PATH"
+
+COMPOSE='# 由 Qimen 生成，镜像版本见同目录 .env
+x-common: &common
+  network_mode: host
+  restart: always
+  ulimits:
+    nofile: { soft: 262144, hard: 262144 }
+
+services:
+  keeper:
+    <<: *common
+    image: ${KEEPER_IMAGE}
+    container_name: ch-keeper
+    volumes:
+      - ./keeper/keeper_config.xml:/etc/clickhouse-keeper/keeper_config.xml:ro
+    stop_grace_period: 30s
+
+  clickhouse:
+    <<: *common
+    image: ${CH_IMAGE}
+    container_name: ch-server
+    cap_add: [SYS_NICE, NET_ADMIN]
+    healthcheck:
+      test: ["CMD", "bash", "/healthcheck.sh"]
+      interval: 10s
+'
+base_env() {
+  export QIMEN_LAYOUT=local LOCAL_SUBNET=172.30.71 BASE_DIR="$TMP/base" QIMEN_PACK_ID=clickhouse CLUSTER_NAME=ck_cluster
+  export QIMEN_NODE_HOST=172.30.71.12 QIMEN_SUFFIX=-2 QIMEN_INSTANCE=2 QIMEN_NODE_ROLES=ch,keeper
+  unset FAKE_CREATE_FAIL FAKE_ROUTE FAKE_IP_FAIL FAKE_BUSY FAKE_OURS
+  rm -rf "$TMP/base" "$STATE"; mkdir -p "$TMP/base/.incoming" "$STATE"; : >"$CALLS"
+  printf '%s' "$COMPOSE" >"$TMP/base/.incoming/docker-compose.yml"
+}
+F="$TMP/base/.incoming/docker-compose.yml"
+run() { bash "$PACK/$1" "${@:2}" </dev/null; }
+with() { ( for kv in "${@:1:$#-1}"; do export "$kv"; done; eval "${@: -1}" ); }
+# 用 ruby 把 YAML 读进来再取值（顺便证明改完之后还是合法的 YAML）
+y() { ruby -ryaml -e 'd = YAML.load(File.read(ARGV[0]), aliases: true) rescue YAML.load(File.read(ARGV[0])); v = ARGV[1..-1].inject(d) { |a, k| a.is_a?(Array) ? a[k.to_i] : a[k] }; puts v.is_a?(String) ? v : v.inspect' "$F" "$@" 2>&1; }
+
+echo "== 建内部网络 =="
+base_env
+expect "第一次：建出来" 0 "已建好内部网络 qimen-172-30-71（172.30.71.0/24）" run remote/local.sh net
+grep -q '^docker network create --driver bridge --subnet 172.30.71.0/24 --gateway 172.30.71.1 qimen-172-30-71$' "$CALLS" && ok "网段、网关、名字都对" || bad "建网络的命令不对：$(grep 'network create' "$CALLS")"
+: >"$CALLS"
+expect "再执行一次：已经有了，不重复建" 0 "已经有了" run remote/local.sh net
+grep -q 'network create' "$CALLS" && bad "已有时不该再建" || ok "没有再建"
+echo "10.9.0.0/24" >"$STATE/net-qimen-172-30-71"
+expect "同名的网络是别的网段：拒绝，让用户换网段" 1 "它的网段是 10.9.0.0/24" run remote/local.sh net
+base_env
+expect "网段已经在这台服务器的路由表里：拒绝" 1 "已经有人在用" with "FAKE_ROUTE=172.30.71.0/24 dev br-x proto kernel scope link" 'run remote/local.sh net'
+grep -q 'network create' "$CALLS" && bad "网段撞了还去建网络" || ok "没有建网络"
+expect "只是前缀像（172.30.7.0/24）不算撞" 0 "已建好" with "FAKE_ROUTE=172.30.7.0/24 dev br-y" 'run remote/local.sh net'
+base_env
+expect "路由表查不了：不敢建" 1 "查不了这台服务器的路由表" with FAKE_IP_FAIL=1 'run remote/local.sh net'
+expect "建失败：如实失败" 1 "建不了内部网络" with FAKE_CREATE_FAIL=1 'run remote/local.sh net'
+expect "网段写了四段" 1 "要写成前三段" with LOCAL_SUBNET=172.30.71.0 'run remote/local.sh net'
+expect "网段里有别的字符" 1 "要写成前三段" with 'LOCAL_SUBNET=172.30.71;reboot' 'run remote/local.sh net'
+expect "不是单机集群的部署不能用这个脚本" 1 "只在「单机集群」这种部署方式下用" with QIMEN_LAYOUT=cluster 'run remote/local.sh net'
+expect "不认识的用法" 1 "只认 net / compose" run remote/local.sh up
+
+echo "== 改 compose 文件 =="
+base_env
+expect "数据节点：不对外开端口" 0 "节点 172.30.71.12：容器名加后缀 -2；不对外开端口" run remote/local.sh compose proxy:8123 proxy:9000
+[ "$(y name)" = clickhouse-ck_cluster-2 ] && ok "项目名带集群名和节点序号（改完还是合法的 YAML）" || bad "项目名不对：$(y name)"
+[ "$(y services net container_name)" = clickhouse-net-2 ] && [ "$(y services net image)" = '${KEEPER_IMAGE}' ] && [ "$(y services net networks cluster ipv4_address)" = 172.30.71.12 ] \
+  && ok "多了一个只占地址的 net 容器：用本节点已有的镜像，地址是节点的内部地址" || bad "net 服务不对：$(y services net)"
+[ "$(y services net ports)" = nil ] && ok "net 容器没有端口映射" || bad "数据节点不该映射端口：$(y services net ports)"
+[ "$(y services keeper network_mode)" = service:net ] && [ "$(y services clickhouse network_mode)" = service:net ] && [ "$(y services clickhouse depends_on)" = '["net"]' ] \
+  && ok "其余容器和 net 共用网络，并且等它先起来" || bad "network_mode 不对：$(y services clickhouse network_mode) / $(y services clickhouse depends_on)"
+[ "$(y services keeper container_name)" = ch-keeper-2 ] && [ "$(y services clickhouse container_name)" = ch-server-2 ] && ok "容器名带节点的后缀" || bad "容器名不对"
+[ "$(y networks cluster name)" = qimen-172-30-71 ] && [ "$(y networks cluster external)" = true ] && ok "用的是事先建好的那个内部网络" || bad "networks 不对：$(y networks)"
+[ "$(y services clickhouse cap_add)" = '["SYS_NICE", "NET_ADMIN"]' ] && [ "$(y services keeper stop_grace_period)" = 30s ] && [ "$(y services clickhouse restart)" = always ] && ok "别的设置原样保留" || bad "别的设置被改动了"
+cp "$F" "$TMP/once.yml"
+expect "再执行一次：不重复改" 0 "已经是单机集群的样子" run remote/local.sh compose proxy:8123
+cmp -s "$F" "$TMP/once.yml" && ok "文件没有变" || bad "重复执行又改了一遍"
+
+base_env; export QIMEN_NODE_HOST=172.30.71.14 QIMEN_SUFFIX=-4 QIMEN_NODE_ROLES=proxy
+expect "入口节点：端口映射到服务器上" 0 "对外的端口（服务器端口:节点端口）：8123:8123 9000:9000 18405:8405" run remote/local.sh compose proxy:8123 proxy:9000 proxy:18405:8405 proxy:8123 ch:9363
+[ "$(y services net ports)" = '["8123:8123", "9000:9000", "18405:8405"]' ] && ok "只映射自己担任的角色的端口；重复的不重复写；可以指定服务器上用另一个端口" || bad "端口映射不对：$(y services net ports)"
+
+base_env
+expect "节点地址不在内部网段里" 1 "不在内部网段 172.30.71.0/24 里" with QIMEN_NODE_HOST=10.0.0.11 'run remote/local.sh compose'
+expect "节点地址占了网关的位置" 1 "最后一段要在 2～254 之间" with QIMEN_NODE_HOST=172.30.71.1 'run remote/local.sh compose'
+expect "节点没有序号（容器名错不开）" 1 "没有序号" with QIMEN_SUFFIX= 'run remote/local.sh compose'
+expect "端口参数写法不对" 1 "参数要写成「角色:端口」" run remote/local.sh compose 8123
+expect "端口里有别的字符" 1 "端口写法不对" run remote/local.sh compose 'proxy:81;23'
+cmp -s "$F" <(printf '%s' "$COMPOSE") && ok "被拒绝时文件没有动" || bad "被拒绝时不该改文件"
+rm -f "$F"
+expect "还没生成配置" 1 "找不到刚生成的" run remote/local.sh compose
+base_env; printf 'services:\n  x:\n    image: a\n' >"$F"
+expect "认不出来的 compose 文件：停下，不瞎改" 1 "没有找到预期的那一行 network_mode: host" run remote/local.sh compose
+base_env; printf '%s\nnetworks:\n  other: {}\n' "$COMPOSE" >"$F"
+expect "文件里已经有 networks：停下" 1 "已经有 networks 一节" run remote/local.sh compose
+base_env; printf '%s    depends_on: [keeper]\n' "$COMPOSE" >"$F"
+expect "有服务自己写了 depends_on（会盖掉对 net 的依赖）：停下" 1 "自己写了 depends_on" run remote/local.sh compose
+base_env
+expect "集群名里有大写和点：项目名换成合规的" 0 "" with CLUSTER_NAME=Prod.CK 'run remote/local.sh compose'
+[ "$(y name)" = clickhouse-prod-ck-2 ] && ok "项目名是 clickhouse-prod-ck-2" || bad "项目名不对：$(y name)"
+
+echo "== 五个包生成的 compose 都是 local.sh 认得的写法 =="
+for p in clickhouse emqx kafka rocketmq rabbitmq; do
+  f="$PACKS/$p/remote/render.sh"
+  [ "$(grep -c '^  network_mode: host$' "$f")" = 1 ] && ! grep -q '^networks:' "$f" && ! grep -q '^    depends_on:' "$f" && grep -q '^    container_name: ' "$f" \
+    && ok "${p}：公共段里一行 network_mode: host，容器名各占一行，没有 networks / depends_on" || bad "$p 的 compose 写法 local.sh 处理不了"
+done
+
+echo "== ClickHouse：预检查只看对外的端口，状态和探测连节点自己的地址 =="
+base_env
+FX="$TMP/fx"; mkdir -p "$FX"; printf 'MemTotal:       16384000 kB\n' >"$FX/meminfo"; printf 'PRETTY_NAME="Rocky Linux 9.4"\n' >"$FX/os-release"
+sed -e "s#/proc/meminfo#$FX/meminfo#g" -e "s#/etc/os-release#$FX/os-release#g" "$PACK/remote/check-node.sh" >"$TMP/check-node.sh"
+chk() { bash "$TMP/check-node.sh" </dev/null; }
+expect "数据节点：服务器上 8123 / 9000 被别人占着也不要紧（节点有自己的地址）" 0 "检查通过" with "FAKE_BUSY=8123 9000 9181" chk
+expect "入口节点：对外的端口被占了要拦住" 1 "端口已被别的程序占用： 8123" with QIMEN_NODE_ROLES=proxy "FAKE_BUSY=8123 9181" chk
+expect "多机集群照旧：本机的端口被占就拦住" 1 "端口已被别的程序占用" with QIMEN_LAYOUT=cluster "FAKE_BUSY=9181" chk
+: >"$CALLS"
+expect "状态：列出本节点的容器和 Keeper 的身份" 0 "Keeper：follower" run remote/status.sh
+grep -q 'probe exec 3<>/dev/tcp/172.30.71.12/9181 ' "$CALLS" && ok "连的是节点自己的内部地址" || bad "状态没有连节点的地址：$(grep probe "$CALLS")"
+grep -q 'docker exec -i ch-server-2 ' "$CALLS" && ok "进的是带后缀的容器（ch-server-2）" || bad "容器名没有带后缀：$(grep 'docker exec' "$CALLS")"
+: >"$CALLS"
+expect "探测 Keeper 身份" 0 "follower" run probe/keeper-mode.sh
+grep -q '/dev/tcp/172.30.71.12/9181' "$CALLS" && ok "探测也连节点自己的地址" || bad "探测没有连节点的地址"
+: >"$CALLS"
+( unset QIMEN_SUFFIX QIMEN_INSTANCE; export QIMEN_LAYOUT=cluster QIMEN_NODE_HOST=10.0.0.11; run remote/status.sh >/dev/null 2>&1 )
+grep -q '/dev/tcp/127.0.0.1/9181' "$CALLS" && grep -q 'docker exec -i ch-server ' "$CALLS" && ok "多机集群照旧：连 127.0.0.1，容器名不带后缀" || bad "多机集群的行为变了：$(cat "$CALLS" | tr '\n' ';')"
+
+echo
+if [ "$failn" -eq 0 ]; then
+  echo "全部通过：${pass} 项"
+  exit 0
+fi
+echo "失败 ${failn} 项" >&2
+exit 1

@@ -43,6 +43,8 @@ pub const LAYOUT_CLUSTER: &str = "cluster";
 /// - `cluster`：多机集群——用户自己挑服务器、指派角色。
 ///
 /// 前两种写了 `[[layout.node]]`（预设的节点）：用户只挑一台服务器，角色和字段照预设来。
+/// 预设了多个节点 = 在那一台服务器上起多个节点：每个节点要有自己的地址（`address`，通常是单机内部网络里的一个 IP），
+/// 并用 `[layout.node.params]` 把部署目录、数据目录之类错开。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct Layout {
@@ -63,6 +65,12 @@ pub struct LayoutNode {
     pub roles: Vec<String>,
     #[serde(default)]
     pub fields: BTreeMap<String, String>,
+    /// 这个节点的地址，可写 `${参数名}`；不写 = 用服务器自己的地址（只有一个预设节点时）
+    #[serde(default)]
+    pub address: Option<String>,
+    /// 只对这个节点生效的参数值，可写 `${参数名}`（引用的是整个部署的值），如 `BASE_DIR = "${BASE_DIR}/n1"`
+    #[serde(default)]
+    pub params: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -117,6 +125,9 @@ pub struct Param {
     pub group: Option<String>,
     #[serde(default)]
     pub hint: Option<String>,
+    /// 只在这些部署方式下用得着（表单里别的方式不显示）；空 = 都用
+    #[serde(default)]
+    pub layouts: Vec<String>,
     /// 留空时自动生成一次：`password:24` / `hex:32` / `alnum:8`（冒号后是长度）；
     /// `b64url:16` 是 16 个随机字节的 base64url（不带填充，22 个字符；Kafka 的 KRaft 集群 ID 就是这种）
     #[serde(default)]
@@ -260,6 +271,9 @@ pub struct Step {
     pub order: Option<String>,
     #[serde(default, rename = "orderLast")]
     pub order_last: Vec<String>,
+    /// 只在这些部署方式下执行（如「建单机集群的内部网络」只在 local 下做）；空 = 都执行
+    #[serde(default)]
+    pub layouts: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -503,6 +517,13 @@ impl Pack {
 
     fn layout_problems(&self) -> Vec<String> {
         let mut errs = Vec::new();
+        let known = |id: &String| matches!(id.as_str(), "single" | "local" | LAYOUT_CLUSTER);
+        for p in self.params.iter().filter(|p| !p.layouts.iter().all(known)) {
+            errs.push(format!("参数 {}：layouts 里只能写 single / local / cluster", p.key));
+        }
+        for s in self.steps.iter().filter(|s| !s.layouts.iter().all(known)) {
+            errs.push(format!("步骤 {}：layouts 里只能写 single / local / cluster", s.id));
+        }
         let mut seen = HashSet::new();
         for l in &self.layouts {
             let at = format!("部署方式 {}", l.id);
@@ -528,10 +549,35 @@ impl Pack {
                 }
                 continue;
             }
-            match l.nodes.len() {
-                0 => errs.push(format!("{at}：要写预设的节点（[[layout.node]]）：这种方式下用户只挑一台服务器")),
-                1 => {}
-                _ => errs.push(format!("{at}：暂时只支持预设一个节点")),
+            if l.nodes.is_empty() {
+                errs.push(format!("{at}：要写预设的节点（[[layout.node]]）：这种方式下用户只挑一台服务器"));
+            }
+            // 一台服务器上放多个节点：每个都要有自己的地址，而且互不相同
+            let mut addrs = HashSet::new();
+            for (i, n) in l.nodes.iter().enumerate() {
+                let nat = format!("{at} 的第 {} 个预设节点", i + 1);
+                match &n.address {
+                    None if l.nodes.len() > 1 => errs.push(format!("{nat}：预设了多个节点时每个都要写 address（它们在同一台服务器上，得靠地址区分）")),
+                    Some(a) if !addrs.insert(a.as_str()) => errs.push(format!("{nat}：address 和别的预设节点重复")),
+                    _ => {}
+                }
+                for (k, v) in &n.params {
+                    match self.params.iter().find(|p| &p.key == k) {
+                        None => errs.push(format!("{nat}：覆盖了不存在的参数 {k}")),
+                        Some(p) if matches!(p.kind, ParamKind::Password | ParamKind::File) => errs.push(format!("{nat}：不能覆盖密码或文件类型的参数 {k}")),
+                        Some(_) => {}
+                    }
+                    let _ = v;
+                }
+                for text in n.address.iter().chain(n.params.values()) {
+                    for name in placeholders(text) {
+                        match self.params.iter().find(|p| p.key == name) {
+                            None => errs.push(format!("{nat}：引用了不存在的参数 {name}")),
+                            Some(p) if matches!(p.kind, ParamKind::Password | ParamKind::File) => errs.push(format!("{nat}：不能引用密码或文件类型的参数 {name}")),
+                            Some(_) => {}
+                        }
+                    }
+                }
             }
             // 预设的节点自己要过得了节点清单的检查（角色台数、奇偶、必填字段）
             let specs: Vec<NodeSpec> = l.nodes.iter().enumerate().map(|(i, n)| NodeSpec { host: format!("preset-{i}"), roles: n.roles.clone(), fields: n.fields.clone() }).collect();
@@ -1331,6 +1377,22 @@ label = "多机集群"
         assert!(pack.has_layout("single") && pack.has_layout("cluster") && !pack.has_layout("local") && !pack.has_layout("nope"));
         let single = pack.layout("single").unwrap();
         assert_eq!((single.params["REPLICAS"].as_str(), single.nodes[0].roles.as_slice(), single.nodes[0].fields["shard"].as_str()), ("1", ["db".to_string(), "ui".to_string()].as_slice(), "1"));
+        // 一台服务器上预设三个节点：各有各的地址和目录
+        let three = base.replacen(
+            "[[layout]]\nid = \"cluster\"",
+            "[[layout]]\nid = \"local\"\nlabel = \"单机集群\"\n\
+             [[layout.node]]\nroles = [\"db\", \"ui\"]\naddress = \"172.30.0.11\"\n[layout.node.params]\nREPLICAS = \"2\"\n[layout.node.fields]\nshard = \"1\"\n\
+             [[layout.node]]\nroles = [\"db\"]\naddress = \"172.30.0.12\"\n[layout.node.fields]\nshard = \"1\"\n\
+             [[layout.node]]\nroles = [\"db\"]\naddress = \"172.30.0.13\"\n[layout.node.fields]\nshard = \"2\"\n\n\
+             [[layout]]\nid = \"cluster\"",
+            1,
+        );
+        let p3 = load(&three).unwrap();
+        assert_eq!(p3.layout("local").unwrap().nodes.len(), 3);
+        assert!(load(&three.replacen("172.30.0.12", "172.30.0.11", 1)).unwrap_err().contains("address 和别的预设节点重复"));
+        // 三个里去掉一个 db 就成了偶数台：预设也得守角色的规矩
+        assert!(load(&three.replacen("roles = [\"db\"]\naddress = \"172.30.0.13\"", "roles = [\"ui\"]\naddress = \"172.30.0.13\"", 1)).unwrap_err().contains("预设的节点不合规"));
+
         // 没写任何部署方式的包：只有多机集群
         let plain = load(&base[..base.find("[[layout]]").unwrap()]).unwrap();
         assert!(plain.has_layout("cluster") && !plain.has_layout("single") && plain.layout("cluster").is_none());
@@ -1347,7 +1409,13 @@ label = "多机集群"
             ("shard = \"1\"\n\n[[layout]]", "\n[[layout]]", "必须填「分片」"),
             ("roles = [\"db\", \"ui\"]", "roles = [\"ui\"]", "预设的节点不合规"),
             ("id = \"cluster\"\nlabel = \"多机集群\"", "id = \"cluster\"\nlabel = \"多机集群\"\n[[layout.node]]\nroles = [\"db\"]", "不能写预设的节点"),
-            ("[layout.node.fields]\nshard = \"1\"", "[layout.node.fields]\nshard = \"1\"\n[[layout.node]]\nroles = [\"ui\"]", "暂时只支持预设一个节点"),
+            ("[layout.node.fields]\nshard = \"1\"", "[layout.node.fields]\nshard = \"1\"\n[[layout.node]]\nroles = [\"ui\"]", "预设了多个节点时每个都要写 address"),
+            ("roles = [\"db\", \"ui\"]", "roles = [\"db\", \"ui\"]\naddress = \"${NOPE}.1\"", "引用了不存在的参数 NOPE"),
+            ("roles = [\"db\", \"ui\"]", "roles = [\"db\", \"ui\"]\naddress = \"${PW}.1\"", "不能引用密码或文件类型的参数 PW"),
+            ("[layout.node.fields]\nshard = \"1\"", "[layout.node.params]\nPW = \"x\"\n[layout.node.fields]\nshard = \"1\"", "不能覆盖密码或文件类型的参数 PW"),
+            ("[layout.node.fields]\nshard = \"1\"", "[layout.node.params]\nNOPE = \"x\"\n[layout.node.fields]\nshard = \"1\"", "覆盖了不存在的参数 NOPE"),
+            ("action = \"run\"\nscript", "layouts = [\"locall\"]\naction = \"run\"\nscript", "步骤 go：layouts 里只能写"),
+            ("default = \"3\"", "default = \"3\"\nlayouts = [\"big\"]", "参数 REPLICAS：layouts 里只能写"),
         ] {
             assert!(base.contains(from), "{from}");
             let e = load(&base.replacen(from, to, 1)).unwrap_err();

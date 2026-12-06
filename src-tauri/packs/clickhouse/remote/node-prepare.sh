@@ -38,6 +38,13 @@ if [ -z "$PORTS" ]; then
     *,proxy,*) PORTS="$PORTS ${PROXY_HTTP_PORT:-8123} ${PROXY_TCP_PORT:-9000} ${PROXY_STATS_PORT:-8405}" ;;
   esac
 fi
+# 单机集群：节点的端口都在各自的内部地址上，服务器上只占入口（proxy）映射出来的那几个
+if [ "${QIMEN_LAYOUT:-}" = local ]; then
+  PORTS=""
+  case ",$ROLES," in
+    *,proxy,*) PORTS="${PROXY_HTTP_PORT:-8123} ${PROXY_TCP_PORT:-9000} ${PROXY_STATS_PORT:-8405}" ;;
+  esac
+fi
 # 带 VIP 的 proxy 才装 keepalived
 if [ -n "${VIP:-}" ]; then
   case ",$ROLES," in *,proxy,*) KEEPALIVED=1 ;; esac

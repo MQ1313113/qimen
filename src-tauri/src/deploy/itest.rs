@@ -415,6 +415,40 @@ roles = ["data", "proxy"]
 [layout.node.fields]
 shard = "1"
 
+[[param]]
+key = "NET"
+label = "内部网段"
+type = "string"
+default = "172.30.9"
+layouts = ["local"]
+
+[[param]]
+key = "TAG"
+label = "标签"
+type = "string"
+default = "all"
+
+[[layout]]
+id = "local"
+label = "单机集群"
+[[layout.node]]
+roles = ["data", "proxy"]
+address = "${NET}.11"
+[layout.node.params]
+TAG = "first-${REPLICAS}"
+[layout.node.fields]
+shard = "1"
+[[layout.node]]
+roles = ["data"]
+address = "${NET}.12"
+[layout.node.fields]
+shard = "1"
+[[layout.node]]
+roles = ["data"]
+address = "${NET}.13"
+[layout.node.fields]
+shard = "2"
+
 [[layout]]
 id = "cluster"
 label = "多机集群"
@@ -499,6 +533,19 @@ label = "安装"
 steps = ["push", "start", "wait", "proxy"]
 
 [[step]]
+id = "local-only"
+label = "只在单机集群下做的事"
+layouts = ["local"]
+action = "run"
+script = "remote/local-only.sh"
+args = ["${WORK}", "${TAG}"]
+
+[[command]]
+id = "localcheck"
+label = "单机集群检查"
+steps = ["local-only"]
+
+[[step]]
 id = "hw"
 label = "采集"
 action = "run"
@@ -557,6 +604,7 @@ const FILES: &[(&str, &str)] = &[
          [ -f \"$d/ready\" ] && exit 0\necho '还没就绪'\nexit 1\n",
     ),
     ("remote/proxy.sh", "echo \"proxy on $QIMEN_NODE_HOST\"\n"),
+    ("remote/local-only.sh", "mkdir -p \"$1/$QIMEN_NODE_HOST\"\necho \"arg=$2 env=$TAG suffix=[$QIMEN_SUFFIX] instance=[$QIMEN_INSTANCE] layout=$QIMEN_LAYOUT\" > \"$1/$QIMEN_NODE_HOST/local\"\n"),
     // 采集：最后一行非空输出算数；silent 文件在时什么都不输出
     ("remote/hw.sh", "[ -f \"$WORK/silent\" ] && exit 0\necho '探测中…'\necho \"cores-of-$QIMEN_NODE_HOST 16384\"\necho\n"),
     ("remote/use-hw.sh", "printf '%s\\n' \"${QIMEN_COLLECT_HW-未采集}\" > \"$WORK/collected\"\n"),
@@ -580,7 +628,7 @@ struct Bench {
 
 fn node(host: &str, roles: &[&str], shard: Option<&str>) -> Node {
     let fields: BTreeMap<String, String> = shard.map(|s| ("shard".to_string(), s.to_string())).into_iter().collect();
-    Node { id: format!("id-{host}"), name: host.to_string(), host: host.to_string(), ssh_port: 22, sudo: false, roles: roles.iter().map(|r| r.to_string()).collect(), fields }
+    Node { id: format!("id-{host}"), name: host.to_string(), host: host.to_string(), ssh_port: 22, sudo: false, roles: roles.iter().map(|r| r.to_string()).collect(), fields, params: vec![] }
 }
 
 fn three_nodes() -> Vec<Node> {
@@ -831,12 +879,14 @@ async fn builtin_packs_reconfigure_through_the_engine() {
     // （包、部署方式、做完后应该有的文件）。节点的角色和字段、固定的参数都取自包里这种部署方式的预设——
     // 用户在界面上选「单节点」「单机集群」时用的就是它们
     type Case = (&'static str, &'static str, &'static [&'static str]);
-    let cases: [Case; 9] = [
+    let cases: [Case; 10] = [
         ("emqx", "single", &["emqx/emqx.conf", "emqx/api_keys.txt", "docker-compose.yml", ".env", ".hardware"]),
         ("kafka", "single", &["kafka/server.properties", "kafka/start.sh", "kafka/admin.properties", "kafka/jmx_prometheus_javaagent.jar", "docker-compose.yml", ".env"]),
         ("rocketmq", "single", &["rocketmq/namesrv.conf", "rocketmq/broker.conf", "rocketmq/rmq-proxy.json", "rocketmq/start.sh", "rocketmq/tools.yml", "dashboard/users.properties", "docker-compose.yml", ".env"]),
         ("rabbitmq", "single", &["rabbitmq/rabbitmq.conf", "rabbitmq/definitions.json", "rabbitmq/enabled_plugins", "docker-compose.yml", ".env"]),
         ("clickhouse", "single", &["clickhouse/config.d/cluster.xml", "clickhouse/users.d/users.xml", "keeper/keeper_config.xml", "docker-compose.yml", ".env", "sql/smoke_test.sql"]),
+        // 单机集群：四个节点各有各的部署目录（n1～n4）
+        ("clickhouse", "local", &["n1/clickhouse/config.d/cluster.xml", "n1/keeper/keeper_config.xml", "n1/docker-compose.yml", "n2/clickhouse/config.d/cluster.xml", "n3/keeper/keeper_config.xml", "n3/docker-compose.yml", "n4/haproxy/haproxy.cfg", "n4/docker-compose.yml"]),
         // MySQL 的「重新计算配置」把结果写到每个实例目录的 my.cnf.new（数据目录下）
         ("mysql", "single", &["../data/3306/my.cnf.new"]),
         ("mysql", "local", &["../data/3306/my.cnf.new", "../data/3307/my.cnf.new", "../data/3308/my.cnf.new"]),
@@ -851,7 +901,7 @@ async fn builtin_packs_reconfigure_through_the_engine() {
         std::fs::write(fake.join("chown"), format!("#!/bin/bash\necho \"chown $*\" >> '{}'\n", calls.display())).unwrap();
         let pack = Arc::new(Pack::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("packs").join(id)).unwrap());
         let layout = pack.layout(layout_id).unwrap_or_else(|| panic!("{id} 没有部署方式 {layout_id}"));
-        let preset = layout.nodes.first().unwrap_or_else(|| panic!("{id} 的 {layout_id} 没有预设节点"));
+        assert!(!layout.nodes.is_empty(), "{id} 的 {layout_id} 没有预设节点");
         let base = work.path().join(id).join("deploy dir");
         std::fs::create_dir_all(&base).unwrap();
         if id == "kafka" {
@@ -891,23 +941,18 @@ async fn builtin_packs_reconfigure_through_the_engine() {
             ("QIMEN_ASSUME_MEM_MB".to_string(), "16384".to_string()),
             ("QIMEN_LAYOUT".to_string(), layout_id.to_string()),
         ]);
-        let node = Node {
-            id: "n1".into(),
-            name: "node-1".into(),
-            host: "10.0.0.11".into(),
-            ssh_port: 22,
-            sudo: false,
-            roles: preset.roles.clone(),
-            fields: preset.fields.clone(),
-        };
+        // 用户挑的那一台服务器，按预设展开成节点（和正式执行走的是同一个函数）
+        let server = Node { id: "n1".into(), name: "node-1".into(), host: "10.0.0.11".into(), ssh_port: 22, sudo: false, roles: vec![], fields: BTreeMap::new(), params: vec![] };
+        let nodes = super::preset_nodes(layout, &server, &params).unwrap();
+        assert_eq!(nodes.len(), layout.nodes.len());
         // 预设的节点过得了包自己的节点清单检查
-        let problems = pack.check_nodes(&[super::pack::NodeSpec { host: node.host.clone(), roles: node.roles.clone(), fields: node.fields.clone() }]);
+        let problems = pack.check_nodes(&nodes.iter().map(|n| super::pack::NodeSpec { host: n.host.clone(), roles: n.roles.clone(), fields: n.fields.clone() }).collect::<Vec<_>>());
         assert!(problems.is_empty(), "{id} / {layout_id}：{problems:?}");
         let events: Arc<Mutex<Vec<Event>>> = Default::default();
         let (ev, l) = (events.clone(), link.clone());
         let run = Run {
             pack: pack.clone(),
-            nodes: vec![node],
+            nodes,
             params,
             force: false,
             connector: Arc::new(move |_| {
@@ -936,10 +981,47 @@ async fn builtin_packs_reconfigure_through_the_engine() {
         for f in files {
             assert!(base.join(f).is_file(), "{id}：部署目录里没有 {f}\n{}", lines.join("\n"));
         }
-        assert!(!base.join(".incoming").exists(), "{id}：暂存目录没有清掉");
+        assert!(!base.join(".incoming").exists() && !base.join("n1/.incoming").exists(), "{id}：暂存目录没有清掉");
         // 送给界面的输出里没有密码
         assert!(!lines.iter().any(|l| l.contains(&secret)), "{id}：输出里出现了密码");
         match id {
+            "clickhouse" if layout_id == "local" => {
+                let read = |rel: &str| std::fs::read_to_string(base.join(rel)).unwrap_or_else(|e| panic!("{rel}：{e}"));
+                // 集群配置里是四个节点的内部地址：两个副本、三个 Keeper
+                let cluster: String = std::fs::read_dir(base.join("n2/clickhouse/config.d")).unwrap().flatten().map(|e| std::fs::read_to_string(e.path()).unwrap()).collect();
+                for want in ["<replica><host>172.30.71.11</host>", "<replica><host>172.30.71.12</host>", "<node><host>172.30.71.13</host>"] {
+                    assert!(cluster.contains(want), "缺 {want}：\n{cluster}");
+                }
+                assert!(!cluster.contains("10.0.0.11"), "配置里不该出现服务器自己的地址");
+                // 入口把两个副本都挂在后面
+                let ha = read("n4/haproxy/haproxy.cfg");
+                assert!(ha.contains("172.30.71.11:") && ha.contains("172.30.71.12:"), "{ha}");
+                // 16GB、8 核，两个 ClickHouse 平分：每个按 8GB、4 核算
+                assert_eq!(std::fs::read_to_string(base.join("n1/.hardware")).unwrap().trim(), "4 8192");
+                // Keeper 节点不受 ClickHouse 个数影响的那部分照常；只有 Keeper 的节点没有 clickhouse 目录
+                assert!(!base.join("n3/clickhouse").exists() && !base.join("n4/keeper").exists());
+
+                // compose：每个节点一个只占地址的 net 容器，其余容器和它共用网络；容器名带节点的后缀
+                let c1 = read("n1/docker-compose.yml");
+                for want in [
+                    "name: clickhouse-ck_cluster-1\n",
+                    "  network_mode: \"service:net\"\n  depends_on: [net]\n",
+                    "  net:\n    image: ${KEEPER_IMAGE}\n    container_name: clickhouse-net-1\n",
+                    "        ipv4_address: 172.30.71.11\n",
+                    "    container_name: ch-keeper-1\n",
+                    "    container_name: ch-server-1\n",
+                    "networks:\n  cluster:\n    external: true\n    name: qimen-172-30-71\n",
+                ] {
+                    assert!(c1.contains(want), "n1 的 compose 里缺 {want:?}：\n{c1}");
+                }
+                assert!(!c1.contains("network_mode: host") && !c1.contains("ports:"), "数据节点不对外开端口：\n{c1}");
+                // 只有入口节点把端口映射到服务器上
+                let c4 = read("n4/docker-compose.yml");
+                assert!(c4.contains("    container_name: ch-haproxy-4\n") && c4.contains("        ipv4_address: 172.30.71.14\n"), "{c4}");
+                assert!(c4.contains("    ports:\n      - \"8123:8123\"\n      - \"9000:9000\"\n      - \"8405:8405\"\n"), "{c4}");
+                assert!(lines.iter().any(|l| l.contains("节点 172.30.71.14：容器名加后缀 -4；对外的端口（服务器端口:节点端口）：8123:8123 9000:9000 8405:8405")), "{lines:?}");
+                assert!(lines.iter().any(|l| l.contains("节点 172.30.71.13：容器名加后缀 -3；不对外开端口")), "{lines:?}");
+            }
             "emqx" => {
                 let conf = std::fs::read_to_string(base.join("emqx/emqx.conf")).unwrap();
                 // 采集到的硬件（8 核 16GB）真的传到了渲染：连接上限按它算出来
@@ -1330,9 +1412,13 @@ async fn single_node_layout_fills_in_the_node_and_pins_params() {
     assert!(super::prepare(&s.state, &s.mgr, &draft.id, None, &none).err().unwrap().to_string().contains("还没有选节点"));
     // 包不认的部署方式；建好之后不能改部署方式
     let mut odd = s.input("乱写的");
-    odd.layout = "local".into();
+    odd.layout = "nope".into();
     let e = super::save(&s.state, &s.mgr, None, odd, &none).unwrap_err().to_string();
-    assert!(e.contains("不支持部署方式 local"), "{e}");
+    assert!(e.contains("不支持部署方式 nope"), "{e}");
+    // 只在单机集群下做的步骤：别的方式下整步跳过（脚本没有执行）
+    s.run(s.request(&d.id, "run-2", "localcheck", false)).await.unwrap();
+    assert!(s.events().iter().any(|e| matches!(e, Event::StepEnd { step, ok: true, message: Some(m) } if step == "local-only" && m.contains("已跳过"))));
+    assert!(!s.work.path().join("n1/local").exists());
     let mut moved = s.input("单节点的");
     moved.layout = "cluster".into();
     let e = super::save(&s.state, &s.mgr, Some(&d.id), moved, &none).unwrap_err().to_string();
@@ -1345,6 +1431,78 @@ async fn single_node_layout_fills_in_the_node_and_pins_params() {
     assert_eq!((many.layout.as_str(), many.nodes.len(), many.params["REPLICAS"].as_str()), ("cluster", 3, "5"));
     let prepared = super::prepare(&s.state, &s.mgr, &many.id, Some("install"), &none).unwrap();
     assert!(prepared.params.contains(&("REPLICAS".to_string(), "5".to_string())) && prepared.params.contains(&("QIMEN_LAYOUT".to_string(), "cluster".to_string())));
+}
+
+#[tokio::test]
+#[ignore = "需要 /usr/sbin/sshd"]
+async fn local_cluster_layout_runs_several_nodes_on_one_server() {
+    let s = stack();
+    let none = Map::new();
+    let mut input = s.input("单机集群");
+    input.layout = "local".into();
+    input.nodes.truncate(1);
+    input.params.insert("REPLICAS".into(), "2".into());
+    let d = super::save(&s.state, &s.mgr, None, input, &none).unwrap();
+    // 存下来的只是「哪台服务器」；角色记的是几个预设节点的并集，字段不存
+    assert_eq!((d.nodes.len(), d.nodes[0].roles.clone(), d.nodes[0].fields.len()), (1, vec!["data".to_string(), "proxy".to_string()], 0));
+
+    // 执行前展开成三个节点：都在这一台服务器上，各有各的地址；第一个节点有自己的参数
+    let prepared = super::prepare(&s.state, &s.mgr, &d.id, Some("install"), &none).unwrap();
+    let conn = s.conns[0].clone();
+    assert_eq!(prepared.nodes.iter().map(|n| (n.id.clone(), n.name.clone(), n.host.clone(), n.roles.join(","))).collect::<Vec<_>>(), [
+        (format!("{conn}#1"), "node-1 #1".to_string(), "172.30.9.11".to_string(), "data,proxy".to_string()),
+        (format!("{conn}#2"), "node-1 #2".to_string(), "172.30.9.12".to_string(), "data".to_string()),
+        (format!("{conn}#3"), "node-1 #3".to_string(), "172.30.9.13".to_string(), "data".to_string()),
+    ]);
+    assert_eq!(prepared.nodes[0].params, [("TAG".to_string(), "first-2".to_string())]);
+    assert!(prepared.nodes[1].params.is_empty());
+    assert_eq!(prepared.hops.len(), 1);
+
+    s.run(s.request(&d.id, "run-1", "install", false)).await.unwrap();
+    // 只连了一次（三个节点共用一条连接），界面上三个节点都显示连上了
+    assert_eq!(s.asker.asked.lock().unwrap().len(), 1);
+    let connected: Vec<String> = s.events().into_iter().filter_map(|e| if let Event::Node { step, node, state: NodeState::Ok, .. } = e { (step == "connect").then_some(node) } else { None }).collect();
+    assert_eq!(connected, [format!("{conn}#1"), format!("{conn}#2"), format!("{conn}#3")]);
+    // 本来同时做的步骤改成了一个一个来：前一个节点做完，后一个才开始
+    let order: Vec<(String, NodeState)> = s.events().into_iter().filter_map(|e| if let Event::Node { step, node, state, .. } = e { (step == "start").then_some((node, state)) } else { None }).collect();
+    assert_eq!(order, [1, 2, 3].iter().flat_map(|k| [(format!("{conn}#{k}"), NodeState::Running), (format!("{conn}#{k}"), NodeState::Ok)]).collect::<Vec<_>>());
+    // 每个节点看到的清单是三个地址；各自知道自己是谁
+    let work = s.work.path();
+    let port = s.server.port;
+    assert_eq!(std::fs::read_to_string(work.join("172.30.9.12/nodes")).unwrap(), format!("172.30.9.11 {port} data,proxy 1\n172.30.9.12 {port} data 1\n172.30.9.13 {port} data 2\n"));
+    assert_eq!(std::fs::read_to_string(work.join("172.30.9.13/info")).unwrap(), "shard=2 index=2 roles=data pack=itest\n");
+    assert_eq!(std::fs::read_to_string(work.join("172.30.9.11/layout")).unwrap(), "layout=local replicas=2\n");
+
+    // 只在单机集群下做的步骤：这回执行了。第一个节点拿到的是它自己的参数值（命令行参数和环境变量都是），后缀和序号各不相同
+    s.run(s.request(&d.id, "run-2", "localcheck", false)).await.unwrap();
+    assert_eq!(std::fs::read_to_string(work.join("172.30.9.11/local")).unwrap(), "arg=first-2 env=first-2 suffix=[-1] instance=[1] layout=local\n");
+    assert_eq!(std::fs::read_to_string(work.join("172.30.9.13/local")).unwrap(), "arg=all env=all suffix=[-3] instance=[3] layout=local\n");
+    // 执行记录里记的是带序号的名字
+    let recs = super::history::list(s.mgr.history_dir().unwrap(), &d.id, None).unwrap();
+    assert_eq!(recs[0].nodes.iter().map(|n| n.name.as_str()).collect::<Vec<_>>(), ["node-1 #1", "node-1 #2", "node-1 #3"]);
+
+    // 单节点的部署不带后缀和序号（脚本里的容器名和以前一样）
+    let mut one = s.input("对照：单节点");
+    one.layout = "single".into();
+    one.nodes = vec![DeployNode { conn_id: s.conns[1].clone(), address: Some("solo".into()), roles: vec![], fields: Map::new() }];
+    let one = super::save(&s.state, &s.mgr, None, one, &none).unwrap();
+    let prepared = super::prepare(&s.state, &s.mgr, &one.id, Some("install"), &none).unwrap();
+    assert_eq!(prepared.nodes.iter().map(|n| n.id.clone()).collect::<Vec<_>>(), [s.conns[1].clone()]);
+
+    // 网段是普通参数，可以改；改成带空白的被拦下
+    let mut moved = s.input("单机集群");
+    moved.layout = "local".into();
+    moved.nodes.truncate(1);
+    moved.params.insert("NET".into(), "10.99.0".into());
+    super::save(&s.state, &s.mgr, Some(&d.id), moved, &none).unwrap();
+    let prepared = super::prepare(&s.state, &s.mgr, &d.id, Some("install"), &none).unwrap();
+    assert_eq!(prepared.nodes[2].host, "10.99.0.13");
+    // 选了两台服务器：这种方式只用一台
+    let mut two = s.input("单机集群");
+    two.layout = "local".into();
+    two.nodes.truncate(2);
+    let e = super::save(&s.state, &s.mgr, Some(&d.id), two, &none).unwrap_err().to_string();
+    assert!(e.contains("「单机集群」只用一台服务器，现在选了 2 台"), "{e}");
 }
 
 #[tokio::test]

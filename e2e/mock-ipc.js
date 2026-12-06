@@ -44,7 +44,7 @@
   let n = 0;
   const id = () => `id-${++n}`;
   // ---- 部署编排：一个演示用的包（参数类型、角色、命令都覆盖到）和一个清单写坏的包 ----
-  const dp = (key, label, type, extra = {}) => ({ key, label, type, default: null, required: false, pattern: null, min: null, max: null, options: [], group: null, hint: null, generate: null, ...extra });
+  const dp = (key, label, type, extra = {}) => ({ key, label, type, default: null, required: false, pattern: null, min: null, max: null, options: [], group: null, hint: null, generate: null, layouts: [], ...extra });
   const ds = (sid, label, on, extra = {}) => ({ id: sid, label, on, mode: "parallel", precheck: null, ...extra });
   const deployPacks = [
     {
@@ -58,6 +58,7 @@
           dp("BASE_DIR", "部署目录", "string", { default: "/opt/chcluster", required: true, group: "基础" }),
           dp("LOG_LEVEL", "日志级别", "enum", { default: "information", options: ["information", "debug"], group: "基础" }),
           dp("METRICS", "监控指标", "bool", { default: "true", group: "基础", hint: "开启 Prometheus 指标端口" }),
+          dp("LOCAL_SUBNET", "内部网段", "string", { default: "172.30.71", required: true, group: "基础", layouts: ["local"], hint: "单机集群里几个节点互相通信用的内部网段" }),
           dp("IMAGE_TAR", "离线镜像包", "file", { group: "基础", hint: "服务器不能上网时用：docker save 导出的镜像包" }),
           dp("DEFAULT_PASSWORD", "管理员密码", "password", { group: "账号", generate: "password:24" }),
           dp("APP_PASSWORD", "业务账号密码", "password", { group: "账号", generate: "password:24" }),
@@ -89,7 +90,16 @@
           { id: "upgrade-ch", label: "滚动升级 ClickHouse", steps: ["set-image-ch", "restart-ch"], hint: "输入新镜像", danger: true, confirm: "会按新镜像逐台重建 ClickHouse 容器。", params: [dp("IMAGE", "新镜像", "string", { required: true })] },
         ],
         layouts: [
-          { id: "single", label: "单节点", hint: "一台服务器：一个 ClickHouse + 一个 Keeper。没有副本；适合开发、测试", params: { VIP: "" }, nodes: [{ roles: ["ch", "keeper"], fields: { shard: "1", replica: "1", "keeper-id": "1" } }] },
+          { id: "single", label: "单节点", hint: "一台服务器：一个 ClickHouse + 一个 Keeper。没有副本；适合开发、测试", params: { VIP: "" }, nodes: [{ roles: ["ch", "keeper"], fields: { shard: "1", replica: "1", "keeper-id": "1" }, address: null, params: {} }] },
+          {
+            id: "local", label: "单机集群", hint: "一台服务器上起 2 个 ClickHouse 副本 + 3 个 Keeper + 1 个入口。对外只开入口的端口", params: { VIP: "" },
+            nodes: [
+              { roles: ["ch", "keeper"], fields: { shard: "1", replica: "1", "keeper-id": "1" }, address: "${LOCAL_SUBNET}.11", params: { BASE_DIR: "${BASE_DIR}/n1" } },
+              { roles: ["ch", "keeper"], fields: { shard: "1", replica: "2", "keeper-id": "2" }, address: "${LOCAL_SUBNET}.12", params: { BASE_DIR: "${BASE_DIR}/n2" } },
+              { roles: ["keeper"], fields: { "keeper-id": "3" }, address: "${LOCAL_SUBNET}.13", params: { BASE_DIR: "${BASE_DIR}/n3" } },
+              { roles: ["proxy"], fields: {}, address: "${LOCAL_SUBNET}.14", params: { BASE_DIR: "${BASE_DIR}/n4" } },
+            ],
+          },
           { id: "cluster", label: "多机集群", hint: "自己挑服务器、指派角色。生产建议 3 台 Keeper、每个分片 2 个副本", params: {}, nodes: [] },
         ],
       },
@@ -104,6 +114,8 @@
     const out = [];
     const name = (x) => db.connections.find((c) => c.id === x.connId)?.name ?? "（已删除）";
     if (d.nodes.length === 0) out.push("还没有选节点");
+    // 单节点 / 单机集群：角色和字段是包里预设的，不用再查
+    if (pack.layouts.find((l) => l.id === (d.layout ?? "cluster"))?.nodes.length) return out;
     for (const x of d.nodes) {
       if (!db.connections.some((c) => c.id === x.connId)) out.push("节点清单里有一条连接已经被删除，请编辑部署把它移出去");
       if (x.roles.length === 0) out.push(`${name(x)} 还没有指派角色`);
@@ -1055,8 +1067,9 @@
       const before = db.deployments.find((x) => x.id === did);
       if (before && (before.layout ?? "cluster") !== input.layout) return err("invalid", "参数无效：已有的部署不能改部署方式（单节点 / 单机集群 / 多机集群），请新建一个部署");
       if (lay.nodes.length > 0) {
-        if (input.nodes.length > lay.nodes.length) return err("invalid", `参数无效：「${lay.label}」只用一台服务器，现在选了 ${input.nodes.length} 台`);
-        input.nodes.forEach((x, i) => Object.assign(x, { roles: [...lay.nodes[i].roles], fields: { ...lay.nodes[i].fields } }));
+        if (input.nodes.length > 1) return err("invalid", `参数无效：「${lay.label}」只用一台服务器，现在选了 ${input.nodes.length} 台`);
+        // 存下来的只是「哪台服务器」；角色记预设节点的并集
+        input.nodes.forEach((x) => Object.assign(x, { roles: [...new Set(lay.nodes.flatMap((p) => p.roles))], fields: lay.nodes.length === 1 ? { ...lay.nodes[0].fields } : {} }));
         for (const k of Object.keys(lay.params)) delete input.params[k];
       }
       const bad = Object.entries(input.params).flatMap(([k, v]) => {
@@ -1116,16 +1129,20 @@
       const send = (event) => (record.events.push(event), emit("deploy://run", { runId: req.runId, event }));
       const fail = (code, message) => ((record.result = { status: code === "cancelled" ? "cancelled" : "failed", error: code === "cancelled" ? null : message }), err(code, message));
       const tick = (ms = 8) => new Promise((r) => setTimeout(r, ms));
-      const conn = (node) => db.connections.find((c) => c.id === node.connId);
+      const conn = (node) => db.connections.find((c) => c.id === node.connId.split("#")[0]);
+      // 单机集群：用户挑的那一台服务器按预设展开成几个节点（节点 ID 是「连接 ID#序号」，地址是内部网络里的）
+      const preset = pack.layouts.find((l) => l.id === (d.layout ?? "cluster"))?.nodes ?? [];
+      const subnet = d.params.LOCAL_SUBNET || pack.params.find((p) => p.key === "LOCAL_SUBNET")?.default;
+      const runNodes = preset.length > 1 && d.nodes[0] ? preset.map((p, i) => ({ connId: `${d.nodes[0].connId}#${i + 1}`, address: p.address.replace("${LOCAL_SUBNET}", subnet), roles: p.roles, fields: p.fields })) : d.nodes;
       try {
         // 先把所有节点连上，有一台连不上就什么都不做
-        send({ type: "stepStart", step: "connect", label: "连接节点", nodes: d.nodes.map((x) => x.connId) });
-        for (const [i, node] of d.nodes.entries()) {
+        send({ type: "stepStart", step: "connect", label: "连接节点", nodes: runNodes.map((x) => x.connId) });
+        for (const [i, node] of runNodes.entries()) {
           send({ type: "node", step: "connect", node: node.connId, state: "running", message: null });
           await tick();
           if (conn(node).host.includes("down")) {
             send({ type: "node", step: "connect", node: node.connId, state: "failed", message: "连接被拒绝（端口未开放或被防火墙拦截）" });
-            for (const rest of d.nodes.slice(i + 1)) send({ type: "node", step: "connect", node: rest.connId, state: "skipped", message: null });
+            for (const rest of runNodes.slice(i + 1)) send({ type: "node", step: "connect", node: rest.connId, state: "skipped", message: null });
             const message = `连不上 ${conn(node).name}：连接被拒绝（端口未开放或被防火墙拦截）。还没有在任何节点上执行操作`;
             send({ type: "stepEnd", step: "connect", ok: false, message });
             return fail("ssh", message);
@@ -1136,7 +1153,7 @@
 
         for (const sid of cmd.steps) {
           const step = pack.steps.find((x) => x.id === sid);
-          const targets = d.nodes.filter((x) => step.on.length === 0 || x.roles.some((r) => step.on.includes(r)));
+          const targets = runNodes.filter((x) => step.on.length === 0 || x.roles.some((r) => step.on.includes(r)));
           send({ type: "stepStart", step: sid, label: step.label, nodes: targets.map((x) => x.connId) });
           // 滚动步骤开始前的整体检查：有不健康的节点就一台都不动（勾了「跳过检查」除外）
           const sick = targets.filter((x) => conn(x).host.includes("sick"));
@@ -1169,7 +1186,7 @@
       } finally {
         delete db.deployRunning[d.id];
         const result = record.result ?? { status: "ok", error: null };
-        const summary = { runId: req.runId, command: cmd.id, label: cmd.label, deployment: d.name, ...result, startedAt: record.startedAt, endedAt: Date.now(), nodes: d.nodes.map((x) => ({ id: x.connId, name: conn(x)?.name ?? x.connId, host: x.address || conn(x)?.host })), path: `/Users/test/Library/Application Support/com.qimen.app/deploy-runs/${d.id}/${record.startedAt}-${req.runId}.jsonl` };
+        const summary = { runId: req.runId, command: cmd.id, label: cmd.label, deployment: d.name, ...result, startedAt: record.startedAt, endedAt: Date.now(), nodes: runNodes.map((x) => ({ id: x.connId, name: (conn(x)?.name ?? x.connId) + (x.connId.includes("#") ? ` #${x.connId.split("#")[1]}` : ""), host: x.address || conn(x)?.host })), path: `/Users/test/Library/Application Support/com.qimen.app/deploy-runs/${d.id}/${record.startedAt}-${req.runId}.jsonl` };
         ((db.deployHistory ??= {})[d.id] ??= []).unshift({ summary, events: record.events, dropped: 0, capped: false });
         db.deployHistory[d.id].length = Math.min(db.deployHistory[d.id].length, 50);
       }
