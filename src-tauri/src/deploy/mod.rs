@@ -3,9 +3,9 @@
 //! - `pack`：部署包清单（`pack.toml`）的解析与校验、节点清单和参数的检查
 //! - `transport`：经 SSH 在节点上执行脚本、推送文件
 //! - `runner`：按清单在一组节点上跑一条命令（串行 / 并行 / 滚动，三态探测）
+//! - 本文件：部署包从哪里来、部署怎么保存、一条命令从「点下去」到「跑完」的全过程，以及前端命令
 //!
-//! 命令层、部署状态的存储和界面还没接上（下一批），所以暂时允许未使用的代码。
-#![allow(dead_code)]
+//! 业务逻辑都是普通函数（集成测试直接调），`#[tauri::command]` 只是薄封装。
 
 pub mod pack;
 pub mod runner;
@@ -13,3 +13,612 @@ pub mod transport;
 
 #[cfg(test)]
 mod itest;
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use futures_util::FutureExt;
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Emitter, State};
+use tokio_util::sync::CancellationToken;
+
+use self::pack::{NodeSpec, Pack, Param, ParamKind};
+use self::runner::{Connector, Emit, Event, Node, NodeState, Run};
+use crate::commands::AppState;
+use crate::error::{AppError, AppResult};
+use crate::model::ConnectionKind;
+use crate::ssh::SshManager;
+use crate::ssh::client::{ConnectCtx, HopSpec, Link, connect_chain};
+use crate::ssh::known_hosts::KnownHosts;
+use crate::ssh::manager::resolve_chain;
+use crate::ssh::prompt::Asker;
+use crate::store::{Deployment, DeploymentInput};
+
+include!(concat!(env!("OUT_DIR"), "/builtin_packs.rs"));
+
+/// 「连接节点」这一步的 ID（引擎自己加的，不在包的清单里）
+pub const CONNECT_STEP: &str = "connect";
+
+/// 把内置部署包释放到 `dest`（应用数据目录下的 `packs-builtin/`）。
+/// 每次启动都整个重写：这个目录归程序管，用户要改包应该另存到 `packs/` 下
+pub fn install_builtin(dest: &Path) -> AppResult<()> {
+    if dest.exists() {
+        std::fs::remove_dir_all(dest)?;
+    }
+    for (rel, data) in BUILTIN_PACKS {
+        let path = rel.split('/').fold(dest.to_path_buf(), |p, seg| p.join(seg));
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        std::fs::write(path, data)?;
+    }
+    Ok(())
+}
+
+/// 部署包列表里的一项。清单有问题的包也列出来（带着原因），不然用户不知道它为什么没出现
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PackEntry {
+    pub id: String,
+    pub builtin: bool,
+    pub pack: Option<Pack>,
+    pub error: Option<String>,
+}
+
+struct ActiveRun {
+    run_id: String,
+    cancel: CancellationToken,
+}
+
+pub struct DeployManager {
+    builtin_dir: PathBuf,
+    user_dir: PathBuf,
+    /// 正在执行命令的部署（部署 ID → 这次执行）。同一个部署同时只跑一条命令
+    runs: Arc<Mutex<HashMap<String, ActiveRun>>>,
+}
+
+/// 占着「这个部署正在执行」的位置；丢弃时让出
+struct RunGuard {
+    runs: Arc<Mutex<HashMap<String, ActiveRun>>>,
+    deploy_id: String,
+}
+
+impl Drop for RunGuard {
+    fn drop(&mut self) {
+        if let Ok(mut r) = self.runs.lock() {
+            r.remove(&self.deploy_id);
+        }
+    }
+}
+
+impl DeployManager {
+    pub fn new(builtin_dir: PathBuf, user_dir: PathBuf) -> Self {
+        Self { builtin_dir, user_dir, runs: Default::default() }
+    }
+
+    fn scan(dir: &Path, builtin: bool, out: &mut Vec<PackEntry>) {
+        let Ok(rd) = std::fs::read_dir(dir) else { return };
+        let mut dirs: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.is_dir() && p.join("pack.toml").is_file()).collect();
+        dirs.sort();
+        for d in dirs {
+            let folder = d.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            match Pack::load(&d) {
+                Ok(p) if out.iter().any(|e| e.id == p.meta.id) => {
+                    out.push(PackEntry { id: format!("{}（{folder}）", p.meta.id), builtin, pack: None, error: Some(format!("包的 id「{}」和已有的包重复，没有加载", p.meta.id)) });
+                }
+                Ok(p) => out.push(PackEntry { id: p.meta.id.clone(), builtin, pack: Some(p), error: None }),
+                Err(e) => out.push(PackEntry { id: folder, builtin, pack: None, error: Some(e.to_string()) }),
+            }
+        }
+    }
+
+    /// 全部部署包：内置的在前，用户自己放进 `packs/` 的在后
+    pub fn packs(&self) -> Vec<PackEntry> {
+        let mut out = Vec::new();
+        Self::scan(&self.builtin_dir, true, &mut out);
+        Self::scan(&self.user_dir, false, &mut out);
+        out
+    }
+
+    pub fn pack(&self, id: &str) -> AppResult<Arc<Pack>> {
+        self.packs()
+            .into_iter()
+            .find(|e| e.id == id)
+            .and_then(|e| e.pack)
+            .map(Arc::new)
+            .ok_or_else(|| AppError::NotFound(format!("部署包「{id}」（没有安装，或者它的清单有问题）")))
+    }
+
+    fn is_running(&self, deploy_id: &str) -> bool {
+        self.runs.lock().map(|r| r.contains_key(deploy_id)).unwrap_or(false)
+    }
+
+    fn begin(&self, deploy_id: &str, run_id: &str, cancel: CancellationToken) -> AppResult<RunGuard> {
+        let mut runs = self.runs.lock().map_err(|_| AppError::Internal("部署任务表锁已损坏".into()))?;
+        if runs.contains_key(deploy_id) {
+            return Err(AppError::Invalid("这个部署正在执行另一条命令，等它结束（或先取消）再试".into()));
+        }
+        runs.insert(deploy_id.to_string(), ActiveRun { run_id: run_id.to_string(), cancel });
+        Ok(RunGuard { runs: self.runs.clone(), deploy_id: deploy_id.to_string() })
+    }
+
+    /// 取消一次执行；找不到（已经结束）时返回 false
+    pub fn cancel(&self, run_id: &str) -> bool {
+        let Ok(runs) = self.runs.lock() else { return false };
+        match runs.values().find(|r| r.run_id == run_id) {
+            Some(r) => {
+                r.cancel.cancel();
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+// ---------------- 自动生成的密码 ----------------
+
+/// 按清单里 `generate` 的写法生成一个值：`password:24` / `alnum:8` / `hex:32`
+pub fn generate_secret(spec: &str) -> AppResult<String> {
+    let (kind, len) = spec.split_once(':').ok_or_else(|| AppError::Internal(format!("generate 写法不对：{spec}")))?;
+    let len: usize = len.parse().map_err(|_| AppError::Internal(format!("generate 写法不对：{spec}")))?;
+    let charset: &[u8] = match kind {
+        "hex" => b"0123456789abcdef",
+        // 只用字母和数字：各产品的配置文件（XML、YAML、shell、连接串）里都不用转义。
+        // 去掉了容易看混的 0 O o 1 l I（密码有时要照着屏幕手敲）
+        "password" | "alnum" => b"ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789",
+        _ => return Err(AppError::Internal(format!("generate 写法不对：{spec}"))),
+    };
+    // 拒绝采样：直接取模会让前面几个字符出现得更多
+    let limit = 256 - (256 % charset.len());
+    loop {
+        let mut out = String::with_capacity(len);
+        let mut buf = [0u8; 64];
+        while out.len() < len {
+            getrandom::fill(&mut buf).map_err(|e| AppError::Internal(format!("取不到随机数：{e}")))?;
+            for &b in &buf {
+                if (b as usize) < limit && out.len() < len {
+                    out.push(charset[b as usize % charset.len()] as char);
+                }
+            }
+        }
+        // password：大写、小写、数字都要有（不少产品有复杂度要求）
+        if kind != "password" || (out.bytes().any(|b| b.is_ascii_uppercase()) && out.bytes().any(|b| b.is_ascii_lowercase()) && out.bytes().any(|b| b.is_ascii_digit())) {
+            return Ok(out);
+        }
+    }
+}
+
+// ---------------- 保存 ----------------
+
+fn global_param<'a>(pack: &'a Pack, key: &str) -> Option<&'a Param> {
+    pack.params.iter().find(|p| p.key == key)
+}
+
+/// 新建 / 更新一个部署。`secrets` 是这次填的密码类参数（没填的保持原样）；
+/// 标了自动生成、又从没存过的，在这里生成一次，之后保持不变
+pub fn save(state: &AppState, mgr: &DeployManager, id: Option<&str>, mut input: DeploymentInput, secrets: &BTreeMap<String, String>) -> AppResult<Deployment> {
+    if id.is_some_and(|id| mgr.is_running(id)) {
+        return Err(AppError::Invalid("这个部署正在执行命令，等它结束再修改".into()));
+    }
+    let pack = mgr.pack(&input.pack_id)?;
+    let mut errs = Vec::new();
+    for (k, v) in &input.params {
+        match global_param(&pack, k) {
+            None => errs.push(format!("这个包没有参数 {k}")),
+            Some(p) if p.kind == ParamKind::Password => errs.push(format!("「{}」是密码，不能当普通参数保存", p.label)),
+            Some(p) if !v.is_empty() => errs.extend(pack::check_value(p, v).err().map(|e| format!("「{}」{e}", p.label))),
+            Some(_) => {}
+        }
+    }
+    for (k, v) in secrets {
+        match global_param(&pack, k) {
+            Some(p) if p.kind == ParamKind::Password => {
+                if !v.is_empty() {
+                    errs.extend(pack::check_value(p, v).err().map(|e| format!("「{}」{e}", p.label)));
+                }
+            }
+            _ => errs.push(format!("{k} 不是这个包的密码类参数")),
+        }
+    }
+    let mut seen = HashSet::new();
+    for n in &input.nodes {
+        if !seen.insert(n.conn_id.as_str()) {
+            errs.push("同一台服务器选了两次；一台服务器担任多个角色时，在同一行里勾多个角色".into());
+        }
+        match state.store()?.get_connection(&n.conn_id) {
+            Ok(c) if c.kind != ConnectionKind::Ssh => errs.push(format!("「{}」不是 SSH 连接，不能当节点", c.name)),
+            Ok(_) => {}
+            Err(_) => errs.push("节点清单里有一条连接已经被删除，请把它移出去".into()),
+        }
+        for r in &n.roles {
+            if pack.role(r).is_none() {
+                errs.push(format!("这个包没有角色 {r}"));
+            }
+        }
+    }
+    if !errs.is_empty() {
+        errs.dedup();
+        return Err(AppError::Invalid(errs.join("；")));
+    }
+
+    // 非密码类的自动生成参数（如集群 ID）：第一次保存时生成，之后沿用
+    let old = match id {
+        Some(id) => Some(state.store()?.get_deployment(id)?),
+        None => None,
+    };
+    for p in pack.params.iter().filter(|p| p.kind != ParamKind::Password) {
+        if let Some(spec) = &p.generate
+            && input.params.get(&p.key).is_none_or(|v| v.is_empty())
+        {
+            let v = match old.as_ref().and_then(|o| o.params.get(&p.key)).filter(|v| !v.is_empty()) {
+                Some(v) => v.clone(),
+                None => generate_secret(spec)?,
+            };
+            input.params.insert(p.key.clone(), v);
+        }
+    }
+
+    let saved = state.store()?.save_deployment(id, &input)?;
+    let vault = state.vault()?;
+    let store = state.store()?;
+    for (k, v) in secrets.iter().filter(|(_, v)| !v.is_empty()) {
+        store.set_deploy_secret(&vault, &saved.id, k, v)?;
+    }
+    for p in pack.params.iter().filter(|p| p.kind == ParamKind::Password) {
+        if let Some(spec) = &p.generate
+            && !saved.secret_keys.contains(&p.key)
+            && secrets.get(&p.key).is_none_or(|v| v.is_empty())
+        {
+            store.set_deploy_secret(&vault, &saved.id, &p.key, &generate_secret(spec)?)?;
+        }
+    }
+    store.get_deployment(&saved.id)
+}
+
+// ---------------- 准备执行 ----------------
+
+/// 一次执行需要的全部东西（都已经校验过）
+pub struct Prepared {
+    pub deployment: Deployment,
+    pub pack: Arc<Pack>,
+    pub nodes: Vec<Node>,
+    pub params: Vec<(String, String)>,
+    /// 每个节点的跳板链（连接 ID → 第一跳在前、节点自己在最后）
+    pub hops: HashMap<String, Vec<HopSpec>>,
+}
+
+/// 读出部署、解密密码、把节点清单对到连接上，并做全部校验。`command` 为 None 时只查部署本身。
+/// 有问题时把所有问题一次列出来
+pub fn prepare(state: &AppState, mgr: &DeployManager, deploy_id: &str, command: Option<&str>, command_params: &BTreeMap<String, String>) -> AppResult<Prepared> {
+    let deployment = state.store()?.get_deployment(deploy_id)?;
+    let pack = mgr.pack(&deployment.pack_id)?;
+    let cmd = match command {
+        Some(c) => Some(pack.command(c).ok_or_else(|| AppError::NotFound(format!("这个包没有命令 {c}")))?),
+        None => None,
+    };
+    let mut errs = Vec::new();
+
+    // 参数：保存的 + 解密的密码 + 这条命令自己的
+    let mut input = deployment.params.clone();
+    {
+        let vault = state.vault()?;
+        let store = state.store()?;
+        for k in &deployment.secret_keys {
+            if let Some(v) = store.get_deploy_secret(&vault, deploy_id, k)? {
+                input.insert(k.clone(), v.to_string());
+            }
+        }
+    }
+    // 包升级后去掉的参数不算错，直接忽略
+    input.retain(|k, _| global_param(&pack, k).is_some());
+    for (k, v) in command_params {
+        match cmd.and_then(|c| c.params.iter().find(|p| &p.key == k)) {
+            Some(_) => {
+                input.insert(k.clone(), v.clone());
+            }
+            None => errs.push(format!("这条命令没有参数 {k}")),
+        }
+    }
+    let params = match pack.resolve_params(command, &input) {
+        Ok(p) => p,
+        Err(e) => {
+            errs.extend(e);
+            Vec::new()
+        }
+    };
+
+    // 节点
+    let mut nodes = Vec::new();
+    let mut hops = HashMap::new();
+    for n in &deployment.nodes {
+        let conn = match state.store()?.get_connection(&n.conn_id) {
+            Ok(c) => c,
+            Err(_) => {
+                errs.push("节点清单里有一条连接已经被删除，请编辑部署把它移出去".into());
+                continue;
+            }
+        };
+        if conn.kind != ConnectionKind::Ssh {
+            errs.push(format!("「{}」不是 SSH 连接，不能当节点", conn.name));
+            continue;
+        }
+        let host = n.address.as_deref().map(str::trim).filter(|a| !a.is_empty()).unwrap_or(conn.host.trim()).to_string();
+        if host.is_empty() || host.chars().any(|c| c.is_whitespace()) {
+            errs.push(format!("「{}」的地址不能为空，也不能含空白", conn.name));
+            continue;
+        }
+        match resolve_chain(state, &n.conn_id) {
+            Ok(chain) => {
+                hops.insert(n.conn_id.clone(), chain);
+            }
+            Err(e) => {
+                errs.push(format!("「{}」：{e}", conn.name));
+                continue;
+            }
+        }
+        nodes.push(Node {
+            id: n.conn_id.clone(),
+            name: conn.name.clone(),
+            host,
+            ssh_port: conn.port.unwrap_or(22),
+            sudo: !(conn.username.is_empty() || conn.username == "root"),
+            roles: n.roles.clone(),
+            fields: n.fields.clone(),
+        });
+    }
+    let specs: Vec<NodeSpec> = nodes.iter().map(|n| NodeSpec { host: n.host.clone(), roles: n.roles.clone(), fields: n.fields.clone() }).collect();
+    errs.extend(pack.check_nodes(&specs));
+
+    if errs.is_empty() {
+        Ok(Prepared { deployment, pack, nodes, params, hops })
+    } else {
+        Err(AppError::Invalid(errs.join("\n")))
+    }
+}
+
+// ---------------- 执行 ----------------
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunRequest {
+    pub deploy_id: String,
+    /// 由前端生成：它要先开始监听事件，再发起执行
+    pub run_id: String,
+    pub command: String,
+    #[serde(default)]
+    pub params: BTreeMap<String, String>,
+    /// 跳过滚动步骤开始前的整体检查
+    #[serde(default)]
+    pub force: bool,
+    /// 危险命令：用户已经在确认框里点了继续
+    #[serde(default)]
+    pub confirmed: bool,
+}
+
+/// 执行一条命令，直到跑完 / 失败 / 被取消。过程经 `emit` 送出
+pub async fn run(state: &AppState, mgr: &DeployManager, known_hosts: Arc<KnownHosts>, asker: Arc<dyn Asker>, req: RunRequest, emit: Emit) -> AppResult<()> {
+    let prepared = prepare(state, mgr, &req.deploy_id, Some(&req.command), &req.params)?;
+    let command = prepared.pack.command(&req.command).expect("prepare 已经确认过命令存在");
+    if command.danger && !req.confirmed {
+        let text = command.confirm.clone().unwrap_or_else(|| format!("确认执行「{}」？", command.label));
+        let prefix = if prepared.deployment.prod { "【生产环境】" } else { "" };
+        return Err(AppError::NeedsConfirm(format!("{prefix}{}（{} 台节点）\n\n{text}", prepared.deployment.name, prepared.nodes.len())));
+    }
+    execute(mgr, known_hosts, asker, prepared, &req, emit).await
+}
+
+/// 连接节点并执行（参数、节点都已经校验过，危险命令也已经确认过）
+pub async fn execute(mgr: &DeployManager, known_hosts: Arc<KnownHosts>, asker: Arc<dyn Asker>, prepared: Prepared, req: &RunRequest, emit: Emit) -> AppResult<()> {
+    let cancel = CancellationToken::new();
+    let _guard = mgr.begin(&req.deploy_id, &req.run_id, cancel.clone())?;
+    tracing::info!(deployment = %prepared.deployment.name, pack = %prepared.pack.meta.id, command = %req.command, nodes = prepared.nodes.len(), force = req.force, "开始执行部署命令");
+
+    // 先把所有节点连上，一台一台来：指纹确认、密码这类提问不会同时弹出一堆；
+    // 有一台连不上就什么都不做（不会出现「前几台改了、后几台没改」）
+    let mut links: HashMap<String, Arc<Link>> = HashMap::new();
+    let outcome = async {
+        emit(Event::StepStart { step: CONNECT_STEP.into(), label: "连接节点".into(), nodes: prepared.nodes.iter().map(|n| n.id.clone()).collect() });
+        for (i, node) in prepared.nodes.iter().enumerate() {
+            let report = |state, message| emit(Event::Node { step: CONNECT_STEP.into(), node: node.id.clone(), state, message });
+            report(NodeState::Running, None);
+            let ctx = ConnectCtx {
+                session_id: format!("deploy-{}", req.run_id),
+                forwarded: None,
+                known_hosts: known_hosts.clone(),
+                asker: asker.clone(),
+                save_secret: None,
+                progress: Arc::new(|_: String| {}),
+            };
+            let connected = tokio::select! {
+                _ = cancel.cancelled() => Err(AppError::Cancelled),
+                r = connect_chain(&prepared.hops[&node.id], &ctx) => r,
+            };
+            match connected {
+                Ok(link) => {
+                    links.insert(node.id.clone(), Arc::new(link));
+                    report(NodeState::Ok, None);
+                }
+                Err(e) => {
+                    report(NodeState::Failed, Some(e.to_string()));
+                    for rest in &prepared.nodes[i + 1..] {
+                        emit(Event::Node { step: CONNECT_STEP.into(), node: rest.id.clone(), state: NodeState::Skipped, message: None });
+                    }
+                    let err = match e {
+                        AppError::Cancelled => AppError::Cancelled,
+                        e => AppError::Ssh(format!("连不上 {}：{e}。还没有在任何节点上执行操作", node.name)),
+                    };
+                    emit(Event::StepEnd { step: CONNECT_STEP.into(), ok: false, message: Some(err.to_string()) });
+                    return Err(err);
+                }
+            }
+        }
+        emit(Event::StepEnd { step: CONNECT_STEP.into(), ok: true, message: None });
+
+        let table = Arc::new(links.clone());
+        let connector: Connector = Arc::new(move |node: Node| {
+            let table = table.clone();
+            async move { table.get(&node.id).cloned().ok_or_else(|| AppError::Internal(format!("节点 {} 没有连接", node.name))) }.boxed()
+        });
+        Run { pack: prepared.pack.clone(), nodes: prepared.nodes.clone(), params: prepared.params.clone(), force: req.force, connector, cancel: cancel.clone(), emit: emit.clone() }.run_command(&req.command).await
+    }
+    .await;
+
+    for link in links.values() {
+        link.disconnect().await;
+    }
+    match &outcome {
+        Ok(()) => tracing::info!(deployment = %prepared.deployment.name, command = %req.command, "部署命令执行完成"),
+        Err(e) => tracing::warn!(deployment = %prepared.deployment.name, command = %req.command, error = %e, "部署命令没有完成"),
+    }
+    outcome
+}
+
+// ---------------- 前端命令 ----------------
+
+#[tauri::command]
+pub async fn deploy_packs(mgr: State<'_, DeployManager>) -> AppResult<Vec<PackEntry>> {
+    Ok(mgr.packs())
+}
+
+#[tauri::command]
+pub async fn deploy_list(state: State<'_, AppState>) -> AppResult<Vec<Deployment>> {
+    state.store()?.list_deployments()
+}
+
+#[tauri::command]
+pub async fn deploy_save(
+    state: State<'_, AppState>,
+    mgr: State<'_, DeployManager>,
+    id: Option<String>,
+    input: DeploymentInput,
+    secrets: Option<BTreeMap<String, String>>,
+) -> AppResult<Deployment> {
+    save(&state, &mgr, id.as_deref(), input, &secrets.unwrap_or_default())
+}
+
+/// 只删 Qimen 里的记录和保存的密码，不动节点上的任何东西
+#[tauri::command]
+pub async fn deploy_delete(state: State<'_, AppState>, mgr: State<'_, DeployManager>, id: String) -> AppResult<()> {
+    if mgr.is_running(&id) {
+        return Err(AppError::Invalid("这个部署正在执行命令，等它结束再删除".into()));
+    }
+    state.store()?.delete_deployment(&id)
+}
+
+/// 这个部署现在能不能执行命令；返回全部问题（空 = 可以）
+#[tauri::command]
+pub async fn deploy_check(state: State<'_, AppState>, mgr: State<'_, DeployManager>, id: String) -> AppResult<Vec<String>> {
+    Ok(match prepare(&state, &mgr, &id, None, &BTreeMap::new()) {
+        Ok(_) => Vec::new(),
+        Err(AppError::Invalid(m)) => m.lines().map(str::to_string).collect(),
+        Err(e) => vec![e.to_string()],
+    })
+}
+
+/// 把一个密码类参数的值放进系统剪贴板（明文不经过前端），30 秒后如果剪贴板里还是它就清空
+#[tauri::command]
+pub async fn deploy_secret_copy(app: AppHandle, state: State<'_, AppState>, id: String, key: String) -> AppResult<()> {
+    use tauri_plugin_clipboard_manager::ClipboardExt;
+    let value = {
+        let vault = state.vault()?;
+        state.store()?.get_deploy_secret(&vault, &id, &key)?.ok_or_else(|| AppError::NotFound("这个密码还没有保存".into()))?
+    };
+    app.clipboard().write_text(value.to_string()).map_err(|e| AppError::Internal(format!("写不进剪贴板：{e}")))?;
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        if app.clipboard().read_text().is_ok_and(|now| now == *value) {
+            let _ = app.clipboard().write_text(String::new());
+        }
+    });
+    Ok(())
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RunEvent {
+    run_id: String,
+    event: Event,
+}
+
+/// 执行一条命令；跑完才返回。过程经事件 `deploy://run` 送出（`{runId, event}`）
+#[tauri::command]
+pub async fn deploy_run(app: AppHandle, state: State<'_, AppState>, mgr: State<'_, DeployManager>, ssh: State<'_, SshManager>, request: RunRequest) -> AppResult<()> {
+    let run_id = request.run_id.clone();
+    let emit: Emit = Arc::new(move |event| {
+        let _ = app.emit("deploy://run", RunEvent { run_id: run_id.clone(), event });
+    });
+    run(&state, &mgr, ssh.known_hosts.clone(), ssh.asker.clone(), request, emit).await
+}
+
+#[tauri::command]
+pub async fn deploy_cancel(mgr: State<'_, DeployManager>, run_id: String) -> AppResult<bool> {
+    Ok(mgr.cancel(&run_id))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generated_secrets_follow_the_spec() {
+        for _ in 0..50 {
+            let p = generate_secret("password:24").unwrap();
+            assert_eq!(p.len(), 24);
+            assert!(p.bytes().all(|b| b.is_ascii_alphanumeric()), "{p}");
+            assert!(p.bytes().any(|b| b.is_ascii_uppercase()) && p.bytes().any(|b| b.is_ascii_lowercase()) && p.bytes().any(|b| b.is_ascii_digit()), "{p}");
+            // 容易看混的字符不出现
+            assert!(!p.contains(['0', 'O', 'o', '1', 'l', 'I']), "{p}");
+        }
+        let h = generate_secret("hex:32").unwrap();
+        assert!(h.len() == 32 && h.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()), "{h}");
+        assert_eq!(generate_secret("alnum:8").unwrap().len(), 8);
+        // 每次都不一样
+        assert_ne!(generate_secret("password:24").unwrap(), generate_secret("password:24").unwrap());
+        for bad in ["uuid", "password", "password:x", "uuid:8"] {
+            assert!(generate_secret(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn builtin_packs_are_embedded_and_installable() {
+        assert!(BUILTIN_PACKS.iter().any(|(p, _)| *p == "clickhouse/pack.toml"));
+        // macOS 的垃圾文件不会被编进去
+        assert!(!BUILTIN_PACKS.iter().any(|(p, _)| p.contains(".DS_Store")));
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("packs-builtin");
+        // 目录里原有的东西会被清掉（这个目录归程序管）
+        std::fs::create_dir_all(dest.join("stale")).unwrap();
+        std::fs::write(dest.join("stale/pack.toml"), "x").unwrap();
+        install_builtin(&dest).unwrap();
+        assert!(!dest.join("stale").exists());
+        assert_eq!(std::fs::read(dest.join("clickhouse/remote/render.sh")).unwrap(), std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("packs/clickhouse/remote/render.sh")).unwrap());
+
+        // 用户目录里：一个坏包、一个和内置包重名的包，都要列出来并说明原因
+        let user = dir.path().join("packs");
+        std::fs::create_dir_all(user.join("broken")).unwrap();
+        std::fs::write(user.join("broken/pack.toml"), "[pack]\nid = \"broken\"\n").unwrap();
+        std::fs::create_dir_all(user.join("my-ch")).unwrap();
+        for (rel, data) in BUILTIN_PACKS.iter().filter(|(p, _)| p.starts_with("clickhouse/")) {
+            let p = user.join("my-ch").join(rel.trim_start_matches("clickhouse/"));
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, data).unwrap();
+        }
+        let mgr = DeployManager::new(dest, user);
+        let packs = mgr.packs();
+        let ch = packs.iter().find(|e| e.id == "clickhouse").unwrap();
+        assert!(ch.builtin && ch.pack.is_some() && ch.error.is_none());
+        let broken = packs.iter().find(|e| e.id == "broken").unwrap();
+        assert!(!broken.builtin && broken.pack.is_none() && broken.error.as_deref().is_some_and(|e| e.contains("pack.toml")), "{broken:?}");
+        let dup = packs.iter().find(|e| e.id.contains("my-ch")).unwrap();
+        assert!(dup.error.as_deref().is_some_and(|e| e.contains("重复")), "{dup:?}");
+        assert!(mgr.pack("clickhouse").is_ok());
+        assert!(mgr.pack("broken").is_err());
+        assert!(mgr.pack("nope").is_err());
+
+        // 序列化给前端：字段名是正常的复数形式，不是清单里的写法
+        let v = serde_json::to_value(ch).unwrap();
+        assert!(v["pack"]["meta"]["id"] == "clickhouse" && v["pack"]["params"].is_array() && v["pack"]["commands"][0]["steps"].is_array(), "{v}");
+        assert!(v["pack"]["roles"][0]["fields"].is_array());
+    }
+}

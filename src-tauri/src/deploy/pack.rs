@@ -14,17 +14,17 @@ use crate::error::{AppError, AppResult};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct Pack {
-    #[serde(rename = "pack")]
+    #[serde(rename(deserialize = "pack"))]
     pub meta: Meta,
-    #[serde(default, rename = "param")]
+    #[serde(default, rename(deserialize = "param"))]
     pub params: Vec<Param>,
-    #[serde(default, rename = "role")]
+    #[serde(default, rename(deserialize = "role"))]
     pub roles: Vec<Role>,
-    #[serde(default, rename = "probe")]
+    #[serde(default, rename(deserialize = "probe"))]
     pub probes: Vec<Probe>,
-    #[serde(default, rename = "step")]
+    #[serde(default, rename(deserialize = "step"))]
     pub steps: Vec<Step>,
-    #[serde(default, rename = "command")]
+    #[serde(default, rename(deserialize = "command"))]
     pub commands: Vec<Command>,
     /// 包所在的目录（加载时填，不在清单里）
     #[serde(skip)]
@@ -118,7 +118,7 @@ pub struct Role {
     /// 数量必须是奇数（投票类组件）
     #[serde(default)]
     pub odd: bool,
-    #[serde(default, rename = "field")]
+    #[serde(default, rename(deserialize = "field"))]
     pub fields: Vec<RoleField>,
 }
 
@@ -228,7 +228,7 @@ pub struct Command {
     #[serde(default)]
     pub confirm: Option<String>,
     /// 这条命令自己的参数（如升级的镜像）
-    #[serde(default, rename = "param")]
+    #[serde(default, rename(deserialize = "param"))]
     pub params: Vec<Param>,
 }
 

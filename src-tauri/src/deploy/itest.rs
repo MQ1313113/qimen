@@ -541,3 +541,276 @@ async fn a_failed_step_stops_the_command_and_cancel_stops_everything() {
     // 不存在的命令
     assert!(b.run(three_nodes(), false, CancellationToken::new()).run_command("nope").await.is_err());
 }
+
+// ---------------- 从「保存的部署」到「跑完一条命令」 ----------------
+
+use std::collections::BTreeMap as Map;
+
+use super::{DeployManager, RunRequest};
+use crate::commands::AppState;
+use crate::model::{ConnectionInput, ConnectionKind, DriverMode, Env as ConnEnv};
+use crate::secret::testing::MemorySource;
+use crate::ssh::client::AuthSpec;
+use crate::ssh::itest::Env as SshEnv;
+use crate::store::deploy::DeployNode;
+use crate::store::{DeploymentInput, Store};
+
+struct Stack {
+    server: Sshd,
+    _dirs: tempfile::TempDir,
+    work: tempfile::TempDir,
+    state: AppState,
+    mgr: DeployManager,
+    ssh_env: SshEnv,
+    asker: Arc<ScriptedAsker>,
+    events: Arc<Mutex<Vec<Event>>>,
+    conns: Vec<String>,
+}
+
+fn key_path() -> String {
+    match key_auth("ed25519_plain", None) {
+        AuthSpec::Key { path, .. } => path,
+        _ => unreachable!(),
+    }
+}
+
+fn ssh_conn(state: &AppState, name: &str, port: u16) -> String {
+    let input = ConnectionInput {
+        group_id: None,
+        kind: ConnectionKind::Ssh,
+        name: name.into(),
+        host: "127.0.0.1".into(),
+        port: Some(port),
+        username: std::env::var("USER").unwrap(),
+        env: ConnEnv::Local,
+        driver_mode: DriverMode::Native,
+        tunnel_id: None,
+        options: serde_json::json!({ "auth": "key", "privateKeyPath": key_path() }),
+    };
+    state.store().unwrap().create_connection(&input).unwrap().id
+}
+
+fn stack() -> Stack {
+    let server = sshd("", "ed25519");
+    let dirs = tempfile::tempdir().unwrap();
+    // 用户包目录里放测试包（密码改成自动生成）
+    let pack_dir = dirs.path().join("packs/itest");
+    std::fs::create_dir_all(&pack_dir).unwrap();
+    let toml = PACK.replacen("type = \"password\"\nrequired = true", "type = \"password\"\ngenerate = \"password:20\"", 1);
+    assert_ne!(toml, PACK);
+    std::fs::write(pack_dir.join("pack.toml"), toml).unwrap();
+    for (rel, body) in FILES {
+        let p = pack_dir.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, body).unwrap();
+    }
+    let state = AppState::new(Store::open_in_memory().unwrap(), Box::new(MemorySource::default()));
+    let conns = ["node-1", "node-2", "node-3"].iter().map(|n| ssh_conn(&state, n, server.port)).collect();
+    Stack {
+        mgr: DeployManager::new(dirs.path().join("packs-builtin"), dirs.path().join("packs")),
+        server,
+        _dirs: dirs,
+        work: tempfile::tempdir().unwrap(),
+        state,
+        ssh_env: env(),
+        asker: Arc::new(ScriptedAsker::new(vec![accept(true)])),
+        events: Default::default(),
+        conns,
+    }
+}
+
+impl Stack {
+    fn input(&self, name: &str) -> DeploymentInput {
+        let nodes = self
+            .conns
+            .iter()
+            .enumerate()
+            .map(|(i, c)| DeployNode {
+                conn_id: c.clone(),
+                // 三条连接其实是同一台机器，用「集群内地址」把它们区分开
+                address: Some(format!("n{}", i + 1)),
+                roles: if i == 1 { vec!["data".into(), "proxy".into()] } else { vec!["data".into()] },
+                fields: [("shard".to_string(), if i == 2 { "2" } else { "1" }.to_string())].into(),
+            })
+            .collect();
+        DeploymentInput { name: name.into(), pack_id: "itest".into(), params: [("WORK".to_string(), self.work.path().to_str().unwrap().to_string())].into(), nodes, prod: false }
+    }
+
+    fn request(&self, deploy_id: &str, run_id: &str, command: &str, confirmed: bool) -> RunRequest {
+        RunRequest { deploy_id: deploy_id.into(), run_id: run_id.into(), command: command.into(), params: Map::new(), force: false, confirmed }
+    }
+
+    fn emit(&self) -> super::runner::Emit {
+        let events = self.events.clone();
+        Arc::new(move |e| events.lock().unwrap().push(e))
+    }
+
+    /// 和正式的 `run` 一样，只是把节点改成「不用 sudo」：本机 sshd 以当前用户运行，不是 root
+    async fn run(&self, req: RunRequest) -> Result<(), AppError> {
+        self.events.lock().unwrap().clear();
+        let mut prepared = super::prepare(&self.state, &self.mgr, &req.deploy_id, Some(&req.command), &req.params)?;
+        for n in &mut prepared.nodes {
+            n.sudo = false;
+        }
+        super::execute(&self.mgr, self.ssh_env.kh.clone(), self.asker.clone(), prepared, &req, self.emit()).await
+    }
+
+    fn events(&self) -> Vec<Event> {
+        self.events.lock().unwrap().clone()
+    }
+
+    fn step_ends(&self) -> Vec<(String, bool)> {
+        self.events().into_iter().filter_map(|e| if let Event::StepEnd { step, ok, .. } = e { Some((step, ok)) } else { None }).collect()
+    }
+
+    fn secret(&self, deploy_id: &str, key: &str) -> Option<String> {
+        let vault = self.state.vault().unwrap();
+        self.state.store().unwrap().get_deploy_secret(&vault, deploy_id, key).unwrap().map(|z| z.to_string())
+    }
+}
+
+#[tokio::test]
+#[ignore = "需要 /usr/sbin/sshd"]
+async fn a_saved_deployment_installs_end_to_end() {
+    let s = stack();
+    let none = Map::new();
+
+    // 保存：密码自动生成一次，之后再保存不会变；自己填的优先
+    let d = super::save(&s.state, &s.mgr, None, s.input("测试集群"), &none).unwrap();
+    assert_eq!(d.secret_keys, ["ADMIN_PASSWORD"]);
+    let generated = s.secret(&d.id, "ADMIN_PASSWORD").unwrap();
+    assert_eq!(generated.len(), 20);
+    let d = super::save(&s.state, &s.mgr, Some(&d.id), s.input("测试集群"), &none).unwrap();
+    assert_eq!(s.secret(&d.id, "ADMIN_PASSWORD").unwrap(), generated);
+    // 保存的结果里没有密码的值
+    assert!(!serde_json::to_string(&d).unwrap().contains(&generated));
+
+    // 保存时的校验：问题一次说全
+    let mut bad = s.input("坏的");
+    bad.params.insert("NOPE".into(), "1".into());
+    bad.params.insert("ADMIN_PASSWORD".into(), "plain".into());
+    bad.nodes[0].roles.push("ghost".into());
+    bad.nodes.push(bad.nodes[1].clone());
+    let e = super::save(&s.state, &s.mgr, None, bad, &none).unwrap_err().to_string();
+    for want in ["没有参数 NOPE", "「密码」是密码，不能当普通参数保存", "没有角色 ghost", "同一台服务器选了两次"] {
+        assert!(e.contains(want), "{e}\n应包含：{want}");
+    }
+    let mut gone = s.input("少了连接");
+    gone.nodes[0].conn_id = "deleted".into();
+    assert!(super::save(&s.state, &s.mgr, None, gone, &none).unwrap_err().to_string().contains("已经被删除"));
+    let mut wrong_pack = s.input("没有这个包");
+    wrong_pack.pack_id = "nope".into();
+    assert!(super::save(&s.state, &s.mgr, None, wrong_pack, &none).is_err());
+
+    // 安装：先连接全部节点，再按清单一步步做
+    s.run(s.request(&d.id, "run-1", "install", false)).await.unwrap();
+    assert_eq!(s.step_ends(), [("connect", true), ("push", true), ("start", true), ("wait", true), ("proxy", true)].map(|(a, b)| (a.to_string(), b)));
+    let work = s.work.path();
+    assert_eq!(std::fs::read_to_string(work.join("n3/nodes")).unwrap(), "n1 22 data 1\nn2 22 data,proxy 1\nn3 22 data 2\n".replace(" 22 ", &format!(" {} ", s.server.port)));
+    assert!(work.join("n1/ready").exists() && work.join("shared/hello.txt").exists());
+    // 节点事件用的是连接 ID；脚本打印出来的密码已经打码
+    assert!(s.events().iter().any(|e| matches!(e, Event::Node { step, node, state: NodeState::Ok, .. } if step == "connect" && *node == s.conns[2])));
+    let lines: Vec<String> = s.events().into_iter().filter_map(|e| if let Event::Line { text, .. } = e { Some(text) } else { None }).collect();
+    assert!(lines.iter().any(|l| l == "login with ******"), "{lines:?}");
+    assert!(!lines.iter().any(|l| l.contains(&generated)));
+    // 只问了一次主机指纹（三条连接是同一台机器）
+    assert_eq!(s.asker.asked.lock().unwrap().len(), 1);
+
+    // 改了密码再跑：节点拿到的是新密码
+    super::save(&s.state, &s.mgr, Some(&d.id), s.input("测试集群"), &[("ADMIN_PASSWORD".to_string(), "My-Own-Passw0rd".to_string())].into()).unwrap();
+    assert_eq!(s.secret(&d.id, "ADMIN_PASSWORD").unwrap(), "My-Own-Passw0rd");
+
+    // 危险命令：没确认时不执行，并把部署名和台数告诉用户；生产环境有醒目前缀
+    let ask = |prod: bool| {
+        let mut input = s.input("测试集群");
+        input.prod = prod;
+        super::save(&s.state, &s.mgr, Some(&d.id), input, &none).unwrap();
+        super::run(&s.state, &s.mgr, s.ssh_env.kh.clone(), s.asker.clone(), s.request(&d.id, "run-2", "restart", false), s.emit())
+    };
+    s.events.lock().unwrap().clear();
+    match ask(false).await {
+        Err(AppError::NeedsConfirm(m)) => assert!(m.starts_with("测试集群（3 台节点）") && m.contains("确认执行「滚动重启」"), "{m}"),
+        other => panic!("应该要求确认：{other:?}"),
+    }
+    match ask(true).await {
+        Err(AppError::NeedsConfirm(m)) => assert!(m.starts_with("【生产环境】测试集群（3 台节点）"), "{m}"),
+        other => panic!("应该要求确认：{other:?}"),
+    }
+    assert!(s.events().is_empty(), "没确认就不该连接任何节点");
+    s.run(s.request(&d.id, "run-3", "restart", true)).await.unwrap();
+    assert_eq!(std::fs::read_to_string(work.join("restart-order")).unwrap(), "n1\nn2\nn3\n");
+
+    // 节点清单不合规（少了必填字段、角色台数不够）：执行前就拦下，问题一次列全
+    let mut thin = s.input("测试集群");
+    thin.nodes.truncate(1);
+    thin.nodes[0].fields.clear();
+    thin.nodes[0].address = Some("bad host".into());
+    super::save(&s.state, &s.mgr, Some(&d.id), thin, &none).unwrap();
+    let e = super::prepare(&s.state, &s.mgr, &d.id, None, &none).err().unwrap().to_string();
+    assert!(e.contains("地址不能为空，也不能含空白") && e.contains("还没有选节点"), "{e}");
+    // 这条命令没有的参数
+    super::save(&s.state, &s.mgr, Some(&d.id), s.input("测试集群"), &none).unwrap();
+    let e = super::prepare(&s.state, &s.mgr, &d.id, Some("install"), &[("IMAGE".to_string(), "x".to_string())].into()).err().unwrap().to_string();
+    assert!(e.contains("这条命令没有参数 IMAGE"), "{e}");
+    assert!(super::prepare(&s.state, &s.mgr, &d.id, Some("nope"), &none).is_err());
+}
+
+#[tokio::test]
+#[ignore = "需要 /usr/sbin/sshd"]
+async fn an_unreachable_node_stops_everything_before_any_change() {
+    let s = stack();
+    // 第二台指向一个没人监听的端口
+    let dead = ssh_conn(&s.state, "坏掉的节点", crate::ssh::itest::free_port());
+    let mut input = s.input("有坏节点");
+    input.nodes[1].conn_id = dead.clone();
+    let d = super::save(&s.state, &s.mgr, None, input, &Map::new()).unwrap();
+    let e = s.run(s.request(&d.id, "run-1", "install", false)).await.unwrap_err().to_string();
+    assert!(e.starts_with("连不上 坏掉的节点：") && e.ends_with("还没有在任何节点上执行操作"), "{e}");
+    assert_eq!(s.step_ends(), [("connect".to_string(), false)]);
+    let states: Vec<(String, NodeState)> = s.events().into_iter().filter_map(|e| if let Event::Node { node, state, .. } = e { (state != NodeState::Running).then_some((node, state)) } else { None }).collect();
+    assert_eq!(states, [(s.conns[0].clone(), NodeState::Ok), (dead, NodeState::Failed), (s.conns[2].clone(), NodeState::Skipped)]);
+    assert!(std::fs::read_dir(s.work.path()).unwrap().next().is_none(), "连不上时不应该在任何节点上留下东西");
+
+    // 非 root 账号要走 sudo：这台机器的 sudo 要密码时，报错要说清楚该怎么办
+    let needs_password = !std::process::Command::new("sudo").args(["-n", "true"]).stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success());
+    if needs_password {
+        let d = super::save(&s.state, &s.mgr, None, s.input("要 sudo"), &Map::new()).unwrap();
+        s.events.lock().unwrap().clear();
+        let e = super::run(&s.state, &s.mgr, s.ssh_env.kh.clone(), s.asker.clone(), s.request(&d.id, "run-2", "start", false), s.emit()).await.unwrap_err().to_string();
+        assert!(e.contains("免密 sudo"), "{e}");
+    }
+}
+
+#[tokio::test]
+#[ignore = "需要 /usr/sbin/sshd"]
+async fn one_command_at_a_time_and_cancel_works() {
+    let s = stack();
+    let d = super::save(&s.state, &s.mgr, None, s.input("忙碌的集群"), &Map::new()).unwrap();
+    // n1 永远不健康：安装会停在「等待就绪」
+    std::fs::create_dir_all(s.work.path().join("n1")).unwrap();
+    std::fs::write(s.work.path().join("n1/broken"), "sick").unwrap();
+
+    let first = s.run(s.request(&d.id, "run-1", "install", false));
+    let meanwhile = async {
+        let events = s.events.clone();
+        wait_for("进入等待步骤", || events.lock().unwrap().iter().any(|e| matches!(e, Event::StepStart { step, .. } if step == "wait"))).await;
+        // 同一个部署同时只能跑一条命令；也不能改、不能取消一个不存在的任务
+        let prepared = super::prepare(&s.state, &s.mgr, &d.id, Some("start"), &Map::new()).unwrap();
+        let busy = super::execute(&s.mgr, s.ssh_env.kh.clone(), s.asker.clone(), prepared, &s.request(&d.id, "run-2", "start", false), Arc::new(|_| {})).await.unwrap_err().to_string();
+        assert!(busy.contains("正在执行另一条命令"), "{busy}");
+        let locked = super::save(&s.state, &s.mgr, Some(&d.id), s.input("忙碌的集群"), &Map::new()).unwrap_err().to_string();
+        assert!(locked.contains("正在执行命令"), "{locked}");
+        assert!(!s.mgr.cancel("run-nope"));
+        assert!(s.mgr.cancel("run-1"));
+    };
+    let started = Instant::now();
+    let (r, ()) = tokio::join!(first, meanwhile);
+    assert!(matches!(r, Err(AppError::Cancelled)), "{r:?}");
+    assert!(started.elapsed() < Duration::from_secs(20), "取消后没有及时停下：{:?}", started.elapsed());
+
+    // 结束之后位置让出来了：可以改，可以再跑；已经结束的任务取消不到
+    assert!(!s.mgr.cancel("run-1"));
+    super::save(&s.state, &s.mgr, Some(&d.id), s.input("忙碌的集群"), &Map::new()).unwrap();
+    std::fs::remove_file(s.work.path().join("n1/broken")).unwrap();
+    s.run(s.request(&d.id, "run-3", "install", false)).await.unwrap();
+}

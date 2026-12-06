@@ -1,6 +1,9 @@
 //! 本地配置库（SQLite）：分组、连接、加密凭据。
 
+pub mod deploy;
 mod migrations;
+
+pub use deploy::{Deployment, DeploymentInput};
 
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};

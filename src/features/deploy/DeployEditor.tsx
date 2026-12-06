@@ -1,0 +1,260 @@
+// 新建 / 编辑一个部署：选包、填参数、从连接树里挑服务器并指派角色。
+import { Plus, Trash2 } from "lucide-react";
+import { useMemo, useState } from "react";
+
+import { Button, Checkbox, Field, Modal, Select, TextInput } from "../../components/ui";
+import { errorMessage, type DeployNode, type DeployPack, type DeployPackEntry, type DeployParam, type Deployment } from "../../lib/ipc";
+import { useConnections } from "../../stores/connections";
+import { useDeploy } from "../../stores/deploy";
+
+/** 表单里一个参数的初始值：保存过的 > 清单里的默认值 > 空 */
+function initialParams(pack: DeployPack, saved: Record<string, string>): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const p of pack.params) if (p.type !== "password") out[p.key] = saved[p.key] ?? p.default ?? (p.type === "bool" ? "false" : "");
+  return out;
+}
+
+/** 参数按分组排好（分组按第一次出现的顺序；没写分组的归到「其他」） */
+function grouped(params: DeployParam[]): { group: string; items: DeployParam[] }[] {
+  const out: { group: string; items: DeployParam[] }[] = [];
+  for (const p of params) {
+    const g = p.group ?? "其他";
+    const slot = out.find((x) => x.group === g);
+    if (slot) slot.items.push(p);
+    else out.push({ group: g, items: [p] });
+  }
+  return out;
+}
+
+export function ParamInput({ param, value, onChange, saved }: { param: DeployParam; value: string; onChange: (v: string) => void; saved?: boolean }) {
+  const label = param.label;
+  switch (param.type) {
+    case "bool":
+      return <Checkbox label={param.hint ?? "启用"} checked={value === "true"} onChange={(v) => onChange(v ? "true" : "false")} />;
+    case "enum":
+      return <Select value={value} onChange={onChange} options={param.options.map((o) => ({ value: o, label: o }))} />;
+    case "text":
+      return (
+        <textarea
+          aria-label={label}
+          value={value}
+          rows={4}
+          spellCheck={false}
+          className="w-full resize-none rounded border border-line bg-bg px-2 py-1 font-mono text-[12px] outline-none focus:border-accent"
+          onChange={(e) => onChange(e.target.value)}
+        />
+      );
+    case "password":
+      return (
+        <TextInput
+          aria-label={label}
+          type="password"
+          autoComplete="new-password"
+          value={value}
+          placeholder={saved ? "已保存（留空 = 保持不变）" : param.generate ? "留空 = 自动生成" : ""}
+          onChange={(e) => onChange(e.target.value)}
+        />
+      );
+    default:
+      return <TextInput aria-label={label} inputMode={param.type === "int" ? "numeric" : undefined} value={value} onChange={(e) => onChange(e.target.value)} />;
+  }
+}
+
+export function DeployEditor({ editing, packs, onClose, onSaved }: { editing: Deployment | null; packs: DeployPackEntry[]; onClose: () => void; onSaved: (d: Deployment) => void }) {
+  const usable = useMemo(() => packs.filter((e) => e.pack), [packs]);
+  const connections = useConnections((s) => s.connections);
+  const save = useDeploy((s) => s.save);
+
+  const [packId, setPackId] = useState(editing?.packId ?? usable[0]?.id ?? "");
+  const pack = usable.find((e) => e.id === packId)?.pack ?? null;
+  const [name, setName] = useState(editing?.name ?? "");
+  const [prod, setProd] = useState(editing?.prod ?? false);
+  const [params, setParams] = useState<Record<string, string>>(() => (pack ? initialParams(pack, editing?.params ?? {}) : {}));
+  const [secrets, setSecrets] = useState<Record<string, string>>({});
+  const [nodes, setNodes] = useState<DeployNode[]>(editing?.nodes ?? []);
+  const [pick, setPick] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  const choosePack = (id: string) => {
+    setPackId(id);
+    const next = usable.find((e) => e.id === id)?.pack;
+    setParams(next ? initialParams(next, {}) : {});
+    setSecrets({});
+    // 角色和字段是包定义的，换了包就对不上了；选好的服务器留着
+    setNodes((ns) => ns.map((n) => ({ ...n, roles: [], fields: {} })));
+  };
+
+  const sshConns = connections.filter((c) => c.kind === "ssh");
+  const free = sshConns.filter((c) => !nodes.some((n) => n.connId === c.id));
+  const picked = free.some((c) => c.id === pick) ? pick : (free[0]?.id ?? "");
+  const patchNode = (i: number, patch: Partial<DeployNode>) => setNodes((ns) => ns.map((n, j) => (j === i ? { ...n, ...patch } : n)));
+
+  // 节点表里的字段列：各角色字段的并集（同名的只占一列）
+  const columns = useMemo(() => {
+    const cols: { key: string; label: string }[] = [];
+    for (const f of pack?.roles.flatMap((r) => r.fields) ?? []) if (!cols.some((c) => c.key === f.key)) cols.push({ key: f.key, label: f.label });
+    return cols;
+  }, [pack]);
+  const fieldEnabled = (n: DeployNode, key: string) => pack?.roles.some((r) => n.roles.includes(r.id) && r.fields.some((f) => f.key === key)) ?? false;
+
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!pack) return;
+    setBusy(true);
+    setError(null);
+    try {
+      // 没勾的角色用不到的字段不保存
+      const cleaned = nodes.map((n) => ({ ...n, address: n.address?.trim() || null, fields: Object.fromEntries(Object.entries(n.fields).filter(([k, v]) => v.trim() && fieldEnabled(n, k))) }));
+      const typed = Object.fromEntries(Object.entries(secrets).filter(([, v]) => v));
+      onSaved(await save(editing?.id ?? null, { name, packId, params, nodes: cleaned, prod }, typed));
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Modal
+      open
+      onOpenChange={(o) => !o && onClose()}
+      title={editing ? `编辑部署「${editing.name}」` : "新建部署"}
+      width={900}
+      footer={
+        <>
+          <Button onClick={onClose}>取消</Button>
+          <Button variant="primary" type="submit" form="deploy-form" disabled={busy || !pack || !name.trim()}>
+            保存
+          </Button>
+        </>
+      }
+    >
+      <form id="deploy-form" onSubmit={submit} className="text-[12px]" data-deploy-editor>
+        {error && (
+          <div className="mb-3 rounded bg-red-500/10 px-2 py-1.5 whitespace-pre-wrap text-danger" role="alert">
+            {error}
+          </div>
+        )}
+        <Field label="名称">
+          <TextInput autoFocus aria-label="部署名称" value={name} placeholder="例如：订单库 ClickHouse 集群" onChange={(e) => setName(e.target.value)} />
+        </Field>
+        <Field label="部署包" hint={editing ? "已有的部署不能换包" : pack?.meta.description || undefined}>
+          <Select value={packId} onChange={choosePack} disabled={!!editing} options={usable.map((e) => ({ value: e.id, label: `${e.pack!.meta.name}（${e.pack!.meta.version}）` }))} />
+        </Field>
+        <Field label="">
+          <Checkbox label="生产环境（危险操作的确认框里会醒目标出）" checked={prod} onChange={setProd} />
+        </Field>
+
+        {!pack && <div className="py-6 text-center text-muted">没有可用的部署包</div>}
+        {pack && (
+          <>
+            <h3 className="mt-4 mb-2 font-semibold">服务器与角色</h3>
+            <div className="overflow-x-auto rounded border border-line">
+              <table className="w-full border-collapse" data-deploy-nodes>
+                <thead className="bg-panel text-left text-muted">
+                  <tr>
+                    <th className="px-2 py-1 font-normal">服务器</th>
+                    <th className="px-2 py-1 font-normal" title="节点之间互相访问用的地址。经公网连接、集群内部走内网时填内网地址；不填就用连接的主机地址">
+                      集群内地址
+                    </th>
+                    <th className="px-2 py-1 font-normal">角色</th>
+                    {columns.map((c) => (
+                      <th key={c.key} className="px-2 py-1 font-normal">
+                        {c.label}
+                      </th>
+                    ))}
+                    <th />
+                  </tr>
+                </thead>
+                <tbody>
+                  {nodes.length === 0 && (
+                    <tr>
+                      <td colSpan={4 + columns.length} className="px-2 py-3 text-center text-muted">
+                        还没有选服务器。从下面挑一条 SSH 连接加进来
+                      </td>
+                    </tr>
+                  )}
+                  {nodes.map((n, i) => {
+                    const conn = connections.find((c) => c.id === n.connId);
+                    const title = conn?.name ?? "（连接已删除）";
+                    return (
+                      <tr key={n.connId} className="border-t border-line/60" data-node={title}>
+                        <td className={`px-2 py-1 ${conn ? "" : "text-danger"}`}>
+                          {title}
+                          {conn && <span className="ml-1 text-muted">{conn.host}</span>}
+                        </td>
+                        <td className="w-36 px-2 py-1">
+                          <TextInput aria-label={`${title} 的集群内地址`} value={n.address ?? ""} placeholder={conn?.host ?? ""} onChange={(e) => patchNode(i, { address: e.target.value })} />
+                        </td>
+                        <td className="px-2 py-1">
+                          <span className="flex flex-wrap gap-x-3">
+                            {pack.roles.map((r) => (
+                              <Checkbox key={r.id} label={r.label} checked={n.roles.includes(r.id)} onChange={(on) => patchNode(i, { roles: on ? [...n.roles, r.id] : n.roles.filter((x) => x !== r.id) })} />
+                            ))}
+                          </span>
+                        </td>
+                        {columns.map((c) => (
+                          <td key={c.key} className="w-24 px-2 py-1">
+                            <TextInput
+                              aria-label={`${title} 的${c.label}`}
+                              value={n.fields[c.key] ?? ""}
+                              disabled={!fieldEnabled(n, c.key)}
+                              onChange={(e) => patchNode(i, { fields: { ...n.fields, [c.key]: e.target.value } })}
+                            />
+                          </td>
+                        ))}
+                        <td className="w-8 px-1 py-1 text-right">
+                          <button type="button" className="rounded p-1 text-muted hover:bg-hover hover:text-danger" title={`移除 ${title}`} aria-label={`移除 ${title}`} onClick={() => setNodes((ns) => ns.filter((_, j) => j !== i))}>
+                            <Trash2 size={13} />
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+            <div className="mt-2 flex items-center gap-2">
+              <span className="w-64" data-node-picker>
+                <Select value={picked} onChange={setPick} disabled={free.length === 0} options={free.length ? free.map((c) => ({ value: c.id, label: `${c.name}（${c.host}）` })) : [{ value: "", label: sshConns.length ? "所有 SSH 连接都已加入" : "连接树里还没有 SSH 连接" }]} />
+              </span>
+              <Button disabled={!picked} onClick={() => setNodes((ns) => [...ns, { connId: picked, address: null, roles: [], fields: {} }])}>
+                <Plus size={13} /> 添加服务器
+              </Button>
+              <span className="ml-auto flex flex-wrap justify-end gap-x-3 text-[11px]" data-role-counts>
+                {pack.roles.map((r) => {
+                  const n = nodes.filter((x) => x.roles.includes(r.id)).length;
+                  const bad = n < r.min || (r.max != null && n > r.max) || (r.odd && n > 0 && n % 2 === 0);
+                  const rule = [r.min > 0 ? `至少 ${r.min}` : "", r.max != null ? `最多 ${r.max}` : "", r.odd ? "奇数台" : ""].filter(Boolean).join("，");
+                  return (
+                    <span key={r.id} className={bad ? "text-danger" : "text-muted"}>
+                      {r.label} {n} 台{rule && `（${rule}）`}
+                    </span>
+                  );
+                })}
+              </span>
+            </div>
+
+            {grouped(pack.params).map(({ group, items }) => (
+              <section key={group}>
+                <h3 className="mt-4 mb-2 font-semibold">{group}</h3>
+                <div className="grid grid-cols-2 gap-x-6">
+                  {items.map((p) => (
+                    <Field key={p.key} label={p.label} hint={p.type === "bool" ? undefined : (p.hint ?? undefined)}>
+                      {p.type === "password" ? (
+                        <ParamInput param={p} value={secrets[p.key] ?? ""} saved={editing?.secretKeys.includes(p.key)} onChange={(v) => setSecrets((s) => ({ ...s, [p.key]: v }))} />
+                      ) : (
+                        <ParamInput param={p} value={params[p.key] ?? ""} onChange={(v) => setParams((s) => ({ ...s, [p.key]: v }))} />
+                      )}
+                    </Field>
+                  ))}
+                </div>
+              </section>
+            ))}
+          </>
+        )}
+      </form>
+    </Modal>
+  );
+}

@@ -43,6 +43,74 @@
   };
   let n = 0;
   const id = () => `id-${++n}`;
+  // ---- 部署编排：一个演示用的包（参数类型、角色、命令都覆盖到）和一个清单写坏的包 ----
+  const dp = (key, label, type, extra = {}) => ({ key, label, type, default: null, required: false, pattern: null, min: null, max: null, options: [], group: null, hint: null, generate: null, ...extra });
+  const ds = (sid, label, on, extra = {}) => ({ id: sid, label, on, mode: "parallel", precheck: null, ...extra });
+  const deployPacks = [
+    {
+      id: "clickhouse",
+      builtin: true,
+      error: null,
+      pack: {
+        meta: { id: "clickhouse", name: "ClickHouse 高可用集群", version: "0.1.0", description: "ClickHouse Server + Keeper + HAProxy，Docker Compose 部署。", verified: [] },
+        params: [
+          dp("CLUSTER_NAME", "集群名", "string", { default: "ck_cluster", required: true, group: "基础", pattern: "[a-z][a-z0-9_]{0,31}", hint: "小写字母开头，可含数字和下划线" }),
+          dp("BASE_DIR", "部署目录", "string", { default: "/opt/chcluster", required: true, group: "基础" }),
+          dp("LOG_LEVEL", "日志级别", "enum", { default: "information", options: ["information", "debug"], group: "基础" }),
+          dp("METRICS", "监控指标", "bool", { default: "true", group: "基础", hint: "开启 Prometheus 指标端口" }),
+          dp("DEFAULT_PASSWORD", "管理员密码", "password", { group: "账号", generate: "password:24" }),
+          dp("APP_PASSWORD", "业务账号密码", "password", { group: "账号", generate: "password:24" }),
+          dp("CH_HTTP_PORT", "HTTP 端口", "int", { default: "8123", group: "端口", min: 1, max: 65535 }),
+          dp("VIP", "VIP 地址", "string", { default: "", group: "VIP", hint: "留空 = 不用 VIP" }),
+        ],
+        roles: [
+          { id: "ch", label: "数据节点", min: 1, max: null, odd: false, fields: [{ key: "shard", label: "分片号", type: "int", required: true, unique: false }, { key: "replica", label: "副本号", type: "int", required: true, unique: false }] },
+          { id: "keeper", label: "协调节点", min: 1, max: null, odd: true, fields: [{ key: "keeper-id", label: "Keeper 编号", type: "int", required: true, unique: true }] },
+          { id: "proxy", label: "入口节点", min: 0, max: null, odd: false, fields: [] },
+        ],
+        steps: [
+          ds("check", "检查每台节点", []),
+          ds("render", "在本机生成配置", []),
+          ds("up-keeper", "启动 Keeper", ["keeper"]),
+          ds("up-ch", "启动 ClickHouse", ["ch"]),
+          ds("up-proxy", "启动 HAProxy", ["proxy"]),
+          ds("status", "状态", []),
+          ds("restart-keeper", "滚动重启 Keeper", ["keeper"], { mode: "rolling", precheck: "keeper-quorum" }),
+          ds("restart-ch", "滚动重启 ClickHouse", ["ch"], { mode: "rolling", precheck: "ch-ready" }),
+          ds("set-image-ch", "换 ClickHouse 镜像", ["ch"]),
+          ds("smoke", "冒烟测试", ["ch"]),
+        ],
+        commands: [
+          { id: "install", label: "安装", steps: ["check", "render", "up-keeper", "up-ch", "up-proxy"], hint: "校验 → 生成配置 → 按 Keeper → ClickHouse → HAProxy 启动", danger: false, confirm: null, params: [] },
+          { id: "status", label: "状态", steps: ["status"], hint: "每台节点的容器和复制状态", danger: false, confirm: null, params: [] },
+          { id: "restart", label: "滚动重启", steps: ["restart-keeper", "restart-ch"], hint: null, danger: true, confirm: "会逐台重启 Keeper 和 ClickHouse，每台恢复后才动下一台。确认继续？", params: [] },
+          { id: "smoke", label: "冒烟测试", steps: ["smoke"], hint: "建表、写 10 万行、核对各副本一致", danger: false, confirm: null, params: [dp("SMOKE_KEEP", "保留测试库", "bool", { default: "false", hint: "测试完不清理" })] },
+          { id: "upgrade-ch", label: "滚动升级 ClickHouse", steps: ["set-image-ch", "restart-ch"], hint: "输入新镜像", danger: true, confirm: "会按新镜像逐台重建 ClickHouse 容器。", params: [dp("IMAGE", "新镜像", "string", { required: true })] },
+        ],
+      },
+    },
+    { id: "my-kafka", builtin: false, pack: null, error: "参数无效：部署包「my-kafka」的清单有 1 处问题：\n步骤 start：包里没有文件「remote/start.sh」" },
+  ];
+  const deployView = (d) => ({ ...d, secretKeys: Object.keys(db.deploySecrets?.[d.id] ?? {}).sort() });
+  /** 和后端 `Pack::check_nodes` 同一套规则的简化版 */
+  const deployProblems = (d) => {
+    const pack = deployPacks.find((e) => e.id === d.packId)?.pack;
+    if (!pack) return [`未找到：部署包「${d.packId}」（没有安装，或者它的清单有问题）`];
+    const out = [];
+    const name = (x) => db.connections.find((c) => c.id === x.connId)?.name ?? "（已删除）";
+    if (d.nodes.length === 0) out.push("还没有选节点");
+    for (const x of d.nodes) {
+      if (!db.connections.some((c) => c.id === x.connId)) out.push("节点清单里有一条连接已经被删除，请编辑部署把它移出去");
+      if (x.roles.length === 0) out.push(`${name(x)} 还没有指派角色`);
+      for (const r of pack.roles.filter((r) => x.roles.includes(r.id))) for (const f of r.fields) if (f.required && !x.fields[f.key]) out.push(`${name(x)}：担任「${r.label}」必须填「${f.label}」`);
+    }
+    for (const r of pack.roles) {
+      const c = d.nodes.filter((x) => x.roles.includes(r.id)).length;
+      if (c < r.min) out.push(`「${r.label}」至少要 ${r.min} 台，现在 ${c} 台`);
+      if (r.odd && c > 0 && c % 2 === 0) out.push(`「${r.label}」的台数必须是奇数，现在 ${c} 台`);
+    }
+    return out;
+  };
   // 连接 / 分组 / 凭据存在 localStorage 里：真实的配置库刷新后还在，测试「重启后恢复标签」要能重建同样的连接
   const DB_KEY = "__QIMEN_MOCK_DB__";
   try {
@@ -925,6 +993,123 @@
       return f;
     },
     db_favorite_delete: ({ connId, id }) => void (db.favorites[connId] = (db.favorites?.[connId] ?? []).filter((f) => f.id !== id)),
+    // ---- 部署编排 ----
+    deploy_packs: () => deployPacks,
+    deploy_list: () => [...(db.deployments ??= [])].sort((a, b) => a.name.localeCompare(b.name)).map(deployView),
+    deploy_save: ({ id: did, input, secrets }) => {
+      db.deployments ??= [];
+      db.deploySecrets ??= {};
+      const pack = deployPacks.find((e) => e.id === input.packId)?.pack;
+      if (!pack) return err("not_found", `未找到：部署包「${input.packId}」（没有安装，或者它的清单有问题）`);
+      const name = input.name.trim();
+      if (!name) return err("invalid", "参数无效：部署名称不能为空");
+      if (db.deployments.some((d) => d.name === name && d.id !== did)) return err("invalid", `参数无效：已经有一个叫「${name}」的部署`);
+      if (did && db.deployRunning?.[did]) return err("invalid", "参数无效：这个部署正在执行命令，等它结束再修改");
+      const bad = Object.entries(input.params).flatMap(([k, v]) => {
+        const p = pack.params.find((x) => x.key === k);
+        if (!p) return [`这个包没有参数 ${k}`];
+        if (p.type === "int" && v && !/^-?\d+$/.test(v)) return [`「${p.label}」必须是整数`];
+        if (p.pattern && v && !new RegExp(`^(?:${p.pattern})$`).test(v)) return [`「${p.label}」${p.hint ?? "格式不对"}`];
+        return [];
+      });
+      if (bad.length) return err("invalid", `参数无效：${bad.join("；")}`);
+      const now = Date.now();
+      let d = db.deployments.find((x) => x.id === did);
+      if (d) Object.assign(d, { ...input, name, updatedAt: now });
+      else db.deployments.push((d = { ...input, name, id: id(), createdAt: now, updatedAt: now }));
+      const store = (db.deploySecrets[d.id] ??= {});
+      for (const [k, v] of Object.entries(secrets ?? {})) if (v) store[k] = v;
+      // 标了自动生成、又从没存过的密码：生成一次
+      for (const p of pack.params) if (p.type === "password" && p.generate && !store[p.key]) store[p.key] = `gen-${p.key}-${++n}`;
+      return deployView(d);
+    },
+    deploy_delete: ({ id: did }) => {
+      db.deployments = (db.deployments ?? []).filter((d) => d.id !== did);
+      delete db.deploySecrets?.[did];
+    },
+    deploy_check: ({ id: did }) => {
+      const d = (db.deployments ?? []).find((x) => x.id === did);
+      return d ? deployProblems(d) : ["未找到：部署（可能已被删除）"];
+    },
+    deploy_secret_copy: ({ id: did, key }) => {
+      const v = db.deploySecrets?.[did]?.[key];
+      if (!v) return err("not_found", "未找到：这个密码还没有保存");
+      db.clipboard = v;
+    },
+    deploy_cancel: ({ runId }) => {
+      const r = Object.values(db.deployRunning ?? {}).find((x) => x.runId === runId);
+      if (r) r.cancelled = true;
+      return !!r;
+    },
+    deploy_run: async ({ request: req }) => {
+      db.deployRuns = [...(db.deployRuns ?? []), req];
+      db.deployRunning ??= {};
+      const d = (db.deployments ?? []).find((x) => x.id === req.deployId);
+      if (!d) return err("not_found", "未找到：部署（可能已被删除）");
+      const pack = deployPacks.find((e) => e.id === d.packId).pack;
+      const cmd = pack.commands.find((c) => c.id === req.command);
+      const problems = deployProblems(d);
+      for (const p of cmd.params) if (p.required && !req.params[p.key]) problems.push(`「${p.label}」不能为空`);
+      if (problems.length) return err("invalid", `参数无效：${problems.join("\n")}`);
+      if (cmd.danger && !req.confirmed) return err("needs_confirm", `${d.prod ? "【生产环境】" : ""}${d.name}（${d.nodes.length} 台节点）\n\n${cmd.confirm ?? `确认执行「${cmd.label}」？`}`);
+      if (db.deployRunning[d.id]) return err("invalid", "参数无效：这个部署正在执行另一条命令，等它结束（或先取消）再试");
+      const me = (db.deployRunning[d.id] = { runId: req.runId, cancelled: false });
+      const send = (event) => emit("deploy://run", { runId: req.runId, event });
+      const tick = (ms = 8) => new Promise((r) => setTimeout(r, ms));
+      const conn = (node) => db.connections.find((c) => c.id === node.connId);
+      try {
+        // 先把所有节点连上，有一台连不上就什么都不做
+        send({ type: "stepStart", step: "connect", label: "连接节点", nodes: d.nodes.map((x) => x.connId) });
+        for (const [i, node] of d.nodes.entries()) {
+          send({ type: "node", step: "connect", node: node.connId, state: "running", message: null });
+          await tick();
+          if (conn(node).host.includes("down")) {
+            send({ type: "node", step: "connect", node: node.connId, state: "failed", message: "连接被拒绝（端口未开放或被防火墙拦截）" });
+            for (const rest of d.nodes.slice(i + 1)) send({ type: "node", step: "connect", node: rest.connId, state: "skipped", message: null });
+            const message = `连不上 ${conn(node).name}：连接被拒绝（端口未开放或被防火墙拦截）。还没有在任何节点上执行操作`;
+            send({ type: "stepEnd", step: "connect", ok: false, message });
+            return err("ssh", message);
+          }
+          send({ type: "node", step: "connect", node: node.connId, state: "ok", message: null });
+        }
+        send({ type: "stepEnd", step: "connect", ok: true, message: null });
+
+        for (const sid of cmd.steps) {
+          const step = pack.steps.find((x) => x.id === sid);
+          const targets = d.nodes.filter((x) => step.on.length === 0 || x.roles.some((r) => step.on.includes(r)));
+          send({ type: "stepStart", step: sid, label: step.label, nodes: targets.map((x) => x.connId) });
+          // 滚动步骤开始前的整体检查：有不健康的节点就一台都不动（勾了「跳过检查」除外）
+          const sick = targets.filter((x) => conn(x).host.includes("sick"));
+          if (step.precheck && sick.length && !req.force) {
+            for (const x of sick) send({ type: "probe", step: sid, node: x.connId, probe: step.precheck, health: { state: "unhealthy", reason: "复制延迟 99 秒" } });
+            const message = `参数无效：「${step.label}」开始前的检查没有全部通过，一台都没有动：${sick.map((x) => `${conn(x).name}（不健康：复制延迟 99 秒）`).join("、")}；确认风险后可以勾选「跳过开始前的检查」再执行`;
+            send({ type: "stepEnd", step: sid, ok: false, message });
+            return err("invalid", message);
+          }
+          for (const x of targets) {
+            send({ type: "node", step: sid, node: x.connId, state: "running", message: null });
+            send({ type: "line", step: sid, node: x.connId, stream: "out", text: `[${sid}] 在 ${x.address || conn(x).host} 上执行` });
+            if (sid === "render") send({ type: "line", step: sid, node: x.connId, stream: "out", text: "管理员密码 ******" });
+            if (req.params.IMAGE) send({ type: "line", step: sid, node: x.connId, stream: "out", text: `镜像改为 ${req.params.IMAGE}` });
+            if (conn(x).host.includes("warn")) send({ type: "line", step: sid, node: x.connId, stream: "err", text: "[WARN] 内存不足 8GB" });
+            // slow：这台节点一直做不完，直到被取消
+            for (let t = 0; conn(x).host.includes("slow") && t < 1500; t++) {
+              if (me.cancelled) {
+                send({ type: "node", step: sid, node: x.connId, state: "failed", message: "已取消" });
+                send({ type: "stepEnd", step: sid, ok: false, message: "已取消" });
+                return err("cancelled", "已取消");
+              }
+              await tick(10);
+            }
+            await tick();
+            send({ type: "node", step: sid, node: x.connId, state: "ok", message: null });
+          }
+          send({ type: "stepEnd", step: sid, ok: true, message: null });
+        }
+      } finally {
+        delete db.deployRunning[d.id];
+      }
+    },
     app_paths: () => ({ dataDir: "/Users/test/Library/Application Support/com.qimen.app", logDir: "/Users/test/Library/Logs/com.qimen.app", configDb: "/Users/test/Library/Application Support/com.qimen.app/qimen.db" }),
 
     // ---- 插件 ----

@@ -41,6 +41,13 @@ pub fn run() {
             app.manage(ssh::SshManager::new(app.handle().clone(), known_hosts));
             app.manage(redis::RedisManager::new());
             app.manage(db::DbManager::new());
+            // 内置部署包释放到数据目录；用户自己的包放在旁边的 packs/ 里
+            let data_dir = paths.app_data_dir()?;
+            let builtin_packs = data_dir.join("packs-builtin");
+            if let Err(e) = deploy::install_builtin(&builtin_packs) {
+                tracing::error!(error = %e, "内置部署包没能释放到数据目录，部署功能里将看不到它们");
+            }
+            app.manage(deploy::DeployManager::new(builtin_packs, data_dir.join("packs")));
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -137,6 +144,14 @@ pub fn run() {
             db::db_favorites,
             db::db_favorite_save,
             db::db_favorite_delete,
+            deploy::deploy_packs,
+            deploy::deploy_list,
+            deploy::deploy_save,
+            deploy::deploy_delete,
+            deploy::deploy_check,
+            deploy::deploy_secret_copy,
+            deploy::deploy_run,
+            deploy::deploy_cancel,
         ])
         .run(tauri::generate_context!())
         .expect("Qimen 启动失败");

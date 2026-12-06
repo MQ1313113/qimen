@@ -76,6 +76,8 @@ webpki-roots = "1"
 hex = "0.4"
 # 部署包清单 pack.toml（tauri 的构建依赖里本来就有它）
 toml = "1"
+# 生成部署用的随机密码（tauri 等已经带着它）
+getrandom = "0.3"
 
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration

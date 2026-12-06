@@ -75,6 +75,26 @@ const MIGRATIONS: &[&str] = &[
         updated_at INTEGER NOT NULL
     );
     "#,
+    // v5：部署（部署编排）。一个部署 = 选的包 + 参数 + 节点清单；密码类参数加密后单独存
+    r#"
+    CREATE TABLE deployments (
+        id          TEXT PRIMARY KEY,
+        name        TEXT NOT NULL UNIQUE,
+        pack_id     TEXT NOT NULL,
+        params_json TEXT NOT NULL DEFAULT '{}',
+        nodes_json  TEXT NOT NULL DEFAULT '[]',
+        prod        INTEGER NOT NULL DEFAULT 0,
+        created_at  INTEGER NOT NULL,
+        updated_at  INTEGER NOT NULL
+    );
+    CREATE TABLE deployment_secrets (
+        deploy_id  TEXT NOT NULL REFERENCES deployments(id) ON DELETE CASCADE,
+        key        TEXT NOT NULL,
+        nonce      BLOB NOT NULL,
+        ciphertext BLOB NOT NULL,
+        PRIMARY KEY (deploy_id, key)
+    );
+    "#,
 ];
 
 pub const LATEST: i64 = MIGRATIONS.len() as i64;
@@ -131,6 +151,7 @@ mod tests {
         assert_eq!((name.as_str(), history), ("老连接", 1));
         db.execute("INSERT INTO query_favorites (conn_id, name, sql, created_at, updated_at) VALUES ('c1', 'f', 'SELECT 1', 1, 1)", []).unwrap();
         db.execute("INSERT INTO snippets (name, content, created_at, updated_at) VALUES ('s', 'uptime', 1, 1)", []).unwrap();
+        db.execute("INSERT INTO deployments (id, name, pack_id, created_at, updated_at) VALUES ('d1', '集群', 'clickhouse', 1, 1)", []).unwrap();
         // 升级前留了一份备份
         assert!(dir.path().join("qimen.db.bak-v2").exists());
         // 再跑一次什么都不做

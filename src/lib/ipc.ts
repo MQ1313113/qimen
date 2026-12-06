@@ -706,3 +706,142 @@ export const dbApi = {
   favoriteSave: (connId: string, name: string, sql: string, overwrite = false) => invoke<DbFavorite>("db_favorite_save", { connId, name, sql, overwrite }),
   favoriteDelete: (connId: string, id: number) => invoke<void>("db_favorite_delete", { connId, id }),
 };
+
+// ---------------- 部署编排（M3.5） ----------------
+
+export type DeployParamKind = "string" | "int" | "bool" | "password" | "enum" | "text";
+
+export interface DeployParam {
+  key: string;
+  label: string;
+  type: DeployParamKind;
+  default: string | null;
+  required: boolean;
+  pattern: string | null;
+  min: number | null;
+  max: number | null;
+  options: string[];
+  group: string | null;
+  hint: string | null;
+  /** 留空时自动生成一次（如 password:24） */
+  generate: string | null;
+}
+
+export interface DeployRoleField {
+  key: string;
+  label: string;
+  type: "string" | "int";
+  required: boolean;
+  unique: boolean;
+}
+
+export interface DeployRole {
+  id: string;
+  label: string;
+  min: number;
+  max: number | null;
+  odd: boolean;
+  fields: DeployRoleField[];
+}
+
+export interface DeployStep {
+  id: string;
+  label: string;
+  on: string[];
+  mode: "serial" | "parallel" | "rolling";
+  precheck: string | null;
+}
+
+export interface DeployCommand {
+  id: string;
+  label: string;
+  steps: string[];
+  hint: string | null;
+  danger: boolean;
+  confirm: string | null;
+  params: DeployParam[];
+}
+
+export interface DeployPack {
+  meta: { id: string; name: string; version: string; description: string; verified: string[] };
+  params: DeployParam[];
+  roles: DeployRole[];
+  steps: DeployStep[];
+  commands: DeployCommand[];
+}
+
+/** 部署包列表里的一项；清单有问题的包 `pack` 为 null、`error` 是原因 */
+export interface DeployPackEntry {
+  id: string;
+  builtin: boolean;
+  pack: DeployPack | null;
+  error: string | null;
+}
+
+export interface DeployNode {
+  connId: string;
+  /** 节点之间互相访问用的地址；不填用连接的主机地址 */
+  address: string | null;
+  roles: string[];
+  fields: Record<string, string>;
+}
+
+export interface DeploymentInput {
+  name: string;
+  packId: string;
+  /** 非密码类参数 */
+  params: Record<string, string>;
+  nodes: DeployNode[];
+  prod: boolean;
+}
+
+export interface Deployment extends DeploymentInput {
+  id: string;
+  createdAt: number;
+  updatedAt: number;
+  /** 已经保存了值的密码类参数（只有名字） */
+  secretKeys: string[];
+}
+
+export type DeployHealth = { state: "healthy" } | { state: "unhealthy" | "unknown"; reason: string };
+export type DeployNodeState = "running" | "ok" | "failed" | "skipped";
+
+export type DeployEvent =
+  | { type: "stepStart"; step: string; label: string; nodes: string[] }
+  | { type: "node"; step: string; node: string; state: DeployNodeState; message: string | null }
+  | { type: "line"; step: string; node: string; stream: "out" | "err"; text: string }
+  | { type: "probe"; step: string; node: string; probe: string; health: DeployHealth }
+  | { type: "stepEnd"; step: string; ok: boolean; message: string | null };
+
+export interface DeployRunEvent {
+  runId: string;
+  event: DeployEvent;
+}
+
+export interface DeployRunRequest {
+  deployId: string;
+  /** 前端生成：先开始听事件再发起执行 */
+  runId: string;
+  command: string;
+  params: Record<string, string>;
+  /** 跳过滚动步骤开始前的整体检查 */
+  force: boolean;
+  /** 危险命令已经确认过 */
+  confirmed: boolean;
+}
+
+export const deployApi = {
+  packs: () => invoke<DeployPackEntry[]>("deploy_packs"),
+  list: () => invoke<Deployment[]>("deploy_list"),
+  /** id 为 null = 新建。`secrets` 是这次填的密码类参数，没填的保持原样（从没存过且标了自动生成的会生成一次） */
+  save: (id: string | null, input: DeploymentInput, secrets: Record<string, string>) => invoke<Deployment>("deploy_save", { id, input, secrets }),
+  /** 只删 Qimen 里的记录和保存的密码，不动节点上的任何东西 */
+  remove: (id: string) => invoke<void>("deploy_delete", { id }),
+  /** 这个部署现在能不能执行命令；返回全部问题（空 = 可以） */
+  check: (id: string) => invoke<string[]>("deploy_check", { id }),
+  /** 把密码放进系统剪贴板（明文不经过前端），30 秒后自动清空 */
+  copySecret: (id: string, key: string) => invoke<void>("deploy_secret_copy", { id, key }),
+  /** 执行一条命令，跑完才返回；过程经事件 `deploy://run` 送来。危险命令没确认时以 needs_confirm 拒绝 */
+  run: (request: DeployRunRequest) => invoke<void>("deploy_run", { request }),
+  cancel: (runId: string) => invoke<boolean>("deploy_cancel", { runId }),
+};

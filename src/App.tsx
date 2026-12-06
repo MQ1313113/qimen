@@ -1,9 +1,10 @@
-import { Settings } from "lucide-react";
+import { Network, Rocket, Settings } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 
 import { useBroadcast } from "./features/ssh/broadcast";
 import { ConnectionDialog } from "./features/connections/ConnectionDialog";
 import { ConnectionTree } from "./features/connections/ConnectionTree";
+import { DeployWorkspace } from "./features/deploy/DeployWorkspace";
 import { QuickOpen } from "./features/connections/QuickOpen";
 import { TooltipLayer } from "./components/TooltipLayer";
 import { SettingsDialog } from "./features/settings/SettingsDialog";
@@ -15,12 +16,36 @@ import { useSettings } from "./stores/settings";
 
 const SIDEBAR_KEY = "qimen.sidebarWidth";
 
+/** 侧栏最上面的切换：连接（连接树 + 标签）/ 部署 */
+function WorkspaceSwitch({ deploy, onChange }: { deploy: boolean; onChange: (deploy: boolean) => void }) {
+  const item = (on: boolean, label: string, hint: string, icon: React.ReactNode, target: boolean) => (
+    <button
+      className={`flex h-6 flex-1 items-center justify-center gap-1 rounded text-[12px] ${on ? "bg-bg font-medium shadow-sm" : "text-muted hover:text-fg"}`}
+      title={hint}
+      aria-pressed={on}
+      onClick={() => onChange(target)}
+    >
+      {icon}
+      {label}
+    </button>
+  );
+  return (
+    <div className="flex shrink-0 gap-1 border-b border-line bg-panel p-1.5" data-workspace-switch>
+      <div className="flex flex-1 gap-0.5 rounded-md bg-hover p-0.5">
+        {item(!deploy, "连接", "连接树和打开的标签", <Network size={13} />, false)}
+        {item(deploy, "部署", "把集群装到连接树里的服务器上", <Rocket size={13} />, true)}
+      </div>
+    </div>
+  );
+}
+
 export default function App() {
   const { load, connections, loaded, toast, setToast } = useConnections();
   const tabs = useTabs();
   const [quickOpen, setQuickOpen] = useState(false);
   const [newConn, setNewConn] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [deployOpen, setDeployOpen] = useState(false);
   const searchRef = useRef<HTMLInputElement>(null);
   const [sidebar, setSidebar] = useState(() => Number(localStorage.getItem(SIDEBAR_KEY)) || 260);
 
@@ -106,14 +131,28 @@ export default function App() {
 
   return (
     <div className="flex h-full flex-col">
-      <div className="flex min-h-0 flex-1">
-        <aside style={{ width: sidebar }} className="shrink-0 border-r border-line">
-          <ConnectionTree searchRef={searchRef} />
-        </aside>
-        <div className="w-1 shrink-0 cursor-col-resize hover:bg-accent/40" onMouseDown={startResize} />
-        <main className="min-w-0 flex-1">
-          <TabArea />
-        </main>
+      {/* isolate：这一块自成一层。里面的部署页面再怎么垫高，也压不到对话框上面
+          （对话框挂在 body 末尾；不隔开的话 z-20 的部署页面会把它盖住——踩过的坑） */}
+      <div className="relative isolate flex min-h-0 flex-1">
+        {/* 部署工作区盖在连接树和标签上面：下面的终端 / 查询标签不卸载，回来时原样还在 */}
+        {deployOpen && (
+          <div className="absolute inset-0 z-20">
+            <DeployWorkspace sidebarWidth={sidebar} switcher={<WorkspaceSwitch deploy onChange={setDeployOpen} />} />
+          </div>
+        )}
+        {/* 被盖住的时候不接收键盘和鼠标，辅助技术也不读它 */}
+        <div className="flex min-h-0 min-w-0 flex-1" inert={deployOpen} aria-hidden={deployOpen || undefined}>
+          <aside style={{ width: sidebar }} className="flex shrink-0 flex-col border-r border-line">
+            <WorkspaceSwitch deploy={false} onChange={setDeployOpen} />
+            <div className="min-h-0 flex-1">
+              <ConnectionTree searchRef={searchRef} />
+            </div>
+          </aside>
+          <div className="w-1 shrink-0 cursor-col-resize hover:bg-accent/40" onMouseDown={startResize} />
+          <main className="min-w-0 flex-1">
+            <TabArea />
+          </main>
+        </div>
       </div>
       <footer className="flex h-[22px] shrink-0 items-center gap-4 border-t border-line bg-panel px-3 text-[11px] text-muted">
         <span>{connections.length} 个连接</span>
