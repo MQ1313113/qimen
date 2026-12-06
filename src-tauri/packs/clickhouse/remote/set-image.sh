@@ -5,7 +5,7 @@ set -euo pipefail
 VAR=${1:-} IMG=${2:-}
 case "$VAR" in CH_IMAGE|KEEPER_IMAGE) ;; *) echo "set-image.sh：变量名只能是 CH_IMAGE 或 KEEPER_IMAGE" >&2; exit 2 ;; esac
 [ -n "$IMG" ] || { echo "set-image.sh：缺少镜像" >&2; exit 2; }
-case "$IMG" in ''|*[!A-Za-z0-9._:/@-]*) echo "set-image.sh：镜像「$IMG」含有不支持的字符" >&2; exit 2 ;; esac
+case "$IMG" in ''|*[!A-Za-z0-9._:/@-]*) echo "set-image.sh：镜像「${IMG}」含有不支持的字符" >&2; exit 2 ;; esac
 cd "${BASE_DIR:?}"
 [ -f .env ] || { echo "set-image.sh：$BASE_DIR/.env 不存在（还没有安装）" >&2; exit 1; }
 sed -i "s#^${VAR}=.*#${VAR}=${IMG}#" .env

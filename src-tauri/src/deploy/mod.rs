@@ -460,7 +460,7 @@ pub async fn execute(mgr: &DeployManager, known_hosts: Arc<KnownHosts>, asker: A
             let table = table.clone();
             async move { table.get(&node.id).cloned().ok_or_else(|| AppError::Internal(format!("节点 {} 没有连接", node.name))) }.boxed()
         });
-        Run { pack: prepared.pack.clone(), nodes: prepared.nodes.clone(), params: prepared.params.clone(), force: req.force, connector, cancel: cancel.clone(), emit: emit.clone() }.run_command(&req.command).await
+        Run { pack: prepared.pack.clone(), nodes: prepared.nodes.clone(), params: prepared.params.clone(), force: req.force, connector, cancel: cancel.clone(), emit: emit.clone(), collected: Default::default() }.run_command(&req.command).await
     }
     .await;
 

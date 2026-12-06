@@ -280,6 +280,30 @@ id = "install"
 label = "安装"
 steps = ["push", "start", "wait", "proxy"]
 
+[[step]]
+id = "hw"
+label = "采集"
+action = "run"
+script = "remote/hw.sh"
+collect = "HW"
+
+[[step]]
+id = "use-hw"
+label = "使用采集结果"
+on = ["proxy"]
+action = "run"
+script = "remote/use-hw.sh"
+
+[[command]]
+id = "collect"
+label = "采集并使用"
+steps = ["hw", "use-hw"]
+
+[[command]]
+id = "use-only"
+label = "没采集就用"
+steps = ["use-hw"]
+
 [[command]]
 id = "start"
 label = "启动"
@@ -314,6 +338,9 @@ const FILES: &[(&str, &str)] = &[
          [ -f \"$d/ready\" ] && exit 0\necho '还没就绪'\nexit 1\n",
     ),
     ("remote/proxy.sh", "echo \"proxy on $QIMEN_NODE_HOST\"\n"),
+    // 采集：最后一行非空输出算数；silent 文件在时什么都不输出
+    ("remote/hw.sh", "[ -f \"$WORK/silent\" ] && exit 0\necho '探测中…'\necho \"cores-of-$QIMEN_NODE_HOST 16384\"\necho\n"),
+    ("remote/use-hw.sh", "printf '%s\\n' \"${QIMEN_COLLECT_HW-未采集}\" > \"$WORK/collected\"\n"),
     // 重启：记一笔顺序；有 break-after-restart 时重启完就变得不健康
     (
         "remote/restart.sh",
@@ -384,6 +411,7 @@ impl Bench {
             connector: self.connector.clone(),
             cancel,
             emit: Arc::new(move |e| events.lock().unwrap().push(e)),
+            collected: Default::default(),
         }
     }
 
@@ -540,6 +568,136 @@ async fn a_failed_step_stops_the_command_and_cancel_stops_everything() {
 
     // 不存在的命令
     assert!(b.run(three_nodes(), false, CancellationToken::new()).run_command("nope").await.is_err());
+}
+
+#[tokio::test]
+#[ignore = "需要 /usr/sbin/sshd"]
+async fn collected_output_reaches_later_steps() {
+    let b = bench().await;
+    // 每台节点采集到的最后一行，后面的步骤按节点清单的顺序拿到整张表
+    b.run(three_nodes(), false, CancellationToken::new()).run_command("collect").await.unwrap();
+    assert_eq!(b.read("collected"), "n1 cores-of-n1 16384\nn2 cores-of-n2 16384\nn3 cores-of-n3 16384\n");
+    // 没有采集步骤的命令里，这个变量不存在（不会带着上一次执行的结果）
+    b.run(three_nodes(), false, CancellationToken::new()).run_command("use-only").await.unwrap();
+    assert_eq!(b.read("collected"), "未采集\n");
+    // 该采集的步骤什么都没输出：当场报错，不让后面的步骤拿着空表往下做
+    b.mark("silent", "");
+    let e = b.run(three_nodes(), false, CancellationToken::new()).run_command("collect").await.unwrap_err().to_string();
+    assert!(e.contains("没有输出任何内容"), "{e}");
+    assert!(b.states("use-hw").is_empty());
+}
+
+// ---------------- 内置包接在引擎上真的跑一遍 ----------------
+
+/// 用真实引擎、真实的内置包清单和脚本，对着本机 sshd 跑「更新配置」（校验 → 采集 → 生成配置 → 同步）。
+/// 单节点、不带 VIP：验证的是包和引擎接得上（环境变量、步骤顺序、采集结果传给渲染、文件落到部署目录）。
+/// Docker、EMQX、ClickHouse 本身的行为这里测不到。
+#[tokio::test]
+#[ignore = "需要 /usr/sbin/sshd"]
+async fn builtin_packs_reconfigure_through_the_engine() {
+    let server = sshd("", "ed25519");
+    let link = link_to(&server).await;
+    let work = tempfile::tempdir().unwrap();
+    // 开发机上没有、或者不能真的执行的命令：换成只记一笔的替身
+    let fake = work.path().join("fakebin");
+    std::fs::create_dir_all(&fake).unwrap();
+    let calls = work.path().join("calls.log");
+    std::fs::write(fake.join("chown"), format!("#!/bin/bash\necho \"chown $*\" >> '{}'\n", calls.display())).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(fake.join("chown"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    // （包、这台节点的角色、角色字段、同步后部署目录里应该有的文件）
+    type Case = (&'static str, &'static [&'static str], &'static [(&'static str, &'static str)], &'static [&'static str]);
+    let cases: [Case; 2] = [
+        ("emqx", &["emqx"], &[], &["emqx/emqx.conf", "emqx/api_keys.txt", "docker-compose.yml", ".env", ".hardware"]),
+        ("clickhouse", &["ch", "keeper"], &[("shard", "1"), ("replica", "1"), ("keeper-id", "1")], &["clickhouse/config.d/cluster.xml", "clickhouse/users.d/users.xml", "keeper/keeper_config.xml", "docker-compose.yml", ".env", "sql/smoke_test.sql"]),
+    ];
+    for (id, roles, fields, files) in cases {
+        let pack = Arc::new(Pack::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("packs").join(id)).unwrap());
+        let base = work.path().join(id).join("deploy dir");
+        std::fs::create_dir_all(&base).unwrap();
+        // 参数：自动生成的密码填上，部署目录指到临时目录，其余全用清单里的默认值
+        let mut input: BTreeMap<String, String> = BTreeMap::new();
+        for p in pack.params.iter().filter(|p| p.generate.is_some()) {
+            input.insert(p.key.clone(), super::generate_secret(p.generate.as_deref().unwrap()).unwrap());
+        }
+        input.insert("BASE_DIR".into(), base.to_str().unwrap().into());
+        // BASE_DIR 的格式校验不认空格和临时目录里的字符：这里直接走引擎，不经过表单校验
+        let mut params: Vec<(String, String)> = pack.params.iter().map(|p| (p.key.clone(), input.get(&p.key).cloned().or_else(|| p.default.clone()).unwrap_or_default())).collect();
+        let secret = params.iter().find(|(k, _)| k == "DASHBOARD_PASSWORD" || k == "DEFAULT_PASSWORD").unwrap().1.clone();
+        params.extend([
+            ("PATH".to_string(), format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", fake.display())),
+            ("QIMEN_ALLOW_NONROOT".to_string(), "1".to_string()),
+            ("QIMEN_ASSUME_HW".to_string(), "8 16384".to_string()),
+            ("QIMEN_ASSUME_CPU".to_string(), "8".to_string()),
+            ("QIMEN_ASSUME_MEM_MB".to_string(), "16384".to_string()),
+        ]);
+        let node = Node {
+            id: "n1".into(),
+            name: "node-1".into(),
+            host: "10.0.0.11".into(),
+            ssh_port: 22,
+            sudo: false,
+            roles: roles.iter().map(|r| r.to_string()).collect(),
+            fields: fields.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+        };
+        let events: Arc<Mutex<Vec<Event>>> = Default::default();
+        let (ev, l) = (events.clone(), link.clone());
+        let run = Run {
+            pack: pack.clone(),
+            nodes: vec![node],
+            params,
+            force: false,
+            connector: Arc::new(move |_| {
+                let l = l.clone();
+                async move { Ok(l) }.boxed()
+            }),
+            cancel: CancellationToken::new(),
+            emit: Arc::new(move |e| ev.lock().unwrap().push(e)),
+            collected: Default::default(),
+        };
+        let result = run.run_command("reconfigure").await;
+        let lines: Vec<String> = events.lock().unwrap().iter().filter_map(|e| if let Event::Line { step, text, .. } = e { Some(format!("[{step}] {text}")) } else { None }).collect();
+        result.unwrap_or_else(|e| panic!("{id} 的「更新配置」没有跑通：{e}\n{}", lines.join("\n")));
+
+        // 每一步都做了（带 VIP 的两步因为没填 VIP 被跳过，也算完成）
+        let ends: Vec<(String, bool)> = events.lock().unwrap().iter().filter_map(|e| if let Event::StepEnd { step, ok, .. } = e { Some((step.clone(), *ok)) } else { None }).collect();
+        let want: Vec<&str> = pack.command("reconfigure").unwrap().steps.iter().map(String::as_str).collect();
+        assert_eq!(ends.iter().map(|(s, _)| s.as_str()).collect::<Vec<_>>(), want, "{id}");
+        assert!(ends.iter().all(|(_, ok)| *ok), "{id}: {ends:?}");
+        // 被跳过的步骤只报一次结束，并带着「已跳过」的说明（曾经报两次，第二次把说明冲掉了）
+        let skipped: Vec<Option<String>> = events.lock().unwrap().iter().filter_map(|e| if let Event::StepEnd { step, message, .. } = e { (step == "vip-check").then(|| message.clone()) } else { None }).collect();
+        assert_eq!(skipped, [Some("这次的参数用不到这一步，已跳过".to_string())], "{id}");
+        // 配置落到了部署目录，暂存目录已经清掉
+        for f in files {
+            assert!(base.join(f).is_file(), "{id}：部署目录里没有 {f}\n{}", lines.join("\n"));
+        }
+        assert!(!base.join(".incoming").exists(), "{id}：暂存目录没有清掉");
+        // 送给界面的输出里没有密码
+        assert!(!lines.iter().any(|l| l.contains(&secret)), "{id}：输出里出现了密码");
+        match id {
+            "emqx" => {
+                let conf = std::fs::read_to_string(base.join("emqx/emqx.conf")).unwrap();
+                // 采集到的硬件（8 核 16GB）真的传到了渲染：连接上限按它算出来
+                assert!(conf.contains("name = \"emqx@10.0.0.11\"") && conf.contains("（8核 16GB，单节点连接上限 419000）"), "{}", &conf[..300.min(conf.len())]);
+                assert!(conf.contains(&format!("default_password = \"{secret}\"")));
+                assert!(conf.contains("static.seeds = [\"emqx@10.0.0.11\"]"));
+                // 没有入口节点：没有 haproxy，也没有端口池监听
+                assert!(!base.join("haproxy").exists() && !conf.contains("listeners.tcp.lb0"));
+                assert!(lines.iter().any(|l| l.contains("校验通过：EMQX 1 台（core 1），入口 0 台；种子节点 10.0.0.11")), "{lines:?}");
+            }
+            _ => {
+                let macros = std::fs::read_to_string(base.join("clickhouse/config.d/macros.xml")).unwrap();
+                assert!(macros.contains("<shard>1</shard>") && macros.contains("<replica>s1r1</replica>"), "{macros}");
+                let perf = std::fs::read_to_string(base.join("clickhouse/config.d/performance.xml")).unwrap();
+                assert!(perf.contains("8 核 / 16384 MB"), "{perf}");
+                assert!(std::fs::read_to_string(&calls).unwrap().contains("chown -R 101:101"));
+            }
+        }
+    }
 }
 
 // ---------------- 从「保存的部署」到「跑完一条命令」 ----------------

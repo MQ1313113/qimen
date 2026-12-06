@@ -11,7 +11,7 @@
 - M1 收尾时用户点名补齐的功能已全部完成（2026-12-01）；多会话命令广播和命令片段已完成（2026-12-05）；远程转发（服务器上监听 → 本机）和动态转发（本地 SOCKS5）已完成（2026-12-05）。会话恢复已完成（2026-12-05，重启后恢复标签和分屏布局，不恢复终端历史）。M5 剩余：签名公证、自动更新。
 - M2 Redis：单机模式已可用（键树 / 类型化编辑 / 命令行 / 经 SSH 隧道，2026-12-01）。第一批体验功能已补（新建键、JSON 格式化、右键菜单、TTL 倒计时、大 key 截断提示与字段筛选、按模式批量删除、命令行补全、生产保护、MEMORY USAGE）。**集群和哨兵已支持（2026-12-05，在本机真实的哨兵组和 3 主 3 从集群上测过，含故障切换）**。**INFO 监控面板和慢日志已完成（2026-12-05，`redis/monitor.rs` + `src/features/redis/Monitor.tsx`）**：按数据节点取（`Backend::on_each_node`，集群是每个主节点），某个节点取不到只影响它自己那一行；指标换算在前端做；清空慢日志在生产连接上要确认。**Pub/Sub、值解码器、TLS 自定义证书已完成（2026-12-05）**；MONITOR、Protobuf 解码、读从节点还没做。
 - M3 数据库第一批代码已收齐（2026-12-02）：框架 + **MySQL / MariaDB、ClickHouse、PostgreSQL / 人大金仓、SQLite、SQL Server 已可用**（对象树、数据网格排序 / 分页 / 筛选、结构页、SQL 编辑器 CodeMirror 6、多结果集、取消、历史、只读模式、生产保护）。PostgreSQL 走 PG 协议（PKG 驱动 + rustls），一个连接绑定一个库，「库」列表展示的是该库下的 schema；DDL 由系统目录拼出（PG 没有 SHOW CREATE TABLE）。SQL Server 走 TDS 协议（tiberius + 系统 TLS 库），**还没在真实 SQL Server 上跑过集成测试**（本机无 Docker，测试用 `QIMEN_MSSQL=host,port,user,password[,db]` 指向现成服务器）；**行内编辑、导出（CSV / Excel / SQL）、导入 CSV、表设计器（含新建表）、查询收藏、对象列表页已完成（2026-12-05）**；外键 / 主键变更 / 列顺序留后。查询收藏存在配置库 `query_favorites` 表（迁移 v3，按连接、连接删除时级联删），**不在 `.qimen-backup` 备份里**（查询历史也不在）。
-- **M3.5 部署编排（脚本已入库并修过缺陷；用户 2026-12-05 决定：真机验证先不做，先把功能做出来）**：引擎核心已有（`src-tauri/src/deploy/`，见「部署引擎」一节）；**第一个部署包 ClickHouse 已完成（2026-12-06，`src-tauri/packs/clickhouse/`，节点侧渲染与旧版逐字节一致）**。**部署的保存、后端命令和界面已完成（2026-12-06，侧栏最上面的「连接 / 部署」开关进入）**。还没做：其余四个包（EMQX、MQ、Redis、MySQL）、部署进 `.qimen-backup`、主机级资源冲突检查、离线镜像附件、执行日志落盘。五套集群部署脚本在仓库 `cluster/`（ClickHouse、EMQX、MQ〔Kafka / RocketMQ / RabbitMQ〕、MySQL、Redis）。`cluster/*.tar.gz` 是用户给的原始压缩包，**不要改**（离线回归拿它做对照）；用户自己的原件在 `../服务器底座脚本构建/服务器底座脚本构建/`。2026-12-05 已逐个修缺陷，并配了离线回归 `cluster/tests/run-all.sh`（不连任何主机）。**五套都还没在真实 Linux 节点上跑过**：需要用户提供 3～4 台测试机（本机 Docker 不可用）。方案是「部署包 + 通用引擎」（见 `docs/design.md` §5.5，v0.6 已按实际代码修订）：控制机侧逻辑用 Rust 重做（Windows 可用、复用 russh / 凭据库 / 跳板），节点侧保持 bash 并**在节点上渲染**（目前只有 MySQL 是节点渲染，其余四套迁移时要把渲染代码挪到节点侧）；后续新增产品只写 `pack.toml` + 节点脚本，不改 Rust。首批包顺序 ClickHouse → EMQX / MQ → Redis → MySQL。`cluster/` 目前没有提交进 git（是否提交待用户决定）。
+- **M3.5 部署编排（脚本已入库并修过缺陷；用户 2026-12-05 决定：真机验证先不做，先把功能做出来）**：引擎核心已有（`src-tauri/src/deploy/`，见「部署引擎」一节）；**第一个部署包 ClickHouse 已完成（2026-12-06，`src-tauri/packs/clickhouse/`，节点侧渲染与旧版逐字节一致）**。**部署的保存、后端命令和界面已完成（2026-12-06，侧栏最上面的「连接 / 部署」开关进入）**。**第二个包 EMQX 已完成（2026-12-06，`src-tauri/packs/emqx/`）**。还没做：其余三个包（MQ、Redis、MySQL）、附件（TLS 证书、离线镜像要靠它）、部署进 `.qimen-backup`、主机级资源冲突检查、执行日志落盘。五套集群部署脚本在仓库 `cluster/`（ClickHouse、EMQX、MQ〔Kafka / RocketMQ / RabbitMQ〕、MySQL、Redis）。`cluster/*.tar.gz` 是用户给的原始压缩包，**不要改**（离线回归拿它做对照）；用户自己的原件在 `../服务器底座脚本构建/服务器底座脚本构建/`。2026-12-05 已逐个修缺陷，并配了离线回归 `cluster/tests/run-all.sh`（不连任何主机）。**五套都还没在真实 Linux 节点上跑过**：需要用户提供 3～4 台测试机（本机 Docker 不可用）。方案是「部署包 + 通用引擎」（见 `docs/design.md` §5.5，v0.6 已按实际代码修订）：控制机侧逻辑用 Rust 重做（Windows 可用、复用 russh / 凭据库 / 跳板），节点侧保持 bash 并**在节点上渲染**（目前只有 MySQL 是节点渲染，其余四套迁移时要把渲染代码挪到节点侧）；后续新增产品只写 `pack.toml` + 节点脚本，不改 Rust。首批包顺序 ClickHouse → EMQX / MQ → Redis → MySQL。`cluster/` 目前没有提交进 git（是否提交待用户决定）。
 - 侧栏树（连接树、Redis 键树、数据库对象树）**默认全部收起**，每个树的工具条上有一键「展开全部 / 收起全部」；新建连接、移入分组、新建键后自动展开对应路径；按模式过滤时 Redis 键树自动全展开。
 - 「环境」简化为连接设置里的**「生产环境（危险操作需二次确认）」勾选框**：勾上 = env `prod`（标红 + 生产保护），不勾 = `local`。`test` 只作为旧数据 / 导入保留值，按普通处理，界面不再出现三选一下拉。
 - 用户决定：SFTP「跟随终端目录」**不向 shell 注入命令**，只被动识别 OSC 7，另有「同步到终端目录」按钮（读服务器 `/proc`）。known_hosts：读系统文件、只写 Qimen 自己的文件。
@@ -38,6 +38,8 @@ cargo test --lib redis::itest -- --ignored --test-threads=1 # Redis 集成测试
 npm run build:mac          # macOS Universal .app + .dmg
 /bin/bash cluster/tests/run-all.sh   # 部署脚本离线回归（不连任何主机）；可只跑部分套件：syntax apply ch-flow ch-vip emqx mq mysql redis docker
 /bin/bash cluster/tests/pack-ch-render.sh # ClickHouse 包：节点侧渲染与旧 control 机渲染逐字节比对（不连任何主机）
+/bin/bash cluster/tests/pack-emqx-render.sh # EMQX 包：同上（5 种拓扑）
+/bin/bash cluster/tests/pack-emqx-scripts.sh # EMQX 包的节点脚本离线测试（假 docker 模拟管理接口）；QIMEN_TEST_PACK=<副本目录> 可指到改过的副本上做反向验证
 ```
 
 ## 测试环境
@@ -123,8 +125,15 @@ npm run build:mac          # macOS Universal .app + .dmg
 - 交给节点脚本的环境变量：包的参数原样 + `QIMEN_NODE_HOST / QIMEN_NODE_INDEX / QIMEN_NODE_ROLES / QIMEN_NODES`（每台一行「地址 SSH端口 角色 字段…」，和原来 cluster.conf 的 NODES 同格式）`/ QIMEN_FIELD_<字段> / QIMEN_FORCE / QIMEN_PACK_ID`。
 - 步骤还有几个开关：`single`（只在第一台目标节点上执行，如冒烟测试）、`when` / `unless`（某个参数有值 / 没值时整步跳过，如没配 VIP 就不碰 keepalived）、滚动时 `order` 指定一个探测来问每台「现在是什么身份」（第一行输出），列在 `orderLast` 里的（如 leader）和问不出身份的排最后。
 - 交给节点脚本的还有 `QIMEN_NOW`（控制机的当前时间，节点用它比对时钟偏差）。
-- **内置包在 `src-tauri/packs/`**（现在只有 `clickhouse/`），`deploy::pack` 的单元测试会加载真实清单做全量校验。角色 ID 用 `ch` / `keeper` / `proxy`，和原 cluster.conf 一致——节点脚本按这些名字判断角色，改 ID 要连脚本一起改。
+- `collect = "名字"`（只能配 run）：把每台节点标准输出的最后一行非空内容记下来，交给**同一条命令里**后面的步骤，环境变量 `QIMEN_COLLECT_<名字>`，每台一行「地址 那一行」。用于「每台节点生成配置时要知道别的节点的情况」（EMQX 的 HAProxy 上限取决于所有节点的硬件）。该输出却什么都没输出的当场报错。不跨命令保留。
+- `orderLast` 是有顺序的：不在列表里的身份先动，在列表里的越靠后越晚（EMQX 用 `["core", "seed"]`：replicant → 其余 core → 种子），问不出身份的排最最后。
+- 被 `when` / `unless` 跳过的步骤只发一次「开始 + 结束」，结束里带「已跳过」的说明（在 `run_command` 里处理；曾经在 `run_step` 里也发了一次，变成两次）。
+- **「只在某一台上做」的事有两种写法**：随便哪台都行的用 `single`（取第一台目标节点）；必须是特定那台的（EMQX 的种子节点 = 清单里第一个 core），让步骤在该角色的所有节点上跑同一个脚本，脚本自己判断「是不是我」，不是就 `exit 0`（探测同理）。
+- 节点脚本里**变量后面紧跟中文一律写 `${var}`**：节点是 bash 4+ 本来没事，但离线测试在 macOS 的 bash 3.2 上跑，`$var：` 会把多字节字符并进变量名。
+- 离线测试用的钩子（部署时不会设置，不要拿来做别的）：`QIMEN_ALLOW_NONROOT`（渲染脚本不要求 root）、`QIMEN_ASSUME_CPU / QIMEN_ASSUME_MEM_MB`（ClickHouse 渲染）、`QIMEN_ASSUME_HW`（EMQX 的硬件采集）。
+- **内置包在 `src-tauri/packs/`**（`clickhouse/`、`emqx/`），`deploy::pack` 的单元测试会加载每个包的真实清单做全量校验（新增包要把 id 加进 `every_builtin_pack_is_valid` 的列表）；集成测试 `builtin_packs_reconfigure_through_the_engine` 用真实引擎对着本机 sshd 跑每个包的「更新配置」（单节点、不带 VIP），验证包和引擎接得上。角色 ID 用 `ch` / `keeper` / `proxy`，和原 cluster.conf 一致——节点脚本按这些名字判断角色，改 ID 要连脚本一起改。
 - ClickHouse 包（`src-tauri/packs/clickhouse/`，2026-12-06）：渲染改在节点上做（`remote/render.sh`，原 `lib/render.sh` + `lib/tune.sh` 合并，参数从环境变量取；性能调优按本机 CPU / 内存算）；`node-prepare.sh` / `apply-config.sh` / `vip.sh` 原样复用（`node-prepare.sh` 只把参数默认值改成从环境变量取）；节点脚本判角色一律用 `ch` 这个名字。**新旧渲染对同一份配置逐字节一致**，由 `cluster/tests/pack-ch-render.sh` 比对（带 VIP 和不带 VIP 两份配置，改渲染时先跑它）。离线镜像目录（OFFLINE_IMAGES_DIR）暂不支持。**包里的脚本没有在真实 Linux 节点上跑过**，包里 `verified = []` 不许改成非空，除非真机验证过。
+- EMQX 包（`src-tauri/packs/emqx/`，2026-12-06）：角色 `emqx`（字段 `type`：core / replicant，不填 = core）和 `lb`；节点地址必须是机器自己的内网 IPv4（节点名 `emqx@IP`）。渲染前有一步「采集各节点硬件」（`hw.sh` + `collect = "HW"`）。种子节点 = 清单里第一个 core：先启动它、建账号、冒烟测试都只在它上面做。管理接口一律在节点上 `docker exec -i emqx curl -K -`（凭据和请求体走标准输入）。**新旧渲染逐字节一致**（`pack-emqx-render.sh`）；节点脚本另有离线测试（`pack-emqx-scripts.sh`，83 项）。`remote/vip.sh` 和 ClickHouse 包、原 `cluster/` 里的一字不差（测试会比对）。**不支持**：TLS 接入（8883 / 8084，要等附件功能）、压测 bench、离线镜像目录。**没有在真实 Linux 节点上跑过**。
 - 集成测试 `cargo test --lib deploy::itest -- --ignored --test-threads=1`（对着本机 sshd）。测试里的几台「节点」其实是同一台机器，所以测试包的分发步骤是逐台的。只验证引擎本身；**包里的脚本在真实 Linux 上的行为没有验证过**。
 
 ## 部署脚本（cluster/）补充说明

@@ -205,8 +205,13 @@ pub struct Step {
     /// 和 when 相反：这个参数有值时整步跳过（如「让出 VIP」只在没填 VIP 时做）
     #[serde(default)]
     pub unless: Option<String>,
+    /// 把每台节点脚本输出的最后一行记下来，交给这条命令后面的步骤：环境变量 `QIMEN_COLLECT_<名字>`，
+    /// 每台一行「地址 那一行输出」。用于「每台节点生成配置时要知道别的节点的情况」（如各节点的硬件）
+    #[serde(default)]
+    pub collect: Option<String>,
     /// 滚动时先问每台节点「现在是什么身份」（探测脚本的标准输出，如 leader / follower），按身份排序再动。
-    /// 列在 order_last 里的身份、以及问不出身份的，排在最后（最危险的通常是 leader，不该先动）
+    /// 列在 order_last 里的身份排在后面，**越靠后写的越晚动**（如 `["core", "seed"]`：其余的先、core 其次、seed 最后）；
+    /// 问不出身份的排在最最后（它可能正是最不该先动的那个）
     #[serde(default)]
     pub order: Option<String>,
     #[serde(default, rename = "orderLast")]
@@ -583,6 +588,14 @@ impl Pack {
             }
             if !s.order_last.is_empty() && s.order.is_none() {
                 errs.push(format!("{at}：orderLast 要和 order 一起用"));
+            }
+            if let Some(c) = &s.collect {
+                if !is_param_key(c) {
+                    errs.push(format!("{at}：collect 的名字只能用大写字母、数字、下划线，且以字母开头"));
+                }
+                if s.action != Action::Run {
+                    errs.push(format!("{at}：collect 只能配 action = \"run\""));
+                }
             }
             for (name, k) in [("when", &s.when), ("unless", &s.unless)] {
                 if let Some(k) = k
@@ -1042,6 +1055,59 @@ required = true
         for p in &pack.probes {
             assert!(dir.join(&p.script).is_file(), "缺探测脚本 {}", p.script);
         }
+    }
+
+    /// 仓库里自带的每一个包都要能通过全部校验，引用的脚本都在，而且没有冒充「已经真机验证」
+    #[test]
+    fn every_builtin_pack_is_valid() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("packs");
+        let mut ids = Vec::new();
+        for entry in std::fs::read_dir(&root).unwrap().flatten().filter(|e| e.path().is_dir()) {
+            let dir = entry.path();
+            let pack = Pack::load(&dir).unwrap_or_else(|e| panic!("{}：{e}", dir.display()));
+            assert_eq!(Some(pack.meta.id.as_str()), dir.file_name().and_then(|n| n.to_str()), "包的 id 要和目录名一致");
+            assert!(pack.meta.verified.is_empty(), "{}：没有真机验证过就不能标已验证", pack.meta.id);
+            assert!(dir.join("README.md").is_file(), "{}：缺 README.md", pack.meta.id);
+            // 每个命令都要能在「只填了自动生成的密码、其余用默认值」的情况下通过参数校验（命令自己的必填参数除外）
+            let mut input: BTreeMap<String, String> = BTreeMap::new();
+            for p in pack.params.iter().filter(|p| p.generate.is_some()) {
+                input.insert(p.key.clone(), "Generated1234567890abcdef".chars().take(match p.generate.as_deref() { Some(g) => g.split(':').nth(1).and_then(|n| n.parse().ok()).unwrap_or(16), None => 16 }).collect());
+            }
+            for c in &pack.commands {
+                let mut with = input.clone();
+                for p in c.params.iter().filter(|p| p.required && p.default.is_none()) {
+                    with.insert(p.key.clone(), "emqx/emqx:5.8.9".into());
+                }
+                if let Err(e) = pack.resolve_params(Some(&c.id), &with) {
+                    panic!("{} 的命令 {}：默认参数通不过校验：{e:?}", pack.meta.id, c.id);
+                }
+            }
+            ids.push(pack.meta.id.clone());
+        }
+        ids.sort();
+        assert_eq!(ids, ["clickhouse", "emqx"]);
+    }
+
+    /// EMQX 包：节点清单的规则
+    #[test]
+    fn builtin_emqx_pack_inventory() {
+        let pack = Pack::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("packs/emqx")).unwrap_or_else(|e| panic!("{e}"));
+        let node = |host: &str, roles: &[&str], ty: Option<&str>| NodeSpec { host: host.into(), roles: roles.iter().map(|r| r.to_string()).collect(), fields: ty.map(|t| ("type".to_string(), t.to_string())).into_iter().collect() };
+        // 类型可以不填（按 core）；入口节点可以没有
+        let nodes = vec![node("10.0.0.11", &["emqx", "lb"], None), node("10.0.0.12", &["emqx", "lb"], Some("core")), node("10.0.0.13", &["emqx"], Some("replicant"))];
+        assert_eq!(pack.check_nodes(&nodes), Vec::<String>::new());
+        assert_eq!(pack.field_columns(), ["type"]);
+        assert!(pack.check_nodes(&[node("10.0.0.21", &["lb"], None)]).iter().any(|e| e.contains("「EMQX 节点」至少要 1 台")));
+        // 滚动重建：先 replicant、再 core、种子最后；每台之后要等集群齐全
+        let roll = pack.step("roll-emqx").unwrap();
+        assert_eq!((roll.mode, roll.gate.as_deref(), roll.order.as_deref()), (Mode::Rolling, Some("cluster-formed"), Some("identity")));
+        assert_eq!(roll.order_last, ["core", "seed"]);
+        // 渲染之前必须先采集硬件
+        for c in pack.commands.iter().filter(|c| c.steps.iter().any(|s| s == "render")) {
+            let hw = c.steps.iter().position(|s| s == "hw").unwrap_or_else(|| panic!("命令 {} 渲染前没有采集硬件", c.id));
+            assert!(hw < c.steps.iter().position(|s| s == "render").unwrap());
+        }
+        assert_eq!(pack.step("hw").unwrap().collect.as_deref(), Some("HW"));
     }
 
     #[test]

@@ -89,22 +89,27 @@ pub struct Run {
     pub connector: Connector,
     pub cancel: CancellationToken,
     pub emit: Emit,
+    /// `collect` 步骤记下来的东西：名字 → 节点 ID → 那一行输出。只在这一次执行里有效
+    pub collected: Collected,
 }
 
-/// 滚动顺序：身份在 `last` 里的、问不出身份的排后面；其余保持原顺序
+pub type Collected = Arc<std::sync::Mutex<BTreeMap<String, BTreeMap<String, String>>>>;
+
+/// 滚动顺序：身份不在 `last` 里的先动（保持原顺序）；在 `last` 里的按它在列表里的位置，越靠后越晚；
+/// 问不出身份的排在最最后
 fn roll_order<'a>(targets: &[&'a Node], identities: &[Option<String>], last: &[String]) -> Vec<&'a Node> {
-    let mut keyed: Vec<(u8, usize, &'a Node)> = targets
+    let mut keyed: Vec<(usize, usize, &'a Node)> = targets
         .iter()
         .enumerate()
         .map(|(i, n)| {
-            let late = match identities.get(i).and_then(|x| x.as_deref()) {
-                Some(id) => last.iter().any(|l| l == id),
-                None => true,
+            let rank = match identities.get(i).and_then(|x| x.as_deref()) {
+                Some(id) => last.iter().position(|l| l == id).map_or(0, |p| p + 1),
+                None => usize::MAX,
             };
-            (u8::from(late), i, *n)
+            (rank, i, *n)
         })
         .collect();
-    keyed.sort_by_key(|(late, i, _)| (*late, *i));
+    keyed.sort_by_key(|(rank, i, _)| (*rank, *i));
     keyed.into_iter().map(|(_, _, n)| n).collect()
 }
 
@@ -157,6 +162,13 @@ impl Run {
         ]);
         for (k, v) in &node.fields {
             env.push((format!("QIMEN_FIELD_{}", k.to_uppercase().replace('-', "_")), v.trim().to_string()));
+        }
+        // 前面的步骤采集到的东西：每台一行「地址 值」，按节点清单的顺序
+        if let Ok(collected) = self.collected.lock() {
+            for (name, by_node) in collected.iter() {
+                let table: Vec<String> = self.nodes.iter().filter_map(|n| by_node.get(&n.id).map(|v| format!("{} {v}", n.host))).collect();
+                env.push((format!("QIMEN_COLLECT_{name}"), table.join("\n")));
+            }
         }
         env
     }
@@ -221,10 +233,31 @@ impl Run {
         let env = self.env_for(node);
         let secrets = self.secrets();
         let (emit, step_id, node_id) = (self.emit.clone(), step.id.clone(), node.id.clone());
-        let mut on_line = move |stream: Stream, text: &str| emit(Event::Line { step: step_id.clone(), node: node_id.clone(), stream, text: redact(text, &secrets) });
+        // collect：记下标准输出的最后一行（非空的）
+        let last_line = Arc::new(std::sync::Mutex::new(None::<String>));
+        let keep = step.collect.is_some().then(|| last_line.clone());
+        let mut on_line = move |stream: Stream, text: &str| {
+            if let Some(keep) = &keep
+                && stream == Stream::Out
+                && !text.trim().is_empty()
+                && let Ok(mut slot) = keep.lock()
+            {
+                *slot = Some(text.trim().to_string());
+            }
+            emit(Event::Line { step: step_id.clone(), node: node_id.clone(), stream, text: redact(text, &secrets) })
+        };
         let req = Script { body: script, args, env: &env, sudo: node.sudo, timeout };
         let exit = transport::run_script(&link, &req, &self.cancel, &mut on_line).await?;
-        exit.code.ok_or_else(|| AppError::Ssh(format!("脚本被信号结束（{}）", exit.signal.unwrap_or_default())))
+        let code = exit.code.ok_or_else(|| AppError::Ssh(format!("脚本被信号结束（{}）", exit.signal.unwrap_or_default())))?;
+        if code == 0
+            && let Some(name) = &step.collect
+        {
+            let value = last_line.lock().ok().and_then(|mut v| v.take()).ok_or_else(|| AppError::Ssh(format!("「{}」在 {} 上没有输出任何内容，后面的步骤拿不到它该提供的信息", step.label, node.name)))?;
+            if let Ok(mut collected) = self.collected.lock() {
+                collected.entry(name.clone()).or_default().insert(node.id.clone(), value);
+            }
+        }
+        Ok(code)
     }
 
     /// 探测一次。任何「没能得到明确答案」的情况都是 Unknown
@@ -366,11 +399,6 @@ impl Run {
     }
 
     async fn run_step(&self, step: &Step) -> AppResult<()> {
-        if !self.applies(step) {
-            (self.emit)(Event::StepStart { step: step.id.clone(), label: step.label.clone(), nodes: vec![] });
-            (self.emit)(Event::StepEnd { step: step.id.clone(), ok: true, message: Some("这次的参数用不到这一步，已跳过".to_string()) });
-            return Ok(());
-        }
         let targets = self.targets(step);
         (self.emit)(Event::StepStart { step: step.id.clone(), label: step.label.clone(), nodes: targets.iter().map(|n| n.id.clone()).collect() });
         if targets.is_empty() {
@@ -424,6 +452,12 @@ impl Run {
         for sid in &command.steps {
             self.check_cancel()?;
             let step = self.pack.step(sid).ok_or_else(|| AppError::Internal(format!("步骤 {sid} 不存在")))?;
+            if !self.applies(step) {
+                // when / unless 不满足：整步跳过，但要让界面看到它（只报一次结束，并说明原因）
+                (self.emit)(Event::StepStart { step: step.id.clone(), label: step.label.clone(), nodes: vec![] });
+                (self.emit)(Event::StepEnd { step: step.id.clone(), ok: true, message: Some("这次的参数用不到这一步，已跳过".to_string()) });
+                continue;
+            }
             let result = self.run_step(step).await;
             (self.emit)(Event::StepEnd { step: step.id.clone(), ok: result.is_ok(), message: result.as_ref().err().map(|e| e.to_string()) });
             result?;
@@ -457,11 +491,12 @@ mod tests {
             connector: Arc::new(|_node: Node| -> BoxFuture<'static, AppResult<Arc<Link>>> { Box::pin(async { unreachable!() }) }),
             cancel: CancellationToken::new(),
             emit: Arc::new(|_| {}),
+            collected: Default::default(),
         };
         let mut step = Step {
             id: "s".into(), label: "l".into(), on: vec![], mode: Mode::Parallel, action: Action::Run, script: Some("x".into()),
             args: vec![], src: None, dest: None, probe: None, timeout: 1, precheck: None, gate: None, gate_timeout: 1, settle: 0, interval: 1,
-            single: false, when: Some("VIP".into()), unless: None, order: None, order_last: vec![],
+            single: false, when: Some("VIP".into()), unless: None, collect: None, order: None, order_last: vec![],
         };
         assert!(!run(&[("VIP", "")]).applies(&step));
         assert!(!run(&[]).applies(&step));
@@ -490,6 +525,10 @@ mod tests {
         // 没有 order_last 时问不出身份的仍然排最后
         let order: Vec<&str> = roll_order(&targets, &ids, &[]).iter().map(|n| n.id.as_str()).collect();
         assert_eq!(order, ["a", "b", "d", "e", "c"]);
+        // 三段：replicant 先，core 其次，seed 最后（列表里越靠后越晚）
+        let ids3 = [Some("seed".to_string()), Some("replicant".to_string()), Some("core".to_string()), None, Some("core".to_string())];
+        let order: Vec<&str> = roll_order(&targets, &ids3, &["core".to_string(), "seed".to_string()]).iter().map(|n| n.id.as_str()).collect();
+        assert_eq!(order, ["b", "c", "e", "a", "d"]);
         // 全都问不出来：保持原顺序，不慌不乱
         let order: Vec<&str> = roll_order(&targets, &[None, None, None, None, None], &["leader".into()]).iter().map(|n| n.id.as_str()).collect();
         assert_eq!(order, ["a", "b", "c", "d", "e"]);

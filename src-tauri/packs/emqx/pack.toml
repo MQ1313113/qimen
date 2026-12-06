@@ -1,0 +1,704 @@
+# EMQX 高可用集群（Docker Compose + 静态集群发现 + HAProxy + 可选 keepalived VIP）
+#
+# 由原来的 cluster/emqx-cluster bash 脚本迁移而来。和原脚本的对应关系、还没有做到的地方（TLS 接入、压测、离线镜像）
+# 见 README.md。
+
+[pack]
+id = "emqx"
+name = "EMQX 高可用集群"
+version = "0.1.0"
+description = "EMQX（MQTT 消息服务器）集群 + HAProxy 入口（+ keepalived VIP），Docker Compose 部署。"
+# 一个都还没有：这个包没在真实 Linux 节点上端到端跑过
+verified = []
+
+# ---------------- 参数 ----------------
+
+[[param]]
+key = "CLUSTER_NAME"
+label = "集群名"
+group = "基础"
+type = "string"
+default = "emqxcl"
+required = true
+pattern = "[a-z][a-z0-9_]{0,31}"
+hint = "小写字母开头，可含数字和下划线"
+
+[[param]]
+key = "BASE_DIR"
+label = "部署目录"
+group = "基础"
+type = "string"
+default = "/opt/emqxcluster"
+required = true
+pattern = "/[A-Za-z0-9_./-]+"
+hint = "节点上放 compose 文件和配置的目录"
+
+[[param]]
+key = "DATA_DIR"
+label = "数据目录"
+group = "基础"
+type = "string"
+default = "/data/emqx"
+required = true
+pattern = "/[A-Za-z0-9_./-]+"
+hint = "EMQX 的数据和日志，建议 SSD"
+
+[[param]]
+key = "EMQX_IMAGE"
+label = "EMQX 镜像"
+group = "镜像"
+type = "string"
+default = "emqx/emqx:5.8.9"
+required = true
+pattern = "[A-Za-z0-9._/:@-]+"
+hint = "5.8.x 是最后一个可免费组集群的开源版本；5.9 起必须填 License"
+
+[[param]]
+key = "EMQX_LICENSE"
+label = "商业 License"
+group = "镜像"
+type = "password"
+hint = "只有用 5.9+ / 6.x 镜像或 replicant 节点时才需要"
+
+[[param]]
+key = "HAPROXY_IMAGE"
+label = "HAProxy 镜像"
+group = "镜像"
+type = "string"
+default = "haproxy:2.8-alpine"
+required = true
+pattern = "[A-Za-z0-9._/:@-]+"
+
+[[param]]
+key = "DOCKER_REPO"
+label = "Docker 安装源"
+group = "镜像"
+type = "string"
+default = "https://mirrors.aliyun.com/docker-ce"
+hint = "国内用阿里云镜像；官方源是 https://download.docker.com"
+
+[[param]]
+key = "REGISTRY_MIRROR"
+label = "镜像加速地址"
+group = "镜像"
+type = "string"
+default = ""
+hint = "如 https://docker.m.daocloud.io，多个用空格分隔"
+
+[[param]]
+key = "DASHBOARD_PASSWORD"
+label = "Dashboard 密码"
+group = "账号"
+type = "password"
+generate = "password:24"
+pattern = "[A-Za-z0-9_@#%+=.,-]{8,}"
+hint = "Dashboard 的 admin 初始密码（只在第一次启动时生效）；至少 8 位，只能含字母数字和 _@#%+=.,-"
+
+[[param]]
+key = "ERLANG_COOKIE"
+label = "节点间认证 Cookie"
+group = "账号"
+type = "password"
+generate = "alnum:32"
+pattern = "[A-Za-z0-9_@#%+=.,-]{16,}"
+hint = "集群内必须一致，至少 16 位。集群建好后不要改"
+
+[[param]]
+key = "HAPROXY_STATS_PASSWORD"
+label = "HAProxy 状态页密码"
+group = "账号"
+type = "password"
+generate = "password:24"
+pattern = "[A-Za-z0-9_@#%+=.,-]{8,}"
+hint = "至少 8 位，只能含字母数字和 _@#%+=.,-"
+
+[[param]]
+key = "API_KEY"
+label = "管理接口 Key"
+group = "账号"
+type = "password"
+generate = "alnum:16"
+pattern = "[A-Za-z0-9]{8,}"
+hint = "Qimen 查状态、建账号时调 EMQX 管理接口用，自动生成即可"
+
+[[param]]
+key = "API_SECRET"
+label = "管理接口 Secret"
+group = "账号"
+type = "password"
+generate = "password:24"
+pattern = "[A-Za-z0-9]{8,}"
+hint = "自动生成即可"
+
+[[param]]
+key = "ALLOW_ANONYMOUS"
+label = "允许匿名接入"
+group = "MQTT 认证"
+type = "bool"
+default = "false"
+hint = "允许匿名接入（不认证，仅测试用）"
+
+[[param]]
+key = "MQTT_USERS"
+label = "MQTT 账号"
+group = "MQTT 认证"
+type = "password"
+hint = "安装时建好的业务账号，空格分隔，格式 用户名:密码[:super]，如 app:App_Pass_123 backend:Bk_Pass_123:super。设备账号建议装好后在 Dashboard 批量导入"
+
+[[param]]
+key = "ALLOW_CIDR"
+label = "允许接入的网段"
+group = "MQTT 认证"
+type = "string"
+default = ""
+pattern = "[0-9./ ]*"
+hint = "空格分隔，如 10.0.0.0/8 192.168.0.0/16；空 = 不限制"
+
+[[param]]
+key = "MQTT_PORT"
+label = "MQTT 端口"
+group = "端口"
+type = "int"
+default = "1883"
+min = 1
+max = 65535
+
+[[param]]
+key = "ENABLE_WS"
+label = "WebSocket 接入"
+group = "端口"
+type = "bool"
+default = "true"
+hint = "开启 WebSocket 接入"
+
+[[param]]
+key = "WS_PORT"
+label = "WebSocket 端口"
+group = "端口"
+type = "int"
+default = "8083"
+min = 1
+max = 65535
+
+[[param]]
+key = "DASHBOARD_PORT"
+label = "Dashboard 端口"
+group = "端口"
+type = "int"
+default = "18083"
+min = 1
+max = 65535
+
+[[param]]
+key = "LB_STATS_PORT"
+label = "HAProxy 状态页端口"
+group = "端口"
+type = "int"
+default = "8405"
+min = 1
+max = 65535
+hint = "同一台机器上还有别的集群的 HAProxy 时要错开"
+
+[[param]]
+key = "DIST_PORT"
+label = "节点间通信端口"
+group = "端口"
+type = "int"
+default = "4370"
+min = 1
+max = 65535
+hint = "节点名是 emqx@IP 时固定为 4370，一般不用改"
+
+[[param]]
+key = "RPC_PORT"
+label = "集群 RPC 端口"
+group = "端口"
+type = "int"
+default = "5369"
+min = 1
+max = 65535
+
+[[param]]
+key = "DIRECT_LISTENER"
+label = "节点直连"
+group = "端口"
+type = "bool"
+default = "true"
+hint = "EMQX 节点直接开放接入端口（内网服务可以绕过 HAProxy 直连）"
+
+[[param]]
+key = "UPSTREAM_PORT_BASE"
+label = "内部端口池起点"
+group = "端口"
+type = "int"
+default = "20000"
+min = 1024
+max = 65135
+hint = "HAProxy → EMQX 的内部端口，占用 [起点, 起点+399]"
+
+[[param]]
+key = "UPSTREAM_POOL_SIZE"
+label = "每节点内部端口数"
+group = "端口"
+type = "string"
+default = ""
+pattern = "([0-9]{1,2})?"
+hint = "留空 = 按连接上限自动计算（每个端口约 5 万连接）"
+
+[[param]]
+key = "VIP"
+label = "VIP 地址"
+group = "VIP"
+type = "string"
+default = ""
+pattern = "(([0-9]{1,3}\\.){3}[0-9]{1,3})?"
+hint = "留空 = 不用 VIP；填写后两台入口节点主备漂移。入口和 EMQX 同机时必须填"
+
+[[param]]
+key = "VIP_IFACE"
+label = "VIP 网卡"
+group = "VIP"
+type = "string"
+default = ""
+pattern = "[A-Za-z0-9_.:@-]*"
+hint = "如 eth0；两台入口节点上都要有这个网卡名"
+
+[[param]]
+key = "VIP_ROUTER_ID"
+label = "VRRP 编号"
+group = "VIP"
+type = "int"
+default = "52"
+min = 1
+max = 255
+hint = "同一网段里有多套 keepalived 时要唯一"
+
+[[param]]
+key = "VRRP_PASS"
+label = "VRRP 通告口令"
+group = "VIP"
+type = "password"
+generate = "alnum:8"
+pattern = "[A-Za-z0-9]{1,8}"
+hint = "最多 8 位，自动生成即可"
+
+[[param]]
+key = "LB_IDLE_TIMEOUT"
+label = "连接空闲超时"
+group = "入口"
+type = "string"
+default = "10m"
+pattern = "[0-9]+(ms|s|m|h)"
+hint = "必须大于设备 MQTT keepalive × 1.5"
+
+[[param]]
+key = "MAX_CONN_PER_NODE"
+label = "单节点最大连接数"
+group = "调优"
+type = "string"
+default = ""
+pattern = "([0-9]+)?"
+hint = "留空 = 按节点硬件自动计算"
+
+[[param]]
+key = "CONN_RATE_PER_NODE"
+label = "单节点每秒新建连接上限"
+group = "调优"
+type = "string"
+default = ""
+pattern = "([0-9]+)?"
+hint = "防重连风暴；留空 = 核数 × 500"
+
+[[param]]
+key = "MAX_PACKET_SIZE"
+label = "单条报文上限"
+group = "调优"
+type = "string"
+default = "1MB"
+pattern = "[0-9]+(KB|MB)"
+
+[[param]]
+key = "SESSION_EXPIRY"
+label = "离线会话保留时长"
+group = "调优"
+type = "string"
+default = "2h"
+pattern = "[0-9]+(s|m|h|d)"
+
+[[param]]
+key = "MAX_MQUEUE_LEN"
+label = "离线会话最多缓存消息数"
+group = "调优"
+type = "int"
+default = "1000"
+min = 0
+
+[[param]]
+key = "MAX_INFLIGHT"
+label = "未确认的 QoS1/2 消息数"
+group = "调优"
+type = "int"
+default = "32"
+min = 1
+
+# ---------------- 角色 ----------------
+# 节点表里每行：内网IP SSH端口 角色(逗号分隔) 类型
+
+[[role]]
+id = "emqx"
+label = "EMQX 节点"
+min = 1
+[[role.field]]
+key = "type"
+label = "类型"
+type = "string"
+
+[[role]]
+id = "lb"
+label = "入口节点"
+min = 0
+
+# ---------------- 探测 ----------------
+
+[[probe]]
+id = "seed-up"
+label = "种子节点就绪"
+script = "probe/seed-up.sh"
+timeout = 20
+
+[[probe]]
+id = "emqx-up"
+label = "EMQX 就绪"
+script = "probe/emqx-up.sh"
+timeout = 20
+
+[[probe]]
+id = "cluster-formed"
+label = "集群节点齐全"
+script = "probe/cluster-formed.sh"
+timeout = 40
+
+[[probe]]
+id = "identity"
+label = "节点身份"
+script = "probe/identity.sh"
+timeout = 10
+
+# ---------------- 步骤 ----------------
+
+[[step]]
+id = "inventory"
+label = "校验节点和参数"
+single = true
+action = "run"
+script = "remote/check-inventory.sh"
+timeout = 120
+
+[[step]]
+id = "check"
+label = "检查每台节点"
+action = "run"
+script = "remote/check-node.sh"
+timeout = 120
+
+[[step]]
+id = "prepare"
+label = "初始化节点（Docker、百万连接内核调优、目录、防火墙）"
+action = "run"
+script = "remote/node-prepare.sh"
+timeout = 1800
+
+[[step]]
+id = "hw"
+label = "采集各节点硬件"
+action = "run"
+script = "remote/hw.sh"
+collect = "HW"
+timeout = 60
+
+[[step]]
+id = "render"
+label = "在本机生成配置"
+action = "run"
+script = "remote/render.sh"
+timeout = 300
+
+[[step]]
+id = "vip-check"
+label = "检查 VIP 能力"
+on = ["lb"]
+when = "VIP"
+action = "run"
+script = "remote/vip.sh"
+args = ["check", "--owner", "emqx-cluster/${CLUSTER_NAME}", "--vip", "${VIP}", "--iface", "${VIP_IFACE}"]
+timeout = 120
+
+[[step]]
+id = "apply"
+label = "同步配置到部署目录"
+action = "run"
+script = "remote/apply.sh"
+timeout = 300
+
+[[step]]
+id = "vip-install"
+label = "安装 keepalived"
+on = ["lb"]
+when = "VIP"
+action = "run"
+script = "remote/vip.sh"
+args = ["install", "--owner", "emqx-cluster/${CLUSTER_NAME}", "--vip", "${VIP}", "--iface", "${VIP_IFACE}", "--src", "${BASE_DIR}/keepalived"]
+timeout = 120
+
+[[step]]
+id = "pull"
+label = "拉取镜像"
+action = "run"
+script = "remote/pull.sh"
+timeout = 3600
+
+[[step]]
+id = "up-seed"
+label = "启动种子节点"
+on = ["emqx"]
+action = "run"
+script = "remote/up-seed.sh"
+timeout = 600
+
+[[step]]
+id = "wait-seed"
+label = "等待种子节点就绪"
+on = ["emqx"]
+action = "wait"
+probe = "seed-up"
+timeout = 180
+interval = 3
+
+[[step]]
+id = "up-emqx"
+label = "启动其余 EMQX 节点"
+on = ["emqx"]
+action = "run"
+script = "remote/compose.sh"
+args = ["up", "-d", "emqx"]
+timeout = 600
+
+[[step]]
+id = "wait-emqx"
+label = "等待 EMQX 就绪"
+on = ["emqx"]
+action = "wait"
+probe = "emqx-up"
+timeout = 180
+interval = 3
+
+[[step]]
+id = "wait-cluster"
+label = "等待集群组建"
+on = ["emqx"]
+action = "wait"
+probe = "cluster-formed"
+timeout = 120
+interval = 3
+
+[[step]]
+id = "setup-auth"
+label = "启用认证并创建 MQTT 账号"
+on = ["emqx"]
+action = "run"
+script = "remote/setup-auth.sh"
+timeout = 300
+
+[[step]]
+id = "up-lb"
+label = "启动 HAProxy"
+on = ["lb"]
+action = "run"
+script = "remote/compose.sh"
+args = ["up", "-d", "haproxy"]
+timeout = 600
+
+[[step]]
+id = "vip-restart"
+label = "启用 VIP"
+on = ["lb"]
+when = "VIP"
+action = "run"
+script = "remote/vip.sh"
+args = ["restart", "--owner", "emqx-cluster/${CLUSTER_NAME}", "--vip", "${VIP}"]
+timeout = 120
+
+[[step]]
+id = "vip-reload"
+label = "让 keepalived 用上新配置"
+on = ["lb"]
+when = "VIP"
+action = "run"
+script = "remote/vip.sh"
+args = ["reload", "--owner", "emqx-cluster/${CLUSTER_NAME}", "--vip", "${VIP}"]
+timeout = 120
+
+[[step]]
+id = "vip-release"
+label = "让出 VIP（配置里已去掉 VIP）"
+on = ["lb"]
+unless = "VIP"
+action = "run"
+script = "remote/vip.sh"
+args = ["release", "--owner", "emqx-cluster/${CLUSTER_NAME}"]
+timeout = 120
+
+[[step]]
+id = "vip-stop"
+label = "让出 VIP"
+on = ["lb"]
+when = "VIP"
+action = "run"
+script = "remote/vip.sh"
+args = ["stop", "--owner", "emqx-cluster/${CLUSTER_NAME}", "--vip", "${VIP}"]
+timeout = 120
+
+[[step]]
+id = "lb-settle"
+label = "查看 HAProxy 后端"
+on = ["lb"]
+action = "run"
+script = "remote/lb-backends.sh"
+# 刚启动，健康检查要几秒才出结果：先等 8 秒；有后端没起来只提醒，不算失败
+args = ["warn", "8"]
+timeout = 120
+
+[[step]]
+id = "lb-strict"
+label = "检查 HAProxy 后端全部 UP"
+on = ["lb"]
+action = "run"
+script = "remote/lb-backends.sh"
+args = ["strict"]
+timeout = 120
+
+[[step]]
+id = "status"
+label = "状态"
+action = "run"
+script = "remote/status.sh"
+timeout = 120
+
+[[step]]
+id = "roll-emqx"
+label = "逐台重建 EMQX"
+on = ["emqx"]
+mode = "rolling"
+action = "run"
+script = "remote/recreate-emqx.sh"
+timeout = 3600
+# 每台重建后，要等它自己起来并且看到全部节点，才动下一台；再多等 15 秒，
+# 给断开的客户端留出重连到其他节点的时间，避免下一台重启时叠加重连风暴
+gate = "cluster-formed"
+gate_timeout = 300
+interval = 3
+settle = 15
+# replicant 先动，其余 core 其次，种子节点最后
+order = "identity"
+orderLast = ["core", "seed"]
+
+[[step]]
+id = "reload-lb"
+label = "HAProxy 平滑 reload"
+on = ["lb"]
+mode = "serial"
+action = "run"
+script = "remote/reload-lb.sh"
+timeout = 300
+
+[[step]]
+id = "smoke"
+label = "冒烟测试（集群同步、MQTT 认证）"
+on = ["emqx"]
+action = "run"
+script = "remote/smoke.sh"
+timeout = 600
+
+[[step]]
+id = "stop-lb"
+label = "停 HAProxy"
+on = ["lb"]
+mode = "serial"
+action = "run"
+script = "remote/compose.sh"
+args = ["stop", "haproxy"]
+timeout = 300
+
+[[step]]
+id = "stop-emqx"
+label = "逐台停 EMQX"
+on = ["emqx"]
+mode = "rolling"
+action = "run"
+script = "remote/compose.sh"
+args = ["stop", "emqx"]
+timeout = 300
+order = "identity"
+orderLast = ["core", "seed"]
+
+[[step]]
+id = "down-all"
+label = "移除容器"
+action = "run"
+script = "remote/compose.sh"
+args = ["down"]
+timeout = 300
+
+# ---------------- 命令 ----------------
+
+[[command]]
+id = "install"
+label = "安装"
+steps = ["inventory", "check", "prepare", "hw", "render", "vip-check", "apply", "vip-install", "pull", "up-seed", "wait-seed", "up-emqx", "wait-emqx", "wait-cluster", "setup-auth", "up-lb", "vip-restart", "vip-release", "lb-settle"]
+hint = "校验 → 检查 → 初始化 → 生成配置 → 分发 → 拉镜像 → 先起种子节点、再起其余节点 → 组建集群 → 建账号 → 启动入口"
+
+[[command]]
+id = "reconfigure"
+label = "更新配置"
+steps = ["inventory", "hw", "render", "vip-check", "apply", "vip-install"]
+hint = "改了参数或节点后用：重新生成并分发配置。要再点「滚动重启」才生效"
+
+[[command]]
+id = "status"
+label = "状态"
+steps = ["status"]
+hint = "容器、集群成员、各节点连接数、HAProxy 后端、VIP 在哪台"
+
+[[command]]
+id = "restart"
+label = "滚动重启"
+steps = ["roll-emqx", "reload-lb", "vip-reload", "vip-release"]
+danger = true
+confirm = "会逐台重建 EMQX 容器（replicant → 其余 core → 种子节点），每台重新入群后才动下一台；那一台上的客户端会断开并重连到其他节点。最后平滑 reload HAProxy（已有连接不断开）。确认继续？"
+
+[[command]]
+id = "smoke"
+label = "冒烟测试"
+steps = ["smoke", "lb-strict"]
+hint = "跨节点消息同步、MQTT 登录（经入口和各节点直连）、HAProxy 后端。测试账号和测试消息用完即删"
+
+[[command]]
+id = "upgrade"
+label = "滚动升级"
+steps = ["roll-emqx"]
+danger = true
+confirm = "会按新镜像逐台重建 EMQX 容器，每台重新入群后才动下一台。跨小版本升级前请先看官方升级说明，确认支持滚动升级。升级后记得把参数里的 EMQX 镜像也改成新版本，否则下次「更新配置」会回退。"
+hint = "输入新镜像，如 emqx/emqx:5.8.9"
+[[command.param]]
+key = "IMAGE"
+label = "新镜像"
+type = "string"
+required = true
+pattern = "[A-Za-z0-9._/:@-]+"
+
+[[command]]
+id = "down"
+label = "停止集群"
+steps = ["vip-stop", "stop-lb", "stop-emqx", "down-all"]
+danger = true
+confirm = "会停止整个 EMQX 集群（数据保留），所有客户端都会断开。确认继续？"
