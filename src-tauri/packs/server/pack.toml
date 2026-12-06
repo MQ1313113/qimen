@@ -83,6 +83,24 @@ min = 1
 max = 65535
 hint = "要改 SSH 端口时填。分两步做：先「SSH 加新端口」，在 Qimen 里把连接端口改成新的、确认连得上，再「关掉旧 SSH 端口」"
 
+[[param]]
+key = "TZ_NAME"
+label = "时区"
+group = "时间"
+type = "string"
+default = "Asia/Shanghai"
+required = true
+pattern = "[A-Za-z0-9_/+-]+"
+
+[[param]]
+key = "NTP_SERVERS"
+label = "对时服务器"
+group = "时间"
+type = "string"
+default = "ntp.aliyun.com ntp.tencent.com"
+pattern = "([A-Za-z0-9][A-Za-z0-9.-]*( +[A-Za-z0-9][A-Za-z0-9.-]*)*)?"
+hint = "空格分隔。留空 = 不改 chrony 的配置（用系统自带的对时服务器）；内网环境填自己的对时服务器"
+
 # ---------------- 角色 ----------------
 
 [[role]]
@@ -100,6 +118,10 @@ type = "string"
 [[role.field]]
 key = "iface"
 label = "网卡"
+type = "string"
+[[role.field]]
+key = "hostname"
+label = "主机名"
 type = "string"
 
 # ---------------- 步骤 ----------------
@@ -213,6 +235,47 @@ action = "run"
 script = "remote/agent.sh"
 args = ["ip-confirm"]
 timeout = 120
+
+[[step]]
+id = "hostname"
+label = "修改主机名"
+action = "run"
+script = "remote/agent.sh"
+args = ["hostname"]
+timeout = 120
+
+[[step]]
+id = "timezone"
+label = "设置时区"
+action = "run"
+script = "remote/agent.sh"
+args = ["timezone"]
+timeout = 120
+
+[[step]]
+id = "timesync"
+label = "安装 chrony 并对时"
+action = "run"
+script = "remote/agent.sh"
+args = ["timesync"]
+timeout = 900
+
+[[step]]
+id = "ssh-key"
+label = "下发 SSH 公钥"
+action = "run"
+script = "remote/agent.sh"
+args = ["ssh-key"]
+timeout = 120
+
+[[step]]
+id = "ssh-password-off"
+label = "禁止密码登录"
+mode = "serial"
+action = "run"
+script = "remote/agent.sh"
+args = ["ssh-password-off"]
+timeout = 300
 
 # ---------------- 命令 ----------------
 
@@ -330,6 +393,57 @@ id = "ip-confirm"
 label = "确认新地址可用"
 steps = ["ip-confirm"]
 hint = "改完固定 IP 后点它：取消「到点自动改回去」。能执行到这一步，就说明 Qimen 用新设置连得上"
+
+[[command]]
+id = "hostname"
+label = "修改主机名"
+steps = ["hostname"]
+hint = "改主机名，并让它在 /etc/hosts 里解析得到自己"
+[[command.param]]
+key = "NEW_HOSTNAME"
+label = "主机名"
+type = "string"
+pattern = "([A-Za-z0-9]([A-Za-z0-9.-]{0,61}[A-Za-z0-9])?)?"
+hint = "如 db-prod-01。部署里有多台服务器时这里留空，在服务器表的「主机名」一栏里各填各的"
+
+[[command]]
+id = "timezone"
+label = "设置时区"
+steps = ["timezone"]
+hint = "把系统时区设成参数里的「时区」（默认 Asia/Shanghai）"
+
+[[command]]
+id = "timesync"
+label = "对时"
+steps = ["timesync"]
+hint = "安装 chrony、设成开机启动，对时服务器用参数里填的。装集群之前各台的时间要对齐"
+
+[[command]]
+id = "ssh-key"
+label = "下发 SSH 公钥"
+steps = ["ssh-key"]
+hint = "把一把公钥加到某个用户的 authorized_keys 里（已经有的不重复加），之后就能用对应的私钥登录"
+[[command.param]]
+key = "TARGET_USER"
+label = "用户"
+type = "string"
+default = "root"
+required = true
+pattern = "[a-z_][a-z0-9_-]{0,31}"
+[[command.param]]
+key = "SSH_PUBKEY"
+label = "公钥"
+type = "string"
+required = true
+pattern = "(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)) +[A-Za-z0-9+/=]+( .*)?"
+hint = "公钥文件（.pub）里的那一行，如 ssh-ed25519 AAAA… 备注。不是私钥"
+
+[[command]]
+id = "ssh-password-off"
+label = "禁止密码登录"
+steps = ["ssh-password-off"]
+danger = true
+confirm = "会让 SSH 只能用私钥登录，密码登录关掉。只有 Qimen 里这台服务器的连接本来就是用私钥（或 Agent）登录的才会做；是用密码登录的话什么都不动，并告诉你原因。注意：这台服务器上别的靠密码登录的人、别的工具，做完之后都登不进来了。确认继续？"
 
 # ---------------- 部署方式 ----------------
 

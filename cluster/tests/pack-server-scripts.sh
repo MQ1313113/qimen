@@ -244,7 +244,7 @@ check "安装 Docker 的函数和 Redis 包里的一字不差" /bin/bash -c '
   want=$(awk "/^install_docker\\(\\) \\{/{on=1} /^if ! command -v docker/{on=0} on" "$1/../redis/remote/prepare.sh")
   got=$(awk "/^install_docker\\(\\) \\{/{on=1} /^# daemon.json 只在不存在/{on=0} on" "$2")
   [ -n "$want" ] && [ "$want" = "$got" ]' _ "$ROOT/src-tauri/packs/server" "$AGENT"
-for a in check repo tools docker nginx fw-open fw-enable ssh-port-add ssh-port-drop passwd ip-static ip-confirm; do
+for a in check repo tools docker nginx fw-open fw-enable ssh-port-add ssh-port-drop passwd ip-static ip-confirm hostname timezone timesync ssh-key ssh-password-off; do
   grep -q "^args = \\[\"$a\"\\]\$" "$PACK/pack.toml" && grep -q "^  $a) " "$AGENT" || bad "动作 ${a} 在清单和脚本里对不上"
 done
 ok "清单里的每个动作脚本都认"
@@ -522,6 +522,158 @@ FAKE_TIMER_FAIL=1 expect "定不了自动改回去：恢复以前那份" 1 "刚�
 check "以前那份还在" /bin/bash -c '[ "$(cat "$1")" = "# 以前的" ]' _ "$Y"
 expect "以前改过一次的：改回去 = 恢复以前那份" 0 "由 netplan 管" ip-static
 check "改回脚本里是恢复而不是删除" /bin/bash -c 'grep -q "netplan-prev.yaml" "$1" && ! grep -q "^rm -f .*99-qimen" "$1"' _ "$ST/ip-rollback.sh"
+
+# ---------------- 主机名 / 时区 / 对时 / 公钥 / 禁止密码登录 用到的假命令 ----------------
+mk hostname <<'EOF2'
+#!/bin/bash
+cat "$FAKE/hostname" 2>/dev/null
+EOF2
+mk hostnamectl <<'EOF2'
+#!/bin/bash
+echo "hostnamectl $*" >>"$CALLS"
+[ -z "${FAKE_HOSTNAMECTL_FAIL:-}" ] || exit 1
+[ "$1" = set-hostname ] && echo "$2" >"$FAKE/hostname"
+exit 0
+EOF2
+mk timedatectl <<'EOF2'
+#!/bin/bash
+echo "timedatectl $*" >>"$CALLS"
+case "$1" in
+  show) cat "$FAKE/tz" 2>/dev/null ;;
+  set-timezone) echo "$2" >"$FAKE/tz" ;;
+esac
+exit 0
+EOF2
+mk chronyc <<'EOF2'
+#!/bin/bash
+echo "Reference ID    : CB6B0658 (ntp.aliyun.com)"
+echo "System time     : 0.000012345 seconds fast of NTP time"
+EOF2
+mk getent <<'EOF2'
+#!/bin/bash
+[ "$1" = passwd ] && grep "^$2:" "$FAKE/passwd"
+EOF2
+mk chown <<'EOF2'
+#!/bin/bash
+echo "chown $*" >>"$CALLS"
+EOF2
+# sshd -T 里的「允不允许密码登录」：以配置里先出现的为准
+cat >"$TMP/sshd.patch" <<'EOF2'
+pw=$(awk 'tolower($1)=="passwordauthentication"{print $2; exit}' "$f")
+[ -n "$pw" ] || pw=$(cat "$QIMEN_TEST_ROOT"/etc/ssh/sshd_config.d/*.conf 2>/dev/null | awk 'tolower($1)=="passwordauthentication"{print $2; exit}')
+echo "passwordauthentication ${pw:-${FAKE_PWAUTH:-yes}}"
+EOF2
+grep -v '^echo "passwordauthentication' "$BIN/sshd" >"$BIN/sshd.new"; cat "$TMP/sshd.patch" >>"$BIN/sshd.new"; mv -f "$BIN/sshd.new" "$BIN/sshd"; chmod +x "$BIN/sshd"
+more_env() {
+  unset NEW_HOSTNAME TZ_NAME NTP_SERVERS SSH_PUBKEY QIMEN_NODE_AUTH QIMEN_FIELD_HOSTNAME FAKE_HOSTNAMECTL_FAIL
+  echo old-name >"$FAKE/hostname"; echo UTC >"$FAKE/tz"
+  printf 'root:x:0:0:root:/root:/bin/bash\ndeploy:x:1000:1000::/home/deploy:/bin/bash\n' >"$FAKE/passwd"; printf 'root\ndeploy\n' >"$FAKE/users"
+  mkdir -p "$R/usr/share/zoneinfo/Asia" "$R/root" "$R/home/deploy"; : >"$R/usr/share/zoneinfo/Asia/Shanghai"
+  printf '127.0.0.1 localhost\n' >"$R/etc/hosts"
+}
+
+echo "== 修改主机名 =="
+fresh rocky; more_env; export NEW_HOSTNAME=db-prod-01
+expect "改主机名" 0 "old-name → db-prod-01" hostname
+check "调了 hostnamectl，/etc/hosts 里加了自己" /bin/bash -c 'grep -q "hostnamectl set-hostname db-prod-01" "$1" && grep -qx "127.0.1.1 db-prod-01" "$2"' _ "$CALLS" "$R/etc/hosts"
+: >"$CALLS"
+expect "再做一遍：已经是了" 0 "主机名已经是 db-prod-01" hostname
+check "没有重复改、/etc/hosts 没有重复加" /bin/bash -c '! grep -q set-hostname "$1" && [ "$(grep -c db-prod-01 "$2")" = 1 ]' _ "$CALLS" "$R/etc/hosts"
+for bad in '-abc' 'a_b' 'a b' 'a..b' 'abc-' 'a;reboot'; do
+  NEW_HOSTNAME="$bad" expect "主机名「${bad}」：拒绝" 1 "不对" hostname
+done
+check "不合法的名字没有交给 hostnamectl" hasnt "$CALLS" set-hostname
+QIMEN_NODES=$'10.0.0.50 22 host\n10.0.0.51 22 host' expect "多台服务器时不能起同一个名字" 1 "不能给它们起同一个主机名" hostname
+unset NEW_HOSTNAME
+expect "没填：不动" 0 "没有填主机名" hostname
+QIMEN_FIELD_HOSTNAME=web-02 QIMEN_NODES=$'10.0.0.50 22 host\n10.0.0.51 22 host' expect "多台时用服务器表里各自填的" 0 "→ web-02" hostname
+NEW_HOSTNAME=x1 FAKE_HOSTNAMECTL_FAIL=1 expect "系统拒绝：报错" 1 "改主机名失败" hostname
+
+echo "== 设置时区 =="
+fresh rocky; more_env
+expect "默认改成 Asia/Shanghai" 0 "UTC → Asia/Shanghai" timezone
+check "调了 timedatectl set-timezone" has "$CALLS" "timedatectl set-timezone Asia/Shanghai"
+: >"$CALLS"
+expect "再做一遍：已经是了" 0 "时区已经是 Asia/Shanghai" timezone
+check "没有重复改" hasnt "$CALLS" set-timezone
+TZ_NAME=Mars/Olympus expect "不认识的时区：拒绝" 1 "不认识时区" timezone
+TZ_NAME=../../etc/passwd expect "时区里有 ..：拒绝" 1 "不对" timezone
+TZ_NAME='Asia/Shanghai;id' expect "时区里有怪字符：拒绝" 1 "不对" timezone
+check "这几种情况都没改" hasnt "$CALLS" set-timezone
+
+echo "== 对时 =="
+fresh rocky; more_env; export NTP_SERVERS="ntp.aliyun.com 10.0.0.1"; echo chrony >"$FAKE/repo"
+# 没装时 command -v chronyd 找不到；装的时候放出来
+mk yum <<'EOF2'
+#!/bin/bash
+echo "yum $*" >>"$CALLS"
+case " $* " in *" install "*" chrony "*) printf '#!/bin/bash\nexit 0\n' >"$(dirname "$0")/chronyd"; chmod +x "$(dirname "$0")/chronyd" ;; esac
+exit 0
+EOF2
+cp "$BIN/yum" "$BIN/dnf"; rm -f "$BIN/chronyd"
+printf '# 系统自带\npool 2.rocky.pool.ntp.org iburst\nserver old.example.com\ndriftfile /var/lib/chrony/drift\n' >"$R/etc/chrony.conf"; cp "$R/etc/chrony.conf" "$TMP/chrony.orig"
+expect "没装：安装、写配置、启动" 0 "chrony 已启动" timesync
+check "原来的对时服务器注释掉，换成填的；别的配置不动" /bin/bash -c 'grep -qx "#pool 2.rocky.pool.ntp.org iburst" "$1" && grep -qx "#server old.example.com" "$1" && grep -qx "server ntp.aliyun.com iburst" "$1" && grep -qx "server 10.0.0.1 iburst" "$1" && grep -qx "driftfile /var/lib/chrony/drift" "$1"' _ "$R/etc/chrony.conf"
+check "原配置有备份；设了开机启动" /bin/bash -c 'cmp -s "$1"/chrony.conf.2* "$2" && grep -q "systemctl enable chronyd" "$3"' _ "$ST" "$TMP/chrony.orig" "$CALLS"
+: >"$CALLS"; cp "$R/etc/chrony.conf" "$TMP/chrony.1"
+expect "再做一遍：配置没变，不重启" 0 "配置没有变化" timesync
+check "文件一字没变、没有重启" /bin/bash -c 'cmp -s "$1" "$2" && ! grep -q restart "$3"' _ "$R/etc/chrony.conf" "$TMP/chrony.1" "$CALLS"
+export NTP_SERVERS="time.example.org"
+expect "换对时服务器：整段替换并重启" 0 "已按新配置重启" timesync
+check "只剩新的那一个，没有越堆越多" /bin/bash -c '[ "$(grep -c "^server " "$1")" = 1 ] && grep -qx "server time.example.org iburst" "$1" && [ "$(grep -c ">>> qimen" "$1")" = 1 ]' _ "$R/etc/chrony.conf"
+cp "$R/etc/chrony.conf" "$TMP/chrony.2"; unset NTP_SERVERS; : >"$CALLS"
+expect "对时服务器留空：不改配置" 0 "配置没有变化" timesync
+check "配置没动（留空）" cmp -s "$R/etc/chrony.conf" "$TMP/chrony.2"
+NTP_SERVERS='a.com;id' expect "对时服务器有怪字符：拒绝" 1 "不对" timesync
+fresh ubuntu; more_env; export NTP_SERVERS="ntp.aliyun.com"; printf '#!/bin/bash\nexit 0\n' >"$BIN/chronyd"; chmod +x "$BIN/chronyd"; mkdir -p "$R/etc/chrony"; echo "pool ntp.ubuntu.com iburst" >"$R/etc/chrony/chrony.conf"
+expect "Ubuntu：配置在 /etc/chrony/，服务叫 chrony" 0 "chrony 已启动" timesync
+check "Ubuntu 的路径和服务名" /bin/bash -c 'grep -qx "server ntp.aliyun.com iburst" "$1" && grep -q "systemctl start chrony$" "$2"' _ "$R/etc/chrony/chrony.conf" "$CALLS"
+
+echo "== 下发 SSH 公钥 =="
+fresh rocky; more_env; export TARGET_USER=deploy SSH_PUBKEY="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIabc+/= me@laptop"
+AK="$R/home/deploy/.ssh/authorized_keys"
+expect "加公钥" 0 "已把公钥加给用户 deploy" ssh-key
+check "写进 authorized_keys，属主改给这个用户" /bin/bash -c '[ "$(cat "$1")" = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIabc+/= me@laptop" ] && grep -q "chown -R deploy" "$2"' _ "$AK" "$CALLS"
+check "目录 700、文件 600" /bin/bash -c '[ "$(stat -f %Lp "$1" 2>/dev/null || stat -c %a "$1")" = 700 ] && [ "$(stat -f %Lp "$2" 2>/dev/null || stat -c %a "$2")" = 600 ]' _ "$R/home/deploy/.ssh" "$AK"
+expect "再加一遍：已经有了" 0 "已经有这把公钥了" ssh-key
+SSH_PUBKEY="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIabc+/= 换了个备注" expect "同一把钥匙换了备注：也算已经有" 0 "已经有这把公钥了" ssh-key
+check "没有重复加" /bin/bash -c '[ "$(wc -l <"$1" | tr -d " ")" = 1 ]' _ "$AK"
+printf 'ssh-rsa AAAAold old' >"$AK"
+expect "原文件末尾没有换行：不和上一把连成一行" 0 "已把公钥加给用户" ssh-key
+check "两把各占一行" /bin/bash -c '[ "$(sed -n 1p "$1")" = "ssh-rsa AAAAold old" ] && [ "$(sed -n 2p "$1")" = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIabc+/= me@laptop" ]' _ "$AK"
+cp "$AK" "$TMP/ak.orig"
+SSH_PUBKEY="-----BEGIN OPENSSH PRIVATE KEY-----" expect "填的是私钥：拒绝并提醒" 1 "不是私钥" ssh-key
+SSH_PUBKEY="ssh-ed25519 not*base64" expect "内容不对：拒绝" 1 "公钥的内容不对" ssh-key
+SSH_PUBKEY="ssh-ed25519 BBBBabc" expect "不以 AAAA 开头：拒绝" 1 "AAAA" ssh-key
+SSH_PUBKEY=$'ssh-ed25519 AAAAabc\nssh-rsa AAAAevil' expect "多行：拒绝" 1 "只能是一行" ssh-key
+TARGET_USER=ghost expect "用户不存在：拒绝" 1 "没有用户 ghost" ssh-key
+check "这几种情况文件都没动" cmp -s "$AK" "$TMP/ak.orig"
+
+echo "== 禁止密码登录 =="
+fresh rocky; more_env; cp "$R/etc/ssh/sshd_config" "$TMP/sshd.orig"
+export QIMEN_NODE_AUTH=password
+expect "Qimen 是用密码登录的：拒绝" 1 "是用密码登录这台服务器的" ssh-password-off
+export QIMEN_NODE_AUTH=interactive
+expect "键盘交互也算密码：拒绝" 1 "是用密码登录这台服务器的" ssh-password-off
+unset QIMEN_NODE_AUTH
+expect "不知道怎么登录的：拒绝" 1 "是用密码登录这台服务器的" ssh-password-off
+check "拒绝时配置没动、没有重新加载" /bin/bash -c 'cmp -s "$1" "$2" && ! grep -q reload "$3"' _ "$R/etc/ssh/sshd_config" "$TMP/sshd.orig" "$CALLS"
+export QIMEN_NODE_AUTH=key
+expect "用私钥登录的：关掉密码登录" 0 "已经不允许密码登录" ssh-password-off
+check "写在配置最前面，原内容还在，重新加载了" /bin/bash -c '[ "$(sed -n 1p "$1")" = "PasswordAuthentication no" ] && grep -q "PermitRootLogin yes" "$1" && grep -q "systemctl reload sshd" "$2"' _ "$R/etc/ssh/sshd_config" "$CALLS"
+check "原配置有备份" /bin/bash -c 'cmp -s "$1"/sshd_config.2* "$2"' _ "$ST" "$TMP/sshd.orig"
+: >"$CALLS"
+expect "再做一遍：已经关了" 0 "已经不允许密码登录了" ssh-password-off
+check "没有再改" hasnt "$CALLS" reload
+fresh rocky; more_env; export QIMEN_NODE_AUTH=agent; mkdir -p "$R/etc/ssh/sshd_config.d"
+printf 'Include /etc/ssh/sshd_config.d/*.conf\nPasswordAuthentication yes\n' >"$R/etc/ssh/sshd_config"; echo "PasswordAuthentication yes" >"$R/etc/ssh/sshd_config.d/50-cloud-init.conf"
+expect "云厂商在 sshd_config.d 里写了允许：照样关得掉" 0 "已经不允许密码登录" ssh-password-off
+check "我们的那一行排在 Include 前面" /bin/bash -c '[ "$(sed -n 1p "$1")" = "PasswordAuthentication no" ]' _ "$R/etc/ssh/sshd_config"
+fresh rocky; more_env; export QIMEN_NODE_AUTH=key; cp "$R/etc/ssh/sshd_config" "$TMP/sshd.orig"
+FAKE_RELOAD_FAIL=1 expect "重新加载失败：改回去" 1 "配置已经改回去" ssh-password-off
+check "配置改回去了（禁止密码登录）" cmp -s "$R/etc/ssh/sshd_config" "$TMP/sshd.orig"
+FAKE_SSHD_FAIL=1 expect "查不出现在的设置：不动" 1 "查不出 SSH 现在允不允许密码登录" ssh-password-off
+check "配置没动（查不出）" cmp -s "$R/etc/ssh/sshd_config" "$TMP/sshd.orig"
 
 echo
 if [ "$failn" -eq 0 ]; then

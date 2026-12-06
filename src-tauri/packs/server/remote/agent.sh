@@ -15,6 +15,11 @@
 #   passwd           改一个用户的登录密码
 #   ip-static        把网卡改成固定 IP（5 分钟内没「确认」就自动改回去）
 #   ip-confirm       确认新地址可用（取消自动改回）
+#   hostname         改主机名
+#   timezone         改时区
+#   timesync         装 chrony 对时
+#   ssh-key          给一个用户加一把 SSH 公钥
+#   ssh-password-off 禁止密码登录（只有 Qimen 这次不是靠密码进来的才肯做）
 #
 # 会把人锁在外面的三件事（SSH 端口、防火墙、IP）各有各的保护，见各段开头的说明。
 # 整个脚本没有在真实的 Linux 服务器上跑过。
@@ -283,6 +288,7 @@ do_check() {
   else
     note "软件包管理：$(pkg_mgr)"
   fi
+  note "主机名：$(hostname 2>/dev/null || echo 查不出来)"
   note "时间：$(date '+%Y-%m-%d %H:%M:%S %Z')"
   if [ -n "${QIMEN_NOW:-}" ] && is_uint "${QIMEN_NOW}"; then
     t=$(($(date +%s) - QIMEN_NOW))
@@ -334,6 +340,7 @@ do_check() {
   note "== SSH =="
   if ports=$(sshd_ports); then note "SSH 端口：${ports}"; else note "!! 查不出 SSH 端口（sshd -T 执行不了）"; fi
   if [ -n "${QIMEN_NODE_SSH_PORT:-}" ]; then note "Qimen 是从端口 ${QIMEN_NODE_SSH_PORT} 连进来的"; fi
+  note "密码登录：$(ssh_pwauth_of "$SSHD_CONFIG" | sed 's/^yes$/允许/;s/^no$/不允许（只能用私钥）/' | grep . || echo 查不出来)"
 
   note ""
   note "== 网络 =="
@@ -939,6 +946,192 @@ do_ip_confirm() {
   note "已确认：网卡 ${iface} 固定用 ${cur}，不会再自动改回去"
 }
 
+# ---------------------------------------------------------------- 主机名
+do_hostname() {
+  local name=${NEW_HOSTNAME:-${QIMEN_FIELD_HOSTNAME:-}} nodes cur hosts=$R/etc/hosts
+  nodes=$(printf '%s\n' "${QIMEN_NODES:-}" | grep -c . || true)
+  if [ -n "${NEW_HOSTNAME:-}" ] && [ "${nodes:-0}" -gt 1 ]; then die "这个部署里有 ${nodes} 台服务器，不能给它们起同一个主机名：请在服务器表的「主机名」一栏里各填各的，这里留空。没有动"; fi
+  if [ -z "$name" ]; then
+    note "这台服务器没有填主机名，没有动"
+    return 0
+  fi
+  case "$name" in
+    *[!A-Za-z0-9.-]* | -* | *- | .* | *. | *..* | *.-* | *-.*) die "主机名「${name}」不对：只能用字母、数字、横线和点，不能以横线或点开头结尾。没有动" ;;
+  esac
+  [ "${#name}" -le 63 ] || die "主机名太长（最多 63 个字符）。没有动"
+  cur=$(hostname 2>/dev/null || true)
+  if [ "$cur" = "$name" ]; then
+    note "主机名已经是 ${name}"
+  else
+    command -v hostnamectl >/dev/null 2>&1 || die "这台服务器没有 hostnamectl，不会改主机名。没有动"
+    hostnamectl set-hostname "$name" || die "改主机名失败"
+    note "主机名：${cur:-（查不出来）} → ${name}（已经打开的终端要重新登录才显示新名字）"
+  fi
+  # 主机名解析不到自己时 sudo 每次都会慢几秒、还报一句警告
+  if [ -f "$hosts" ] && ! awk -v n="$name" '!/^[[:space:]]*#/ { for (i = 2; i <= NF; i++) if ($i == n) found = 1 } END { exit found ? 0 : 1 }' "$hosts"; then
+    printf '127.0.1.1 %s\n' "$name" >>"$hosts"
+    note "已在 /etc/hosts 里加上 127.0.1.1 ${name}"
+  fi
+}
+
+# ---------------------------------------------------------------- 时区
+do_timezone() {
+  local tz=${TZ_NAME:-Asia/Shanghai} cur
+  case "$tz" in '' | *[!A-Za-z0-9_/+-]* | /* | *..*) die "时区「${tz}」不对（写成 Asia/Shanghai 这样）。没有动" ;; esac
+  [ -f "$R/usr/share/zoneinfo/$tz" ] || die "这台服务器不认识时区 ${tz}（/usr/share/zoneinfo 里没有）。没有动"
+  command -v timedatectl >/dev/null 2>&1 || die "这台服务器没有 timedatectl，不会改时区。没有动"
+  cur=$(timedatectl show -p Timezone --value 2>/dev/null || true)
+  if [ "$cur" = "$tz" ]; then
+    note "时区已经是 ${tz}"
+    return 0
+  fi
+  timedatectl set-timezone "$tz" || die "改时区失败"
+  note "时区：${cur:-（查不出来）} → ${tz}。现在是 $(date '+%Y-%m-%d %H:%M:%S %Z')"
+  note "提示：已经在运行的程序（数据库、定时任务）要重启后才按新时区算"
+}
+
+# ---------------------------------------------------------------- 对时（chrony）
+do_timesync() {
+  need_family
+  local servers=${NTP_SERVERS:-} s conf svc tmp bak="" changed=0
+  for s in $servers; do
+    case "$s" in *[!A-Za-z0-9.-]* | -* | .*) die "对时服务器「${s}」不对（写域名或 IP）。没有动" ;; esac
+  done
+  if [ "$OS_FAMILY" = debian ]; then conf=$R/etc/chrony/chrony.conf; svc=chrony; else conf=$R/etc/chrony.conf; svc=chronyd; fi
+  if ! command -v chronyd >/dev/null 2>&1; then
+    pkg_refresh || die "软件源用不了（刷新索引失败）"
+    pkg_install chrony >/dev/null 2>&1 || die "chrony 没装上"
+    note "已安装 chrony"
+  fi
+  if [ -n "$servers" ]; then
+    [ -f "$conf" ] || die "找不到 chrony 的配置文件 ${conf}。没有动"
+    tmp="$conf.qimen-new"
+    {
+      # 去掉上次写的那一段，原来在用的对时服务器注释掉
+      awk '
+        /^# >>> qimen/ { skip = 1; next }
+        /^# <<< qimen/ { skip = 0; next }
+        skip { next }
+        /^(pool|server)[[:space:]]/ { print "#" $0; next }
+        { print }
+      ' "$conf"
+      echo "# >>> qimen（由 Qimen 的「对时」写入，下面这几行会被整段替换）"
+      for s in $servers; do echo "server $s iburst"; done
+      echo "# <<< qimen"
+    } >"$tmp"
+    if cmp -s "$conf" "$tmp"; then
+      rm -f "$tmp"
+    else
+      state_dir
+      bak=$STATE/chrony.conf.$(stamp)
+      cp -p "$conf" "$bak"
+      cat "$tmp" >"$conf"
+      rm -f "$tmp"
+      changed=1
+      note "对时服务器改成：${servers}（原来的配置备份在 ${bak}）"
+    fi
+  fi
+  systemctl enable "$svc" >/dev/null 2>&1 || true
+  if ! systemctl is-active -q "$svc" 2>/dev/null; then
+    systemctl start "$svc" || die "chrony 启动不了（看 journalctl -u ${svc}）"
+    note "chrony 已启动，开机自动启动"
+  elif [ "$changed" = 1 ]; then
+    if ! systemctl restart "$svc"; then
+      cat "$bak" >"$conf"
+      systemctl restart "$svc" || true
+      die "chrony 用新配置起不来，已经改回原来的"
+    fi
+    note "chrony 已按新配置重启"
+  else
+    note "chrony 在运行，配置没有变化"
+  fi
+  chronyc tracking 2>/dev/null | grep -E '^(Reference ID|System time|Leap status)' || note "（刚启动，过一会儿用 chronyc tracking 看对上了没有）"
+}
+
+# ---------------------------------------------------------------- SSH 公钥
+user_home() {
+  local h
+  h=$(getent passwd "$1" 2>/dev/null | cut -d: -f6)
+  [ -n "$h" ] || return 1
+  echo "$R$h"
+}
+do_ssh_key() {
+  local u=${TARGET_USER:-root} key=${SSH_PUBKEY:-} kind b64 rest home dir f
+  case "$u" in '' | [!a-z_]* | *[!a-z0-9_-]*) die "用户名「${u}」不对" ;; esac
+  id "$u" >/dev/null 2>&1 || die "这台服务器上没有用户 ${u}。没有动"
+  case "$key" in *"
+"*) die "公钥只能是一行。没有动" ;; esac
+  read -r kind b64 rest <<EOF_KEY
+$key
+EOF_KEY
+  case "$kind" in
+    ssh-ed25519 | ssh-rsa | ecdsa-sha2-nistp256 | ecdsa-sha2-nistp384 | ecdsa-sha2-nistp521) ;;
+    *) die "这不像一把 SSH 公钥（应该以 ssh-ed25519、ssh-rsa 或 ecdsa-sha2-… 开头）。注意要填的是公钥（.pub 文件的内容），不是私钥。没有动" ;;
+  esac
+  case "$b64" in '' | *[!A-Za-z0-9+/=]*) die "公钥的内容不对（第二段应该是一长串字母数字）。没有动" ;; esac
+  case "$b64" in AAAA*) ;; *) die "公钥的内容不对（第二段应该以 AAAA 开头）。没有动" ;; esac
+  home=$(user_home "$u") || die "查不出用户 ${u} 的主目录。没有动"
+  dir=$home/.ssh
+  f=$dir/authorized_keys
+  if [ -f "$f" ] && grep -qF -- "$kind $b64" "$f"; then
+    note "用户 ${u} 已经有这把公钥了，没有动"
+    return 0
+  fi
+  mkdir -p "$dir"
+  chmod 700 "$dir"
+  # 文件末尾没有换行时先补一个，免得和上一把钥匙连成一行
+  if [ -s "$f" ] && [ -n "$(tail -c 1 "$f")" ]; then echo >>"$f"; fi
+  printf '%s\n' "$kind $b64${rest:+ $rest}" >>"$f"
+  chmod 600 "$f"
+  chown -R "$u" "$dir" 2>/dev/null || chown "$u" "$dir" "$f" || die "改不了 ${dir} 的属主"
+  if command -v restorecon >/dev/null 2>&1; then restorecon -R "$dir" >/dev/null 2>&1 || true; fi
+  note "已把公钥加给用户 ${u}（${f#"$R"}）"
+  note "接下来：在 Qimen 里把这台服务器的连接改成用对应的私钥登录，连一次看通不通"
+}
+
+# ---------------------------------------------------------------- 禁止密码登录
+# 保护：只有 Qimen 这次不是靠密码登录进来的（私钥 / Agent）才肯做——否则一关，Qimen 自己就再也进不来了。
+# 查不出来时输出为空（不能让管道的失败把整个脚本带走——那样用户看不到原因）
+ssh_pwauth_of() {
+  local out
+  out=$(sshd -T -f "$1" 2>/dev/null) || return 0
+  printf '%s\n' "$out" | awk 'tolower($1) == "passwordauthentication" { print $2; exit }'
+}
+do_ssh_password_off() {
+  local how=${QIMEN_NODE_AUTH:-} cur tmp bak now
+  case "$how" in
+    key | agent) ;;
+    *) die "Qimen 这次是用密码登录这台服务器的（连接设置里的登录方式不是私钥）。先点「下发 SSH 公钥」，把连接改成私钥登录、确认连得上，再来禁止密码登录——否则一关就再也连不上了。没有动" ;;
+  esac
+  cur=$(ssh_pwauth_of "$SSHD_CONFIG")
+  [ -n "$cur" ] || die "查不出 SSH 现在允不允许密码登录（sshd -T 执行不了），没有动"
+  if [ "$cur" = no ]; then
+    note "SSH 已经不允许密码登录了，没有动"
+    return 0
+  fi
+  state_dir
+  tmp=$STATE/sshd_config.new
+  # 写在最前面：sshd 对同一项以先出现的为准，后面（含 sshd_config.d 里云厂商写的）都不再起作用
+  { echo "PasswordAuthentication no"; cat "$SSHD_CONFIG"; } >"$tmp"
+  chmod 600 "$tmp"
+  now=$(ssh_pwauth_of "$tmp")
+  if [ "$now" != no ] || ! sshd -t -f "$tmp" >/dev/null 2>&1; then
+    rm -f "$tmp"
+    die "改出来的 SSH 配置没有达到预期（密码登录应该是 no，实际是 ${now:-查不出来}），没有动"
+  fi
+  bak=$STATE/sshd_config.$(stamp)
+  cp -p "$SSHD_CONFIG" "$bak"
+  install_sshd_config "$tmp"
+  rm -f "$tmp"
+  if ! ssh_reload; then
+    install_sshd_config "$bak"
+    ssh_reload || true
+    die "SSH 服务重新加载失败，配置已经改回去"
+  fi
+  note "SSH 已经不允许密码登录，只能用私钥（原来的配置备份在 ${bak}）"
+  note "已经连着的会话不受影响。这台服务器上别的靠密码登录的人，从现在起登不进来了"
+}
+
 # ---------------------------------------------------------------- 入口
 case "$ACTION" in
   check) do_check ;;
@@ -953,5 +1146,10 @@ case "$ACTION" in
   passwd) do_passwd ;;
   ip-static) do_ip_static ;;
   ip-confirm) do_ip_confirm ;;
+  hostname) do_hostname ;;
+  timezone) do_timezone ;;
+  timesync) do_timesync ;;
+  ssh-key) do_ssh_key ;;
+  ssh-password-off) do_ssh_password_off ;;
   *) die "agent.sh：不认识的动作「${ACTION}」" ;;
 esac

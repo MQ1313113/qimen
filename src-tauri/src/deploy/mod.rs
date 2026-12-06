@@ -337,6 +337,9 @@ pub struct Prepared {
 
 /// 读出部署、解密密码、把节点清单对到连接上，并做全部校验。`command` 为 None 时只查部署本身。
 /// 有问题时把所有问题一次列出来
+/// 交给节点脚本的环境变量：Qimen 用什么方式登录这台服务器
+const NODE_AUTH: &str = "QIMEN_NODE_AUTH";
+
 pub fn prepare(state: &AppState, mgr: &DeployManager, deploy_id: &str, command: Option<&str>, command_params: &BTreeMap<String, String>) -> AppResult<Prepared> {
     let deployment = state.store()?.get_deployment(deploy_id)?;
     let pack = mgr.pack(&deployment.pack_id)?;
@@ -437,7 +440,9 @@ pub fn prepare(state: &AppState, mgr: &DeployManager, deploy_id: &str, command: 
             sudo: !(conn.username.is_empty() || conn.username == "root"),
             roles: n.roles.clone(),
             fields: n.fields.clone(),
-            params: Vec::new(),
+            // Qimen 用什么方式登录这台服务器（password / key / agent / interactive）：
+            // 「禁止密码登录」之前节点脚本要靠它确认 Qimen 不是靠密码进来的
+            params: vec![(NODE_AUTH.to_string(), conn.options.get("auth").and_then(|v| v.as_str()).filter(|a| !a.is_empty()).unwrap_or("password").to_string())],
         });
     }
     // 单节点 / 单机集群：用户挑的那一台服务器，按包里的预设展开成一个或几个节点
@@ -488,6 +493,7 @@ pub fn preset_nodes(layout: &Layout, base: &Node, params: &[(String, String)]) -
             let mut overrides = p.params.iter().map(|(key, v)| Ok((key.clone(), substitute(v, params)?))).collect::<AppResult<Vec<_>>>()?;
             // 节点所在的服务器的地址：单机集群里节点自己的地址是内部的，要对外通告时（Kafka 给外面的客户端用的监听）得用这个
             overrides.push(("QIMEN_SERVER_HOST".to_string(), base.host.clone()));
+            overrides.extend(base.params.iter().filter(|(key, _)| key == NODE_AUTH).cloned());
             Ok(Node {
                 id: if many { format!("{}#{k}", base.id) } else { base.id.clone() },
                 name: if many { format!("{} #{k}", base.name) } else { base.name.clone() },

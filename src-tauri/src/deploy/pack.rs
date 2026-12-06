@@ -1533,8 +1533,13 @@ label = "多机集群"
             for c in &pack.commands {
                 let mut with = input.clone();
                 for p in c.params.iter().filter(|p| p.required && p.default.is_none()) {
-                    // 必填的命令参数：新镜像，或者「哪个实例」（MySQL 的切主 / 移除）
-                    with.insert(p.key.clone(), if p.key == "TARGET" { "10.0.0.11:3306" } else { "emqx/emqx:5.8.9" }.into());
+                    // 必填的命令参数：新镜像、「哪个实例」（MySQL 的切主 / 移除）、公钥和新密码（服务器准备）
+                    let sample = match p.key.as_str() {
+                        "TARGET" => "10.0.0.11:3306",
+                        "SSH_PUBKEY" => "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIexample me@laptop",
+                        _ => "emqx/emqx:5.8.9",
+                    };
+                    with.insert(p.key.clone(), sample.into());
                 }
                 if let Err(e) = pack.resolve_params(Some(&c.id), &with) {
                     panic!("{} 的命令 {}：默认参数通不过校验：{e:?}", pack.meta.id, c.id);

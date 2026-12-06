@@ -1556,6 +1556,8 @@ async fn single_node_layout_fills_in_the_node_and_pins_params() {
     assert_eq!((many.layout.as_str(), many.nodes.len(), many.params["REPLICAS"].as_str()), ("cluster", 3, "5"));
     let prepared = super::prepare(&s.state, &s.mgr, &many.id, Some("install"), &none).unwrap();
     assert!(prepared.params.contains(&("REPLICAS".to_string(), "5".to_string())) && prepared.params.contains(&("QIMEN_LAYOUT".to_string(), "cluster".to_string())));
+    // 每个节点都带着「Qimen 用什么方式登录它」（服务器准备包的「禁止密码登录」靠它把关）
+    assert!(prepared.nodes.iter().all(|n| n.params == [("QIMEN_NODE_AUTH".to_string(), "key".to_string())]), "{:?}", prepared.nodes.iter().map(|n| &n.params).collect::<Vec<_>>());
 }
 
 #[tokio::test]
@@ -1580,8 +1582,8 @@ async fn local_cluster_layout_runs_several_nodes_on_one_server() {
         (format!("{conn}#3"), "node-1 #3".to_string(), "172.30.9.13".to_string(), "data".to_string()),
     ]);
     // 每个节点还知道自己所在的服务器的地址（部署里填的「集群内地址」）
-    assert_eq!(prepared.nodes[0].params, [("TAG".to_string(), "first-2".to_string()), ("QIMEN_SERVER_HOST".to_string(), "n1".to_string())]);
-    assert_eq!(prepared.nodes[1].params, [("QIMEN_SERVER_HOST".to_string(), "n1".to_string())]);
+    assert_eq!(prepared.nodes[0].params, [("TAG".to_string(), "first-2".to_string()), ("QIMEN_SERVER_HOST".to_string(), "n1".to_string()), ("QIMEN_NODE_AUTH".to_string(), "key".to_string())]);
+    assert_eq!(prepared.nodes[1].params, [("QIMEN_SERVER_HOST".to_string(), "n1".to_string()), ("QIMEN_NODE_AUTH".to_string(), "key".to_string())]);
     assert_eq!(prepared.hops.len(), 1);
 
     s.run(s.request(&d.id, "run-1", "install", false)).await.unwrap();
