@@ -512,6 +512,16 @@
       return true;
     },
     ssh_detect_cwd: () => db.detectCwd ?? null,
+    // 监控栏：测试往 window.__QIMEN_MOCK__.monitor 放一份采样，monitorStep 里是每次调用各个计数涨多少
+    // （第 n 次 = 采样 + n × 涨幅；这样不管界面取了几次，相邻两次的差都一样）。没放采样就报错
+    ssh_monitor: () => {
+      const n = db.monitorCalls ?? 0;
+      db.monitorCalls = n + 1;
+      if (!db.monitor) return err("ssh", "这台服务器不能执行命令（受限的 shell？），取不到运行状态");
+      const out = { ...db.monitor };
+      for (const [k, v] of Object.entries(db.monitorStep ?? {})) out[k] += n * v;
+      return out;
+    },
 
     import_scan: ({ source, path }) => {
       db.importScans.push({ source, path });

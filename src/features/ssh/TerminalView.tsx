@@ -20,6 +20,7 @@ import { useTabs } from "../../stores/tabs";
 import { useTransfers } from "../../stores/transfers";
 import { ConnectionDialog } from "../connections/ConnectionDialog";
 import { broadcastFrom, registerSender } from "./broadcast";
+import { MonitorBar } from "./MonitorBar";
 import { PromptHost } from "./PromptDialogs";
 import { SftpPanel } from "./SftpPanel";
 import { resolveTheme } from "./terminalSettings";
@@ -646,6 +647,7 @@ export function TerminalView({
           <div ref={hostRef} className="absolute inset-0 m-1" aria-label={`${title} 终端`} />
         </div>
       </div>
+      {settings.monitorBar && phase === "connected" && <MonitorBar sessionId={sessionId} enabled={active} />}
       <PromptHost sessionPrefix={`${tabId}:`} visible={active} />
       {saveDialog && target.type === "adhoc" && (
         <ConnectionDialog

@@ -466,3 +466,10 @@ pub async fn ssh_detect_cwd(ssh: State<'_, SshManager>, session_id: String) -> A
     let encoding = ssh.with(&session_id, |h| h.encoding.clone())?;
     sftp::detect_cwd(&link, sftp::Names::new(&encoding), &session_id).await
 }
+
+/// 终端底部监控栏用：取一次服务器的运行状态（另开通道执行固定的只读脚本，不碰用户的 shell）
+#[tauri::command]
+pub async fn ssh_monitor(ssh: State<'_, SshManager>, session_id: String) -> AppResult<super::monitor::Sample> {
+    let link = ssh.link(&session_id)?;
+    super::monitor::sample(&link).await
+}

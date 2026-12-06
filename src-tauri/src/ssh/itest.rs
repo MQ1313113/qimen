@@ -811,6 +811,25 @@ async fn detect_cwd_without_proc_returns_none() {
     assert!(sftp::detect_cwd(&link, sftp::Names::new("UTF-8"), "bad;rm -rf /").await.is_err());
 }
 
+#[tokio::test]
+#[ignore]
+async fn monitor_sample_runs_on_its_own_channel() {
+    // 监控栏的采样：另开通道执行固定脚本。本机是 macOS 时只取得到系统、核数、内存总量、负载和硬盘
+    let (_s, _e, link) = sftp_link().await;
+    let a = super::monitor::sample(&link).await.unwrap();
+    assert!(!a.os.is_empty() && !a.hostname.is_empty(), "{a:?}");
+    assert!(a.cores.is_some_and(|c| c > 0) && a.mem_total_kb.is_some_and(|m| m > 0) && a.load1.is_some(), "{a:?}");
+    assert!(a.disks.iter().any(|d| d.mount == "/" && d.total_kb >= d.used_kb), "{a:?}");
+    if std::path::Path::new("/proc/stat").exists() {
+        assert!(a.cpu_total.is_some() && a.net_rx.is_some() && a.uptime_secs.is_some(), "{a:?}");
+    }
+    // 同一条连接上可以反复取，也可以几个一起取（每次各开各的通道）
+    let (b, c) = tokio::join!(super::monitor::sample(&link), super::monitor::sample(&link));
+    let (b, c) = (b.unwrap(), c.unwrap());
+    assert_eq!((b.hostname.as_str(), c.hostname.as_str()), (a.hostname.as_str(), a.hostname.as_str()));
+    assert!(b.at_ms >= a.at_ms);
+}
+
 // ---------------- rz / sz ----------------
 
 fn has_lrzsz() -> bool {

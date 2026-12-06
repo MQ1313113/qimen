@@ -255,6 +255,32 @@ export const sftpApi = {
   detectCwd: (sessionId: string) => invoke<string | null>("ssh_detect_cwd", { sessionId }),
 };
 
+/** 服务器运行状态的一次采样（原始计数；使用率、速率由前端拿相邻两次去算）。取不到的项是 null */
+export interface MonitorSample {
+  os: string;
+  kernel: string;
+  hostname: string;
+  cores: number | null;
+  cpuTotal: number | null;
+  cpuIdle: number | null;
+  load1: number | null;
+  memTotalKb: number | null;
+  memAvailKb: number | null;
+  swapTotalKb: number | null;
+  swapFreeKb: number | null;
+  uptimeSecs: number | null;
+  netRx: number | null;
+  netTx: number | null;
+  disks: { mount: string; totalKb: number; usedKb: number }[];
+  users: number | null;
+  atMs: number;
+}
+
+export const monitorApi = {
+  /** 另开通道执行一段固定的只读脚本，不碰用户的 shell */
+  sample: (sessionId: string) => invoke<MonitorSample>("ssh_monitor", { sessionId }),
+};
+
 // ---------- 导入 ----------
 
 export type ImportSource = "ssh_config" | "xshell" | "moba_xterm" | "navicat" | "dbeaver" | "data_grip";

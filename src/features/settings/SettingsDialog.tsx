@@ -161,6 +161,7 @@ export function SettingsDialog({ open, onClose }: { open: boolean; onClose: () =
         <Checkbox label="右键直接粘贴（关闭时右键为选词）" checked={s.rightClickPaste} onChange={(v) => update({ rightClickPaste: v })} />
         <Checkbox label="关闭已连接的标签前先确认" checked={s.confirmClose} onChange={(v) => update({ confirmClose: v })} />
         <Checkbox label="重启后恢复上次打开的标签（只恢复标签和连接，不恢复终端里的历史输出）" checked={s.restoreSessions} onChange={(v) => update({ restoreSessions: v })} />
+        <Checkbox label="终端底部显示服务器状态（系统、CPU、内存、硬盘、网络；另开通道读取，不往终端里输入任何东西）" checked={s.monitorBar} onChange={(v) => update({ monitorBar: v })} />
         <div className="mt-1 text-[11px] text-muted">
           复制 / 粘贴：{isMac ? "⌘C / ⌘V" : "Ctrl+Shift+C / Ctrl+Shift+V，或 Ctrl+Insert / Shift+Insert"}；{isMac ? "⌃C" : "Ctrl+C"} 始终发送给服务器用于中断程序。
         </div>

@@ -4,6 +4,7 @@ pub mod client;
 mod keyfix;
 pub mod known_hosts;
 pub mod manager;
+pub mod monitor;
 pub mod prompt;
 pub mod session;
 

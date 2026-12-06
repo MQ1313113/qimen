@@ -78,6 +78,7 @@ pub fn run() {
             ssh::manager::ssh_close,
             ssh::manager::ssh_answer,
             ssh::manager::ssh_detect_cwd,
+            ssh::manager::ssh_monitor,
             ssh::manager::sftp_home,
             ssh::manager::sftp_list,
             ssh::manager::sftp_mkdir,

@@ -21,6 +21,8 @@ export interface TerminalSettings {
   confirmClose: boolean;
   /** 重启后恢复上次打开的标签（只恢复标签和连接，不恢复终端里的历史输出） */
   restoreSessions: boolean;
+  /** 终端底部显示服务器的运行状态（CPU、内存、硬盘……） */
+  monitorBar: boolean;
   themeMode: ThemeMode;
   palette: PaletteId;
 }
@@ -40,6 +42,7 @@ export const DEFAULT_SETTINGS: TerminalSettings = {
   rightClickPaste: false,
   confirmClose: true,
   restoreSessions: true,
+  monitorBar: true,
   themeMode: "system",
   palette: "default",
 };
