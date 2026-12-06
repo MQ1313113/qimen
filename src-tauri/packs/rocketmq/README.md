@@ -1,0 +1,61 @@
+# RocketMQ 高可用集群（Qimen 部署包）
+
+从 `cluster/mq-cluster/`（`./mq.sh rocketmq`，bash 版）迁移而来。原来 Kafka / RocketMQ / RabbitMQ 三个产品共用一个入口，
+这里拆成各自独立的包。
+
+- **RocketMQ 5.x**：NameServer 内嵌 Controller（Raft），broker 自动主从切换；Docker Compose，网络用 host
+- 同步复制（消息复制到全部同步副本才算成功），切主不丢消息；认证和授权用 ACL 2.0
+- 可选：**gRPC Proxy**（5.x gRPC 客户端的接入点）、**rocketmq-dashboard** 管理界面、Prometheus 指标
+
+**状态：未经真机验证。** 配置渲染和原来控制机上的渲染逐字节一致（见 `cluster/tests/pack-rocketmq-render.sh`，4 种拓扑），
+但 Docker、RocketMQ 在真实 Linux 节点上的行为还没有端到端跑过。
+
+## 用起来是什么样
+
+1. 选这个包，填参数。三个密码都自动生成。
+2. 从连接树勾选服务器、指派角色：
+   - **NameServer**：路由中心 + Controller，奇数台，高可用要 3 台（Controller 多数存活才能切主）。
+   - **broker**：要填 broker 组名（如 broker-a）。同一个组名的几台组成一个副本组（1 主多从，自动选主），每组至少 2 台才有副本；
+     多个组横向扩展写入吞吐。
+   - **gRPC Proxy**、**管理界面**：可选。
+   - 一台服务器可以同时担任多个角色。
+3. 点「安装」。之后可以「状态」「更新配置」「滚动重启」「冒烟测试」「滚动升级」「停止集群」。
+
+## 原来命令的对应关系
+
+| 原 `./mq.sh rocketmq …` | 现在 |
+|---|---|
+| `check` | 安装里的「校验节点和参数」+「检查每台节点」 |
+| `prepare` | 「初始化节点」 |
+| `render` | 「在本机生成配置」 |
+| `push` | 「同步配置到部署目录」+「拉取镜像」 |
+| `up` | 起 NameServer → 等 Controller 选主 → 起 broker → 等各组选主并同步 → 建业务账号 → 起 Proxy 和管理界面 |
+| `status` | 「状态」 |
+| `restart` | 「滚动重启」：NameServer 先 follower 后 leader；broker 先从后主；然后 Proxy、管理界面 |
+| `down` | 「停止集群」 |
+| `smoke [--keep]` | 「冒烟测试」（可勾选保留测试 topic） |
+| `rolling-upgrade <镜像>` | 「滚动升级」，输入新镜像 |
+
+## 和原脚本不一样的地方
+
+- **配置在节点上渲染**，按本机 CPU / 内存算调优参数（渲染函数是从原脚本里原样摘出来的）。
+- **broker 的滚动顺序**：原来是一个组做完再做下一个组（组内先从后主）；现在是所有组的从先做、所有组的主后做。
+  每台之后都要等它所在的组恢复同步，安全条件一样。
+- **滚动升级时镜像逐台更换**（原来先把所有节点的镜像都改掉再逐台重启）：中途失败时，还没轮到的节点没有被改动。
+- 查 Controller leader 时挨个问每台 NameServer，问到为止（原来只问第一台健康的）。
+- 「查不出来」和「没同步」分开说，查不出来一律不放行。
+
+## 已知限制
+
+- **建业务账号时密码会短暂出现在容器里的进程命令行上**：RocketMQ 的 `mqadmin createUser` 只能从命令行收密码。
+  这里把密码放在环境变量里传进容器（不出现在节点上 docker 命令的命令行里），但容器里 mqadmin 的 Java 进程自己还是带着它，持续一两秒。
+- **不支持 TLS**：节点证书要在本机签发再传到节点，引擎还没有「附件」和签发证书的功能。
+- **不支持离线镜像目录**：现在只走 `docker compose pull`。
+
+## 文件
+
+- `pack.toml`：参数、角色、探测、步骤、命令
+- `remote/render.sh`：本机渲染
+- `remote/node-prepare.sh`：装 Docker、内核调优、时间同步、目录、防火墙（原样复用，参数改为从环境变量算）
+- `remote/apply.sh`、`setup-user.sh`、`recreate.sh`、`status.sh`、`smoke.sh`、`check-*.sh`、`compose.sh`、`pull.sh`
+- `probe/`：三个容器健康探测、`controller-ok`、`namesrv-recovered`、`group-synced`、`broker-recovered`、两个身份探测

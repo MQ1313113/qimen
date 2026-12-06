@@ -1,0 +1,721 @@
+# RocketMQ 高可用集群（5.x：NameServer 内嵌 Controller，broker 自动主从切换；Docker Compose 部署）
+#
+# 由原来的 cluster/mq-cluster（./mq.sh rocketmq）迁移而来。原来三个产品共用一个入口，这里拆成各自独立的包。
+# 和原脚本的对应关系、还没有做到的地方（TLS、离线镜像）见 README.md。
+
+[pack]
+id = "rocketmq"
+name = "RocketMQ 高可用集群"
+version = "0.1.0"
+description = "RocketMQ 5.x：NameServer + Controller、broker 副本组（自动切主）、可选 gRPC Proxy 和管理界面，Docker Compose 部署。"
+# 一个都还没有：这个包没在真实 Linux 节点上端到端跑过
+verified = []
+
+# ---------------- 参数 ----------------
+
+[[param]]
+key = "CLUSTER_NAME"
+label = "集群名"
+group = "基础"
+type = "string"
+default = "rmq_prod"
+required = true
+pattern = "[A-Za-z0-9_-]{1,48}"
+hint = "只能含字母、数字、_ 和 -"
+
+[[param]]
+key = "BASE_DIR"
+label = "部署目录"
+group = "基础"
+type = "string"
+default = "/opt/mq/rocketmq"
+required = true
+pattern = "/[A-Za-z0-9_./-]+"
+hint = "节点上放 compose 文件和配置的目录"
+
+[[param]]
+key = "DATA_DIR"
+label = "数据目录"
+group = "基础"
+type = "string"
+default = "/data/rocketmq"
+required = true
+pattern = "/[A-Za-z0-9_./-]+"
+hint = "建议独立 SSD / NVMe 数据盘"
+
+[[param]]
+key = "TZ_NAME"
+label = "时区"
+group = "基础"
+type = "string"
+default = "Asia/Shanghai"
+required = true
+pattern = "[A-Za-z0-9_/+-]+"
+
+[[param]]
+key = "MEM_SHARE"
+label = "可用内存百分比"
+group = "基础"
+type = "int"
+default = "100"
+min = 10
+max = 100
+hint = "和别的服务放在同一台机器上时调低，调优参数按这个比例折算"
+
+[[param]]
+key = "ROCKETMQ_IMAGE"
+label = "RocketMQ 镜像"
+group = "镜像"
+type = "string"
+default = "apache/rocketmq:5.3.2"
+required = true
+pattern = "[A-Za-z0-9._/:@-]+"
+
+[[param]]
+key = "DASHBOARD_IMAGE"
+label = "管理界面镜像"
+group = "镜像"
+type = "string"
+default = "apacherocketmq/rocketmq-dashboard:2.0.0"
+required = true
+pattern = "[A-Za-z0-9._/:@-]+"
+
+[[param]]
+key = "DOCKER_REPO"
+label = "Docker 安装源"
+group = "镜像"
+type = "string"
+default = "https://mirrors.aliyun.com/docker-ce"
+hint = "国内用阿里云镜像；官方源是 https://download.docker.com"
+
+[[param]]
+key = "REGISTRY_MIRROR"
+label = "镜像加速地址"
+group = "镜像"
+type = "string"
+default = ""
+hint = "如 https://docker.m.daocloud.io，多个用空格分隔"
+
+[[param]]
+key = "ADMIN_USER"
+label = "管理员账号"
+group = "账号"
+type = "string"
+default = "rocketmq"
+required = true
+pattern = "[A-Za-z0-9_.-]+"
+hint = "超级用户：broker 内部、管理工具、管理界面都用它"
+
+[[param]]
+key = "ADMIN_PASSWORD"
+label = "管理员密码"
+group = "账号"
+type = "password"
+generate = "password:24"
+pattern = "[A-Za-z0-9_@+.:-]{8,}"
+hint = "至少 8 位，只能含字母、数字和 _ @ + . : -。集群建好后在这里改不会生效"
+
+[[param]]
+key = "APP_USER"
+label = "业务账号"
+group = "账号"
+type = "string"
+default = "app"
+required = true
+pattern = "[A-Za-z0-9_.-]+"
+hint = "全部 Topic 收发、全部消费组"
+
+[[param]]
+key = "APP_PASSWORD"
+label = "业务账号密码"
+group = "账号"
+type = "password"
+generate = "password:24"
+pattern = "[A-Za-z0-9_@+.:-]{8,}"
+hint = "至少 8 位，只能含字母、数字和 _ @ + . : -"
+
+[[param]]
+key = "UI_USER"
+label = "管理界面账号"
+group = "账号"
+type = "string"
+default = "admin"
+required = true
+pattern = "[A-Za-z0-9_.-]+"
+
+[[param]]
+key = "UI_PASSWORD"
+label = "管理界面密码"
+group = "账号"
+type = "password"
+generate = "password:24"
+pattern = "[A-Za-z0-9_@+.:-]{8,}"
+hint = "至少 8 位，只能含字母、数字和 _ @ + . : -"
+
+[[param]]
+key = "NAMESRV_PORT"
+label = "NameServer 端口"
+group = "端口"
+type = "int"
+default = "9876"
+min = 1
+max = 65535
+
+[[param]]
+key = "CONTROLLER_PORT"
+label = "Controller 端口"
+group = "端口"
+type = "int"
+default = "9878"
+min = 1
+max = 65535
+
+[[param]]
+key = "BROKER_PORT"
+label = "broker 端口"
+group = "端口"
+type = "int"
+default = "10911"
+min = 1
+max = 65535
+hint = "还会占用这个端口减 2（默认 10909）"
+
+[[param]]
+key = "HA_PORT"
+label = "主从复制端口"
+group = "端口"
+type = "int"
+default = "10912"
+min = 1
+max = 65535
+
+[[param]]
+key = "METRICS_PORT"
+label = "broker 指标端口"
+group = "端口"
+type = "int"
+default = "5557"
+min = 1
+max = 65535
+
+[[param]]
+key = "PROXY_METRICS_PORT"
+label = "Proxy 指标端口"
+group = "端口"
+type = "int"
+default = "5558"
+min = 1
+max = 65535
+
+[[param]]
+key = "GRPC_PORT"
+label = "gRPC 接入端口"
+group = "端口"
+type = "int"
+default = "8081"
+min = 1
+max = 65535
+
+[[param]]
+key = "PROXY_REMOTING_PORT"
+label = "Proxy Remoting 端口"
+group = "端口"
+type = "int"
+default = "8082"
+min = 1
+max = 65535
+
+[[param]]
+key = "DASHBOARD_PORT"
+label = "管理界面端口"
+group = "端口"
+type = "int"
+default = "8180"
+min = 1
+max = 65535
+
+[[param]]
+key = "MIN_INSYNC_REPLICAS"
+label = "最少同步副本数"
+group = "可靠性与存储"
+type = "int"
+default = "1"
+min = 1
+max = 9
+hint = "一个 broker 组里至少要有这么多个同步副本才能写入。不要大于组里的台数"
+
+[[param]]
+key = "FILE_RESERVED_HOURS"
+label = "消息保留小时数"
+group = "可靠性与存储"
+type = "int"
+default = "72"
+min = 1
+
+[[param]]
+key = "DELETE_WHEN"
+label = "每天几点清理过期文件"
+group = "可靠性与存储"
+type = "string"
+default = "04"
+required = true
+pattern = "[0-2][0-9]"
+hint = "两位小时数，如 04"
+
+[[param]]
+key = "DISK_MAX_USED_RATIO"
+label = "磁盘使用上限（%）"
+group = "可靠性与存储"
+type = "int"
+default = "85"
+min = 10
+max = 95
+hint = "超过后提前清理最老的消息"
+
+[[param]]
+key = "MAX_MESSAGE_SIZE"
+label = "单条消息上限（字节）"
+group = "可靠性与存储"
+type = "int"
+default = "4194304"
+min = 1024
+
+[[param]]
+key = "AUTO_CREATE_TOPIC"
+label = "自动建 topic"
+group = "可靠性与存储"
+type = "enum"
+default = "false"
+options = ["false", "true"]
+hint = "生产环境建议 false"
+
+[[param]]
+key = "BROKER_HEAP_MB"
+label = "broker 堆（MB）"
+group = "调优"
+type = "string"
+default = ""
+pattern = "([0-9]+)?"
+hint = "留空 = 内存的 25%，2G～16G"
+
+[[param]]
+key = "NAMESRV_HEAP_MB"
+label = "NameServer 堆（MB）"
+group = "调优"
+type = "string"
+default = ""
+pattern = "([0-9]+)?"
+hint = "留空 = 内存的 4%，1G～2G"
+
+[[param]]
+key = "PROXY_HEAP_MB"
+label = "Proxy 堆（MB）"
+group = "调优"
+type = "string"
+default = ""
+pattern = "([0-9]+)?"
+hint = "留空 = 内存的 10%，1G～4G"
+
+[[param]]
+key = "METRICS_ENABLE"
+label = "监控指标"
+group = "调优"
+type = "bool"
+default = "true"
+hint = "开启 Prometheus 监控指标"
+
+# ---------------- 角色 ----------------
+# 节点表里每行：内网IP SSH端口 角色(逗号分隔) broker组名
+
+[[role]]
+id = "namesrv"
+label = "NameServer"
+min = 1
+odd = true
+
+[[role]]
+id = "broker"
+label = "broker"
+min = 1
+[[role.field]]
+key = "group"
+label = "broker 组名"
+type = "string"
+required = true
+
+[[role]]
+id = "grpc"
+label = "gRPC Proxy"
+min = 0
+
+[[role]]
+id = "dashboard"
+label = "管理界面"
+min = 0
+
+# ---------------- 探测 ----------------
+
+[[probe]]
+id = "namesrv-healthy"
+label = "NameServer 容器健康"
+script = "probe/namesrv-healthy.sh"
+timeout = 20
+
+[[probe]]
+id = "broker-healthy"
+label = "broker 容器健康"
+script = "probe/broker-healthy.sh"
+timeout = 20
+
+[[probe]]
+id = "proxy-healthy"
+label = "Proxy 容器健康"
+script = "probe/proxy-healthy.sh"
+timeout = 20
+
+[[probe]]
+id = "controller-ok"
+label = "Controller 已选出 leader"
+script = "probe/controller-ok.sh"
+timeout = 90
+
+[[probe]]
+id = "namesrv-recovered"
+label = "NameServer 恢复、Controller 有 leader"
+script = "probe/namesrv-recovered.sh"
+timeout = 90
+
+[[probe]]
+id = "group-synced"
+label = "broker 组有主且副本全部同步"
+script = "probe/group-synced.sh"
+timeout = 120
+
+[[probe]]
+id = "broker-recovered"
+label = "broker 恢复、所在的组重新同步"
+script = "probe/broker-recovered.sh"
+timeout = 120
+
+[[probe]]
+id = "namesrv-identity"
+label = "NameServer 身份"
+script = "probe/namesrv-identity.sh"
+timeout = 90
+
+[[probe]]
+id = "broker-identity"
+label = "broker 身份"
+script = "probe/broker-identity.sh"
+timeout = 120
+
+# ---------------- 步骤 ----------------
+
+[[step]]
+id = "inventory"
+label = "校验节点和参数"
+single = true
+action = "run"
+script = "remote/check-inventory.sh"
+timeout = 120
+
+[[step]]
+id = "check"
+label = "检查每台节点"
+action = "run"
+script = "remote/check-node.sh"
+timeout = 120
+
+[[step]]
+id = "prepare"
+label = "初始化节点（Docker、内核调优、时间同步、目录、防火墙）"
+mode = "serial"
+action = "run"
+script = "remote/node-prepare.sh"
+timeout = 1800
+
+[[step]]
+id = "render"
+label = "在本机生成配置"
+action = "run"
+script = "remote/render.sh"
+timeout = 300
+
+[[step]]
+id = "apply"
+label = "同步配置到部署目录"
+action = "run"
+script = "remote/apply.sh"
+timeout = 300
+
+[[step]]
+id = "pull"
+label = "拉取镜像"
+action = "run"
+script = "remote/pull.sh"
+timeout = 3600
+
+[[step]]
+id = "up-namesrv"
+label = "启动 NameServer + Controller"
+on = ["namesrv"]
+action = "run"
+script = "remote/compose.sh"
+args = ["up", "-d", "namesrv"]
+timeout = 600
+
+[[step]]
+id = "wait-namesrv"
+label = "等待 NameServer 就绪"
+on = ["namesrv"]
+action = "wait"
+probe = "namesrv-healthy"
+timeout = 300
+interval = 3
+
+[[step]]
+id = "wait-controller"
+label = "等待 Controller 选主"
+on = ["namesrv"]
+single = true
+action = "wait"
+probe = "controller-ok"
+timeout = 180
+interval = 3
+
+[[step]]
+id = "up-broker"
+label = "启动 broker"
+on = ["broker"]
+action = "run"
+script = "remote/compose.sh"
+args = ["up", "-d", "broker"]
+timeout = 600
+
+[[step]]
+id = "wait-broker"
+label = "等待 broker 就绪"
+on = ["broker"]
+action = "wait"
+probe = "broker-healthy"
+timeout = 300
+interval = 3
+
+[[step]]
+id = "wait-groups"
+label = "等待各 broker 组选主并同步"
+on = ["broker"]
+action = "wait"
+probe = "group-synced"
+timeout = 600
+interval = 3
+
+[[step]]
+id = "setup-user"
+label = "创建业务账号并授权"
+on = ["namesrv"]
+single = true
+action = "run"
+script = "remote/setup-user.sh"
+timeout = 300
+
+[[step]]
+id = "up-proxy"
+label = "启动 gRPC Proxy"
+on = ["grpc"]
+action = "run"
+script = "remote/compose.sh"
+args = ["up", "-d", "proxy"]
+timeout = 600
+
+[[step]]
+id = "wait-proxy"
+label = "等待 Proxy 就绪"
+on = ["grpc"]
+action = "wait"
+probe = "proxy-healthy"
+timeout = 300
+interval = 3
+
+[[step]]
+id = "up-dashboard"
+label = "启动管理界面"
+on = ["dashboard"]
+action = "run"
+script = "remote/compose.sh"
+args = ["up", "-d", "dashboard"]
+timeout = 600
+
+[[step]]
+id = "status"
+label = "状态"
+action = "run"
+script = "remote/status.sh"
+timeout = 300
+
+[[step]]
+id = "roll-namesrv"
+label = "逐台重建 NameServer"
+on = ["namesrv"]
+mode = "rolling"
+action = "run"
+script = "remote/recreate.sh"
+args = ["namesrv"]
+timeout = 3600
+gate = "namesrv-recovered"
+gate_timeout = 480
+interval = 3
+settle = 5
+order = "namesrv-identity"
+orderLast = ["leader"]
+
+[[step]]
+id = "roll-broker"
+label = "逐台重建 broker"
+on = ["broker"]
+mode = "rolling"
+action = "run"
+script = "remote/recreate.sh"
+args = ["broker"]
+timeout = 3600
+precheck = "group-synced"
+gate = "broker-recovered"
+gate_timeout = 1500
+interval = 3
+order = "broker-identity"
+orderLast = ["master"]
+
+[[step]]
+id = "roll-proxy"
+label = "逐台重建 gRPC Proxy"
+on = ["grpc"]
+mode = "rolling"
+action = "run"
+script = "remote/recreate.sh"
+args = ["proxy"]
+timeout = 3600
+gate = "proxy-healthy"
+gate_timeout = 300
+interval = 3
+
+[[step]]
+id = "recreate-dashboard"
+label = "重建管理界面"
+on = ["dashboard"]
+action = "run"
+script = "remote/recreate.sh"
+args = ["dashboard"]
+timeout = 600
+
+[[step]]
+id = "smoke"
+label = "冒烟测试（建 topic、发 10 条、读回核对）"
+on = ["broker"]
+single = true
+action = "run"
+script = "remote/smoke.sh"
+timeout = 900
+
+[[step]]
+id = "stop-dashboard"
+label = "停管理界面"
+on = ["dashboard"]
+action = "run"
+script = "remote/compose.sh"
+args = ["stop", "dashboard"]
+timeout = 300
+
+[[step]]
+id = "stop-proxy"
+label = "停 gRPC Proxy"
+on = ["grpc"]
+action = "run"
+script = "remote/compose.sh"
+args = ["stop", "proxy"]
+timeout = 300
+
+[[step]]
+id = "stop-broker"
+label = "停 broker"
+on = ["broker"]
+action = "run"
+script = "remote/compose.sh"
+args = ["stop", "broker"]
+timeout = 600
+
+[[step]]
+id = "stop-namesrv"
+label = "停 NameServer"
+on = ["namesrv"]
+action = "run"
+script = "remote/compose.sh"
+args = ["stop", "namesrv"]
+timeout = 300
+
+[[step]]
+id = "down-all"
+label = "移除容器"
+action = "run"
+script = "remote/compose.sh"
+args = ["down"]
+timeout = 300
+
+# ---------------- 命令 ----------------
+
+[[command]]
+id = "install"
+label = "安装"
+steps = ["inventory", "check", "prepare", "render", "apply", "pull", "up-namesrv", "wait-namesrv", "wait-controller", "up-broker", "wait-broker", "wait-groups", "setup-user", "up-proxy", "wait-proxy", "up-dashboard"]
+hint = "校验 → 检查 → 初始化 → 生成配置 → 分发 → 拉镜像 → 先起 NameServer（等 Controller 选主）→ 起 broker（等各组选主并同步）→ 建业务账号 → 启动 Proxy 和管理界面"
+
+[[command]]
+id = "reconfigure"
+label = "更新配置"
+steps = ["inventory", "render", "apply"]
+hint = "改了参数或节点后用：重新生成并分发配置。要再点「滚动重启」才生效"
+
+[[command]]
+id = "status"
+label = "状态"
+steps = ["status"]
+hint = "容器、Controller、各 broker 组的主和同步副本数、clusterList"
+
+[[command]]
+id = "restart"
+label = "滚动重启"
+steps = ["roll-namesrv", "roll-broker", "roll-proxy", "recreate-dashboard"]
+danger = true
+confirm = "会逐台重建容器：NameServer 先 follower 后 leader；broker 先从后主（主下线时 Controller 自动从同步副本里选出新主）；最后是 Proxy 和管理界面。开始重启 broker 前要求每个组的副本都已同步；每台之后等所在的组恢复同步才动下一台。确认继续？"
+
+[[command]]
+id = "smoke"
+label = "冒烟测试"
+steps = ["smoke"]
+hint = "建一个测试 topic，发 10 条消息再读回来核对，完成后删除"
+[[command.param]]
+key = "SMOKE_KEEP"
+label = "保留测试 topic"
+type = "bool"
+default = "false"
+hint = "测试完不删除"
+
+[[command]]
+id = "upgrade"
+label = "滚动升级"
+steps = ["roll-namesrv", "roll-broker", "roll-proxy", "recreate-dashboard"]
+hint = "输入新镜像，如 apache/rocketmq:5.3.3"
+danger = true
+confirm = "会按新镜像逐台重建 NameServer、broker、Proxy（顺序和滚动重启一样），每台恢复后才动下一台。升级前请先看官方升级说明。升级后记得把参数里的 RocketMQ 镜像也改成新版本，否则下次「更新配置」会回退。"
+[[command.param]]
+key = "IMAGE"
+label = "新镜像"
+type = "string"
+required = true
+pattern = "[A-Za-z0-9._/:@-]+"
+
+[[command]]
+id = "down"
+label = "停止集群"
+steps = ["stop-dashboard", "stop-proxy", "stop-broker", "stop-namesrv", "down-all"]
+danger = true
+confirm = "会停止整个 RocketMQ 集群（数据保留），所有生产者和消费者都会断开。确认继续？"

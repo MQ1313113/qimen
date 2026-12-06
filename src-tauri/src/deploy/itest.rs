@@ -611,9 +611,10 @@ async fn builtin_packs_reconfigure_through_the_engine() {
 
     // （包、这台节点的角色、角色字段、同步后部署目录里应该有的文件）
     type Case = (&'static str, &'static [&'static str], &'static [(&'static str, &'static str)], &'static [&'static str]);
-    let cases: [Case; 3] = [
+    let cases: [Case; 4] = [
         ("emqx", &["emqx"], &[], &["emqx/emqx.conf", "emqx/api_keys.txt", "docker-compose.yml", ".env", ".hardware"]),
         ("kafka", &["controller", "broker", "ui"], &[("node-id", "1"), ("rack", "az1")], &["kafka/server.properties", "kafka/start.sh", "kafka/admin.properties", "kafka/jmx_prometheus_javaagent.jar", "docker-compose.yml", ".env"]),
+        ("rocketmq", &["namesrv", "broker", "grpc", "dashboard"], &[("group", "broker-a")], &["rocketmq/namesrv.conf", "rocketmq/broker.conf", "rocketmq/rmq-proxy.json", "rocketmq/start.sh", "rocketmq/tools.yml", "dashboard/users.properties", "docker-compose.yml", ".env"]),
         ("clickhouse", &["ch", "keeper"], &[("shard", "1"), ("replica", "1"), ("keeper-id", "1")], &["clickhouse/config.d/cluster.xml", "clickhouse/users.d/users.xml", "keeper/keeper_config.xml", "docker-compose.yml", ".env", "sql/smoke_test.sql"]),
     ];
     for (id, roles, fields, files) in cases {
@@ -675,7 +676,7 @@ async fn builtin_packs_reconfigure_through_the_engine() {
         assert_eq!(ends.iter().map(|(s, _)| s.as_str()).collect::<Vec<_>>(), want, "{id}");
         assert!(ends.iter().all(|(_, ok)| *ok), "{id}: {ends:?}");
         // 被跳过的步骤只报一次结束，并带着「已跳过」的说明（曾经报两次，第二次把说明冲掉了）
-        if id != "kafka" {
+        if id != "kafka" && id != "rocketmq" {
             let skipped: Vec<Option<String>> = events.lock().unwrap().iter().filter_map(|e| if let Event::StepEnd { step, message, .. } = e { (step == "vip-check").then(|| message.clone()) } else { None }).collect();
             assert_eq!(skipped, [Some("这次的参数用不到这一步，已跳过".to_string())], "{id}");
         }
@@ -696,6 +697,23 @@ async fn builtin_packs_reconfigure_through_the_engine() {
                 // 没有入口节点：没有 haproxy，也没有端口池监听
                 assert!(!base.join("haproxy").exists() && !conf.contains("listeners.tcp.lb0"));
                 assert!(lines.iter().any(|l| l.contains("校验通过：EMQX 1 台（core 1），入口 0 台；种子节点 10.0.0.11")), "{lines:?}");
+            }
+            "rocketmq" => {
+                let conf = std::fs::read_to_string(base.join("rocketmq/broker.conf")).unwrap();
+                assert!(conf.contains("brokerName=broker-a") && conf.contains("brokerIP1=10.0.0.11") && conf.contains("namesrvAddr=10.0.0.11:9876"), "{}", &conf[..400.min(conf.len())]);
+                assert!(conf.contains("controllerAddr=10.0.0.11:9878") && conf.contains("enableControllerMode=true"));
+                // 8 核 16GB：broker 堆 = 内存的 25%
+                assert!(conf.contains("（8核 / 堆 4096MB）"), "{conf}");
+                assert!(conf.contains(&format!("initAuthenticationUser={{\"username\":\"rocketmq\",\"password\":\"{secret}\"}}")));
+                let ns = std::fs::read_to_string(base.join("rocketmq/namesrv.conf")).unwrap();
+                assert!(ns.contains("controllerDLegerPeers=n0-10.0.0.11:9878") && ns.contains("controllerDLegerSelfId=n0"), "{ns}");
+                let compose = std::fs::read_to_string(base.join("docker-compose.yml")).unwrap();
+                for svc in ["  namesrv:", "  broker:", "  proxy:", "  dashboard:"] {
+                    assert!(compose.contains(svc), "compose 里没有 {svc}");
+                }
+                assert!(lines.iter().any(|l| l.contains("校验通过：namesrv 1 台，broker 1 台（组：broker-a×1），grpc 1 台，dashboard 1 台")), "{lines:?}");
+                let calls = std::fs::read_to_string(&calls).unwrap();
+                assert!(calls.contains("chown -R 3000:3000") && calls.contains("chown -R 0:0"), "{calls}");
             }
             "kafka" => {
                 let conf = std::fs::read_to_string(base.join("kafka/server.properties")).unwrap();
