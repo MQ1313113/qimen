@@ -81,6 +81,13 @@ required = true
 pattern = "[A-Za-z0-9._/:@-]+"
 
 [[param]]
+key = "IMAGE_TAR"
+label = "离线镜像包"
+group = "镜像"
+type = "file"
+hint = "节点不能上网拉镜像时用：在能上网的机器上把上面几个镜像用 docker save 导出到同一个文件，在这里选它。选了之后安装和升级都不再联网拉镜像"
+
+[[param]]
 key = "DOCKER_REPO"
 label = "Docker 安装源"
 group = "镜像"
@@ -438,8 +445,24 @@ args = ["install", "--owner", "mq-cluster/rabbitmq/${CLUSTER_NAME}", "--vip", "$
 timeout = 120
 
 [[step]]
+id = "image-upload"
+label = "上传离线镜像包"
+action = "upload"
+file = "IMAGE_TAR"
+dest = "${BASE_DIR}/.images"
+timeout = 7200
+
+[[step]]
+id = "image-load"
+label = "从离线镜像包导入新镜像"
+action = "run"
+script = "remote/pull.sh"
+args = ["${IMAGE}"]
+timeout = 3600
+
+[[step]]
 id = "pull"
-label = "拉取镜像"
+label = "准备镜像（在线拉取，或从离线镜像包导入）"
 action = "run"
 script = "remote/pull.sh"
 timeout = 3600
@@ -610,7 +633,7 @@ timeout = 300
 [[command]]
 id = "install"
 label = "安装"
-steps = ["inventory", "check", "prepare", "render", "vip-check", "apply", "vip-install", "pull", "up-rabbit", "wait-rabbit", "wait-cluster", "post-up", "up-proxy", "vip-restart", "vip-release"]
+steps = ["inventory", "check", "prepare", "render", "vip-check", "apply", "vip-install", "image-upload", "pull", "up-rabbit", "wait-rabbit", "wait-cluster", "post-up", "up-proxy", "vip-restart", "vip-release"]
 hint = "校验 → 检查 → 初始化 → 生成配置 → 分发 → 拉镜像 → 启动各节点（自动组成集群）→ 等成员到齐 → 收尾 → 启动入口和 VIP"
 
 [[command]]
@@ -647,7 +670,7 @@ hint = "测试完不删除"
 [[command]]
 id = "upgrade"
 label = "滚动升级"
-steps = ["roll-rabbit", "enable-flags", "rebalance", "roll-proxy", "vip-restart", "vip-release"]
+steps = ["image-upload", "image-load", "roll-rabbit", "enable-flags", "rebalance", "roll-proxy", "vip-restart", "vip-release"]
 hint = "输入新镜像，如 rabbitmq:4.1.4-management"
 danger = true
 confirm = "会按新镜像逐台重建 RabbitMQ 容器（过程和滚动重启一样），全部完成后启用新版本的特性开关。跨大版本升级前请先看官方升级说明。升级后记得把参数里的 RabbitMQ 镜像也改成新版本，否则下次「更新配置」会回退。"

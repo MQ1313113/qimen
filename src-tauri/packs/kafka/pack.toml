@@ -99,6 +99,13 @@ required = true
 pattern = "[A-Za-z0-9._/:@-]+"
 
 [[param]]
+key = "IMAGE_TAR"
+label = "离线镜像包"
+group = "镜像"
+type = "file"
+hint = "节点不能上网拉镜像时用：在能上网的机器上把上面几个镜像用 docker save 导出到同一个文件，在这里选它。选了之后安装和升级都不再联网拉镜像"
+
+[[param]]
 key = "DOCKER_REPO"
 label = "Docker 安装源"
 group = "镜像"
@@ -432,8 +439,24 @@ script = "remote/apply.sh"
 timeout = 300
 
 [[step]]
+id = "image-upload"
+label = "上传离线镜像包"
+action = "upload"
+file = "IMAGE_TAR"
+dest = "${BASE_DIR}/.images"
+timeout = 7200
+
+[[step]]
+id = "image-load"
+label = "从离线镜像包导入新镜像"
+action = "run"
+script = "remote/pull.sh"
+args = ["${IMAGE}"]
+timeout = 3600
+
+[[step]]
 id = "pull"
-label = "拉取镜像"
+label = "准备镜像（在线拉取，或从离线镜像包导入）"
 action = "run"
 script = "remote/pull.sh"
 timeout = 3600
@@ -590,7 +613,7 @@ timeout = 300
 [[command]]
 id = "install"
 label = "安装"
-steps = ["inventory", "check", "prepare", "fetch-jmx", "render", "apply", "pull", "up-controller", "wait-controller", "up-broker", "wait-broker", "wait-quorum", "wait-registered", "grant-acl", "up-ui"]
+steps = ["inventory", "check", "prepare", "fetch-jmx", "render", "apply", "image-upload", "pull", "up-controller", "wait-controller", "up-broker", "wait-broker", "wait-quorum", "wait-registered", "grant-acl", "up-ui"]
 hint = "校验 → 检查 → 初始化 → 生成配置 → 分发 → 拉镜像 → 先起 controller、再起 broker → 等仲裁和注册 → 给业务账号授权 → 启动管理界面"
 
 [[command]]
@@ -627,7 +650,7 @@ hint = "测试完不删除"
 [[command]]
 id = "upgrade"
 label = "滚动升级"
-steps = ["roll-kafka"]
+steps = ["image-upload", "image-load", "roll-kafka"]
 hint = "输入新镜像，如 apache/kafka:4.1.1"
 danger = true
 confirm = "会按新镜像逐台重建 Kafka 容器（顺序和滚动重启一样），每台恢复后才动下一台。跨大版本升级前请先看官方升级说明。升级后记得把参数里的 Kafka 镜像也改成新版本，否则下次「更新配置」会回退。"

@@ -91,6 +91,13 @@ required = true
 pattern = "[A-Za-z0-9._/:@-]+"
 
 [[param]]
+key = "IMAGE_TAR"
+label = "离线镜像包"
+group = "镜像"
+type = "file"
+hint = "节点不能上网拉镜像时用：在能上网的机器上把上面几个镜像用 docker save 导出到同一个文件，在这里选它。选了之后安装和升级都不再联网拉镜像"
+
+[[param]]
 key = "DOCKER_REPO"
 label = "Docker 安装源"
 group = "镜像"
@@ -457,8 +464,24 @@ args = ["install", "--owner", "clickhouse-cluster/${CLUSTER_NAME}", "--vip", "${
 timeout = 120
 
 [[step]]
+id = "image-upload"
+label = "上传离线镜像包"
+action = "upload"
+file = "IMAGE_TAR"
+dest = "${BASE_DIR}/.images"
+timeout = 7200
+
+[[step]]
+id = "image-load"
+label = "从离线镜像包导入新镜像"
+action = "run"
+script = "remote/pull.sh"
+args = ["${IMAGE}"]
+timeout = 3600
+
+[[step]]
 id = "pull"
-label = "拉取镜像"
+label = "准备镜像（在线拉取，或从离线镜像包导入）"
 action = "run"
 script = "remote/pull.sh"
 timeout = 3600
@@ -651,7 +674,7 @@ timeout = 120
 [[command]]
 id = "install"
 label = "安装"
-steps = ["inventory", "check", "prepare", "render", "vip-check", "apply", "vip-install", "pull", "up-keeper", "wait-keeper", "up-ch", "wait-ch", "zk", "up-proxy", "vip-restart", "vip-release"]
+steps = ["inventory", "check", "prepare", "render", "vip-check", "apply", "vip-install", "image-upload", "pull", "up-keeper", "wait-keeper", "up-ch", "wait-ch", "zk", "up-proxy", "vip-restart", "vip-release"]
 hint = "校验 → 检查 → 初始化 → 生成配置 → 分发 → 拉镜像 → 按 Keeper → ClickHouse → HAProxy 启动"
 
 [[command]]
@@ -694,7 +717,7 @@ default = "false"
 [[command]]
 id = "upgrade-ch"
 label = "滚动升级 ClickHouse"
-steps = ["set-image-ch", "restart-ch"]
+steps = ["image-upload", "image-load", "set-image-ch", "restart-ch"]
 danger = true
 confirm = "会按新镜像逐台重建 ClickHouse 容器，每台恢复后才动下一台。升级后记得把参数里的 ClickHouse 镜像也改成新版本，否则下次安装会回退。"
 hint = "输入新镜像，如 clickhouse/clickhouse-server:25.8"
@@ -708,7 +731,7 @@ pattern = "[A-Za-z0-9._/:@-]+"
 [[command]]
 id = "upgrade-keeper"
 label = "滚动升级 Keeper"
-steps = ["set-image-keeper", "restart-keeper"]
+steps = ["image-upload", "image-load", "set-image-keeper", "restart-keeper"]
 danger = true
 confirm = "会按新镜像逐台重建 Keeper 容器（先 follower 后 leader），每台之后等多数派恢复。"
 hint = "输入新镜像，如 clickhouse/clickhouse-keeper:25.8"

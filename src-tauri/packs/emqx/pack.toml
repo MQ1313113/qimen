@@ -70,6 +70,13 @@ required = true
 pattern = "[A-Za-z0-9._/:@-]+"
 
 [[param]]
+key = "IMAGE_TAR"
+label = "离线镜像包"
+group = "镜像"
+type = "file"
+hint = "节点不能上网拉镜像时用：在能上网的机器上把上面几个镜像用 docker save 导出到同一个文件，在这里选它。选了之后安装和升级都不再联网拉镜像"
+
+[[param]]
 key = "DOCKER_REPO"
 label = "Docker 安装源"
 group = "镜像"
@@ -451,8 +458,24 @@ args = ["install", "--owner", "emqx-cluster/${CLUSTER_NAME}", "--vip", "${VIP}",
 timeout = 120
 
 [[step]]
+id = "image-upload"
+label = "上传离线镜像包"
+action = "upload"
+file = "IMAGE_TAR"
+dest = "${BASE_DIR}/.images"
+timeout = 7200
+
+[[step]]
+id = "image-load"
+label = "从离线镜像包导入新镜像"
+action = "run"
+script = "remote/pull.sh"
+args = ["${IMAGE}"]
+timeout = 3600
+
+[[step]]
 id = "pull"
-label = "拉取镜像"
+label = "准备镜像（在线拉取，或从离线镜像包导入）"
 action = "run"
 script = "remote/pull.sh"
 timeout = 3600
@@ -654,7 +677,7 @@ timeout = 300
 [[command]]
 id = "install"
 label = "安装"
-steps = ["inventory", "check", "prepare", "hw", "render", "vip-check", "apply", "vip-install", "pull", "up-seed", "wait-seed", "up-emqx", "wait-emqx", "wait-cluster", "setup-auth", "up-lb", "vip-restart", "vip-release", "lb-settle"]
+steps = ["inventory", "check", "prepare", "hw", "render", "vip-check", "apply", "vip-install", "image-upload", "pull", "up-seed", "wait-seed", "up-emqx", "wait-emqx", "wait-cluster", "setup-auth", "up-lb", "vip-restart", "vip-release", "lb-settle"]
 hint = "校验 → 检查 → 初始化 → 生成配置 → 分发 → 拉镜像 → 先起种子节点、再起其余节点 → 组建集群 → 建账号 → 启动入口"
 
 [[command]]
@@ -685,7 +708,7 @@ hint = "跨节点消息同步、MQTT 登录（经入口和各节点直连）、H
 [[command]]
 id = "upgrade"
 label = "滚动升级"
-steps = ["roll-emqx"]
+steps = ["image-upload", "image-load", "roll-emqx"]
 danger = true
 confirm = "会按新镜像逐台重建 EMQX 容器，每台重新入群后才动下一台。跨小版本升级前请先看官方升级说明，确认支持滚动升级。升级后记得把参数里的 EMQX 镜像也改成新版本，否则下次「更新配置」会回退。"
 hint = "输入新镜像，如 emqx/emqx:5.8.9"
