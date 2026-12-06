@@ -1,7 +1,7 @@
 # Kafka 高可用集群（KRaft 模式，无 ZooKeeper；Docker Compose 部署）
 #
 # 由原来的 cluster/mq-cluster（./mq.sh kafka）迁移而来。原来三个产品共用一个入口，这里拆成各自独立的包。
-# 和原脚本的对应关系、还没有做到的地方（TLS、离线镜像）见 README.md。
+# 和原脚本的对应关系、还没有做到的地方见 README.md。
 
 [pack]
 id = "kafka"
@@ -250,6 +250,35 @@ hint = "单机集群时，别的机器上的应用经「服务器地址:这个�
 
 # 每个节点自己的对外端口：由部署方式的预设填（见文件末尾），表单里不出现
 [[param]]
+key = "TLS_CERT"
+label = "TLS 证书"
+group = "TLS 加密接入"
+type = "file"
+hint = "你自己的证书（PEM 格式，常叫 fullchain.pem 或 xxx.pem / xxx.crt）。选了它就打开加密：客户端用 SASL_SSL 连同一个端口（9092）。公共机构签的证书要用带中间证书的那份。不选 = 不开 TLS"
+
+[[param]]
+key = "TLS_KEY"
+label = "证书的私钥"
+group = "TLS 加密接入"
+type = "file"
+hint = "和证书配对的私钥（PEM 格式，常叫 privkey.pem 或 xxx.key），不能带口令。和证书要一起选"
+
+[[param]]
+key = "TLS_CA"
+label = "CA 证书"
+group = "TLS 加密接入"
+type = "file"
+hint = "一般不用选。选了就用它验证客户端和节点之间的证书；不选时用证书文件本身（里面带着中间证书）"
+
+[[param]]
+key = "TLS_VERIFY_HOSTNAME"
+label = "校验证书里的主机名"
+group = "TLS 加密接入"
+type = "bool"
+default = "true"
+hint = "一张证书给所有节点用时，证书里通常只有域名、没有各节点的内网地址，而 Kafka 节点之间是按节点地址互连的——这时要关掉，否则集群起不来（加密和 CA 校验照旧）。证书里写了每台节点的地址时可以开着"
+
+[[param]]
 key = "EXTERNAL_PORT"
 label = "本节点的对外端口"
 group = "端口"
@@ -489,6 +518,39 @@ args = ["net"]
 timeout = 120
 
 [[step]]
+id = "cert-upload"
+label = "上传 TLS 证书"
+action = "upload"
+file = "TLS_CERT"
+dest = "${BASE_DIR}/.certs/cert"
+timeout = 300
+
+[[step]]
+id = "key-upload"
+label = "上传证书的私钥"
+on = ["broker", "controller"]
+action = "upload"
+file = "TLS_KEY"
+dest = "${BASE_DIR}/.certs/key"
+timeout = 300
+
+[[step]]
+id = "ca-upload"
+label = "上传 CA 证书"
+action = "upload"
+file = "TLS_CA"
+dest = "${BASE_DIR}/.certs/ca"
+timeout = 300
+
+[[step]]
+id = "certs"
+label = "检查 TLS 证书（格式、有没有过期、和私钥配不配）"
+on = ["broker", "controller"]
+action = "run"
+script = "remote/certs.sh"
+timeout = 120
+
+[[step]]
 id = "render"
 label = "在本机生成配置"
 action = "run"
@@ -686,14 +748,14 @@ timeout = 300
 [[command]]
 id = "install"
 label = "安装"
-steps = ["inventory", "check", "prepare", "local-net", "fetch-jmx", "render", "localize", "apply", "image-upload", "pull", "up-controller", "wait-controller", "up-broker", "wait-broker", "wait-quorum", "wait-registered", "grant-acl", "up-ui"]
+steps = ["inventory", "check", "prepare", "local-net", "fetch-jmx", "cert-upload", "key-upload", "ca-upload", "certs", "render", "localize", "apply", "image-upload", "pull", "up-controller", "wait-controller", "up-broker", "wait-broker", "wait-quorum", "wait-registered", "grant-acl", "up-ui"]
 checkConflicts = true
 hint = "校验 → 检查 → 初始化 → 生成配置 → 分发 → 拉镜像 → 先起 controller、再起 broker → 等仲裁和注册 → 给业务账号授权 → 启动管理界面"
 
 [[command]]
 id = "reconfigure"
 label = "更新配置"
-steps = ["inventory", "fetch-jmx", "render", "localize", "apply"]
+steps = ["inventory", "fetch-jmx", "cert-upload", "key-upload", "ca-upload", "certs", "render", "localize", "apply"]
 hint = "改了参数或节点后用：重新生成并分发配置。要再点「滚动重启」才生效"
 
 [[command]]

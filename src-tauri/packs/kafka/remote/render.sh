@@ -16,8 +16,33 @@ for v in CLUSTER_NAME CLUSTER_ID BASE_DIR DATA_DIR TZ_NAME MEM_SHARE KAFKA_IMAGE
   need "$v"
 done
 : "${DEFAULT_PARTITIONS:=}" "${BROKER_HEAP_MB:=}" "${CONTROLLER_HEAP_MB:=}" "${METRICS_ENABLE:=true}"
-# TLS 这一版还不支持：证书要在本机签发再传到节点，引擎还没有「附件」。这里恒为 0
+# TLS（SASL_SSL）：用户自己提供证书，引擎把它们传到 <部署目录>/.certs/{cert,key,ca}/ 下（文件名不变）。
+# 选了证书 = 打开 TLS；`certs.sh` 那一步已经检查过它们能用。
+# （原脚本是在控制机上给每台节点各签一张证书；现在所有节点用同一张用户给的证书。）
+: "${TLS_CERT:=}" "${TLS_KEY:=}" "${TLS_CA:=}" "${TLS_VERIFY_HOSTNAME:=true}"
 TLS_ENABLE=0
+if [ -n "$TLS_CERT" ]; then TLS_ENABLE=1; fi
+# 客户端 / 节点之间校不校验证书里的主机名。一张证书给所有节点用时，证书里通常只有域名、没有各节点的地址，
+# 而 Kafka 的节点之间是按节点地址互连的——这时要关掉（加密和 CA 校验照旧，只是不比对名字）
+ENDPOINT_ID=https
+case "$TLS_VERIFY_HOSTNAME" in false | no | 0) ENDPOINT_ID="" ;; esac
+# tls_node <主机> <输出目录>：把用户的文件放成 node.crt / node.key / ca.crt，再拼出 Kafka 的 PEM keystore（node.pem）
+tls_node() {
+  [ "$TLS_ENABLE" = 1 ] || return 0
+  local dest=$2 src="${BASE_DIR%/}/.certs"
+  [ -n "$TLS_KEY" ] || die "选了证书却没有选私钥"
+  { [ -s "$src/cert/$TLS_CERT" ] && [ -s "$src/key/$TLS_KEY" ]; } || die "节点上找不到传上来的证书或私钥（${src}）"
+  if [ -n "$TLS_CA" ] && [ ! -s "$src/ca/$TLS_CA" ]; then die "节点上找不到传上来的 CA 证书（${src}/ca）"; fi
+  mkdir -p "$dest"
+  ( umask 077
+    cat "$src/cert/$TLS_CERT" >"$dest/node.crt"
+    cat "$src/key/$TLS_KEY" >"$dest/node.key"
+    if [ -n "$TLS_CA" ]; then cat "$src/ca/$TLS_CA" >"$dest/ca.crt"; else cat "$src/cert/$TLS_CERT" >"$dest/ca.crt"; fi
+    # PEM 格式的 keystore = 私钥 + 证书链；证书文件里本身就带中间证书
+    cat "$dest/node.key" "$dest/node.crt" >"$dest/node.pem"
+    if [ -n "$TLS_CA" ]; then cat "$dest/ca.crt" >>"$dest/node.pem"; fi )
+  chmod 644 "$dest/ca.crt"
+}
 P_NAME=kafka
 
 # ---- 节点清单（每行「内网IP SSH端口 角色 node_id 机架」，不适用写 -）----
@@ -82,6 +107,11 @@ security.protocol=$(kafka_proto)
 sasl.mechanism=SCRAM-SHA-512
 sasl.jaas.config=$(jaas_scram "$1" "$2")
 EOF
+  if [ "$TLS_ENABLE" = 1 ]; then
+    echo "ssl.truststore.type=PEM"
+    echo "ssl.truststore.location=/etc/kafka/mq/tls/ca.crt"
+    if [ -z "$ENDPOINT_ID" ]; then echo "ssl.endpoint.identification.algorithm="; fi
+  fi
 }
 
 render_server_properties() {
@@ -136,6 +166,16 @@ authorizer.class.name=org.apache.kafka.metadata.authorizer.StandardAuthorizer
 super.users=User:$ADMIN_USER
 allow.everyone.if.no.acl.found=false
 EOF
+    if [ "$TLS_ENABLE" = 1 ]; then
+      cat <<EOF
+ssl.keystore.type=PEM
+ssl.keystore.location=/etc/kafka/mq/tls/node.pem
+ssl.truststore.type=PEM
+ssl.truststore.location=/etc/kafka/mq/tls/ca.crt
+ssl.endpoint.identification.algorithm=$ENDPOINT_ID
+ssl.enabled.protocols=TLSv1.3,TLSv1.2
+EOF
+    fi
     cat <<EOF
 
 ############################ 高可用 ############################
@@ -326,6 +366,15 @@ EOF
       KAFKA_CLUSTERS_0_PROPERTIES_SASL_JAAS_CONFIG: '$jaas'
       JAVA_OPTS: "-Xms512m -Xmx1g"
 EOF
+      if [ "$TLS_ENABLE" = 1 ]; then
+        cat <<'EOF'
+      KAFKA_CLUSTERS_0_PROPERTIES_SSL_TRUSTSTORE_TYPE: PEM
+      KAFKA_CLUSTERS_0_PROPERTIES_SSL_TRUSTSTORE_LOCATION: /mq-public/ca.crt
+    volumes:
+      - ./public:/mq-public:ro
+EOF
+        if [ -z "$ENDPOINT_ID" ]; then echo '      KAFKA_CLUSTERS_0_PROPERTIES_SSL_ENDPOINT_IDENTIFICATION_ALGORITHM: ""'; fi
+      fi
       echo
       cat <<EOF
   kafka-exporter:
@@ -343,6 +392,16 @@ EOF
       - --sasl.password=$ADMIN_PASSWORD
       - --web.listen-address=:$KAFKA_EXPORTER_PORT
 EOF
+      if [ "$TLS_ENABLE" = 1 ]; then
+        echo "      - --tls.enabled"
+        echo "      - --tls.ca-file=/mq-public/ca.crt"
+        # 不校验主机名时，监控也照做：它连的是各节点的地址，证书里不一定有
+        if [ -z "$ENDPOINT_ID" ]; then echo "      - --tls.insecure-skip-tls-verify"; fi
+        cat <<'EOF'
+    volumes:
+      - ./public:/mq-public:ro
+EOF
+      fi
       echo
     fi
   } >"$out/docker-compose.yml"
@@ -393,6 +452,12 @@ if [ "$b" = 1 ] || [ "$c" = 1 ]; then
   render_server_properties "$SELF" "$OUT" "$b" "$c"
   render_start_script "$OUT" "$c"
   render_jmx "$OUT"
+  tls_node "${N_HOST[$SELF]}" "$OUT/kafka/tls"
+fi
+# 管理界面也要能验证书：把 CA 放进它挂载的 public 目录（没有单独给 CA 时用证书文件本身）
+if has_role "$SELF" ui && [ "$TLS_ENABLE" = 1 ]; then
+  mkdir -p "$OUT/public"
+  if [ -n "$TLS_CA" ]; then cat "${BASE_DIR%/}/.certs/ca/$TLS_CA" >"$OUT/public/ca.crt"; else cat "${BASE_DIR%/}/.certs/cert/$TLS_CERT" >"$OUT/public/ca.crt"; fi
 fi
 render_compose_kafka "$SELF" "$OUT" "$b" "$c"
 echo "$cores $mem" >"$OUT/.hardware"

@@ -61,6 +61,13 @@ if [ -n "$san" ]; then
   echo "适用于：${san}"
   echo "（客户端连接时填的域名或 IP 要在这里面，否则客户端会报证书名字不符）"
 fi
+if is_yes "${TLS_VERIFY_HOSTNAME:-}" && [ -n "${QIMEN_NODE_HOST:-}" ]; then
+  # 节点之间也校验证书名字（Kafka）：证书里没有这个地址，集群就起不来
+  h=$QIMEN_NODE_HOST
+  if ! printf '%s\n' "$san" | sed 's/, */\n/g' | grep -qxF -e "IP Address:$h" -e "DNS:$h"; then
+    echo "[WARN] 证书不覆盖这台节点的地址 ${h}：节点之间也校验证书名字，集群可能起不来。证书要覆盖每台节点的地址，或者把「校验证书里的主机名」关掉"
+  fi
+fi
 if ! openssl x509 -in "$cert" -noout -checkend 0 >/dev/null 2>&1; then
   bad "证书已经过期（${end}）"
 elif ! openssl x509 -in "$cert" -noout -checkend 2592000 >/dev/null 2>&1; then

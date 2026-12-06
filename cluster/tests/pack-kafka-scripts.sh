@@ -103,7 +103,8 @@ base_env() {
   export REPLICATION_FACTOR=3 MIN_INSYNC_REPLICAS=2 METRICS_ENABLE=true JMX_AGENT_VERSION=1.0.1
   export QIMEN_NODES="$SPLIT" QIMEN_NODE_HOST=10.0.0.21 QIMEN_NODE_ROLES=broker
   unset FAKE_CONTAINER FAKE_HEALTH FAKE_URP FAKE_URP_FAIL FAKE_QUORUM_FAIL FAKE_QUORUM_SHORT FAKE_LAG FAKE_LEADER FAKE_LEADER_FAIL \
-    FAKE_API_FAIL FAKE_REGISTERED FAKE_ACL_RC FAKE_CONSUMED FAKE_CURL_FAIL IMAGE SMOKE_KEEP
+    FAKE_API_FAIL FAKE_REGISTERED FAKE_ACL_RC FAKE_CONSUMED FAKE_CURL_FAIL IMAGE SMOKE_KEEP \
+    TLS_CERT TLS_KEY TLS_CA TLS_VERIFY_HOSTNAME
   rm -rf "$TMP/base"; mkdir -p "$TMP/base"; rm -f "$STATE"/*; : >"$CALLS"
 }
 # 标准输入给空的：引擎执行节点脚本时就是这样，脚本不该等着读它
@@ -252,6 +253,51 @@ expect "broker：数据目录 + broker 端口 + 监控端口" 0 "product=kafka d
 expect "controller 兼 broker 兼 ui：端口都放行" 0 "ports=[7071 8080 9092 9093 9308 ]" with $(as 10.0.0.13 controller,broker,ui) prep_vars
 expect "只跑管理界面：没有数据目录" 0 "dirs=[] ports=[8080 9308 ]" with $(as 10.0.0.31 ui) prep_vars
 expect "关掉监控就不放行监控端口" 0 "ports=[9093 ]" with $(as 10.0.0.11 controller) METRICS_ENABLE=false prep_vars
+
+echo "== TLS 证书（用户自己提供的） =="
+EMQX_PACK="$(cd "$(dirname "$0")/../.." && pwd)/src-tauri/packs/emqx"
+cmp -s "$PACK/remote/certs.sh" "$EMQX_PACK/remote/certs.sh" && ok "检查证书的脚本和 EMQX 包里的一字不差（它的用例在 pack-emqx-scripts.sh 里）" || bad "remote/certs.sh 和 EMQX 包里的不一样（几个包要一起改）"
+base_env
+expect "选了证书没选私钥" 1 "选了 TLS 证书却没有选私钥" with TLS_CERT=a.crt 'run remote/check-inventory.sh'
+expect "只选了私钥" 1 "却没有选 TLS 证书" with TLS_KEY=a.key 'run remote/check-inventory.sh'
+expect "证书和私钥都选了：通过" 0 "" with TLS_CERT=a.crt TLS_KEY=a.key 'run remote/check-inventory.sh'
+awk '/^id = "key-upload"$/{f=1; next} f && /^id = /{exit} f && /^on = /{print; exit}' "$PACK/pack.toml" | grep -q '\["broker", "controller"\]' && ok "私钥只传到 broker / controller 节点（管理界面只拿 CA）" || bad "私钥上传的范围不对"
+for c in install reconfigure; do
+  awk -v c="$c" '$0 == "id = \"" c "\"" {f=1} f && /^steps = /{print; exit}' "$PACK/pack.toml" | grep -q '"cert-upload", "key-upload", "ca-upload", "certs", "render"' && ok "${c}：先传证书、检查，再生成配置" || bad "${c} 的步骤里证书没有排在生成配置之前"
+done
+
+if command -v openssl >/dev/null 2>&1; then
+  # 证书里写的是什么地址，决定「节点之间校验证书名字」会不会出问题
+  C="$TMP/pki"; mkdir -p "$C" "$TMP/base/.certs/cert" "$TMP/base/.certs/key"
+  openssl req -newkey rsa:2048 -nodes -keyout "$C/mqtt.key" -out "$C/mqtt.csr" -subj "/CN=mqtt.example.com" >/dev/null 2>&1
+  printf 'subjectAltName=DNS:mqtt.example.com,IP:10.0.0.100\n' >"$C/mqtt.ext"
+  openssl x509 -req -in "$C/mqtt.csr" -signkey "$C/mqtt.key" -days 365 -extfile "$C/mqtt.ext" -out "$C/mqtt.crt" >/dev/null 2>&1
+  printf 'subjectAltName=DNS:mqtt.example.com,IP:10.0.0.21,IP:10.0.0.22\n' >"$C/all.ext"
+  openssl x509 -req -in "$C/mqtt.csr" -signkey "$C/mqtt.key" -days 365 -extfile "$C/all.ext" -out "$C/all.crt" >/dev/null 2>&1
+  cp "$C/mqtt.crt" "$TMP/base/.certs/cert/"; cp "$C/all.crt" "$TMP/base/.certs/cert/"; cp "$C/mqtt.key" "$TMP/base/.certs/key/"
+  out=$(with TLS_CERT=mqtt.crt TLS_KEY=mqtt.key TLS_VERIFY_HOSTNAME=true QIMEN_NODE_HOST=10.0.0.21 'run remote/certs.sh' 2>&1); rc=$?
+  [ "$rc" = 0 ] && printf '%s' "$out" | grep -q "证书不覆盖这台节点的地址 10.0.0.21" && ok "节点地址不在证书的适用名单里：提醒（校验开着时集群可能起不来）" || bad "没有提醒证书不覆盖节点地址（退出码 ${rc}）：${out}"
+  out=$(with TLS_CERT=all.crt TLS_KEY=mqtt.key TLS_VERIFY_HOSTNAME=true QIMEN_NODE_HOST=10.0.0.21 'run remote/certs.sh' 2>&1)
+  printf '%s' "$out" | grep -q "证书不覆盖" && bad "地址在证书里时不该提醒：${out}" || ok "地址在证书里：不提醒"
+  out=$(with TLS_CERT=mqtt.crt TLS_KEY=mqtt.key TLS_VERIFY_HOSTNAME=false QIMEN_NODE_HOST=10.0.0.21 'run remote/certs.sh' 2>&1)
+  printf '%s' "$out" | grep -q "证书不覆盖" && bad "关掉主机名校验时不该提醒：${out}" || ok "关掉主机名校验：不提醒"
+  # 前缀相同的地址不算（10.0.0.1 不能因为证书里有 10.0.0.11、10.0.0.100 就算覆盖）
+  out=$(with TLS_CERT=mqtt.crt TLS_KEY=mqtt.key TLS_VERIFY_HOSTNAME=true QIMEN_NODE_HOST=10.0.0.1 'run remote/certs.sh' 2>&1)
+  printf '%s' "$out" | grep -q "证书不覆盖这台节点的地址 10.0.0.1" && ok "只按完整地址比（10.0.0.1 不算被 10.0.0.100 覆盖）" || bad "地址匹配不严：${out}"
+else
+  echo "  [跳过] 本机没有 openssl，证书提醒的用例没有跑"
+fi
+
+base_env
+mkdir -p "$TMP/base/kafka/tls" "$TMP/base/public"; echo OLDKEY >"$TMP/base/kafka/tls/node.key"; echo OLDCA >"$TMP/base/public/ca.crt"
+mkdir -p "$TMP/base/.incoming/kafka"; echo "x: 1" >"$TMP/base/.incoming/docker-compose.yml"; echo "A=1" >"$TMP/base/.incoming/.env"; echo conf >"$TMP/base/.incoming/kafka/server.properties"
+expect "这次的配置不带证书（TLS 关了）" 0 "配置已同步" run remote/apply.sh
+[ ! -e "$TMP/base/kafka/tls" ] && [ ! -e "$TMP/base/public" ] && ok "以前放进去的证书、私钥和公开的 CA 清掉了" || bad "TLS 关掉之后旧私钥还留在节点上"
+mkdir -p "$TMP/base/.incoming/kafka/tls" "$TMP/base/.incoming/public"; echo NEWKEY >"$TMP/base/.incoming/kafka/tls/node.key"; echo NEWCA >"$TMP/base/.incoming/public/ca.crt"
+echo "x: 1" >"$TMP/base/.incoming/docker-compose.yml"; echo "A=1" >"$TMP/base/.incoming/.env"
+expect "这次的配置带证书" 0 "配置已同步" run remote/apply.sh
+[ "$(cat "$TMP/base/kafka/tls/node.key")" = NEWKEY ] && [ "$(stat -f %Lp "$TMP/base/kafka/tls/node.key" 2>/dev/null || stat -c %a "$TMP/base/kafka/tls/node.key")" = 600 ] && ok "证书放进部署目录，别人读不了" || bad "证书没有放好或者权限不对"
+[ "$(cat "$TMP/base/public/ca.crt")" = NEWCA ] && [ "$(stat -f %Lp "$TMP/base/public/ca.crt" 2>/dev/null || stat -c %a "$TMP/base/public/ca.crt")" = 644 ] && ok "公开的 CA 谁都能读（管理界面要用）" || bad "公开的 CA 不对"
 
 echo
 if [ "$failn" -eq 0 ]; then

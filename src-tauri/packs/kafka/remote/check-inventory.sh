@@ -19,6 +19,7 @@ my_role() { case ",${QIMEN_NODE_ROLES:-}," in *",$1,"*) return 0 ;; esac; return
 idx_with_role() { local i out=""; for ((i = 0; i < NODE_COUNT; i++)); do has_role "$i" "$1" && out="$out $i"; done; echo "$out"; }
 count_role() { local a; a=$(idx_with_role "$1"); set -- $a; echo $#; }
 hosts_with_role() { local role=$1 port=$2 sep=${3:-,} i out=""; for i in $(idx_with_role "$role"); do out="$out${out:+$sep}${N_HOST[$i]}:$port"; done; echo "$out"; }
+is_on() { case "${1:-}" in yes | y | true | 1) return 0 ;; esac; return 1; }
 is_uint() { case "$1" in ''|*[!0-9]*) return 1 ;; esac; return 0; }
 is_yes() { case "${1:-}" in yes|y|true|1) return 0 ;; esac; return 1; }
 clamp() { local v=$1 lo=$2 hi=$3; [ "$v" -lt "$lo" ] && v=$lo; [ "$v" -gt "$hi" ] && v=$hi; echo "$v"; }
@@ -29,6 +30,9 @@ SELF=""
 for ((i = 0; i < NODE_COUNT; i++)); do [ "${N_HOST[$i]}" = "${QIMEN_NODE_HOST:-}" ] && { SELF=$i; break; }; done
 my_nid() { [ -n "$SELF" ] && echo "${N_A1[$SELF]}"; }
 [ "$NODE_COUNT" -gt 0 ] || die "节点清单为空"
+# TLS：证书和私钥要一起选；关掉主机名校验时要有证书（不然没有意义）
+if [ -n "${TLS_CERT:-}" ] && [ -z "${TLS_KEY:-}" ]; then bad "选了 TLS 证书却没有选私钥：两样要一起选"; fi
+if [ -z "${TLS_CERT:-}" ] && { [ -n "${TLS_KEY:-}" ] || [ -n "${TLS_CA:-}" ]; }; then bad "选了私钥或 CA 证书，却没有选 TLS 证书"; fi
 cc=0 bc=0 uc=0 combined=""
 for ((i = 0; i < NODE_COUNT; i++)); do
   h=${N_HOST[$i]}
