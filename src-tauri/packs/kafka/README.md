@@ -63,3 +63,11 @@
 - `remote/node-prepare.sh`：装 Docker、内核调优、时间同步、目录、防火墙（原样复用，参数改为从环境变量算）
 - `remote/fetch-jmx.sh`、`apply.sh`、`grant-acl.sh`、`recreate-kafka.sh`、`stop-broker.sh`、`status.sh`、`smoke.sh`、`check-*.sh`、`compose.sh`、`pull.sh`
 - `probe/kafka-healthy.sh`、`quorum.sh`、`registered.sh`、`rolling-ready.sh`、`recovered.sh`、`identity.sh`
+
+## 部署方式
+
+新建部署时选。选了之后不能改（要换就新建一个部署）。
+
+- **单节点**：一台服务器上 controller 和 broker 合在一个进程里，带管理界面；副本数自动降为 1。
+- **单机集群**：还不支持（一台服务器上只能放一个 Kafka 节点）。
+- **多机集群**：自己挑服务器、指派角色。

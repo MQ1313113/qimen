@@ -95,6 +95,10 @@ const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (deploy_id, key)
     );
     "#,
+    // v6：部署方式（single 单节点 / local 单机集群 / cluster 多机集群）。已有的部署都是多机集群
+    r#"
+    ALTER TABLE deployments ADD COLUMN layout TEXT NOT NULL DEFAULT 'cluster';
+    "#,
 ];
 
 pub const LATEST: i64 = MIGRATIONS.len() as i64;

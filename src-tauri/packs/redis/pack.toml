@@ -73,6 +73,14 @@ max = 55535
 hint = "每台主机上的实例端口从这里递增；节点间通信另占「端口 + 10000」"
 
 [[param]]
+key = "STANDALONE"
+label = "单机版（不是 Cluster）"
+group = "拓扑"
+type = "bool"
+default = "false"
+hint = "由部署方式决定：选「单节点」时装的是一个普通的单机版 Redis，上面的分片数、从节点数都不起作用"
+
+[[param]]
 key = "ALLOW_NON_HA"
 label = "允许不满足高可用的拓扑"
 group = "拓扑"
@@ -469,3 +477,33 @@ label = "同时删除数据"
 type = "bool"
 default = "false"
 hint = "连数据目录一起删，不可恢复"
+
+# ---------------- 部署方式 ----------------
+# single = 单节点（一台服务器、一个节点）；local = 单机集群（一台服务器上起一整套集群）；cluster = 多机集群。
+# 前两种用户只挑一台服务器，角色和字段照这里的预设来；[layout.params] 里的参数在这种方式下固定，表单里不让填。
+
+[[layout]]
+id = "single"
+label = "单节点"
+hint = "一台服务器上一个普通的单机版 Redis（不是 Cluster）。没有副本；适合开发、测试，或者不需要分片的小场景"
+[layout.params]
+STANDALONE = "true"
+[[layout.node]]
+roles = ["redis"]
+
+[[layout]]
+id = "local"
+label = "单机集群"
+hint = "一台服务器上起一整套 Redis Cluster（默认 3 主 3 从，端口从起始端口递增）。实例挂了能自动故障转移，但防不了整台机器出问题；内存按实例数平分"
+[layout.params]
+ALLOW_NON_HA = "true"
+STANDALONE = "false"
+[[layout.node]]
+roles = ["redis"]
+
+[[layout]]
+id = "cluster"
+label = "多机集群"
+hint = "自己挑服务器、指派角色。至少 3 台主机才能做到任意一台宕机不影响服务"
+[layout.params]
+STANDALONE = "false"

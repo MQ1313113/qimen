@@ -7,6 +7,7 @@
 //!
 //! 业务逻辑都是普通函数（集成测试直接调），`#[tauri::command]` 只是薄封装。
 
+pub mod history;
 pub mod pack;
 pub mod runner;
 pub mod transport;
@@ -76,6 +77,8 @@ pub struct DeployManager {
     user_dir: PathBuf,
     /// 正在执行命令的部署（部署 ID → 这次执行）。同一个部署同时只跑一条命令
     runs: Arc<Mutex<HashMap<String, ActiveRun>>>,
+    /// 执行记录放在哪（`<数据目录>/deploy-runs`）；没配就不记录
+    history_dir: Option<PathBuf>,
 }
 
 /// 占着「这个部署正在执行」的位置；丢弃时让出
@@ -94,7 +97,22 @@ impl Drop for RunGuard {
 
 impl DeployManager {
     pub fn new(builtin_dir: PathBuf, user_dir: PathBuf) -> Self {
-        Self { builtin_dir, user_dir, runs: Default::default() }
+        Self { builtin_dir, user_dir, runs: Default::default(), history_dir: None }
+    }
+
+    /// 把每次执行的过程记到这个目录下（见 `history`）
+    pub fn with_history(mut self, dir: PathBuf) -> Self {
+        self.history_dir = Some(dir);
+        self
+    }
+
+    pub fn history_dir(&self) -> Option<&Path> {
+        self.history_dir.as_deref()
+    }
+
+    /// 这个部署正在执行的那一次的 ID
+    fn running_run(&self, deploy_id: &str) -> Option<String> {
+        self.runs.lock().ok()?.get(deploy_id).map(|r| r.run_id.clone())
     }
 
     fn scan(dir: &Path, builtin: bool, out: &mut Vec<PackEntry>) {
@@ -209,6 +227,21 @@ pub fn save(state: &AppState, mgr: &DeployManager, id: Option<&str>, mut input: 
     }
     let pack = mgr.pack(&input.pack_id)?;
     let mut errs = Vec::new();
+    // 部署方式：包得认；单节点 / 单机集群只挑一台服务器，角色和字段照包里的预设来（用户填的不算）
+    if !pack.has_layout(&input.layout) {
+        errs.push(format!("部署包「{}」不支持部署方式 {}", pack.meta.name, input.layout));
+    }
+    if let Some(layout) = pack.layout(&input.layout).filter(|l| !l.nodes.is_empty()) {
+        if input.nodes.len() > layout.nodes.len() {
+            errs.push(format!("「{}」只用一台服务器，现在选了 {} 台", layout.label, input.nodes.len()));
+        }
+        for (node, preset) in input.nodes.iter_mut().zip(&layout.nodes) {
+            node.roles = preset.roles.clone();
+            node.fields = preset.fields.clone();
+        }
+        // 这种方式下固定的参数不存（执行时以包里的为准）：以后包里改了固定值，老部署跟着走
+        input.params.retain(|k, _| !layout.params.contains_key(k));
+    }
     for (k, v) in &input.params {
         match global_param(&pack, k) {
             None => errs.push(format!("这个包没有参数 {k}")),
@@ -326,13 +359,25 @@ pub fn prepare(state: &AppState, mgr: &DeployManager, deploy_id: &str, command: 
             None => errs.push(format!("这条命令没有参数 {k}")),
         }
     }
-    let params = match pack.resolve_params(command, &input) {
+    // 这种部署方式下固定的参数：以包里写的为准
+    let layout = pack.layout(&deployment.layout);
+    if !pack.has_layout(&deployment.layout) {
+        errs.push(format!("部署包「{}」现在不支持这个部署当初选的部署方式（{}）", pack.meta.name, deployment.layout));
+    }
+    if let Some(l) = layout {
+        for (k, v) in &l.params {
+            input.insert(k.clone(), v.clone());
+        }
+    }
+    let mut params = match pack.resolve_params(command, &input) {
         Ok(p) => p,
         Err(e) => {
             errs.extend(e);
             Vec::new()
         }
     };
+    // 告诉节点脚本这是哪种部署方式（single / local / cluster）
+    params.push(("QIMEN_LAYOUT".to_string(), deployment.layout.clone()));
 
     // 这条命令要上传的文件：本机上得有，而且是个普通文件（没选的不查，那一步会跳过）
     if let Some(c) = cmd {
@@ -431,6 +476,37 @@ pub async fn run(state: &AppState, mgr: &DeployManager, known_hosts: Arc<KnownHo
 pub async fn execute(mgr: &DeployManager, known_hosts: Arc<KnownHosts>, asker: Arc<dyn Asker>, prepared: Prepared, req: &RunRequest, emit: Emit) -> AppResult<()> {
     let cancel = CancellationToken::new();
     let _guard = mgr.begin(&req.deploy_id, &req.run_id, cancel.clone())?;
+
+    // 执行记录：送给界面的每个事件同时记到本机文件里。先统一打码，文件和界面拿到的是同一份
+    let secrets: Vec<String> = {
+        let keys = prepared.pack.secret_keys();
+        let mut v: Vec<String> = prepared.params.iter().filter(|(k, v)| keys.contains(k.as_str()) && !v.is_empty()).map(|(_, v)| v.clone()).collect();
+        v.sort_by_key(|s| std::cmp::Reverse(s.len()));
+        v
+    };
+    let recorder = Arc::new(history::Recorder::start(
+        mgr.history_dir(),
+        &history::Meta {
+            run_id: req.run_id.clone(),
+            deploy_id: req.deploy_id.clone(),
+            deployment: prepared.deployment.name.clone(),
+            pack: prepared.pack.meta.id.clone(),
+            pack_version: prepared.pack.meta.version.clone(),
+            command: req.command.clone(),
+            label: prepared.pack.command(&req.command).map(|c| c.label.clone()).unwrap_or_else(|| req.command.clone()),
+            force: req.force,
+            nodes: prepared.nodes.iter().map(|n| history::MetaNode { id: n.id.clone(), name: n.name.clone(), host: n.host.clone() }).collect(),
+            started_at: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0),
+        },
+    ));
+    let emit: Emit = {
+        let (inner, rec, secrets) = (emit, recorder.clone(), secrets.clone());
+        Arc::new(move |e| {
+            let e = history::sanitize(e, &secrets);
+            rec.event(&e);
+            inner(e)
+        })
+    };
     tracing::info!(deployment = %prepared.deployment.name, pack = %prepared.pack.meta.id, command = %req.command, nodes = prepared.nodes.len(), force = req.force, "开始执行部署命令");
 
     // 先把所有节点连上，一台一台来：指纹确认、密码这类提问不会同时弹出一堆；
@@ -488,7 +564,12 @@ pub async fn execute(mgr: &DeployManager, known_hosts: Arc<KnownHosts>, asker: A
     }
     match &outcome {
         Ok(()) => tracing::info!(deployment = %prepared.deployment.name, command = %req.command, "部署命令执行完成"),
-        Err(e) => tracing::warn!(deployment = %prepared.deployment.name, command = %req.command, error = %e, "部署命令没有完成"),
+        Err(e) => tracing::warn!(deployment = %prepared.deployment.name, command = %req.command, error = %runner::redact(&e.to_string(), &secrets), "部署命令没有完成"),
+    }
+    match &outcome {
+        Ok(()) => recorder.finish(history::Status::Ok, None),
+        Err(AppError::Cancelled) => recorder.finish(history::Status::Cancelled, None),
+        Err(e) => recorder.finish(history::Status::Failed, Some(runner::redact(&e.to_string(), &secrets))),
     }
     outcome
 }
@@ -522,7 +603,28 @@ pub async fn deploy_delete(state: State<'_, AppState>, mgr: State<'_, DeployMana
     if mgr.is_running(&id) {
         return Err(AppError::Invalid("这个部署正在执行命令，等它结束再删除".into()));
     }
-    state.store()?.delete_deployment(&id)
+    state.store()?.delete_deployment(&id)?;
+    // 执行记录跟着部署走
+    if let Some(dir) = mgr.history_dir() {
+        history::remove_all(dir, &id);
+    }
+    Ok(())
+}
+
+/// 这个部署以前的执行记录，从新到旧（正在执行的那一次不算）
+#[tauri::command]
+pub async fn deploy_runs(mgr: State<'_, DeployManager>, id: String) -> AppResult<Vec<history::RunSummary>> {
+    match mgr.history_dir() {
+        Some(dir) => history::list(dir, &id, mgr.running_run(&id).as_deref()),
+        None => Ok(Vec::new()),
+    }
+}
+
+/// 一次执行的完整记录（步骤、各节点的状态、脚本输出的最后几千行）
+#[tauri::command]
+pub async fn deploy_run_log(mgr: State<'_, DeployManager>, id: String, run_id: String) -> AppResult<history::RunLog> {
+    let dir = mgr.history_dir().ok_or_else(|| AppError::NotFound("执行记录".into()))?;
+    history::read(dir, &id, &run_id)
 }
 
 /// 这个部署现在能不能执行命令；返回全部问题（空 = 可以）

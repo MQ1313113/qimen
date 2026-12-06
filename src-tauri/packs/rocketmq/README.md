@@ -65,3 +65,11 @@
 - `remote/node-prepare.sh`：装 Docker、内核调优、时间同步、目录、防火墙（原样复用，参数改为从环境变量算）
 - `remote/apply.sh`、`setup-user.sh`、`recreate.sh`、`status.sh`、`smoke.sh`、`check-*.sh`、`compose.sh`、`pull.sh`
 - `probe/`：三个容器健康探测、`controller-ok`、`namesrv-recovered`、`group-synced`、`broker-recovered`、两个身份探测
+
+## 部署方式
+
+新建部署时选。选了之后不能改（要换就新建一个部署）。
+
+- **单节点**：一台服务器上 NameServer、一个 broker（组 `broker-a`）、Proxy、管理界面。
+- **单机集群**：还不支持（一台服务器上只能放一个 broker）。
+- **多机集群**：自己挑服务器、指派角色。

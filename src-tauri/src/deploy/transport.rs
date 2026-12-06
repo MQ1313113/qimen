@@ -24,7 +24,7 @@ const DRAIN_AFTER_EXIT: Duration = Duration::from_secs(2);
 /// 脚本开头报告自己进程号的那一行的前缀（不会给调用方看到）
 const PID_MARK: &str = "\u{1}QIMEN-PID ";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Stream {
     Out,

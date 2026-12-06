@@ -26,9 +26,43 @@ pub struct Pack {
     pub steps: Vec<Step>,
     #[serde(default, rename(deserialize = "command"))]
     pub commands: Vec<Command>,
+    /// 部署方式（单节点 / 单机集群 / 多机集群）。一个都没写 = 只有「多机集群」
+    #[serde(default, rename(deserialize = "layout"))]
+    pub layouts: Vec<Layout>,
     /// 包所在的目录（加载时填，不在清单里）
     #[serde(skip)]
     pub dir: PathBuf,
+}
+
+/// 没写部署方式的包、以及老的部署，都算这一种
+pub const LAYOUT_CLUSTER: &str = "cluster";
+
+/// 一种部署方式。`id` 只有三种：
+/// - `single`：单节点——一台服务器、一个节点；
+/// - `local`：单机集群——一台服务器上起一整套集群；
+/// - `cluster`：多机集群——用户自己挑服务器、指派角色。
+///
+/// 前两种写了 `[[layout.node]]`（预设的节点）：用户只挑一台服务器，角色和字段照预设来。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct Layout {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub hint: Option<String>,
+    /// 这种方式下固定的参数值：表单里不让填，执行时以这里为准（如单节点时「允许不满足高可用」= true）
+    #[serde(default)]
+    pub params: BTreeMap<String, String>,
+    #[serde(default, rename(deserialize = "node"))]
+    pub nodes: Vec<LayoutNode>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct LayoutNode {
+    pub roles: Vec<String>,
+    #[serde(default)]
+    pub fields: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -457,6 +491,57 @@ impl Pack {
         self.commands.iter().find(|c| c.id == id)
     }
 
+    /// 一种部署方式；包没写任何部署方式时，`cluster` 也查不到（调用方按「多机集群、没有预设」处理）
+    pub fn layout(&self, id: &str) -> Option<&Layout> {
+        self.layouts.iter().find(|l| l.id == id)
+    }
+
+    /// 这个包认不认这种部署方式
+    pub fn has_layout(&self, id: &str) -> bool {
+        if self.layouts.is_empty() { id == LAYOUT_CLUSTER } else { self.layout(id).is_some() }
+    }
+
+    fn layout_problems(&self) -> Vec<String> {
+        let mut errs = Vec::new();
+        let mut seen = HashSet::new();
+        for l in &self.layouts {
+            let at = format!("部署方式 {}", l.id);
+            if !matches!(l.id.as_str(), "single" | "local" | LAYOUT_CLUSTER) {
+                errs.push(format!("{at}：id 只能是 single（单节点）、local（单机集群）或 cluster（多机集群）"));
+            }
+            if !seen.insert(&l.id) {
+                errs.push(format!("{at}：id 重复"));
+            }
+            if l.label.trim().is_empty() {
+                errs.push(format!("{at}：缺少 label"));
+            }
+            for (k, v) in &l.params {
+                match self.params.iter().find(|p| &p.key == k) {
+                    None => errs.push(format!("{at}：固定了不存在的参数 {k}")),
+                    Some(p) if matches!(p.kind, ParamKind::Password | ParamKind::File) => errs.push(format!("{at}：不能固定密码或文件类型的参数 {k}")),
+                    Some(p) => errs.extend(check_value(p, v).err().map(|e| format!("{at}：参数 {k} 固定的值不合规——{e}"))),
+                }
+            }
+            if l.id == LAYOUT_CLUSTER {
+                if !l.nodes.is_empty() {
+                    errs.push(format!("{at}：多机集群由用户自己挑服务器，不能写预设的节点"));
+                }
+                continue;
+            }
+            match l.nodes.len() {
+                0 => errs.push(format!("{at}：要写预设的节点（[[layout.node]]）：这种方式下用户只挑一台服务器")),
+                1 => {}
+                _ => errs.push(format!("{at}：暂时只支持预设一个节点")),
+            }
+            // 预设的节点自己要过得了节点清单的检查（角色台数、奇偶、必填字段）
+            let specs: Vec<NodeSpec> = l.nodes.iter().enumerate().map(|(i, n)| NodeSpec { host: format!("preset-{i}"), roles: n.roles.clone(), fields: n.fields.clone() }).collect();
+            if !specs.is_empty() {
+                errs.extend(self.check_nodes(&specs).into_iter().map(|e| format!("{at}：预设的节点不合规——{e}")));
+            }
+        }
+        errs
+    }
+
     /// 密码类参数的名字（全局的和各命令自己的）
     pub fn secret_keys(&self) -> HashSet<&str> {
         self.params.iter().chain(self.commands.iter().flat_map(|c| &c.params)).filter(|p| p.kind == ParamKind::Password).map(|p| p.key.as_str()).collect()
@@ -710,6 +795,7 @@ impl Pack {
         if self.commands.is_empty() {
             errs.push("至少要定义一条命令（[[command]]）".into());
         }
+        errs.extend(self.layout_problems());
         errs
     }
 
@@ -1180,6 +1266,95 @@ steps = ["up"]
         }
     }
 
+    #[test]
+    fn layouts_are_checked() {
+        let base = r#"
+[pack]
+id = "l"
+name = "l"
+version = "0"
+
+[[param]]
+key = "REPLICAS"
+label = "副本数"
+type = "int"
+default = "3"
+min = 1
+
+[[param]]
+key = "PW"
+label = "密码"
+type = "password"
+
+[[role]]
+id = "db"
+label = "数据库"
+min = 1
+odd = true
+[[role.field]]
+key = "shard"
+label = "分片"
+type = "int"
+required = true
+
+[[role]]
+id = "ui"
+label = "界面"
+
+[[step]]
+id = "go"
+label = "做"
+action = "run"
+script = "remote/x.sh"
+
+[[command]]
+id = "install"
+label = "安装"
+steps = ["go"]
+
+[[layout]]
+id = "single"
+label = "单节点"
+[layout.params]
+REPLICAS = "1"
+[[layout.node]]
+roles = ["db", "ui"]
+[layout.node.fields]
+shard = "1"
+
+[[layout]]
+id = "cluster"
+label = "多机集群"
+"#;
+        let load = |toml: &str| Pack::load(write_pack(toml, &[("remote/x.sh", "true\n")]).path()).map_err(|e| e.to_string());
+        let pack = load(base).unwrap();
+        assert!(pack.has_layout("single") && pack.has_layout("cluster") && !pack.has_layout("local") && !pack.has_layout("nope"));
+        let single = pack.layout("single").unwrap();
+        assert_eq!((single.params["REPLICAS"].as_str(), single.nodes[0].roles.as_slice(), single.nodes[0].fields["shard"].as_str()), ("1", ["db".to_string(), "ui".to_string()].as_slice(), "1"));
+        // 没写任何部署方式的包：只有多机集群
+        let plain = load(&base[..base.find("[[layout]]").unwrap()]).unwrap();
+        assert!(plain.has_layout("cluster") && !plain.has_layout("single") && plain.layout("cluster").is_none());
+
+        for (from, to, want) in [
+            ("id = \"single\"", "id = \"solo\"", "id 只能是 single"),
+            ("id = \"cluster\"\nlabel = \"多机集群\"", "id = \"single\"\nlabel = \"又一个\"\n[[layout.node]]\nroles = [\"db\"]\n[layout.node.fields]\nshard = \"1\"", "id 重复"),
+            ("label = \"单节点\"", "label = \" \"", "缺少 label"),
+            ("REPLICAS = \"1\"", "NOPE = \"1\"", "固定了不存在的参数 NOPE"),
+            ("REPLICAS = \"1\"", "REPLICAS = \"0\"", "固定的值不合规"),
+            ("REPLICAS = \"1\"", "PW = \"secret123\"", "不能固定密码或文件类型的参数 PW"),
+            ("[[layout.node]]\nroles = [\"db\", \"ui\"]\n[layout.node.fields]\nshard = \"1\"\n", "", "要写预设的节点"),
+            ("roles = [\"db\", \"ui\"]", "roles = [\"db\", \"ghost\"]", "没有角色 ghost"),
+            ("shard = \"1\"\n\n[[layout]]", "\n[[layout]]", "必须填「分片」"),
+            ("roles = [\"db\", \"ui\"]", "roles = [\"ui\"]", "预设的节点不合规"),
+            ("id = \"cluster\"\nlabel = \"多机集群\"", "id = \"cluster\"\nlabel = \"多机集群\"\n[[layout.node]]\nroles = [\"db\"]", "不能写预设的节点"),
+            ("[layout.node.fields]\nshard = \"1\"", "[layout.node.fields]\nshard = \"1\"\n[[layout.node]]\nroles = [\"ui\"]", "暂时只支持预设一个节点"),
+        ] {
+            assert!(base.contains(from), "{from}");
+            let e = load(&base.replacen(from, to, 1)).unwrap_err();
+            assert!(e.contains(want), "把 {from:?} 换成 {to:?} 应该报「{want}」，实际：{e}");
+        }
+    }
+
     /// 仓库里自带的每一个包都要能通过全部校验，引用的脚本都在，而且没有冒充「已经真机验证」
     #[test]
     fn every_builtin_pack_is_valid() {
@@ -1206,6 +1381,10 @@ steps = ["up"]
                 if let Err(e) = pack.resolve_params(Some(&c.id), &with) {
                     panic!("{} 的命令 {}：默认参数通不过校验：{e:?}", pack.meta.id, c.id);
                 }
+            }
+            // 每个内置包都要能单节点装、多机集群装（单机集群装还在逐个包地做）
+            for want in ["single", LAYOUT_CLUSTER] {
+                assert!(pack.layout(want).is_some(), "{}：缺部署方式 {want}", pack.meta.id);
             }
             ids.push(pack.meta.id.clone());
         }

@@ -108,7 +108,12 @@ case "$*" in
         }
       }' "$N" >"$N.t" && mv "$N.t" "$N"
     echo OK ;;
-  info | "info replication")
+  info | "info replication" | "info server")
+    if [ -n "${FAKE_STANDALONE:-}" ]; then
+      # 单机版：不是 Cluster，自己就是主
+      printf 'redis_version:7.4.1\nredis_mode:%s\nrole:master\nloading:%s\nused_memory_human:1.50M\nmaxmemory_human:9.60G\nconnected_clients:3\ninstantaneous_ops_per_sec:12\nrdb_last_bgsave_status:%s\naof_enabled:1\naof_last_write_status:ok\ndb0:keys=42,expires=0,avg_ttl=0\n' "${FAKE_MODE:-standalone}" "${FAKE_LOADING:-0}" "${FAKE_RDB:-ok}"
+      exit 0
+    fi
     case "$flags" in
       *master*) echo "role:master" ;;
       *) mid=$(line_of "$hp" | awk '{print $4}'); mhp=$(awk -v m="$mid" '$1 == m {split($2, a, "@"); print a[1]}' "$N")
@@ -140,7 +145,7 @@ base_env() {
   export QIMEN_COLLECT_TOPO="10.0.0.11 -
 10.0.0.12 -
 10.0.0.13 -"
-  unset IMAGE_TAR FAKE_LOAD_FAIL FAKE_LOAD_OTHER FAKE_NO_IMAGE FAKE_PULL_RC FAKE_CREATE_FAIL FAKE_REBALANCE_FAIL FAKE_CHECK_RC FAKE_NODES_FAIL FAKE_FAILOVER_STUCK FAKE_LINK FAKE_NO_DOCKER_DAEMON PURGE_DATA
+  unset STANDALONE FAKE_STANDALONE FAKE_MODE FAKE_LOADING FAKE_RDB IMAGE_TAR FAKE_LOAD_FAIL FAKE_LOAD_OTHER FAKE_NO_IMAGE FAKE_PULL_RC FAKE_CREATE_FAIL FAKE_REBALANCE_FAIL FAKE_CHECK_RC FAKE_NODES_FAIL FAKE_FAILOVER_STUCK FAKE_LINK FAKE_NO_DOCKER_DAEMON PURGE_DATA
   rm -rf "$TMP/data" "$STATE"; mkdir -p "$STATE"; : >"$CALLS"
 }
 # 标准输入给空的：引擎执行节点脚本时就是这样，脚本不该等着读它
@@ -365,6 +370,51 @@ expect "已经销毁过：没有东西可删" 0 "没有东西可删" run remote/
 built
 expect "连接信息：列出全部节点" 0 "10.0.0.11:7000,10.0.0.12:7000,10.0.0.13:7000,10.0.0.12:7001,10.0.0.13:7001,10.0.0.11:7001" run remote/info.sh
 run remote/info.sh 2>&1 | grep -q "$PW" && bad "连接信息里出现了密码" || ok "连接信息里不带密码（在部署页面上复制）"
+
+echo "== 单机版（部署方式「单节点」：一个实例，不开 Cluster） =="
+sa_env() {
+  base_env
+  export STANDALONE=true FAKE_STANDALONE=1 QIMEN_LAYOUT=single QIMEN_NODES="10.0.0.11 22 redis" QIMEN_COLLECT_TOPO="10.0.0.11 -"
+}
+sa_env
+expect "预览：只有一个实例" 0 "单机版 Redis（不是 Cluster）rc：1 个实例" run remote/plan-preview.sh
+expect "规划并保存；提醒没有副本" 0 "单机版没有副本" run remote/plan.sh
+[ "$(run remote/topo-read.sh)" = "0;master;10.0.0.11;7000" ] && ok "拓扑里只有 10.0.0.11:7000 一个实例" || bad "单机版的拓扑不对：$(run remote/topo-read.sh)"
+expect "分片数、从节点数不管填什么都不影响" 0 "1 个实例" with MASTERS=9 REPLICAS_PER_MASTER=0 "QIMEN_COLLECT_TOPO=10.0.0.11 0;master;10.0.0.11;7000" 'run remote/plan.sh'
+[ "$(run remote/topo-read.sh)" = "0;master;10.0.0.11;7000" ] && ok "再规划一次：还是那一个实例" || bad "重复规划改动了拓扑"
+expect "给了不止一台主机：拒绝" 1 "只用一台主机，现在有 2 台" with "QIMEN_NODES=10.0.0.11 22 redis
+10.0.0.12 22 redis" 'run remote/plan.sh'
+expect "数据目录里已经是一套 Cluster 的拓扑：拒绝，不去改它" 1 "已经有一套 Redis Cluster 的拓扑（6 个实例）" with "QIMEN_COLLECT_TOPO=10.0.0.11 0;master;10.0.0.11;7000,1;master;10.0.0.11;7001,2;master;10.0.0.11;7002,0;replica;10.0.0.11;7003,1;replica;10.0.0.11;7004,2;replica;10.0.0.11;7005" 'run remote/plan-preview.sh'
+expect "密码太短照样拒绝" 1 "至少 12 位" with REDIS_PASSWORD=short 'run remote/plan.sh'
+: >"$CALLS"
+expect "生成配置" 0 "7000: 已生成 redis.conf" run remote/instances.sh conf
+f="$TMP/data/7000/conf/redis.conf"
+if grep -q '^cluster-' "$f"; then bad "单机版的 redis.conf 里还有 Cluster 的配置：$(grep '^cluster-' "$f" | head -2 | tr '\n' ' ')"; else ok "redis.conf 里没有任何 cluster- 开头的配置（不开 Cluster）"; fi
+grep -q '^port 7000$' "$f" && grep -q "^requirepass \"$PW\"$" "$f" && grep -q '^maxmemory 9830mb$' "$f" && [ "$(stat -f %Lp "$f" 2>/dev/null || stat -c %a "$f")" = 600 ] \
+  && ok "端口、密码、内存上限（16G × 0.6，就一个实例）、权限 600 都对" || bad "单机版的 redis.conf 不对"
+[ ! -e "$f.sa" ] && [ ! -e "$TMP/data/7000/conf/redis.conf.tmp.sa" ] && ok "没有留下临时文件" || bad "留下了临时文件"
+expect "启动实例" 0 "全部实例就绪: 7000" run remote/instances.sh up
+[ "$(grep -c '^docker run' "$CALLS")" = 1 ] && ok "只起了一个容器" || bad "容器数量不对"
+: >"$CALLS"
+expect "「创建集群」那一步：确认是单机模式就结束" 0 "单机版 Redis 就绪：10.0.0.11:7000" run remote/create.sh
+grep -q -- '--cluster' "$CALLS" && bad "单机版不该执行任何 redis-cli --cluster 命令" || ok "没有执行任何建集群的命令"
+expect "实例其实是按 Cluster 模式起来的（旧配置）：说清楚" 1 "不是单机版（standalone）" with FAKE_MODE=cluster 'run remote/create.sh'
+expect "状态" 0 "单机版 Redis  10.0.0.11:7000" run remote/status.sh
+expect "状态里有内存和键的数量" 0 "db0:keys=42" run remote/status.sh
+expect "健康检查通过" 0 "健康检查通过" run remote/healthcheck.sh
+expect "还在加载数据：不通过" 1 "还在加载数据" with FAKE_LOADING=1 'run remote/healthcheck.sh'
+expect "最近一次落盘失败：不通过" 1 "最近一次 RDB 落盘失败" with FAKE_RDB=err 'run remote/healthcheck.sh'
+expect "探测：健康" 0 "" run probe/cluster-ok.sh
+: >"$CALLS"
+expect "重启：直接重启并等它起来，提醒会中断" 0 "是单机版，重启期间服务中断" run remote/restart-host.sh
+grep -q '^docker restart rc-7000$' "$CALLS" && ! grep -q 'cluster failover\|cluster myid' "$CALLS" && ok "重启了容器，没有去做主从切换" || bad "单机版的重启不对"
+expect "主节点归位：没有这回事" 0 "单机版没有主从" run remote/restore-masters.sh
+expect "连接信息：一个地址，用非 Cluster 客户端" 0 "用普通（非 Cluster）模式的客户端连接" run remote/info.sh
+run remote/info.sh 2>&1 | grep -q "$PW" && bad "连接信息里出现了密码" || ok "连接信息里不带密码"
+echo stopped >"$STATE/c/rc-7000"
+expect "容器停了：状态命令失败并说明" 1 "连不上" run remote/status.sh
+expect "容器停了：健康检查失败" 1 "连不上" run remote/healthcheck.sh
+expect "容器停了：探测查不出来（不当成健康）" 2 "连不上" run probe/cluster-ok.sh
 
 echo "== 安装前的检查 =="
 # 这个脚本读 /proc 和 /etc/os-release（Linux 才有）：换成测试用的文件再跑

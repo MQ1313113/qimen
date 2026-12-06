@@ -47,7 +47,7 @@ pub fn run() {
             if let Err(e) = deploy::install_builtin(&builtin_packs) {
                 tracing::error!(error = %e, "内置部署包没能释放到数据目录，部署功能里将看不到它们");
             }
-            app.manage(deploy::DeployManager::new(builtin_packs, data_dir.join("packs")));
+            app.manage(deploy::DeployManager::new(builtin_packs, data_dir.join("packs")).with_history(data_dir.join("deploy-runs")));
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -152,6 +152,8 @@ pub fn run() {
             deploy::deploy_secret_copy,
             deploy::deploy_run,
             deploy::deploy_cancel,
+            deploy::deploy_runs,
+            deploy::deploy_run_log,
         ])
         .run(tauri::generate_context!())
         .expect("Qimen 启动失败");

@@ -726,3 +726,32 @@ label = "同时删除数据"
 type = "bool"
 default = "false"
 hint = "连数据目录和软件一起删，不可恢复"
+
+# ---------------- 部署方式 ----------------
+# single = 单节点（一台服务器、一个节点）；local = 单机集群（一台服务器上起一整套集群）；cluster = 多机集群。
+# 前两种用户只挑一台服务器，角色和字段照这里的预设来；[layout.params] 里的参数在这种方式下固定，表单里不让填。
+
+[[layout]]
+id = "single"
+label = "单节点"
+hint = "一台服务器：一个 MySQL 实例（3306）+ Router。没有副本，这台机器出问题服务就中断；适合开发、测试"
+[layout.params]
+ALLOW_SMALL_CLUSTER = "true"
+[[layout.node]]
+roles = ["db", "router"]
+[layout.node.fields]
+ports = "3306"
+
+[[layout]]
+id = "local"
+label = "单机集群"
+hint = "一台服务器上起 3 个实例（3306 / 3307 / 3308）组成组复制 + Router。实例挂了能自动切主，但防不了整台机器出问题；内存按 3 个实例平分"
+[[layout.node]]
+roles = ["db", "router"]
+[layout.node.fields]
+ports = "3306,3307,3308"
+
+[[layout]]
+id = "cluster"
+label = "多机集群"
+hint = "自己挑服务器、指派角色。生产建议至少 3 台数据库服务器、2 台 Router"

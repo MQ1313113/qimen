@@ -11,6 +11,8 @@ import {
   type DeployNodeState,
   type DeployPackEntry,
   type DeployRunEvent,
+  type DeployRunLog,
+  type DeployRunStatus,
   type Deployment,
   type DeploymentInput,
 } from "../lib/ipc";
@@ -46,7 +48,7 @@ export interface DeployRun {
   deployId: string;
   command: string;
   label: string;
-  status: "running" | "ok" | "failed" | "cancelled";
+  status: "running" | DeployRunStatus;
   error: string | null;
   steps: RunStep[];
   lines: RunLine[];
@@ -55,6 +57,28 @@ export interface DeployRun {
   cancelling: boolean;
   startedAt: number;
   endedAt: number | null;
+  /** 这是从执行记录里读回来的（不是这次打开 Qimen 之后执行的） */
+  history?: {
+    /** 记录文件在这台电脑上的位置 */
+    path: string;
+    /** 当时各节点的名字（连接可能已经改名或删除） */
+    nodeNames: Record<string, string>;
+    /** 记录文件到了大小上限，后面的输出当时就没有记 */
+    capped: boolean;
+  };
+}
+
+/** 把读回来的执行记录还原成界面上的一次执行 */
+export function runFromLog(deployId: string, log: DeployRunLog): DeployRun {
+  const s = log.summary;
+  let run: DeployRun = { runId: s.runId, deployId, command: s.command, label: s.label, status: s.status, error: s.error, steps: [], lines: [], dropped: log.dropped, cancelling: false, startedAt: s.startedAt, endedAt: s.endedAt };
+  for (const e of log.events) run = applyEvent(run, e);
+  // 中断的执行：停在「进行中」的步骤和节点其实没有下文了，不能一直转圈
+  if (s.status !== "ok") {
+    run.steps = run.steps.map((st) => (st.ok === null ? { ...st, ok: false, message: st.message ?? (s.status === "interrupted" ? "没有做完（Qimen 退出了）" : null) } : st));
+  }
+  run.history = { path: s.path, nodeNames: Object.fromEntries(s.nodes.map((n) => [n.id, n.name])), capped: log.capped };
+  return run;
 }
 
 /** 日志最多留这么多行（再多界面会卡；完整输出在节点上） */
@@ -77,6 +101,8 @@ interface DeployState {
    */
   start: (deployId: string, command: string, label: string, params: Record<string, string>, opts: { force: boolean; confirmed: boolean }) => Promise<string | null>;
   cancel: (deployId: string) => Promise<void>;
+  /** 把以前的一次执行显示出来（正在执行时不换）。`runId` 不给 = 最近一次；没有记录时什么都不做 */
+  showHistory: (deployId: string, runId?: string) => Promise<void>;
 }
 
 let seq = 0;
@@ -196,6 +222,18 @@ export const useDeploy = create<DeployState>((set, get) => ({
       finish(code === "cancelled" ? { status: "cancelled" } : { status: "failed", error: errorMessage(e) });
     }
     return null;
+  },
+
+  showHistory: async (deployId, runId) => {
+    const id = runId ?? (await deployApi.runs(deployId))[0]?.runId;
+    if (!id) return;
+    const log = await deployApi.runLog(deployId, id);
+    set((s) => {
+      const now = s.runs[deployId];
+      // 等记录读回来的工夫里用户可能已经点了命令：正在执行的、以及（自动载入时）已经有内容的，都不换
+      if (now?.status === "running" || (!runId && now)) return s;
+      return { runs: { ...s.runs, [deployId]: runFromLog(deployId, log) } };
+    });
   },
 
   cancel: async (deployId) => {

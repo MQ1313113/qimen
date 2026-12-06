@@ -1,9 +1,9 @@
 // 部署工作区：左边是部署列表，右边是选中的部署（命令按钮、密码、执行进度和日志）。
-import { AlertTriangle, Check, CircleSlash, Copy, Loader2, Pencil, Plus, Rocket, Trash2, X } from "lucide-react";
+import { AlertTriangle, Check, CircleSlash, Copy, FolderOpen, History, Loader2, Pencil, Plus, Rocket, Trash2, X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 
 import { Button, Checkbox, ConfirmDialog, Field, Modal, Select } from "../../components/ui";
-import { deployApi, errorMessage, type DeployCommand, type DeployPackEntry, type Deployment } from "../../lib/ipc";
+import { deployApi, errorMessage, type DeployCommand, type DeployPackEntry, type DeployRunStatus, type DeployRunSummary, type Deployment } from "../../lib/ipc";
 import { useConnections } from "../../stores/connections";
 import { useDeploy, type DeployRun, type RunNode, type RunStep } from "../../stores/deploy";
 import { PromptHost } from "../ssh/PromptDialogs";
@@ -111,7 +111,15 @@ function DeploymentDetail({ deployment: d, entry, onEdit }: { deployment: Deploy
   const run = useDeploy((s) => s.runs[d.id]);
   const start = useDeploy((s) => s.start);
   const remove = useDeploy((s) => s.remove);
+  const showHistory = useDeploy((s) => s.showHistory);
   const running = run?.status === "running";
+  const [history, setHistory] = useState(false);
+
+  // 刚打开 Qimen 时这里是空的：把最近一次执行的记录找出来放上（没有记录、读不了都不算事）
+  const hasRun = !!run;
+  useEffect(() => {
+    if (!hasRun) void showHistory(d.id).catch(() => {});
+  }, [d.id, hasRun, showHistory]);
 
   // 能不能执行：保存后（updatedAt 变了）重新查一次
   const stamp = `${d.id}:${d.updatedAt}`;
@@ -161,7 +169,8 @@ function DeploymentDetail({ deployment: d, entry, onEdit }: { deployment: Deploy
         <span className="text-[14px] font-semibold">{d.name}</span>
         {d.prod && <span className="rounded bg-env-prod px-1 text-[10px] text-white">生产</span>}
         <span className="text-muted">
-          {pack ? `${pack.meta.name} ${pack.meta.version}` : `部署包「${d.packId}」不可用`} · {d.nodes.length} 台服务器
+          {pack ? `${pack.meta.name} ${pack.meta.version}` : `部署包「${d.packId}」不可用`}
+          {pack?.layouts.find((l) => l.id === d.layout) && ` · ${pack.layouts.find((l) => l.id === d.layout)!.label}`} · {d.nodes.length} 台服务器
         </span>
         {pack && pack.meta.verified.length === 0 && (
           <span className="rounded border border-amber-500/50 px-1 text-[10px] text-amber-600" title="这个部署包还没有在真实服务器上端到端验证过。第一次使用请先在测试环境里跑一遍">
@@ -169,6 +178,9 @@ function DeploymentDetail({ deployment: d, entry, onEdit }: { deployment: Deploy
           </span>
         )}
         <span className="ml-auto flex gap-1">
+          <button className="rounded p-1 text-muted hover:bg-hover" title="执行记录" aria-label="执行记录" onClick={() => setHistory(true)}>
+            <History size={14} />
+          </button>
           <button className="rounded p-1 text-muted hover:bg-hover disabled:opacity-40" title="编辑部署" aria-label="编辑部署" disabled={running} onClick={onEdit}>
             <Pencil size={14} />
           </button>
@@ -273,8 +285,69 @@ function DeploymentDetail({ deployment: d, entry, onEdit }: { deployment: Deploy
           onConfirm={() => remove(d.id)}
         />
       )}
+      {history && <HistoryDialog deployment={d} running={running} onClose={() => setHistory(false)} />}
       {run && <PromptHost sessionPrefix={`deploy-${run.runId}`} visible={running} />}
     </div>
+  );
+}
+
+const STATUS_TEXT: Record<DeployRunStatus, string> = { ok: "完成", failed: "失败", cancelled: "已取消", interrupted: "中断（结果未知）" };
+const when = (ms: number) => new Date(ms).toLocaleString();
+function took(from: number, to: number | null): string {
+  if (to === null) return "";
+  const s = Math.max(0, Math.round((to - from) / 1000));
+  return s < 60 ? `${s} 秒` : `${Math.floor(s / 60)} 分 ${s % 60} 秒`;
+}
+
+/** 这个部署以前执行过什么：点一条，把当时的步骤和输出放回右边 */
+function HistoryDialog({ deployment: d, running, onClose }: { deployment: Deployment; running: boolean; onClose: () => void }) {
+  const showHistory = useDeploy((s) => s.showHistory);
+  const [list, setList] = useState<DeployRunSummary[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    let gone = false;
+    deployApi
+      .runs(d.id)
+      .then((l) => !gone && setList(l))
+      .catch((e) => !gone && setError(errorMessage(e)));
+    return () => {
+      gone = true;
+    };
+  }, [d.id]);
+  const open = async (runId: string) => {
+    try {
+      await showHistory(d.id, runId);
+      onClose();
+    } catch (e) {
+      setError(errorMessage(e));
+    }
+  };
+  return (
+    <Modal open onOpenChange={(o) => !o && onClose()} title={`执行记录「${d.name}」`} width={560} footer={<Button onClick={onClose}>关闭</Button>}>
+      <div className="text-[12px]" data-run-history>
+        <p className="mb-2 text-[11px] text-muted">每次执行的步骤和输出都记在这台电脑上（已去掉密码），每个部署保留最近 50 次。记录不进备份文件；删除部署时一起删。</p>
+        {error && (
+          <div className="mb-2 rounded bg-red-500/10 px-2 py-1.5 text-danger" role="alert">
+            {error}
+          </div>
+        )}
+        {running && <div className="mb-2 text-muted">正在执行命令，等它结束才能切换到以前的记录。</div>}
+        {list && list.length === 0 && <div className="py-6 text-center text-muted">还没有执行记录</div>}
+        <div className="max-h-[50vh] overflow-auto">
+          {list?.map((r) => (
+            <button key={r.runId} className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left hover:bg-hover disabled:opacity-50" disabled={running} data-run-record={r.status} onClick={() => void open(r.runId)}>
+              <span className="w-[150px] shrink-0 text-muted">{when(r.startedAt)}</span>
+              <span className="w-[110px] shrink-0 truncate font-medium">{r.label}</span>
+              <span className={`shrink-0 ${r.status === "failed" ? "text-danger" : r.status === "ok" ? "text-green-600" : "text-muted"}`}>{STATUS_TEXT[r.status]}</span>
+              <span className="shrink-0 text-muted">{took(r.startedAt, r.endedAt)}</span>
+              <span className="min-w-0 flex-1 truncate text-[11px] text-muted" title={r.error ?? undefined}>
+                {r.error ?? `${r.nodes.length} 台`}
+              </span>
+            </button>
+          ))}
+        </div>
+      </div>
+    </Modal>
   );
 }
 
@@ -327,10 +400,17 @@ function StepIcon({ step }: { step: RunStep }) {
 function RunPanel({ run, deployment }: { run: DeployRun; deployment: Deployment }) {
   const connections = useConnections((s) => s.connections);
   const cancel = useDeploy((s) => s.cancel);
+  const past = run.history;
   const nameOf = useMemo(() => {
     const m = new Map(connections.map((c) => [c.id, c.name]));
-    return (id: string) => m.get(id) ?? id;
-  }, [connections]);
+    // 以前的记录：连接可能已经改名或删掉了，退回到当时记下的名字
+    return (id: string) => m.get(id) ?? past?.nodeNames[id] ?? id;
+  }, [connections, past]);
+  const reveal = async () => {
+    if (!past) return;
+    const { revealItemInDir } = await import("@tauri-apps/plugin-opener");
+    await revealItemInDir(past.path).catch(() => {});
+  };
   const [only, setOnly] = useState("");
   const lines = only ? run.lines.filter((l) => l.node === only) : run.lines;
 
@@ -344,7 +424,17 @@ function RunPanel({ run, deployment }: { run: DeployRun; deployment: Deployment 
 
   const elapsed = Math.max(0, Math.round(((run.endedAt ?? run.startedAt) - run.startedAt) / 1000));
   const summary =
-    run.status === "running" ? (run.cancelling ? "正在取消…" : "执行中…") : run.status === "ok" ? `已完成（${elapsed} 秒）` : run.status === "cancelled" ? "已取消（已经做完的步骤不会撤销）" : "失败";
+    run.status === "running"
+      ? run.cancelling
+        ? "正在取消…"
+        : "执行中…"
+      : run.status === "ok"
+        ? `已完成（${elapsed} 秒）`
+        : run.status === "cancelled"
+          ? "已取消（已经做完的步骤不会撤销）"
+          : run.status === "interrupted"
+            ? "中断：执行到一半 Qimen 退出了，结果未知"
+            : "失败";
 
   return (
     <div className="flex h-full" data-deploy-run={run.status}>
@@ -362,6 +452,15 @@ function RunPanel({ run, deployment }: { run: DeployRun; deployment: Deployment 
             </span>
           )}
         </div>
+        {past && (
+          <div className="flex shrink-0 items-center gap-2 border-b border-line bg-panel px-3 py-1 text-[11px] text-muted" data-run-past>
+            <History size={12} className="shrink-0" />
+            <span className="min-w-0 flex-1 truncate">以前的记录 · {when(run.startedAt)}</span>
+            <button className="flex shrink-0 items-center gap-1 rounded px-1 hover:bg-hover" title="在文件夹中显示完整的记录文件" onClick={() => void reveal()}>
+              <FolderOpen size={12} /> 记录文件
+            </button>
+          </div>
+        )}
         {run.error && (
           <div className="shrink-0 border-b border-line bg-red-500/10 px-3 py-1.5 whitespace-pre-wrap text-danger" role="alert" data-run-error>
             {run.error}
@@ -411,10 +510,11 @@ function RunPanel({ run, deployment }: { run: DeployRun; deployment: Deployment 
         <div className="flex h-8 shrink-0 items-center gap-2 border-b border-line px-3 text-muted">
           <span>输出</span>
           <span className="w-44">
-            <Select value={only} onChange={setOnly} options={[{ value: "", label: "全部服务器" }, ...deployment.nodes.map((n) => ({ value: n.connId, label: nameOf(n.connId) }))]} />
+            <Select value={only} onChange={setOnly} options={[{ value: "", label: "全部服务器" }, ...(past ? Object.keys(past.nodeNames) : deployment.nodes.map((n) => n.connId)).map((id) => ({ value: id, label: nameOf(id) }))]} />
           </span>
           <span className="ml-auto text-[11px]">
             {lines.length} 行{run.dropped > 0 && `（更早的 ${run.dropped} 行已省略）`}
+            {past?.capped && "（输出太多，后面的当时没有记）"}
           </span>
         </div>
         <div

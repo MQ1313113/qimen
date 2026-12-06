@@ -62,3 +62,11 @@
 - `remote/vip.sh`：keepalived 归属检查、安装、启停（原样复用；三个包里内容相同）
 - `remote/compose.sh` / `pull.sh` / `set-image.sh` / `status.sh` / `smoke.sh` / `check-*.sh` / `stop-proxy.sh`
 - `probe/keeper-quorum.sh` / `keeper-mode.sh` / `ch-container.sh` / `ch-ready.sh`
+
+## 部署方式
+
+新建部署时选。选了之后不能改（要换就新建一个部署）。
+
+- **单节点**：一台服务器上一个 ClickHouse + 一个 Keeper（1 分片 1 副本），没有副本。
+- **单机集群**：还不支持（一台服务器上只能放一个 ClickHouse 节点）。
+- **多机集群**：自己挑服务器、指派角色。

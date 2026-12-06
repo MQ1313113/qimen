@@ -9,6 +9,9 @@ err()  { echo "[FAIL] $*" >&2; }
 die()  { err "$*"; exit 1; }
 C_RED=''; C_RST=''
 is_yes() { case "${1:-}" in yes|y|true|1) return 0 ;; esac; return 1; }
+# 单机版（部署方式选「单节点」时由 Qimen 固定为 true）：一个实例、不开 Cluster。SA=1 时各脚本走单机版那条路
+SA=0
+if is_yes "${STANDALONE:-false}"; then SA=1; fi
 
 : "${CLUSTER_NAME:?}" "${DATA_DIR:?}" "${QIMEN_NODE_HOST:?}"
 : "${MASTERS:=3}" "${REPLICAS_PER_MASTER:=1}" "${BASE_PORT:=7000}" "${REDIS_UID:=999}"

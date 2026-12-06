@@ -10,6 +10,9 @@ err()  { echo "[FAIL] $*" >&2; }
 die()  { err "$*"; exit 1; }
 C_RED=''; C_RST=''
 is_yes() { case "${1:-}" in yes|y|true|1) return 0 ;; esac; return 1; }
+# 单机版（部署方式选「单节点」时由 Qimen 固定为 true）：一个实例、不开 Cluster。SA=1 时各脚本走单机版那条路
+SA=0
+if is_yes "${STANDALONE:-false}"; then SA=1; fi
 
 : "${CLUSTER_NAME:?}" "${DATA_DIR:?}" "${QIMEN_NODE_HOST:?}"
 : "${MASTERS:=3}" "${REPLICAS_PER_MASTER:=1}" "${BASE_PORT:=7000}" "${REDIS_UID:=999}"
@@ -461,6 +464,13 @@ require_topology
 [ -n "${REDIS_IMAGE:-}" ] || die "没有 Redis 镜像参数（REDIS_IMAGE）"
 [ -n "${REDIS_PASSWORD:-}" ] || die "没有 Redis 密码参数（REDIS_PASSWORD）"
 : "${TZ_NAME:=Asia/Shanghai}"
+# 单机版：去掉配置里 Cluster 的那一段（cluster-enabled 不写就是关）。文件权限保持只有 root 可读
+finish_conf() {
+  if [ "$SA" != 1 ]; then return 0; fi
+  ( umask 077; grep -v '^cluster-' "$1" >"$1.sa" ) || die "生成单机版配置失败：$1"
+  mv -f "$1.sa" "$1"
+}
+
 mode=${1:-up}
 case "$mode" in up|conf) ;; *) die "instances.sh：只认 up / conf" ;; esac
 h=$QIMEN_NODE_HOST
@@ -471,7 +481,10 @@ _sha256() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -
 # QIMEN_RENDER_ONLY=<目录>：只把各实例的 redis.conf 生成到那个目录就结束（离线比对测试用，部署时不会设置）
 if [ -n "${QIMEN_RENDER_ONLY:-}" ]; then
   mkdir -p "$QIMEN_RENDER_ONLY"
-  for p in $ports; do render_conf "$h" "$p" "$QIMEN_RENDER_ONLY/${h}_${p}.conf"; done
+  for p in $ports; do
+    render_conf "$h" "$p" "$QIMEN_RENDER_ONLY/${h}_${p}.conf"
+    finish_conf "$QIMEN_RENDER_ONLY/${h}_${p}.conf"
+  done
   exit 0
 fi
 
@@ -496,6 +509,7 @@ for p in $ports; do
   # 先生成到同目录的临时文件（只有 root 可读），设好权限和属主再改名换上去
   tmpf="$d/conf/redis.conf.tmp"
   render_conf "$h" "$p" "$tmpf"
+  finish_conf "$tmpf"
   mm=$(sed -n 's/^maxmemory \([0-9]*\)mb$/\1/p' "$tmpf")
   lim=$(node_mem_limit_mb "$mm")
   if [ ! -f "$d/conf/redis.conf" ]; then changed=new

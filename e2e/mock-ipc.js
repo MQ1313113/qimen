@@ -88,11 +88,15 @@
           { id: "smoke", label: "冒烟测试", steps: ["smoke"], hint: "建表、写 10 万行、核对各副本一致", danger: false, confirm: null, params: [dp("SMOKE_KEEP", "保留测试库", "bool", { default: "false", hint: "测试完不清理" })] },
           { id: "upgrade-ch", label: "滚动升级 ClickHouse", steps: ["set-image-ch", "restart-ch"], hint: "输入新镜像", danger: true, confirm: "会按新镜像逐台重建 ClickHouse 容器。", params: [dp("IMAGE", "新镜像", "string", { required: true })] },
         ],
+        layouts: [
+          { id: "single", label: "单节点", hint: "一台服务器：一个 ClickHouse + 一个 Keeper。没有副本；适合开发、测试", params: { VIP: "" }, nodes: [{ roles: ["ch", "keeper"], fields: { shard: "1", replica: "1", "keeper-id": "1" } }] },
+          { id: "cluster", label: "多机集群", hint: "自己挑服务器、指派角色。生产建议 3 台 Keeper、每个分片 2 个副本", params: {}, nodes: [] },
+        ],
       },
     },
     { id: "my-kafka", builtin: false, pack: null, error: "参数无效：部署包「my-kafka」的清单有 1 处问题：\n步骤 start：包里没有文件「remote/start.sh」" },
   ];
-  const deployView = (d) => ({ ...d, secretKeys: Object.keys(db.deploySecrets?.[d.id] ?? {}).sort() });
+  const deployView = (d) => ({ layout: "cluster", ...d, secretKeys: Object.keys(db.deploySecrets?.[d.id] ?? {}).sort() });
   /** 和后端 `Pack::check_nodes` 同一套规则的简化版 */
   const deployProblems = (d) => {
     const pack = deployPacks.find((e) => e.id === d.packId)?.pack;
@@ -1044,6 +1048,17 @@
       if (!name) return err("invalid", "参数无效：部署名称不能为空");
       if (db.deployments.some((d) => d.name === name && d.id !== did)) return err("invalid", `参数无效：已经有一个叫「${name}」的部署`);
       if (did && db.deployRunning?.[did]) return err("invalid", "参数无效：这个部署正在执行命令，等它结束再修改");
+      // 部署方式：包得认；建好之后不能改；单节点 / 单机集群只用一台服务器，角色和字段照预设来，固定的参数不存
+      input = { layout: "cluster", ...input, nodes: input.nodes.map((x) => ({ ...x })), params: { ...input.params } };
+      const lay = pack.layouts.find((l) => l.id === input.layout);
+      if (!lay) return err("invalid", `参数无效：部署包「${pack.meta.name}」不支持部署方式 ${input.layout}`);
+      const before = db.deployments.find((x) => x.id === did);
+      if (before && (before.layout ?? "cluster") !== input.layout) return err("invalid", "参数无效：已有的部署不能改部署方式（单节点 / 单机集群 / 多机集群），请新建一个部署");
+      if (lay.nodes.length > 0) {
+        if (input.nodes.length > lay.nodes.length) return err("invalid", `参数无效：「${lay.label}」只用一台服务器，现在选了 ${input.nodes.length} 台`);
+        input.nodes.forEach((x, i) => Object.assign(x, { roles: [...lay.nodes[i].roles], fields: { ...lay.nodes[i].fields } }));
+        for (const k of Object.keys(lay.params)) delete input.params[k];
+      }
       const bad = Object.entries(input.params).flatMap(([k, v]) => {
         const p = pack.params.find((x) => x.key === k);
         if (!p) return [`这个包没有参数 ${k}`];
@@ -1065,6 +1080,7 @@
     deploy_delete: ({ id: did }) => {
       db.deployments = (db.deployments ?? []).filter((d) => d.id !== did);
       delete db.deploySecrets?.[did];
+      delete db.deployHistory?.[did];
     },
     deploy_check: ({ id: did }) => {
       const d = (db.deployments ?? []).find((x) => x.id === did);
@@ -1075,6 +1091,8 @@
       if (!v) return err("not_found", "未找到：这个密码还没有保存");
       db.clipboard = v;
     },
+    deploy_runs: ({ id: did }) => (db.deployHistory?.[did] ?? []).filter((r) => r.summary.runId !== db.deployRunning?.[did]?.runId).map((r) => r.summary),
+    deploy_run_log: ({ id: did, runId }) => (db.deployHistory?.[did] ?? []).find((r) => r.summary.runId === runId) ?? err("not_found", "未找到：这次执行的记录（可能已经被更新的记录挤掉了）"),
     deploy_cancel: ({ runId }) => {
       const r = Object.values(db.deployRunning ?? {}).find((x) => x.runId === runId);
       if (r) r.cancelled = true;
@@ -1093,7 +1111,10 @@
       if (cmd.danger && !req.confirmed) return err("needs_confirm", `${d.prod ? "【生产环境】" : ""}${d.name}（${d.nodes.length} 台节点）\n\n${cmd.confirm ?? `确认执行「${cmd.label}」？`}`);
       if (db.deployRunning[d.id]) return err("invalid", "参数无效：这个部署正在执行另一条命令，等它结束（或先取消）再试");
       const me = (db.deployRunning[d.id] = { runId: req.runId, cancelled: false });
-      const send = (event) => emit("deploy://run", { runId: req.runId, event });
+      // 执行记录：事件一边发给界面一边记下来，结束时存一条（真实程序是写到本机文件里）
+      const record = { startedAt: Date.now(), events: [], result: null };
+      const send = (event) => (record.events.push(event), emit("deploy://run", { runId: req.runId, event }));
+      const fail = (code, message) => ((record.result = { status: code === "cancelled" ? "cancelled" : "failed", error: code === "cancelled" ? null : message }), err(code, message));
       const tick = (ms = 8) => new Promise((r) => setTimeout(r, ms));
       const conn = (node) => db.connections.find((c) => c.id === node.connId);
       try {
@@ -1107,7 +1128,7 @@
             for (const rest of d.nodes.slice(i + 1)) send({ type: "node", step: "connect", node: rest.connId, state: "skipped", message: null });
             const message = `连不上 ${conn(node).name}：连接被拒绝（端口未开放或被防火墙拦截）。还没有在任何节点上执行操作`;
             send({ type: "stepEnd", step: "connect", ok: false, message });
-            return err("ssh", message);
+            return fail("ssh", message);
           }
           send({ type: "node", step: "connect", node: node.connId, state: "ok", message: null });
         }
@@ -1123,7 +1144,7 @@
             for (const x of sick) send({ type: "probe", step: sid, node: x.connId, probe: step.precheck, health: { state: "unhealthy", reason: "复制延迟 99 秒" } });
             const message = `参数无效：「${step.label}」开始前的检查没有全部通过，一台都没有动：${sick.map((x) => `${conn(x).name}（不健康：复制延迟 99 秒）`).join("、")}；确认风险后可以勾选「跳过开始前的检查」再执行`;
             send({ type: "stepEnd", step: sid, ok: false, message });
-            return err("invalid", message);
+            return fail("invalid", message);
           }
           for (const x of targets) {
             send({ type: "node", step: sid, node: x.connId, state: "running", message: null });
@@ -1136,7 +1157,7 @@
               if (me.cancelled) {
                 send({ type: "node", step: sid, node: x.connId, state: "failed", message: "已取消" });
                 send({ type: "stepEnd", step: sid, ok: false, message: "已取消" });
-                return err("cancelled", "已取消");
+                return fail("cancelled", "已取消");
               }
               await tick(10);
             }
@@ -1147,6 +1168,10 @@
         }
       } finally {
         delete db.deployRunning[d.id];
+        const result = record.result ?? { status: "ok", error: null };
+        const summary = { runId: req.runId, command: cmd.id, label: cmd.label, deployment: d.name, ...result, startedAt: record.startedAt, endedAt: Date.now(), nodes: d.nodes.map((x) => ({ id: x.connId, name: conn(x)?.name ?? x.connId, host: x.address || conn(x)?.host })), path: `/Users/test/Library/Application Support/com.qimen.app/deploy-runs/${d.id}/${record.startedAt}-${req.runId}.jsonl` };
+        ((db.deployHistory ??= {})[d.id] ??= []).unshift({ summary, events: record.events, dropped: 0, capped: false });
+        db.deployHistory[d.id].length = Math.min(db.deployHistory[d.id].length, 50);
       }
     },
     app_paths: () => ({ dataDir: "/Users/test/Library/Application Support/com.qimen.app", logDir: "/Users/test/Library/Logs/com.qimen.app", configDb: "/Users/test/Library/Application Support/com.qimen.app/qimen.db" }),

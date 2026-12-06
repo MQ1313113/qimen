@@ -62,3 +62,11 @@
 - `remote/vip.sh`：keepalived 归属检查、安装、启停（**和 ClickHouse / EMQX 包里的一字不差，改动时几处一起改**）
 - `remote/apply.sh`、`post-up.sh`、`recreate-rabbit.sh`、`recreate-proxy.sh`、`enable-flags.sh`、`rebalance.sh`、`status.sh`、`smoke.sh`、`check-*.sh`、`compose.sh`、`pull.sh`
 - `probe/rabbit-healthy.sh`、`cluster-full.sh`
+
+## 部署方式
+
+新建部署时选。选了之后不能改（要换就新建一个部署）。
+
+- **单节点**：一台服务器上一个 RabbitMQ 节点，客户端直连它；仲裁队列只有 1 个副本。
+- **单机集群**：还不支持（一台服务器上只能放一个 RabbitMQ 节点）。
+- **多机集群**：自己挑服务器、指派角色。

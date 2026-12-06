@@ -9,6 +9,9 @@ err()  { echo "[FAIL] $*" >&2; }
 die()  { err "$*"; exit 1; }
 C_RED=''; C_RST=''
 is_yes() { case "${1:-}" in yes|y|true|1) return 0 ;; esac; return 1; }
+# 单机版（部署方式选「单节点」时由 Qimen 固定为 true）：一个实例、不开 Cluster。SA=1 时各脚本走单机版那条路
+SA=0
+if is_yes "${STANDALONE:-false}"; then SA=1; fi
 
 : "${CLUSTER_NAME:?}" "${DATA_DIR:?}" "${QIMEN_NODE_HOST:?}"
 : "${MASTERS:=3}" "${REPLICAS_PER_MASTER:=1}" "${BASE_PORT:=7000}" "${REDIS_UID:=999}"
@@ -284,6 +287,8 @@ topo_load
 pick_local
 if [ -z "$LOCAL_PORT" ]; then exit 0; fi
 if [ "$(rcli "$QIMEN_NODE_HOST" "$LOCAL_PORT" ping 2>/dev/null)" != PONG ]; then echo "本机实例 ${QIMEN_NODE_HOST}:${LOCAL_PORT} 连不上（容器没在运行？）"; exit 2; fi
+# 单机版：本机实例答得上话就算健康
+if [ "$SA" = 1 ]; then exit 0; fi
 pick_entry || { echo "集群还没有创建"; exit 1; }
 ci=$(rcli "$ENTRY_H" "$ENTRY_P" cluster info 2>/dev/null) || { echo "查询集群状态失败"; exit 2; }
 st=$(printf '%s\n' "$ci" | _info_field cluster_state)

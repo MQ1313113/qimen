@@ -7,6 +7,12 @@ import { errorMessage, type DeployNode, type DeployPack, type DeployPackEntry, t
 import { useConnections } from "../../stores/connections";
 import { useDeploy } from "../../stores/deploy";
 
+/** 新建时默认的部署方式：有「多机集群」就选它，否则选包里写的第一种 */
+function defaultLayout(pack: DeployPack | null | undefined): string {
+  const ls = pack?.layouts ?? [];
+  return ls.length === 0 || ls.some((l) => l.id === "cluster") ? "cluster" : ls[0].id;
+}
+
 /** 表单里一个参数的初始值：保存过的 > 清单里的默认值 > 空 */
 function initialParams(pack: DeployPack, saved: Record<string, string>): Record<string, string> {
   const out: Record<string, string> = {};
@@ -71,6 +77,10 @@ export function DeployEditor({ editing, packs, onClose, onSaved }: { editing: De
   const pack = usable.find((e) => e.id === packId)?.pack ?? null;
   const [name, setName] = useState(editing?.name ?? "");
   const [prod, setProd] = useState(editing?.prod ?? false);
+  const [layoutId, setLayoutId] = useState(editing?.layout ?? defaultLayout(pack));
+  const layout = pack?.layouts.find((l) => l.id === layoutId) ?? null;
+  // 单节点 / 单机集群：只挑一台服务器，角色和字段照包里的预设来
+  const preset = layout && layout.nodes.length > 0 ? layout.nodes[0] : null;
   const [params, setParams] = useState<Record<string, string>>(() => (pack ? initialParams(pack, editing?.params ?? {}) : {}));
   const [secrets, setSecrets] = useState<Record<string, string>>({});
   const [nodes, setNodes] = useState<DeployNode[]>(editing?.nodes ?? []);
@@ -82,22 +92,26 @@ export function DeployEditor({ editing, packs, onClose, onSaved }: { editing: De
     setPackId(id);
     const next = usable.find((e) => e.id === id)?.pack;
     setParams(next ? initialParams(next, {}) : {});
+    setLayoutId(defaultLayout(next));
     setSecrets({});
     // 角色和字段是包定义的，换了包就对不上了；选好的服务器留着
     setNodes((ns) => ns.map((n) => ({ ...n, roles: [], fields: {} })));
   };
 
+  const chooseLayout = (id: string) => {
+    setLayoutId(id);
+    const next = pack?.layouts.find((l) => l.id === id);
+    // 换到只用一台服务器的方式：留下第一台，角色交给预设
+    if (next && next.nodes.length > 0) setNodes((ns) => ns.slice(0, 1).map((n) => ({ ...n, roles: [], fields: {} })));
+  };
   const sshConns = connections.filter((c) => c.kind === "ssh");
   const free = sshConns.filter((c) => !nodes.some((n) => n.connId === c.id));
   const picked = free.some((c) => c.id === pick) ? pick : (free[0]?.id ?? "");
   const patchNode = (i: number, patch: Partial<DeployNode>) => setNodes((ns) => ns.map((n, j) => (j === i ? { ...n, ...patch } : n)));
 
   // 节点表里的字段列：各角色字段的并集（同名的只占一列）
-  const columns = useMemo(() => {
-    const cols: { key: string; label: string }[] = [];
-    for (const f of pack?.roles.flatMap((r) => r.fields) ?? []) if (!cols.some((c) => c.key === f.key)) cols.push({ key: f.key, label: f.label });
-    return cols;
-  }, [pack]);
+  const columns: { key: string; label: string }[] = [];
+  for (const f of pack?.roles.flatMap((r) => r.fields) ?? []) if (!columns.some((c) => c.key === f.key)) columns.push({ key: f.key, label: f.label });
   const fieldEnabled = (n: DeployNode, key: string) => pack?.roles.some((r) => n.roles.includes(r.id) && r.fields.some((f) => f.key === key)) ?? false;
 
   const submit = async (e: React.FormEvent) => {
@@ -107,9 +121,13 @@ export function DeployEditor({ editing, packs, onClose, onSaved }: { editing: De
     setError(null);
     try {
       // 没勾的角色用不到的字段不保存
-      const cleaned = nodes.map((n) => ({ ...n, address: n.address?.trim() || null, fields: Object.fromEntries(Object.entries(n.fields).filter(([k, v]) => v.trim() && fieldEnabled(n, k))) }));
+      const cleaned = preset
+        ? nodes.slice(0, 1).map((n) => ({ ...n, address: n.address?.trim() || null, roles: [...preset.roles], fields: { ...preset.fields } }))
+        : nodes.map((n) => ({ ...n, address: n.address?.trim() || null, fields: Object.fromEntries(Object.entries(n.fields).filter(([k, v]) => v.trim() && fieldEnabled(n, k))) }));
       const typed = Object.fromEntries(Object.entries(secrets).filter(([, v]) => v));
-      onSaved(await save(editing?.id ?? null, { name, packId, params, nodes: cleaned, prod }, typed));
+      // 这种部署方式下固定的参数不送（后端以包里写的为准）
+      const open = Object.fromEntries(Object.entries(params).filter(([k]) => !(layout && k in layout.params)));
+      onSaved(await save(editing?.id ?? null, { name, packId, params: open, nodes: cleaned, prod, layout: layoutId }, typed));
     } catch (err) {
       setError(errorMessage(err));
     } finally {
@@ -149,7 +167,58 @@ export function DeployEditor({ editing, packs, onClose, onSaved }: { editing: De
         </Field>
 
         {!pack && <div className="py-6 text-center text-muted">没有可用的部署包</div>}
-        {pack && (
+        {pack && pack.layouts.length > 0 && (
+          <div className="mb-2.5 grid grid-cols-[96px_1fr] items-start gap-2">
+            {/* 不用 Field：它是个 <label>，里面第一个按钮的名字会被标签文字顶掉（读屏软件会把「单节点」念成「部署方式」） */}
+            <span className="pt-1.5 text-right text-[12px] text-muted">部署方式</span>
+            <span className="flex flex-col gap-1">
+              <span className="flex gap-1" role="radiogroup" aria-label="部署方式">
+              {pack.layouts.map((l) => (
+                <button
+                  key={l.id}
+                  type="button"
+                  role="radio"
+                  aria-checked={l.id === layoutId}
+                  disabled={!!editing && l.id !== layoutId}
+                  title={l.hint ?? undefined}
+                  className={`rounded border px-3 py-1 disabled:opacity-40 ${l.id === layoutId ? "border-accent bg-selected font-medium" : "border-line hover:bg-hover"}`}
+                  onClick={() => chooseLayout(l.id)}
+                >
+                  {l.label}
+                </button>
+              ))}
+              </span>
+              <span className="text-[11px] text-muted">{editing ? "已有的部署不能改部署方式" : layout?.hint}</span>
+            </span>
+          </div>
+        )}
+        {pack && preset && (
+          <>
+            <h3 className="mt-4 mb-2 font-semibold">服务器</h3>
+            <div className="grid grid-cols-2 gap-x-6" data-deploy-single>
+              <Field label="装在哪台" hint="从连接树里的 SSH 连接里挑一台">
+                <Select
+                  value={nodes[0]?.connId ?? ""}
+                  onChange={(id) => setNodes(id ? [{ connId: id, address: nodes[0]?.address ?? null, roles: [], fields: {} }] : [])}
+                  options={[{ value: "", label: sshConns.length ? "（还没有选）" : "连接树里还没有 SSH 连接" }, ...sshConns.map((c) => ({ value: c.id, label: `${c.name}（${c.host}）` }))]}
+                />
+              </Field>
+              <Field label="对外地址" hint="别的机器访问它用的地址。经公网连接、实际走内网时填内网地址；不填就用连接的主机地址">
+                <TextInput
+                  aria-label="对外地址"
+                  disabled={!nodes[0]}
+                  value={nodes[0]?.address ?? ""}
+                  placeholder={connections.find((c) => c.id === nodes[0]?.connId)?.host ?? ""}
+                  onChange={(e) => patchNode(0, { address: e.target.value })}
+                />
+              </Field>
+            </div>
+            <div className="mb-1 ml-[104px] text-[11px] text-muted" data-preset-roles>
+              这台服务器上会装：{preset.roles.map((r) => pack.roles.find((x) => x.id === r)?.label ?? r).join("、")}（按「{layout?.label}」自动安排，不用自己指派）
+            </div>
+          </>
+        )}
+        {pack && !preset && (
           <>
             <h3 className="mt-4 mb-2 font-semibold">服务器与角色</h3>
             <div className="overflow-x-auto rounded border border-line">
@@ -238,7 +307,16 @@ export function DeployEditor({ editing, packs, onClose, onSaved }: { editing: De
               </span>
             </div>
 
-            {grouped(pack.params).map(({ group, items }) => (
+          </>
+        )}
+        {pack && (
+          <>
+            {layout && Object.keys(layout.params).length > 0 && (
+              <div className="mt-3 text-[11px] text-muted" data-fixed-params>
+                「{layout.label}」下这几项由 Qimen 定好，不用填：{Object.keys(layout.params).map((k) => pack.params.find((p) => p.key === k)?.label ?? k).join("、")}
+              </div>
+            )}
+            {grouped(pack.params.filter((p) => !(layout && p.key in layout.params))).map(({ group, items }) => (
               <section key={group}>
                 <h3 className="mt-4 mb-2 font-semibold">{group}</h3>
                 <div className="grid grid-cols-2 gap-x-6">

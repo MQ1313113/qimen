@@ -399,6 +399,26 @@ label = "密码"
 type = "password"
 required = true
 
+[[param]]
+key = "REPLICAS"
+label = "副本数"
+type = "int"
+default = "3"
+
+[[layout]]
+id = "single"
+label = "单节点"
+[layout.params]
+REPLICAS = "1"
+[[layout.node]]
+roles = ["data", "proxy"]
+[layout.node.fields]
+shard = "1"
+
+[[layout]]
+id = "cluster"
+label = "多机集群"
+
 [[role]]
 id = "data"
 label = "数据节点"
@@ -527,6 +547,7 @@ const FILES: &[(&str, &str)] = &[
         "remote/start.sh",
         "set -eu\nd=\"$1/$QIMEN_NODE_HOST\"\nmkdir -p \"$d\"\nprintf '%s\\n' \"$QIMEN_NODES\" > \"$d/nodes\"\n\
          echo \"shard=$QIMEN_FIELD_SHARD index=$QIMEN_NODE_INDEX roles=$QIMEN_NODE_ROLES pack=$QIMEN_PACK_ID\" > \"$d/info\"\n\
+         echo \"layout=${QIMEN_LAYOUT:-} replicas=${REPLICAS:-}\" > \"$d/layout\"\n\
          echo \"login with $ADMIN_PASSWORD\"\n(sleep 1; touch \"$d/ready\") >/dev/null 2>&1 &\necho \"started $QIMEN_NODE_HOST\"\n",
     ),
     // 探测：ready 在就是健康；有 broken 文件时按它写的方式出问题
@@ -807,21 +828,30 @@ async fn builtin_packs_reconfigure_through_the_engine() {
         std::fs::set_permissions(fake.join("chown"), std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
-    // （包、这台节点的角色、角色字段、同步后部署目录里应该有的文件）
-    type Case = (&'static str, &'static [&'static str], &'static [(&'static str, &'static str)], &'static [&'static str]);
-    let cases: [Case; 7] = [
-        ("emqx", &["emqx"], &[], &["emqx/emqx.conf", "emqx/api_keys.txt", "docker-compose.yml", ".env", ".hardware"]),
-        ("kafka", &["controller", "broker", "ui"], &[("node-id", "1"), ("rack", "az1")], &["kafka/server.properties", "kafka/start.sh", "kafka/admin.properties", "kafka/jmx_prometheus_javaagent.jar", "docker-compose.yml", ".env"]),
-        ("rocketmq", &["namesrv", "broker", "grpc", "dashboard"], &[("group", "broker-a")], &["rocketmq/namesrv.conf", "rocketmq/broker.conf", "rocketmq/rmq-proxy.json", "rocketmq/start.sh", "rocketmq/tools.yml", "dashboard/users.properties", "docker-compose.yml", ".env"]),
-        ("rabbitmq", &["rabbit"], &[], &["rabbitmq/rabbitmq.conf", "rabbitmq/definitions.json", "rabbitmq/enabled_plugins", "docker-compose.yml", ".env"]),
-        ("clickhouse", &["ch", "keeper"], &[("shard", "1"), ("replica", "1"), ("keeper-id", "1")], &["clickhouse/config.d/cluster.xml", "clickhouse/users.d/users.xml", "keeper/keeper_config.xml", "docker-compose.yml", ".env", "sql/smoke_test.sql"]),
-        // Redis 没有部署目录，东西都在数据目录下（和部署目录同级的 data/）
+    // （包、部署方式、做完后应该有的文件）。节点的角色和字段、固定的参数都取自包里这种部署方式的预设——
+    // 用户在界面上选「单节点」「单机集群」时用的就是它们
+    type Case = (&'static str, &'static str, &'static [&'static str]);
+    let cases: [Case; 9] = [
+        ("emqx", "single", &["emqx/emqx.conf", "emqx/api_keys.txt", "docker-compose.yml", ".env", ".hardware"]),
+        ("kafka", "single", &["kafka/server.properties", "kafka/start.sh", "kafka/admin.properties", "kafka/jmx_prometheus_javaagent.jar", "docker-compose.yml", ".env"]),
+        ("rocketmq", "single", &["rocketmq/namesrv.conf", "rocketmq/broker.conf", "rocketmq/rmq-proxy.json", "rocketmq/start.sh", "rocketmq/tools.yml", "dashboard/users.properties", "docker-compose.yml", ".env"]),
+        ("rabbitmq", "single", &["rabbitmq/rabbitmq.conf", "rabbitmq/definitions.json", "rabbitmq/enabled_plugins", "docker-compose.yml", ".env"]),
+        ("clickhouse", "single", &["clickhouse/config.d/cluster.xml", "clickhouse/users.d/users.xml", "keeper/keeper_config.xml", "docker-compose.yml", ".env", "sql/smoke_test.sql"]),
         // MySQL 的「重新计算配置」把结果写到每个实例目录的 my.cnf.new（数据目录下）
-        ("mysql", &["db", "router"], &[("ports", "3306,3307")], &["../data/3306/my.cnf.new", "../data/3307/my.cnf.new"]),
-        ("redis", &["redis"], &[], &["../data/topology.txt", "../data/7000/conf/redis.conf", "../data/7002/conf/redis.conf"]),
+        ("mysql", "single", &["../data/3306/my.cnf.new"]),
+        ("mysql", "local", &["../data/3306/my.cnf.new", "../data/3307/my.cnf.new", "../data/3308/my.cnf.new"]),
+        // Redis 没有部署目录，东西都在数据目录下（和部署目录同级的 data/）
+        ("redis", "single", &["../data/topology.txt", "../data/7000/conf/redis.conf"]),
+        ("redis", "local", &["../data/topology.txt", "../data/7000/conf/redis.conf", "../data/7002/conf/redis.conf", "../data/7005/conf/redis.conf"]),
     ];
-    for (id, roles, fields, files) in cases {
+    for (id, layout_id, files) in cases {
+        // 同一个包的两种部署方式各用各的目录
+        let work = tempfile::tempdir().unwrap();
+        let calls = work.path().join("calls.log");
+        std::fs::write(fake.join("chown"), format!("#!/bin/bash\necho \"chown $*\" >> '{}'\n", calls.display())).unwrap();
         let pack = Arc::new(Pack::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("packs").join(id)).unwrap());
+        let layout = pack.layout(layout_id).unwrap_or_else(|| panic!("{id} 没有部署方式 {layout_id}"));
+        let preset = layout.nodes.first().unwrap_or_else(|| panic!("{id} 的 {layout_id} 没有预设节点"));
         let base = work.path().join(id).join("deploy dir");
         std::fs::create_dir_all(&base).unwrap();
         if id == "kafka" {
@@ -845,12 +875,10 @@ async fn builtin_packs_reconfigure_through_the_engine() {
             for k in ["OPT_DIR", "ROUTER_DIR"] {
                 input.insert(k.into(), work.path().join("mysql").join(k.to_lowercase()).to_str().unwrap().into());
             }
-            // 只有一台服务器、两个实例：默认会因为少于 3 个实例被拒绝，测试里明确允许
-            input.insert("ALLOW_SMALL_CLUSTER".into(), "true".into());
         }
-        if id == "redis" {
-            // 只有一台主机：默认会因为不满足高可用被拒绝，测试里明确允许
-            input.insert("ALLOW_NON_HA".into(), "true".into());
+        // 这种部署方式固定的参数（如单节点的 MySQL 允许少于 3 个实例、单节点的 Redis 是单机版）
+        for (k, v) in &layout.params {
+            input.insert(k.clone(), v.clone());
         }
         // BASE_DIR 的格式校验不认空格和临时目录里的字符：这里直接走引擎，不经过表单校验
         let mut params: Vec<(String, String)> = pack.params.iter().map(|p| (p.key.clone(), input.get(&p.key).cloned().or_else(|| p.default.clone()).unwrap_or_default())).collect();
@@ -861,6 +889,7 @@ async fn builtin_packs_reconfigure_through_the_engine() {
             ("QIMEN_ASSUME_HW".to_string(), "8 16384".to_string()),
             ("QIMEN_ASSUME_CPU".to_string(), "8".to_string()),
             ("QIMEN_ASSUME_MEM_MB".to_string(), "16384".to_string()),
+            ("QIMEN_LAYOUT".to_string(), layout_id.to_string()),
         ]);
         let node = Node {
             id: "n1".into(),
@@ -868,9 +897,12 @@ async fn builtin_packs_reconfigure_through_the_engine() {
             host: "10.0.0.11".into(),
             ssh_port: 22,
             sudo: false,
-            roles: roles.iter().map(|r| r.to_string()).collect(),
-            fields: fields.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            roles: preset.roles.clone(),
+            fields: preset.fields.clone(),
         };
+        // 预设的节点过得了包自己的节点清单检查
+        let problems = pack.check_nodes(&[super::pack::NodeSpec { host: node.host.clone(), roles: node.roles.clone(), fields: node.fields.clone() }]);
+        assert!(problems.is_empty(), "{id} / {layout_id}：{problems:?}");
         let events: Arc<Mutex<Vec<Event>>> = Default::default();
         let (ev, l) = (events.clone(), link.clone());
         let run = Run {
@@ -888,7 +920,7 @@ async fn builtin_packs_reconfigure_through_the_engine() {
         };
         let result = run.run_command("reconfigure").await;
         let lines: Vec<String> = events.lock().unwrap().iter().filter_map(|e| if let Event::Line { step, text, .. } = e { Some(format!("[{step}] {text}")) } else { None }).collect();
-        result.unwrap_or_else(|e| panic!("{id} 的「更新配置」没有跑通：{e}\n{}", lines.join("\n")));
+        result.unwrap_or_else(|e| panic!("{id}（{layout_id}）的「更新配置」没有跑通：{e}\n{}", lines.join("\n")));
 
         // 每一步都做了（带 VIP 的两步因为没填 VIP 被跳过，也算完成）
         let ends: Vec<(String, bool)> = events.lock().unwrap().iter().filter_map(|e| if let Event::StepEnd { step, ok, .. } = e { Some((step.clone(), *ok)) } else { None }).collect();
@@ -920,18 +952,31 @@ async fn builtin_packs_reconfigure_through_the_engine() {
             }
             "mysql" => {
                 // 服务器清单里的「实例端口」变成了两个实例；16GB、本机还有 Router：（16384 - 1638 - 512）÷ 2
-                let conf = std::fs::read_to_string(data.join("3307/my.cnf.new")).unwrap();
-                assert!(conf.contains("port = 3307") && conf.contains("report_host = 10.0.0.11") && conf.contains("本机实例数 2，本实例分配: 内存 7117 MB，CPU 4 核"), "{}", &conf[..900.min(conf.len())]);
-                // server_id 由地址和端口算出：(0×256 + 11)×1000 + 307 + 1
-                assert!(conf.lines().any(|l| l.replace(' ', "") == "server_id=11308"), "{conf}");
+                // 单节点：一个实例独占内存（16384 - 1638 系统预留 - 512 给同机的 Router）；单机集群：三个实例平分
+                let (port, count, mem, sid) = if layout_id == "single" { ("3306", 1, 14234, "11307") } else { ("3307", 3, 4744, "11308") };
+                let conf = std::fs::read_to_string(data.join(port).join("my.cnf.new")).unwrap();
+                assert!(conf.contains(&format!("port = {port}")) && conf.contains("report_host = 10.0.0.11") && conf.contains(&format!("本机实例数 {count}，本实例分配: 内存 {mem} MB")), "{}", &conf[..900.min(conf.len())]);
+                // server_id 由地址和端口算出：(0×256 + 11)×1000 + 端口后三位 + 1
+                assert!(conf.lines().any(|l| l.replace(' ', "") == format!("server_id={sid}")), "{conf}");
+                assert_eq!(data.join("3307").exists(), layout_id == "local", "单节点只有一个实例");
                 assert!(!conf.contains(&secret), "my.cnf 里不该有密码");
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
-                    assert_eq!(std::fs::metadata(data.join("3307/my.cnf.new")).unwrap().permissions().mode() & 0o777, 0o640);
+                    assert_eq!(std::fs::metadata(data.join(port).join("my.cnf.new")).unwrap().permissions().mode() & 0o777, 0o640);
                 }
-                assert!(lines.iter().any(|l| l.contains("校验通过：数据库实例 2 个（1 台服务器），Router 1 台，VIP 未配置；初始主节点 10.0.0.11:3306")), "{lines:?}");
+                assert!(lines.iter().any(|l| l.contains(&format!("校验通过：数据库实例 {count} 个（1 台服务器），Router 1 台，VIP 未配置；初始主节点 10.0.0.11:3306"))), "{lines:?}");
                 assert!(lines.iter().any(|l| l.contains("实例 3306 还没有安装")), "{lines:?}");
+            }
+            "redis" if layout_id == "single" => {
+                // 单机版：一个实例，配置里没有任何 Cluster 的东西；内存上限是 16GB × 0.6（不用和别的实例分）
+                let topo = std::fs::read_to_string(data.join("topology.txt")).unwrap();
+                assert_eq!(topo.lines().filter(|l| !l.starts_with('#')).collect::<Vec<_>>(), ["0 master 10.0.0.11 7000"]);
+                let conf = std::fs::read_to_string(data.join("7000/conf/redis.conf")).unwrap();
+                assert!(conf.contains("port 7000") && conf.contains("maxmemory 9830mb") && conf.contains(&format!("requirepass \"{secret}\"")), "{conf}");
+                assert!(!conf.lines().any(|l| l.starts_with("cluster-")), "单机版不该有 Cluster 的配置：{conf}");
+                assert!(!data.join("7001").exists());
+                assert!(lines.iter().any(|l| l.contains("单机版 Redis（不是 Cluster）")), "{lines:?}");
             }
             "redis" => {
                 // 「读取已有拓扑」采集到的结果真的传到了「规划」：3 主 3 从全在这一台上，端口 7000～7005
@@ -988,7 +1033,7 @@ async fn builtin_packs_reconfigure_through_the_engine() {
             "kafka" => {
                 let conf = std::fs::read_to_string(base.join("kafka/server.properties")).unwrap();
                 let cid = input.get("CLUSTER_ID").unwrap();
-                assert!(conf.contains("process.roles=broker,controller") && conf.contains("node.id=1") && conf.contains("broker.rack=az1"), "{}", &conf[..400.min(conf.len())]);
+                assert!(conf.contains("process.roles=broker,controller") && conf.contains("node.id=1") && !conf.contains("broker.rack="), "{}", &conf[..400.min(conf.len())]);
                 assert!(conf.contains("controller.quorum.voters=1@10.0.0.11:9093") && conf.contains("default.replication.factor=1"));
                 // 8 核 16GB：broker 堆 4096 + controller 堆 1638
                 assert!(conf.contains("（8核 / 堆 5734MB）"), "{conf}");
@@ -1076,7 +1121,7 @@ fn stack() -> Stack {
     let state = AppState::new(Store::open_in_memory().unwrap(), Box::new(MemorySource::default()));
     let conns = ["node-1", "node-2", "node-3"].iter().map(|n| ssh_conn(&state, n, server.port)).collect();
     Stack {
-        mgr: DeployManager::new(dirs.path().join("packs-builtin"), dirs.path().join("packs")),
+        mgr: DeployManager::new(dirs.path().join("packs-builtin"), dirs.path().join("packs")).with_history(dirs.path().join("deploy-runs")),
         server,
         _dirs: dirs,
         work: tempfile::tempdir().unwrap(),
@@ -1102,7 +1147,7 @@ impl Stack {
                 fields: [("shard".to_string(), if i == 2 { "2" } else { "1" }.to_string())].into(),
             })
             .collect();
-        DeploymentInput { name: name.into(), pack_id: "itest".into(), params: [("WORK".to_string(), self.work.path().to_str().unwrap().to_string())].into(), nodes, prod: false }
+        DeploymentInput { name: name.into(), pack_id: "itest".into(), params: [("WORK".to_string(), self.work.path().to_str().unwrap().to_string())].into(), nodes, prod: false, layout: "cluster".into() }
     }
 
     fn request(&self, deploy_id: &str, run_id: &str, command: &str, confirmed: bool) -> RunRequest {
@@ -1126,6 +1171,11 @@ impl Stack {
 
     fn events(&self) -> Vec<Event> {
         self.events.lock().unwrap().clone()
+    }
+
+    /// 这个部署留下的执行记录（从新到旧）：（执行 ID，结果）
+    fn history(&self, deploy_id: &str) -> Vec<(String, super::history::Status)> {
+        super::history::list(self.mgr.history_dir().unwrap(), deploy_id, None).unwrap().into_iter().map(|r| (r.run_id, r.status)).collect()
     }
 
     fn step_ends(&self) -> Vec<(String, bool)> {
@@ -1185,6 +1235,18 @@ async fn a_saved_deployment_installs_end_to_end() {
     // 只问了一次主机指纹（三条连接是同一台机器）
     assert_eq!(s.asker.asked.lock().unwrap().len(), 1);
 
+    // 执行记录：这次执行落了盘，读回来和界面收到的事件一模一样；文件里没有密码
+    use super::history::Status;
+    let runs_dir = s.mgr.history_dir().unwrap().to_path_buf();
+    let recs = super::history::list(&runs_dir, &d.id, None).unwrap();
+    assert_eq!(recs.len(), 1);
+    assert_eq!((recs[0].run_id.as_str(), recs[0].command.as_str(), recs[0].label.as_str(), recs[0].deployment.as_str(), recs[0].status), ("run-1", "install", "安装", "测试集群", Status::Ok));
+    assert_eq!(recs[0].nodes.iter().map(|n| (n.name.as_str(), n.host.as_str())).collect::<Vec<_>>(), [("node-1", "n1"), ("node-2", "n2"), ("node-3", "n3")]);
+    let log = super::history::read(&runs_dir, &d.id, "run-1").unwrap();
+    assert_eq!(log.events, s.events());
+    let on_disk = std::fs::read_to_string(&recs[0].path).unwrap();
+    assert!(on_disk.contains("login with ******") && !on_disk.contains(&generated), "记录文件里不该有密码");
+
     // 改了密码再跑：节点拿到的是新密码
     super::save(&s.state, &s.mgr, Some(&d.id), s.input("测试集群"), &[("ADMIN_PASSWORD".to_string(), "My-Own-Passw0rd".to_string())].into()).unwrap();
     assert_eq!(s.secret(&d.id, "ADMIN_PASSWORD").unwrap(), "My-Own-Passw0rd");
@@ -1206,8 +1268,11 @@ async fn a_saved_deployment_installs_end_to_end() {
         other => panic!("应该要求确认：{other:?}"),
     }
     assert!(s.events().is_empty(), "没确认就不该连接任何节点");
+    // 没执行的（等确认的）不留记录
+    assert_eq!(s.history(&d.id), [("run-1".to_string(), Status::Ok)]);
     s.run(s.request(&d.id, "run-3", "restart", true)).await.unwrap();
     assert_eq!(std::fs::read_to_string(work.join("restart-order")).unwrap(), "n1\nn2\nn3\n");
+    assert_eq!(s.history(&d.id), [("run-3".to_string(), Status::Ok), ("run-1".to_string(), Status::Ok)]);
 
     // 节点清单不合规（少了必填字段、角色台数不够）：执行前就拦下，问题一次列全
     let mut thin = s.input("测试集群");
@@ -1226,6 +1291,64 @@ async fn a_saved_deployment_installs_end_to_end() {
 
 #[tokio::test]
 #[ignore = "需要 /usr/sbin/sshd"]
+async fn single_node_layout_fills_in_the_node_and_pins_params() {
+    let s = stack();
+    let none = Map::new();
+    // 选「单节点」：只挑一台服务器，角色和字段照包里的预设来——用户在节点上填的不算
+    let mut input = s.input("单节点的");
+    input.layout = "single".into();
+    input.nodes.truncate(1);
+    input.nodes[0].roles = vec!["data".into()];
+    input.nodes[0].fields = [("shard".to_string(), "9".to_string())].into();
+    // 这种方式下固定的参数：用户填了也不存
+    input.params.insert("REPLICAS".into(), "5".into());
+    let d = super::save(&s.state, &s.mgr, None, input, &none).unwrap();
+    assert_eq!(d.layout, "single");
+    assert_eq!(d.nodes[0].roles, ["data", "proxy"]);
+    assert_eq!(d.nodes[0].fields, [("shard".to_string(), "1".to_string())].into());
+    assert!(!d.params.contains_key("REPLICAS"), "{:?}", d.params);
+
+    // 执行时：固定的参数以包里的为准；节点脚本知道这是哪种部署方式
+    let prepared = super::prepare(&s.state, &s.mgr, &d.id, Some("install"), &none).unwrap();
+    assert!(prepared.params.contains(&("REPLICAS".to_string(), "1".to_string())), "{:?}", prepared.params);
+    s.run(s.request(&d.id, "run-1", "install", false)).await.unwrap();
+    assert_eq!(s.step_ends().iter().filter(|(_, ok)| *ok).count(), 5);
+    assert_eq!(std::fs::read_to_string(s.work.path().join("n1/layout")).unwrap(), "layout=single replicas=1\n");
+    assert_eq!(std::fs::read_to_string(s.work.path().join("n1/info")).unwrap(), "shard=1 index=0 roles=data,proxy pack=itest\n");
+
+    // 多了一台：拒绝，并说清楚这种方式只用一台
+    let mut two = s.input("单节点的");
+    two.layout = "single".into();
+    two.nodes.truncate(2);
+    let e = super::save(&s.state, &s.mgr, Some(&d.id), two, &none).unwrap_err().to_string();
+    assert!(e.contains("「单节点」只用一台服务器，现在选了 2 台"), "{e}");
+    // 还没挑服务器也能先存成草稿；这时不能执行，原因说得出来
+    let mut draft = s.input("草稿");
+    draft.layout = "single".into();
+    draft.nodes.clear();
+    let draft = super::save(&s.state, &s.mgr, None, draft, &none).unwrap();
+    assert!(super::prepare(&s.state, &s.mgr, &draft.id, None, &none).err().unwrap().to_string().contains("还没有选节点"));
+    // 包不认的部署方式；建好之后不能改部署方式
+    let mut odd = s.input("乱写的");
+    odd.layout = "local".into();
+    let e = super::save(&s.state, &s.mgr, None, odd, &none).unwrap_err().to_string();
+    assert!(e.contains("不支持部署方式 local"), "{e}");
+    let mut moved = s.input("单节点的");
+    moved.layout = "cluster".into();
+    let e = super::save(&s.state, &s.mgr, Some(&d.id), moved, &none).unwrap_err().to_string();
+    assert!(e.contains("不能改部署方式"), "{e}");
+
+    // 多机集群：不固定参数，用户填多少是多少；节点照用户配的来
+    let mut many = s.input("多机的");
+    many.params.insert("REPLICAS".into(), "5".into());
+    let many = super::save(&s.state, &s.mgr, None, many, &none).unwrap();
+    assert_eq!((many.layout.as_str(), many.nodes.len(), many.params["REPLICAS"].as_str()), ("cluster", 3, "5"));
+    let prepared = super::prepare(&s.state, &s.mgr, &many.id, Some("install"), &none).unwrap();
+    assert!(prepared.params.contains(&("REPLICAS".to_string(), "5".to_string())) && prepared.params.contains(&("QIMEN_LAYOUT".to_string(), "cluster".to_string())));
+}
+
+#[tokio::test]
+#[ignore = "需要 /usr/sbin/sshd"]
 async fn an_unreachable_node_stops_everything_before_any_change() {
     let s = stack();
     // 第二台指向一个没人监听的端口
@@ -1239,6 +1362,13 @@ async fn an_unreachable_node_stops_everything_before_any_change() {
     let states: Vec<(String, NodeState)> = s.events().into_iter().filter_map(|e| if let Event::Node { node, state, .. } = e { (state != NodeState::Running).then_some((node, state)) } else { None }).collect();
     assert_eq!(states, [(s.conns[0].clone(), NodeState::Ok), (dead, NodeState::Failed), (s.conns[2].clone(), NodeState::Skipped)]);
     assert!(std::fs::read_dir(s.work.path()).unwrap().next().is_none(), "连不上时不应该在任何节点上留下东西");
+    // 失败的执行也有记录：结果、原因、停在哪一步都在
+    let recs = super::history::list(s.mgr.history_dir().unwrap(), &d.id, None).unwrap();
+    assert_eq!(recs.len(), 1);
+    assert_eq!(recs[0].status, super::history::Status::Failed);
+    assert!(recs[0].error.as_deref().is_some_and(|e| e.starts_with("连不上 坏掉的节点：")), "{:?}", recs[0].error);
+    let log = super::history::read(s.mgr.history_dir().unwrap(), &d.id, "run-1").unwrap();
+    assert_eq!(log.events, s.events());
 
     // 非 root 账号要走 sudo：这台机器的 sudo 要密码时，报错要说清楚该怎么办
     let needs_password = !std::process::Command::new("sudo").args(["-n", "true"]).stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success());
@@ -1269,6 +1399,9 @@ async fn one_command_at_a_time_and_cancel_works() {
         assert!(busy.contains("正在执行另一条命令"), "{busy}");
         let locked = super::save(&s.state, &s.mgr, Some(&d.id), s.input("忙碌的集群"), &Map::new()).unwrap_err().to_string();
         assert!(locked.contains("正在执行命令"), "{locked}");
+        // 正在执行的这一次：文件已经在写了，但「以前的执行记录」里不列它（它不是「中断」）
+        assert_eq!(s.history(&d.id), [("run-1".to_string(), super::history::Status::Interrupted)]);
+        assert!(super::history::list(s.mgr.history_dir().unwrap(), &d.id, s.mgr.running_run(&d.id).as_deref()).unwrap().is_empty());
         assert!(!s.mgr.cancel("run-nope"));
         assert!(s.mgr.cancel("run-1"));
     };
@@ -1276,6 +1409,9 @@ async fn one_command_at_a_time_and_cancel_works() {
     let (r, ()) = tokio::join!(first, meanwhile);
     assert!(matches!(r, Err(AppError::Cancelled)), "{r:?}");
     assert!(started.elapsed() < Duration::from_secs(20), "取消后没有及时停下：{:?}", started.elapsed());
+
+    // 被取消的执行记成「已取消」；被拒绝的那一次（run-2）根本没开始，不留记录
+    assert_eq!(s.history(&d.id), [("run-1".to_string(), super::history::Status::Cancelled)]);
 
     // 结束之后位置让出来了：可以改，可以再跑；已经结束的任务取消不到
     assert!(!s.mgr.cancel("run-1"));

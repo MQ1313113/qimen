@@ -417,3 +417,197 @@ test("部署：跟着备份走——导出带部署和密码，删掉后恢复�
   const mine = after.deployments.find((d) => d.name === "订单集群")!;
   expect(after.deploySecrets[mine.id].DEFAULT_PASSWORD).not.toBe(savedPw);
 });
+
+test("部署：执行记录——以前的执行能回头看（步骤、输出、失败原因），删除部署时一起删", async ({ page }) => {
+  await newSshConn(page, "ok-1", "10.0.0.1");
+  await newSshConn(page, "down-1", "down.local");
+  await openDeploy(page);
+  const one = (conn: string): NodePlan[] => [{ conn, roles: ["数据节点", "协调节点"], fields: { 分片号: "1", 副本号: "1", "Keeper 编号": "1" } }];
+  await createDeployment(page, "好集群", one("ok-1"));
+  const good = page.locator('[data-deployment="好集群"]');
+  const historyDlg = page.getByRole("dialog", { name: "执行记录「好集群」" });
+
+  // 还没执行过
+  await good.getByRole("button", { name: "执行记录" }).click();
+  await expectOnTop(historyDlg);
+  await expect(historyDlg).toContainText("还没有执行记录");
+  await expect(historyDlg).toContainText("已去掉密码");
+  await historyDlg.getByRole("button", { name: "关闭" }).first().click();
+
+  // 执行两条命令：安装、状态
+  await good.getByRole("button", { name: "安装" }).click();
+  await expect(runPanel(page)).toHaveAttribute("data-deploy-run", "ok");
+  const installSteps = await page.locator("[data-step]").count();
+  expect(installSteps).toBeGreaterThan(3);
+  await good.getByRole("button", { name: "状态", exact: true }).click();
+  await expect(runPanel(page)).toHaveAttribute("data-deploy-run", "ok");
+  await expect(runPanel(page)).toContainText("状态");
+  // 刚执行完的这一次不是「以前的记录」
+  await expect(page.locator("[data-run-past]")).toHaveCount(0);
+
+  // 记录里两条都在，新的在前；点「安装」那条，当时的步骤和输出回到右边
+  await good.getByRole("button", { name: "执行记录" }).click();
+  const rows = historyDlg.locator("[data-run-record]");
+  await expect(rows).toHaveCount(2);
+  await expect(rows.nth(0)).toContainText("状态");
+  await expect(rows.nth(1)).toContainText("安装");
+  await expect(rows.nth(1)).toContainText("完成");
+  await page.screenshot({ path: "e2e/shots/21-deploy-history.png" });
+  await rows.nth(1).click();
+  await expect(historyDlg).toBeHidden();
+  await expect(page.locator("[data-run-past]")).toContainText("以前的记录");
+  await expect(runPanel(page)).toHaveAttribute("data-deploy-run", "ok");
+  await expect(page.locator("[data-step]")).toHaveCount(installSteps);
+  await expect(step(page, "connect")).toHaveAttribute("data-step-ok", "true");
+  await expect(log(page)).toContainText("[render] 在 10.0.0.1 上执行");
+  await expect(log(page)).toContainText("管理员密码 ******");
+  // 能找到完整的记录文件
+  await page.locator("[data-run-past]").getByRole("button", { name: "记录文件" }).click();
+  await expect.poll(async () => ((await mock(page)) as unknown as { revealed?: string }).revealed ?? "").toMatch(/deploy-runs\/.+\.jsonl$/);
+  // 看着以前的记录也能直接再点命令：换成新的这一次
+  await good.getByRole("button", { name: "状态", exact: true }).click();
+  await expect(runPanel(page)).toHaveAttribute("data-deploy-run", "ok");
+  await expect(page.locator("[data-run-past]")).toHaveCount(0);
+
+  // 失败的执行：记录里有原因，点开后停在哪一步、哪台失败都在
+  await createDeployment(page, "坏集群", [...one("ok-1"), { conn: "down-1", roles: ["数据节点"], fields: { 分片号: "1", 副本号: "2" } }]);
+  const bad = page.locator('[data-deployment="坏集群"]');
+  await bad.getByRole("button", { name: "安装" }).click();
+  await expect(runPanel(page)).toHaveAttribute("data-deploy-run", "failed");
+  await bad.getByRole("button", { name: "状态", exact: true }).click();
+  await expect(runPanel(page)).toHaveAttribute("data-deploy-run", "failed");
+  await bad.getByRole("button", { name: "执行记录" }).click();
+  const badDlg = page.getByRole("dialog", { name: "执行记录「坏集群」" });
+  await expect(badDlg.locator('[data-run-record="failed"]')).toHaveCount(2);
+  await expect(badDlg.locator("[data-run-record]").nth(1)).toContainText("连不上 down-1");
+  await badDlg.locator("[data-run-record]").nth(1).click();
+  await expect(runPanel(page).locator("[data-run-error]")).toContainText("还没有在任何节点上执行操作");
+  await expect(step(page, "connect").locator("[data-node-state='failed']")).toHaveCount(1);
+  await expect(page.locator("[data-run-past]")).toBeVisible();
+
+  // 删除部署：它的记录一起删（另一个部署的不受影响）
+  await bad.getByRole("button", { name: "删除部署" }).click();
+  await page.getByRole("dialog", { name: "删除部署" }).getByRole("button", { name: "删除", exact: true }).click();
+  await expect(page.getByRole("option", { name: /坏集群/ })).toHaveCount(0);
+  const left = (await mock(page)) as unknown as { deployHistory: Record<string, unknown[]> };
+  expect(Object.values(left.deployHistory).map((l) => l.length)).toEqual([3]);
+});
+
+test("部署：重新打开后，最近一次执行的记录自动放回来；中断的执行如实标出", async ({ page }) => {
+  await newSshConn(page, "ok-1", "10.0.0.1");
+  await openDeploy(page);
+  await createDeployment(page, "订单集群", [{ conn: "ok-1", roles: ["数据节点", "协调节点"], fields: { 分片号: "1", 副本号: "1", "Keeper 编号": "1" } }]);
+  const detail = page.locator('[data-deployment="订单集群"]');
+  await expect(detail).toContainText("点上面的命令开始");
+
+  // 模拟「上次打开 Qimen 时执行过、执行到一半程序退出了」：配置库里有一条没有结果的记录，界面上没有任何执行
+  await page.evaluate(() => {
+    const m = (window as unknown as { __QIMEN_MOCK__: { deployments: { id: string; nodes: { connId: string }[] }[]; deployHistory?: Record<string, unknown[]> } }).__QIMEN_MOCK__;
+    const d = m.deployments[0];
+    const node = d.nodes[0].connId;
+    m.deployHistory = {
+      [d.id]: [
+        {
+          summary: { runId: "old-run-1", command: "install", label: "安装", deployment: "订单集群", status: "interrupted", error: null, startedAt: Date.now() - 3600_000, endedAt: null, nodes: [{ id: node, name: "ok-1", host: "10.0.0.1" }], path: "/x/deploy-runs/d/1-old-run-1.jsonl" },
+          events: [
+            { type: "stepStart", step: "connect", label: "连接节点", nodes: [node] },
+            { type: "node", step: "connect", node, state: "ok", message: null },
+            { type: "stepEnd", step: "connect", ok: true, message: null },
+            { type: "stepStart", step: "pull", label: "拉取镜像", nodes: [node] },
+            { type: "node", step: "pull", node, state: "running", message: null },
+            { type: "line", step: "pull", node, stream: "out", text: "拉到一半 …" },
+          ],
+          dropped: 37,
+          capped: true,
+        },
+      ],
+    };
+  });
+  // 切到别处再切回来（相当于重新打开这个部署）
+  await closeDeploy(page);
+  await openDeploy(page);
+  await expect(runPanel(page)).toHaveAttribute("data-deploy-run", "interrupted");
+  await expect(runPanel(page).getByRole("status")).toContainText("中断：执行到一半 Qimen 退出了，结果未知");
+  await expect(page.locator("[data-run-past]")).toBeVisible();
+  // 没做完的那一步不再转圈，标成没做完
+  await expect(step(page, "connect")).toHaveAttribute("data-step-ok", "true");
+  await expect(step(page, "pull")).toHaveAttribute("data-step-ok", "false");
+  await expect(log(page)).toContainText("拉到一半 …");
+  await expect(detail).toContainText("更早的 37 行已省略");
+  await expect(detail).toContainText("输出太多，后面的当时没有记");
+  // 命令按钮照常能点（中断的记录不占着「正在执行」）
+  await expect(detail.getByRole("button", { name: "安装" })).toBeEnabled();
+  await detail.getByRole("button", { name: "执行记录" }).click();
+  await expect(page.locator('[data-run-record="interrupted"]')).toContainText("中断（结果未知）");
+});
+
+test("部署方式：单节点只挑一台服务器，角色自动安排、固定的参数不用填；建好后不能改方式", async ({ page }) => {
+  await newSshConn(page, "solo-1", "10.0.0.31");
+  await newSshConn(page, "solo-2", "10.0.0.32");
+  await openDeploy(page);
+  await workspace(page).getByRole("button", { name: "新建部署" }).first().click();
+  let dlg = page.getByRole("dialog", { name: "新建部署" });
+  await dlg.getByLabel("部署名称").fill("开发用 ClickHouse");
+
+  // 默认是多机集群：有服务器与角色的表、有 VIP 参数
+  const modes = dlg.getByRole("radiogroup", { name: "部署方式" });
+  await expect(modes.getByRole("radio", { name: "多机集群" })).toHaveAttribute("aria-checked", "true");
+  await expect(dlg.locator("[data-deploy-nodes]")).toBeVisible();
+  await expect(dlg.getByLabel("VIP 地址")).toBeVisible();
+  await dlg.getByRole("button", { name: "添加服务器" }).click();
+  await dlg.getByRole("button", { name: "添加服务器" }).click();
+  await expect(dlg.locator("tr[data-node]")).toHaveCount(2);
+
+  // 换成单节点：表没了，只剩「装在哪台」；先前加的服务器留下第一台；角色写明是自动安排的；固定的参数从表单里消失
+  await modes.getByRole("radio", { name: "单节点" }).click();
+  await expect(dlg.locator("[data-deploy-nodes]")).toHaveCount(0);
+  await expect(dlg.getByRole("button", { name: "添加服务器" })).toHaveCount(0);
+  const single = dlg.locator("[data-deploy-single]");
+  await expect(single.locator("select")).toHaveValue(/.+/);
+  await expect(single.locator("select option:checked")).toHaveText("solo-1（10.0.0.31）");
+  await expect(dlg.locator("[data-preset-roles]")).toContainText("这台服务器上会装：数据节点、协调节点");
+  await expect(dlg.locator("[data-fixed-params]")).toContainText("VIP 地址");
+  await expect(dlg.getByLabel("VIP 地址")).toHaveCount(0);
+  await expect(dlg).toContainText("没有副本；适合开发、测试");
+  await page.screenshot({ path: "e2e/shots/22-deploy-single.png" });
+  // 换一台、填对外地址
+  await single.locator("select").selectOption({ label: "solo-2（10.0.0.32）" });
+  await dlg.getByLabel("对外地址").fill("172.16.0.32");
+  await dlg.getByRole("button", { name: "保存" }).click();
+  await expect(dlg).toBeHidden();
+
+  // 存下来的：一台服务器，角色和字段是包里预设的，固定的参数没有存；详情里标着「单节点」，直接就能装
+  const saved = ((await mock(page)).deployments as unknown as { name: string; layout: string; params: Record<string, string>; nodes: { address: string | null; roles: string[]; fields: Record<string, string> }[] }[]).find((d) => d.name === "开发用 ClickHouse")!;
+  expect(saved.layout).toBe("single");
+  expect(saved.nodes).toHaveLength(1);
+  expect(saved.nodes[0]).toMatchObject({ address: "172.16.0.32", roles: ["ch", "keeper"], fields: { shard: "1", replica: "1", "keeper-id": "1" } });
+  expect(Object.keys(saved.params)).not.toContain("VIP");
+  const detail = page.locator('[data-deployment="开发用 ClickHouse"]');
+  await expect(detail.locator("header")).toContainText("单节点 · 1 台服务器");
+  await expect(detail.locator("[data-deploy-problems]")).toHaveCount(0);
+  await detail.getByRole("button", { name: "安装" }).click();
+  await expect(runPanel(page)).toHaveAttribute("data-deploy-run", "ok");
+  await expect(log(page)).toContainText("在 172.16.0.32 上执行");
+
+  // 编辑：部署方式定死了，别的方式点不了；服务器还能换
+  await detail.getByRole("button", { name: "编辑部署" }).click();
+  dlg = page.getByRole("dialog", { name: "编辑部署「开发用 ClickHouse」" });
+  await expect(dlg.getByRole("radio", { name: "单节点" })).toHaveAttribute("aria-checked", "true");
+  await expect(dlg.getByRole("radio", { name: "多机集群" })).toBeDisabled();
+  await expect(dlg).toContainText("已有的部署不能改部署方式");
+  await expect(dlg.locator("[data-deploy-single] select option:checked")).toHaveText("solo-2（10.0.0.32）");
+  await expect(dlg.getByLabel("对外地址")).toHaveValue("172.16.0.32");
+  await dlg.getByRole("button", { name: "取消" }).click();
+
+  // 单节点还没挑服务器也能先存；这时命令点不了，原因写在上面
+  await workspace(page).getByRole("button", { name: "新建部署" }).first().click();
+  dlg = page.getByRole("dialog", { name: "新建部署" });
+  await dlg.getByLabel("部署名称").fill("还没挑机器");
+  await dlg.getByRole("radio", { name: "单节点" }).click();
+  await expect(dlg.getByLabel("对外地址")).toBeDisabled();
+  await dlg.getByRole("button", { name: "保存" }).click();
+  await expect(dlg).toBeHidden();
+  const draft = page.locator('[data-deployment="还没挑机器"]');
+  await expect(draft.locator("[data-deploy-problems]")).toContainText("还没有选节点");
+  await expect(draft.getByRole("button", { name: "安装" })).toBeDisabled();
+});

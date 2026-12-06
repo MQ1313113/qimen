@@ -12,6 +12,9 @@ err()  { echo "[FAIL] $*" >&2; }
 die()  { err "$*"; exit 1; }
 C_RED=''; C_RST=''
 is_yes() { case "${1:-}" in yes|y|true|1) return 0 ;; esac; return 1; }
+# 单机版（部署方式选「单节点」时由 Qimen 固定为 true）：一个实例、不开 Cluster。SA=1 时各脚本走单机版那条路
+SA=0
+if is_yes "${STANDALONE:-false}"; then SA=1; fi
 
 : "${CLUSTER_NAME:?}" "${DATA_DIR:?}" "${QIMEN_NODE_HOST:?}"
 : "${MASTERS:=3}" "${REPLICAS_PER_MASTER:=1}" "${BASE_PORT:=7000}" "${REDIS_UID:=999}"
@@ -202,9 +205,9 @@ require_topology() {
 }
 
 # ---------- 参数校验（原 load_config 里的规则） ----------
-[[ "$MASTERS" =~ ^[0-9]+$ && "$MASTERS" -ge 3 ]] || die "分片数至少为 3（故障转移需要过半主节点投票）"
+[ "$SA" = 1 ] || [[ "$MASTERS" =~ ^[0-9]+$ && "$MASTERS" -ge 3 ]] || die "分片数至少为 3（故障转移需要过半主节点投票）"
 [[ "$REPLICAS_PER_MASTER" =~ ^[0-9]+$ ]] || die "每个主节点的从节点数必须是非负整数"
-[[ "$REPLICAS_PER_MASTER" -ge 1 ]] || warn "每个主节点的从节点数是 0：没有从节点，不具备高可用"
+[ "$SA" = 1 ] || [[ "$REPLICAS_PER_MASTER" -ge 1 ]] || warn "每个主节点的从节点数是 0：没有从节点，不具备高可用"
 [[ "$BASE_PORT" =~ ^[0-9]+$ && "$BASE_PORT" -ge 1024 ]] || die "起始端口非法（要 ≥ 1024）"
 case "${PERSISTENCE:-both}" in aof|rdb|both|none) ;; *) die "持久化方式只能是 aof / rdb / both / none" ;; esac
 case "${MAXMEMORY_POLICY:-allkeys-lru}" in
@@ -251,14 +254,28 @@ fi
 
 # ---------- 规划 ----------
 before=${#T_SHARD[@]}
-topo_extend
-info "集群 ${CLUSTER_NAME}：${MASTERS} 主 × ${REPLICAS_PER_MASTER} 从，共 ${#T_SHARD[@]} 个实例，${#HOSTS[@]} 台主机"
+if [ "$SA" = 1 ]; then
+  # 单机版：就一个实例，放在这台主机的起始端口上
+  [ ${#HOSTS[@]} -eq 1 ] || die "单机版 Redis 只用一台主机，现在有 ${#HOSTS[@]} 台"
+  [ "$before" -le 1 ] || die "这台主机的数据目录里已经有一套 Redis Cluster 的拓扑（${before} 个实例），不能再按单机版安装。请换一个数据目录，或者先把原来的销毁"
+  TOPO_ADDED=()
+  if [ "$before" -eq 0 ]; then
+    _add 0 master "${HOSTS[0]}"
+    TOPO_ADDED=(0)
+  fi
+  info "单机版 Redis（不是 Cluster）${CLUSTER_NAME}：1 个实例"
+else
+  topo_extend
+  info "集群 ${CLUSTER_NAME}：${MASTERS} 主 × ${REPLICAS_PER_MASTER} 从，共 ${#T_SHARD[@]} 个实例，${#HOSTS[@]} 台主机"
+fi
 topo_print
 if [ "$before" -gt 0 ] && [ ${#TOPO_ADDED[@]} -gt 0 ]; then
   info "相对现有拓扑新增 ${#TOPO_ADDED[@]} 个实例:"
   for _i in "${TOPO_ADDED[@]}"; do echo "  + 分片 ${T_SHARD[$_i]} ${T_ROLE[$_i]} ${T_HOST[$_i]}:${T_PORT[$_i]}"; done
 fi
-if topo_validate; then
+if [ "$SA" = 1 ]; then
+  warn "单机版没有副本：这个实例或这台主机出问题时服务会中断，数据靠持久化文件恢复"
+elif topo_validate; then
   ok "高可用校验通过：任意一台主机宕机，集群仍可自动故障转移并保持全部槽位可用"
 elif is_yes "${ALLOW_NON_HA:-false}"; then
   warn "拓扑不满足高可用要求，参数里已允许，继续（仅限测试）"

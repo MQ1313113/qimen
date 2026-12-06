@@ -9,6 +9,9 @@ err()  { echo "[FAIL] $*" >&2; }
 die()  { err "$*"; exit 1; }
 C_RED=''; C_RST=''
 is_yes() { case "${1:-}" in yes|y|true|1) return 0 ;; esac; return 1; }
+# 单机版（部署方式选「单节点」时由 Qimen 固定为 true）：一个实例、不开 Cluster。SA=1 时各脚本走单机版那条路
+SA=0
+if is_yes "${STANDALONE:-false}"; then SA=1; fi
 
 : "${CLUSTER_NAME:?}" "${DATA_DIR:?}" "${QIMEN_NODE_HOST:?}"
 : "${MASTERS:=3}" "${REPLICAS_PER_MASTER:=1}" "${BASE_PORT:=7000}" "${REDIS_UID:=999}"
@@ -325,6 +328,20 @@ cluster_check() {
 }
 
 require_topology
+if [ "$SA" = 1 ]; then
+  h=${T_HOST[0]}; p=${T_PORT[0]}
+  out=$(rcli "$h" "$p" info 2>/dev/null) || out=""
+  if [ -z "$out" ]; then err "${h}:${p} 连不上"; exit 1; fi
+  rc=0
+  f() { printf '%s\n' "$out" | _info_field "$1"; }
+  if [ "$(f loading)" = 0 ]; then ok "实例在线，数据已加载完"; else err "实例还在加载数据（loading=$(f loading)）"; rc=1; fi
+  v=$(f rdb_last_bgsave_status)
+  if [ -n "$v" ] && [ "$v" != ok ]; then err "最近一次 RDB 落盘失败（rdb_last_bgsave_status=${v}）：多半是磁盘满了或没有写权限"; rc=1; fi
+  v=$(f aof_last_write_status)
+  if [ -n "$v" ] && [ "$v" != ok ]; then err "AOF 写入失败（aof_last_write_status=${v}）"; rc=1; fi
+  if [ $rc -eq 0 ]; then ok "健康检查通过（单机版没有副本，这一项不检查）"; fi
+  exit $rc
+fi
 set +e
 cluster_check; rc=$?
 if [ $rc -eq 2 ]; then echo "有告警（见上），不影响集群对外服务"; exit 0; fi

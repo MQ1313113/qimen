@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::future::{BoxFuture, join_all};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
 use super::pack::{Action, Mode, Pack, Probe, Step, file_name_of, substitute};
@@ -41,7 +41,7 @@ pub struct Node {
 pub type Connector = Arc<dyn Fn(Node) -> BoxFuture<'static, AppResult<Arc<Link>>> + Send + Sync>;
 
 /// 探测结果
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", content = "reason", rename_all = "lowercase")]
 pub enum Health {
     Healthy,
@@ -51,7 +51,7 @@ pub enum Health {
     Unknown(String),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum NodeState {
     Running,
@@ -61,8 +61,8 @@ pub enum NodeState {
     Skipped,
 }
 
-/// 运行过程中送给界面的事件
-#[derive(Debug, Clone, PartialEq, Serialize)]
+/// 运行过程中送给界面的事件（也原样记进执行记录，所以要能读回来）
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum Event {
     #[serde(rename_all = "camelCase")]
@@ -510,7 +510,7 @@ mod tests {
 
     #[test]
     fn when_skips_steps_with_empty_or_false_params() {
-        let pack = Arc::new(Pack { meta: super::super::pack::Meta { id: "t".into(), name: "t".into(), version: "0".into(), description: String::new(), verified: vec![] }, params: vec![], roles: vec![], probes: vec![], steps: vec![], commands: vec![], dir: Default::default() });
+        let pack = Arc::new(Pack { meta: super::super::pack::Meta { id: "t".into(), name: "t".into(), version: "0".into(), description: String::new(), verified: vec![] }, params: vec![], roles: vec![], probes: vec![], steps: vec![], commands: vec![], layouts: vec![], dir: Default::default() });
         let run = |pairs: &[(&str, &str)]| Run {
             pack: pack.clone(),
             nodes: vec![],

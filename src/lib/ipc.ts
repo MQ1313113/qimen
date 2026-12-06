@@ -774,12 +774,25 @@ export interface DeployCommand {
   params: DeployParam[];
 }
 
+/** 部署方式：single 单节点 / local 单机集群 / cluster 多机集群 */
+export interface DeployLayout {
+  id: string;
+  label: string;
+  hint: string | null;
+  /** 这种方式下固定的参数（表单里不让填） */
+  params: Record<string, string>;
+  /** 预设的节点：有的话用户只挑一台服务器，角色和字段照它来 */
+  nodes: { roles: string[]; fields: Record<string, string> }[];
+}
+
 export interface DeployPack {
   meta: { id: string; name: string; version: string; description: string; verified: string[] };
   params: DeployParam[];
   roles: DeployRole[];
   steps: DeployStep[];
   commands: DeployCommand[];
+  /** 这个包支持的部署方式；空 = 只有多机集群 */
+  layouts: DeployLayout[];
 }
 
 /** 部署包列表里的一项；清单有问题的包 `pack` 为 null、`error` 是原因 */
@@ -805,6 +818,8 @@ export interface DeploymentInput {
   params: Record<string, string>;
   nodes: DeployNode[];
   prod: boolean;
+  /** 部署方式：single / local / cluster。建好之后不能改 */
+  layout: string;
 }
 
 export interface Deployment extends DeploymentInput {
@@ -842,6 +857,35 @@ export interface DeployRunRequest {
   confirmed: boolean;
 }
 
+/** 一次执行的结果；interrupted = 执行到一半 Qimen 退出了，结果未知 */
+export type DeployRunStatus = "ok" | "failed" | "cancelled" | "interrupted";
+
+/** 以前的一次执行（执行记录列表里的一行） */
+export interface DeployRunSummary {
+  runId: string;
+  command: string;
+  /** 命令在界面上的名字 */
+  label: string;
+  /** 当时的部署名 */
+  deployment: string;
+  status: DeployRunStatus;
+  error: string | null;
+  startedAt: number;
+  endedAt: number | null;
+  nodes: { id: string; name: string; host: string }[];
+  /** 记录文件在这台电脑上的位置 */
+  path: string;
+}
+
+export interface DeployRunLog {
+  summary: DeployRunSummary;
+  events: DeployEvent[];
+  /** 输出太多时没带上的、最早的行数（完整的在记录文件里） */
+  dropped: number;
+  /** 记录文件到了大小上限，后面的输出当时就没有记 */
+  capped: boolean;
+}
+
 export const deployApi = {
   packs: () => invoke<DeployPackEntry[]>("deploy_packs"),
   list: () => invoke<Deployment[]>("deploy_list"),
@@ -856,4 +900,7 @@ export const deployApi = {
   /** 执行一条命令，跑完才返回；过程经事件 `deploy://run` 送来。危险命令没确认时以 needs_confirm 拒绝 */
   run: (request: DeployRunRequest) => invoke<void>("deploy_run", { request }),
   cancel: (runId: string) => invoke<boolean>("deploy_cancel", { runId }),
+  /** 这个部署以前的执行记录，从新到旧（正在执行的那一次不算）。记录在本机文件里，重启后还在 */
+  runs: (id: string) => invoke<DeployRunSummary[]>("deploy_runs", { id }),
+  runLog: (id: string, runId: string) => invoke<DeployRunLog>("deploy_run_log", { id, runId }),
 };

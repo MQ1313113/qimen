@@ -101,6 +101,9 @@ struct SavedDeployment {
     nodes: Vec<DeployNode>,
     #[serde(default)]
     prod: bool,
+    /// 部署方式（没有这一项的备份都是多机集群）
+    #[serde(default = "crate::store::deploy::default_layout")]
+    layout: String,
     #[serde(default)]
     created_at: i64,
     #[serde(default)]
@@ -184,7 +187,7 @@ pub fn export(store: &Store, vault: &Vault, password: &str) -> AppResult<(String
                 saved.insert(k.clone(), v.to_string());
             }
         }
-        deployments.push(SavedDeployment { id: d.id, name: d.name, pack_id: d.pack_id, params: d.params, nodes: d.nodes, prod: d.prod, created_at: d.created_at, updated_at: d.updated_at, secrets: saved });
+        deployments.push(SavedDeployment { id: d.id, name: d.name, pack_id: d.pack_id, params: d.params, nodes: d.nodes, prod: d.prod, layout: d.layout, created_at: d.created_at, updated_at: d.updated_at, secrets: saved });
     }
     let mut favorites = Vec::new();
     for c in &tree.connections {
@@ -389,7 +392,7 @@ pub fn restore(
             r.skipped += 1;
             continue;
         }
-        let input = DeploymentInput { name: d.name.clone(), pack_id: d.pack_id.clone(), params: d.params.clone(), nodes: d.nodes.clone(), prod: d.prod };
+        let input = DeploymentInput { name: d.name.clone(), pack_id: d.pack_id.clone(), params: d.params.clone(), nodes: d.nodes.clone(), prod: d.prod, layout: d.layout.clone() };
         let name = store.restore_deployment(&d.id, &input, d.created_at, d.updated_at)?;
         if name != d.name.trim() {
             r.deployments_renamed.push(name);
@@ -529,6 +532,7 @@ mod tests {
             params: [("BASE_DIR".to_string(), "/opt/ch".to_string()), ("IMAGE_TAR".to_string(), "/Users/me/images.tar".to_string())].into(),
             nodes: vec![DeployNode { conn_id: conn.into(), address: Some("10.0.0.11".into()), roles: vec!["ch".into(), "keeper".into()], fields: [("shard".to_string(), "1".to_string())].into() }],
             prod: true,
+            layout: "single".into(),
         }
     }
 
@@ -562,7 +566,7 @@ mod tests {
         assert_eq!((r.connections_created, r.deployments_created, r.deployments_updated, r.secrets_restored, r.skipped), (1, 1, 0, 2, 0));
         assert!(r.deployments_renamed.is_empty());
         let got = dst.get_deployment(&d.id).unwrap();
-        assert_eq!((got.name.as_str(), got.pack_id.as_str(), got.prod, got.created_at), ("订单集群", "clickhouse", true, d.created_at));
+        assert_eq!((got.name.as_str(), got.pack_id.as_str(), got.prod, got.created_at, got.layout.as_str()), ("订单集群", "clickhouse", true, d.created_at, "single"));
         assert_eq!(got.nodes, d.nodes);
         assert_eq!(got.params, d.params);
         assert_eq!(got.secret_keys, ["APP_PASSWORD", "DEFAULT_PASSWORD"]);

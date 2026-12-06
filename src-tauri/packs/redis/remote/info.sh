@@ -8,6 +8,9 @@ err()  { echo "[FAIL] $*" >&2; }
 die()  { err "$*"; exit 1; }
 C_RED=''; C_RST=''
 is_yes() { case "${1:-}" in yes|y|true|1) return 0 ;; esac; return 1; }
+# 单机版（部署方式选「单节点」时由 Qimen 固定为 true）：一个实例、不开 Cluster。SA=1 时各脚本走单机版那条路
+SA=0
+if is_yes "${STANDALONE:-false}"; then SA=1; fi
 
 : "${CLUSTER_NAME:?}" "${DATA_DIR:?}" "${QIMEN_NODE_HOST:?}"
 : "${MASTERS:=3}" "${REPLICAS_PER_MASTER:=1}" "${BASE_PORT:=7000}" "${REDIS_UID:=999}"
@@ -198,6 +201,20 @@ require_topology() {
 }
 
 require_topology
+if [ "$SA" = 1 ]; then
+  cat <<EOF
+地址（单机版 Redis，不是 Cluster）:
+  ${T_HOST[0]}:${T_PORT[0]}
+密码: 在 Qimen 的部署页面上点「Redis 密码」复制
+命令行连接示例（在这台主机上）:
+  docker exec -it $(cname "${T_PORT[0]}") redis-cli -h ${T_HOST[0]} -p ${T_PORT[0]} --askpass
+客户端注意:
+  - 用普通（非 Cluster）模式的客户端连接
+  - 已禁用的命令: ${DISABLE_COMMANDS:-无}
+  - 没有副本：这个实例或这台主机出问题时服务会中断
+EOF
+  exit 0
+fi
 nodes=""
 for i in "${!T_HOST[@]}"; do nodes="$nodes${nodes:+,}${T_HOST[$i]}:${T_PORT[$i]}"; done
 cat <<EOF

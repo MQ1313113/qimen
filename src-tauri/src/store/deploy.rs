@@ -39,6 +39,13 @@ pub struct DeploymentInput {
     pub nodes: Vec<DeployNode>,
     #[serde(default)]
     pub prod: bool,
+    /// 部署方式：single / local / cluster。建好之后不能改
+    #[serde(default = "default_layout")]
+    pub layout: String,
+}
+
+pub fn default_layout() -> String {
+    "cluster".into()
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -50,6 +57,7 @@ pub struct Deployment {
     pub params: BTreeMap<String, String>,
     pub nodes: Vec<DeployNode>,
     pub prod: bool,
+    pub layout: String,
     pub created_at: i64,
     pub updated_at: i64,
     /// 已经保存了值的密码类参数（只有名字，没有值）
@@ -66,16 +74,16 @@ fn bad_json(what: &str) -> AppError {
 }
 
 /// 表里的一行（JSON 还没解析）
-type Row = (String, String, String, String, String, bool, i64, i64);
-const COLUMNS: &str = "id, name, pack_id, params_json, nodes_json, prod, created_at, updated_at";
+type Row = (String, String, String, String, String, bool, i64, i64, String);
+const COLUMNS: &str = "id, name, pack_id, params_json, nodes_json, prod, created_at, updated_at, layout";
 
 fn read_row(r: &rusqlite::Row) -> rusqlite::Result<Row> {
-    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?))
+    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?))
 }
 
 impl Store {
     fn deployment_from_row(&self, row: Row) -> AppResult<Deployment> {
-        let (id, name, pack_id, params, nodes, prod, created_at, updated_at) = row;
+        let (id, name, pack_id, params, nodes, prod, created_at, updated_at, layout) = row;
         let secret_keys = self.deploy_secret_keys(&id)?;
         Ok(Deployment {
             params: serde_json::from_str(&params).map_err(|_| bad_json("参数"))?,
@@ -84,6 +92,7 @@ impl Store {
             name,
             pack_id,
             prod,
+            layout,
             created_at,
             updated_at,
             secret_keys,
@@ -124,6 +133,9 @@ impl Store {
                 if old.pack_id != input.pack_id {
                     return Err(AppError::Invalid("已有的部署不能换成另一个部署包，请新建一个部署".into()));
                 }
+                if old.layout != input.layout {
+                    return Err(AppError::Invalid("已有的部署不能改部署方式（单节点 / 单机集群 / 多机集群），请新建一个部署".into()));
+                }
                 self.db.execute(
                     "UPDATE deployments SET name = ?2, params_json = ?3, nodes_json = ?4, prod = ?5, updated_at = ?6 WHERE id = ?1",
                     params![id, name, params, nodes, input.prod, now],
@@ -133,8 +145,8 @@ impl Store {
             None => {
                 let id = new_id();
                 self.db.execute(
-                    "INSERT INTO deployments (id, name, pack_id, params_json, nodes_json, prod, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
-                    params![id, name, input.pack_id, params, nodes, input.prod, now],
+                    "INSERT INTO deployments (id, name, pack_id, params_json, nodes_json, prod, created_at, updated_at, layout) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?8)",
+                    params![id, name, input.pack_id, params, nodes, input.prod, now, input.layout],
                 )?;
                 id
             }
@@ -162,9 +174,9 @@ impl Store {
         let params = serde_json::to_string(&input.params).map_err(|e| AppError::Internal(e.to_string()))?;
         let nodes = serde_json::to_string(&input.nodes).map_err(|e| AppError::Internal(e.to_string()))?;
         self.db.execute(
-            "INSERT INTO deployments (id, name, pack_id, params_json, nodes_json, prod, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-             ON CONFLICT (id) DO UPDATE SET name = excluded.name, pack_id = excluded.pack_id, params_json = excluded.params_json, nodes_json = excluded.nodes_json, prod = excluded.prod, updated_at = excluded.updated_at",
-            params![id, name, input.pack_id, params, nodes, input.prod, created_at, updated_at],
+            "INSERT INTO deployments (id, name, pack_id, params_json, nodes_json, prod, created_at, updated_at, layout) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT (id) DO UPDATE SET name = excluded.name, pack_id = excluded.pack_id, params_json = excluded.params_json, nodes_json = excluded.nodes_json, prod = excluded.prod, updated_at = excluded.updated_at, layout = excluded.layout",
+            params![id, name, input.pack_id, params, nodes, input.prod, created_at, updated_at, input.layout],
         )?;
         Ok(name)
     }
@@ -222,6 +234,7 @@ mod tests {
             params: [("BASE_DIR".to_string(), "/opt/ch".to_string())].into(),
             nodes: vec![DeployNode { conn_id: "c1".into(), address: Some("10.0.0.11".into()), roles: vec!["ch".into(), "keeper".into()], fields: [("shard".to_string(), "1".to_string())].into() }],
             prod: true,
+            layout: "cluster".into(),
         }
     }
 
@@ -251,6 +264,17 @@ mod tests {
         swapped.pack_id = "redis".into();
         let e = store.save_deployment(Some(&d.id), &swapped).unwrap_err().to_string();
         assert!(e.contains("不能换成另一个部署包"), "{e}");
+        // 部署方式：新建时记下来，之后不能改
+        assert_eq!(d2.layout, "cluster");
+        let mut relaid = next.clone();
+        relaid.layout = "single".into();
+        let e = store.save_deployment(Some(&d.id), &relaid).unwrap_err().to_string();
+        assert!(e.contains("不能改部署方式"), "{e}");
+        let mut one = input("单节点的");
+        one.layout = "single".into();
+        let one = store.save_deployment(None, &one).unwrap();
+        assert_eq!(store.get_deployment(&one.id).unwrap().layout, "single");
+        store.delete_deployment(&one.id).unwrap();
 
         let names: Vec<String> = store.list_deployments().unwrap().into_iter().map(|d| d.name).collect();
         assert_eq!(names, ["另一个", "订单集群-新"]);

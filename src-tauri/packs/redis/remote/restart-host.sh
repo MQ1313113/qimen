@@ -9,6 +9,9 @@ err()  { echo "[FAIL] $*" >&2; }
 die()  { err "$*"; exit 1; }
 C_RED=''; C_RST=''
 is_yes() { case "${1:-}" in yes|y|true|1) return 0 ;; esac; return 1; }
+# 单机版（部署方式选「单节点」时由 Qimen 固定为 true）：一个实例、不开 Cluster。SA=1 时各脚本走单机版那条路
+SA=0
+if is_yes "${STANDALONE:-false}"; then SA=1; fi
 
 : "${CLUSTER_NAME:?}" "${DATA_DIR:?}" "${QIMEN_NODE_HOST:?}"
 : "${MASTERS:=3}" "${REPLICAS_PER_MASTER:=1}" "${BASE_PORT:=7000}" "${REDIS_UID:=999}"
@@ -304,6 +307,18 @@ require_topology
 h=$QIMEN_NODE_HOST
 ports=$(host_ports "$h")
 if [ -z "$ports" ]; then echo "这台主机上没有分到实例"; exit 0; fi
+
+if [ "$SA" = 1 ]; then
+  # 单机版：没有从节点可以接管，重启期间服务中断
+  for p in $ports; do
+    warn "${h}:${p} 是单机版，重启期间服务中断"
+    docker restart "$(cname "$p")" >/dev/null
+    wait_ping "$h" "$p" 60 || die "${h}:${p} 重启后未就绪"
+    _wait_synced "$h" "$p" 600 || die "${h}:${p} 重启后数据一直没有加载完"
+    ok "${h}:${p} 已重启"
+  done
+  exit 0
+fi
 
 # 先从后主（按现在的实际角色）
 order=""

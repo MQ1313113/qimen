@@ -8,6 +8,9 @@ err()  { echo "[FAIL] $*" >&2; }
 die()  { err "$*"; exit 1; }
 C_RED=''; C_RST=''
 is_yes() { case "${1:-}" in yes|y|true|1) return 0 ;; esac; return 1; }
+# 单机版（部署方式选「单节点」时由 Qimen 固定为 true）：一个实例、不开 Cluster。SA=1 时各脚本走单机版那条路
+SA=0
+if is_yes "${STANDALONE:-false}"; then SA=1; fi
 
 : "${CLUSTER_NAME:?}" "${DATA_DIR:?}" "${QIMEN_NODE_HOST:?}"
 : "${MASTERS:=3}" "${REPLICAS_PER_MASTER:=1}" "${BASE_PORT:=7000}" "${REDIS_UID:=999}"
@@ -307,4 +310,16 @@ cluster_status() {
 }
 
 require_topology
+if [ "$SA" = 1 ]; then
+  h=${T_HOST[0]}; p=${T_PORT[0]}
+  out=$(rcli "$h" "$p" info 2>/dev/null) || out=""
+  [ -n "$out" ] || die "${h}:${p} 连不上（容器没在运行？）"
+  echo "  单机版 Redis  ${h}:${p}"
+  for k in redis_version redis_mode uptime_in_days used_memory_human maxmemory_human connected_clients instantaneous_ops_per_sec rdb_last_bgsave_status aof_enabled aof_last_write_status; do
+    v=$(printf '%s\n' "$out" | _info_field "$k")
+    if [ -n "$v" ]; then printf '  %-28s %s\n' "$k" "$v"; fi
+  done
+  printf '%s\n' "$out" | grep '^db[0-9]*:' | sed 's/^/  /' || true
+  exit 0
+fi
 cluster_status
