@@ -611,13 +611,15 @@ async fn builtin_packs_reconfigure_through_the_engine() {
 
     // （包、这台节点的角色、角色字段、同步后部署目录里应该有的文件）
     type Case = (&'static str, &'static [&'static str], &'static [(&'static str, &'static str)], &'static [&'static str]);
-    let cases: [Case; 6] = [
+    let cases: [Case; 7] = [
         ("emqx", &["emqx"], &[], &["emqx/emqx.conf", "emqx/api_keys.txt", "docker-compose.yml", ".env", ".hardware"]),
         ("kafka", &["controller", "broker", "ui"], &[("node-id", "1"), ("rack", "az1")], &["kafka/server.properties", "kafka/start.sh", "kafka/admin.properties", "kafka/jmx_prometheus_javaagent.jar", "docker-compose.yml", ".env"]),
         ("rocketmq", &["namesrv", "broker", "grpc", "dashboard"], &[("group", "broker-a")], &["rocketmq/namesrv.conf", "rocketmq/broker.conf", "rocketmq/rmq-proxy.json", "rocketmq/start.sh", "rocketmq/tools.yml", "dashboard/users.properties", "docker-compose.yml", ".env"]),
         ("rabbitmq", &["rabbit"], &[], &["rabbitmq/rabbitmq.conf", "rabbitmq/definitions.json", "rabbitmq/enabled_plugins", "docker-compose.yml", ".env"]),
         ("clickhouse", &["ch", "keeper"], &[("shard", "1"), ("replica", "1"), ("keeper-id", "1")], &["clickhouse/config.d/cluster.xml", "clickhouse/users.d/users.xml", "keeper/keeper_config.xml", "docker-compose.yml", ".env", "sql/smoke_test.sql"]),
         // Redis 没有部署目录，东西都在数据目录下（和部署目录同级的 data/）
+        // MySQL 的「重新计算配置」把结果写到每个实例目录的 my.cnf.new（数据目录下）
+        ("mysql", &["db", "router"], &[("ports", "3306,3307")], &["../data/3306/my.cnf.new", "../data/3307/my.cnf.new"]),
         ("redis", &["redis"], &[], &["../data/topology.txt", "../data/7000/conf/redis.conf", "../data/7002/conf/redis.conf"]),
     ];
     for (id, roles, fields, files) in cases {
@@ -638,13 +640,23 @@ async fn builtin_packs_reconfigure_through_the_engine() {
         // 数据目录也指到临时目录：RabbitMQ 的同步步骤会往里写节点间 Cookie
         let data = work.path().join(id).join("data");
         input.insert("DATA_DIR".into(), data.to_str().unwrap().into());
+        if id == "mysql" {
+            // 这个包的数据目录叫 DATA_ROOT；BASE_DIR 在这里是「指向当前版本的软链接」，路径里不能有空格
+            input.insert("DATA_ROOT".into(), data.to_str().unwrap().into());
+            input.insert("BASE_DIR".into(), work.path().join("mysql/link").to_str().unwrap().into());
+            for k in ["OPT_DIR", "ROUTER_DIR"] {
+                input.insert(k.into(), work.path().join("mysql").join(k.to_lowercase()).to_str().unwrap().into());
+            }
+            // 只有一台服务器、两个实例：默认会因为少于 3 个实例被拒绝，测试里明确允许
+            input.insert("ALLOW_SMALL_CLUSTER".into(), "true".into());
+        }
         if id == "redis" {
             // 只有一台主机：默认会因为不满足高可用被拒绝，测试里明确允许
             input.insert("ALLOW_NON_HA".into(), "true".into());
         }
         // BASE_DIR 的格式校验不认空格和临时目录里的字符：这里直接走引擎，不经过表单校验
         let mut params: Vec<(String, String)> = pack.params.iter().map(|p| (p.key.clone(), input.get(&p.key).cloned().or_else(|| p.default.clone()).unwrap_or_default())).collect();
-        let secret = params.iter().find(|(k, _)| k == "DASHBOARD_PASSWORD" || k == "DEFAULT_PASSWORD" || k == "ADMIN_PASSWORD" || k == "REDIS_PASSWORD").unwrap().1.clone();
+        let secret = params.iter().find(|(k, _)| k == "DASHBOARD_PASSWORD" || k == "DEFAULT_PASSWORD" || k == "ADMIN_PASSWORD" || k == "REDIS_PASSWORD" || k == "ROOT_PASSWORD").unwrap().1.clone();
         params.extend([
             ("PATH".to_string(), format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", fake.display())),
             ("QIMEN_ALLOW_NONROOT".to_string(), "1".to_string()),
@@ -686,7 +698,7 @@ async fn builtin_packs_reconfigure_through_the_engine() {
         assert_eq!(ends.iter().map(|(s, _)| s.as_str()).collect::<Vec<_>>(), want, "{id}");
         assert!(ends.iter().all(|(_, ok)| *ok), "{id}: {ends:?}");
         // 被跳过的步骤只报一次结束，并带着「已跳过」的说明（曾经报两次，第二次把说明冲掉了）
-        if id != "kafka" && id != "rocketmq" && id != "redis" {
+        if !["kafka", "rocketmq", "redis", "mysql"].contains(&id) {
             let skipped: Vec<Option<String>> = events.lock().unwrap().iter().filter_map(|e| if let Event::StepEnd { step, message, .. } = e { (step == "vip-check").then(|| message.clone()) } else { None }).collect();
             assert_eq!(skipped, [Some("这次的参数用不到这一步，已跳过".to_string())], "{id}");
         }
@@ -707,6 +719,21 @@ async fn builtin_packs_reconfigure_through_the_engine() {
                 // 没有入口节点：没有 haproxy，也没有端口池监听
                 assert!(!base.join("haproxy").exists() && !conf.contains("listeners.tcp.lb0"));
                 assert!(lines.iter().any(|l| l.contains("校验通过：EMQX 1 台（core 1），入口 0 台；种子节点 10.0.0.11")), "{lines:?}");
+            }
+            "mysql" => {
+                // 服务器清单里的「实例端口」变成了两个实例；16GB、本机还有 Router：（16384 - 1638 - 512）÷ 2
+                let conf = std::fs::read_to_string(data.join("3307/my.cnf.new")).unwrap();
+                assert!(conf.contains("port = 3307") && conf.contains("report_host = 10.0.0.11") && conf.contains("本机实例数 2，本实例分配: 内存 7117 MB，CPU 4 核"), "{}", &conf[..900.min(conf.len())]);
+                // server_id 由地址和端口算出：(0×256 + 11)×1000 + 307 + 1
+                assert!(conf.lines().any(|l| l.replace(' ', "") == "server_id=11308"), "{conf}");
+                assert!(!conf.contains(&secret), "my.cnf 里不该有密码");
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    assert_eq!(std::fs::metadata(data.join("3307/my.cnf.new")).unwrap().permissions().mode() & 0o777, 0o640);
+                }
+                assert!(lines.iter().any(|l| l.contains("校验通过：数据库实例 2 个（1 台服务器），Router 1 台，VIP 未配置；初始主节点 10.0.0.11:3306")), "{lines:?}");
+                assert!(lines.iter().any(|l| l.contains("实例 3306 还没有安装")), "{lines:?}");
             }
             "redis" => {
                 // 「读取已有拓扑」采集到的结果真的传到了「规划」：3 主 3 从全在这一台上，端口 7000～7005

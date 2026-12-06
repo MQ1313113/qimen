@@ -1,0 +1,680 @@
+# MySQL InnoDB Cluster（组复制单主 + MySQL Shell 管理）+ MySQL Router + 可选 keepalived VIP
+# 官方通用二进制包安装，systemd 管理，不用 Docker。
+#
+# 由原来的 cluster/mysql-cluster（./deploy.sh）迁移而来。
+# 和原脚本的对应关系、还没有做到的地方（安装包不能从本机分发）见 README.md。
+
+[pack]
+id = "mysql"
+name = "MySQL InnoDB Cluster"
+version = "0.1.0"
+description = "MySQL 8.4 组复制（单主，自动选主）+ MySQL Router 读写分离入口（+ keepalived VIP）。二进制包安装，systemd 管理。"
+# 一个都还没有：这个包没在真实 Linux 节点上端到端跑过
+verified = []
+
+# ---------------- 参数 ----------------
+
+[[param]]
+key = "CLUSTER_NAME"
+label = "集群名"
+group = "基础"
+type = "string"
+default = "prod_cluster"
+required = true
+pattern = "[A-Za-z0-9_][A-Za-z0-9_.-]{0,62}"
+hint = "装好后不要改"
+
+[[param]]
+key = "INSTALL_MODE"
+label = "安装包来源"
+group = "安装"
+type = "enum"
+default = "online"
+options = ["online", "offline"]
+hint = "online = 每台服务器自己联网下载；offline = 先把安装包手工放到每台服务器的「软件目录/packages」下（文件名见说明）"
+
+[[param]]
+key = "MYSQL_VERSION"
+label = "MySQL 版本"
+group = "安装"
+type = "string"
+default = "8.4.6"
+required = true
+pattern = "8\\.[0-9]+\\.[0-9]+"
+hint = "Server / Shell / Router 用同一个版本，建议 8.4 LTS"
+
+[[param]]
+key = "MYSQL_MIRROR"
+label = "下载源"
+group = "安装"
+type = "string"
+default = "https://cdn.mysql.com/Downloads"
+required = true
+pattern = "https?://[^ ]+"
+hint = "内网有镜像时改成镜像地址（目录结构要和官方一致）；下载不到会再试官方归档"
+
+[[param]]
+key = "OPT_DIR"
+label = "软件目录"
+group = "安装"
+type = "string"
+default = "/opt/mysql"
+required = true
+pattern = "/[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*"
+hint = "软件解压到这里；安装包缓存在它下面的 packages"
+
+[[param]]
+key = "BASE_DIR"
+label = "MySQL 软链接"
+group = "安装"
+type = "string"
+default = "/usr/local/mysql"
+required = true
+pattern = "/[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*"
+hint = "指向当前版本的软链接"
+
+[[param]]
+key = "DATA_ROOT"
+label = "数据目录"
+group = "安装"
+type = "string"
+default = "/data/mysql"
+required = true
+pattern = "/[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*"
+hint = "每个实例一个子目录（按端口）。建议独立 SSD / NVMe 数据盘"
+
+[[param]]
+key = "ROUTER_DIR"
+label = "Router 目录"
+group = "安装"
+type = "string"
+default = "/data/mysqlrouter"
+required = true
+pattern = "/[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*"
+
+[[param]]
+key = "ROOT_PASSWORD"
+label = "root 密码"
+group = "账号"
+type = "password"
+generate = "password:24"
+pattern = "[A-Za-z0-9_@#%^*+=.,:~!-]{8,64}"
+hint = "root 只能在服务器本机登录。8～64 位，只能含字母、数字和 _@#%^*+=.,:~!-。集群装好后改这里不会同步到数据库"
+
+[[param]]
+key = "CLUSTER_ADMIN_USER"
+label = "集群管理账号"
+group = "账号"
+type = "string"
+default = "clusteradmin"
+required = true
+pattern = "[A-Za-z0-9_]{1,32}"
+
+[[param]]
+key = "CLUSTER_ADMIN_PASSWORD"
+label = "集群管理账号密码"
+group = "账号"
+type = "password"
+generate = "password:24"
+pattern = "[A-Za-z0-9_@#%^*+=.,:~!-]{8,64}"
+hint = "8～64 位，只能含字母、数字和 _@#%^*+=.,:~!-。集群装好后改这里不会同步到数据库"
+
+[[param]]
+key = "ADMIN_HOST"
+label = "管理账号允许的来源"
+group = "账号"
+type = "string"
+default = "%"
+required = true
+pattern = "[A-Za-z0-9.%_:-]+"
+hint = "建议收紧到内网段，如 10.0.0.%"
+
+[[param]]
+key = "ROUTER_USER"
+label = "Router 账号"
+group = "账号"
+type = "string"
+default = "mysqlrouter"
+required = true
+pattern = "[A-Za-z0-9_]{1,32}"
+
+[[param]]
+key = "ROUTER_PASSWORD"
+label = "Router 账号密码"
+group = "账号"
+type = "password"
+generate = "password:24"
+pattern = "[A-Za-z0-9_@#%^*+=.,:~!-]{8,64}"
+hint = "8～64 位，只能含字母、数字和 _@#%^*+=.,:~!-。集群装好后改这里不会同步到数据库"
+
+[[param]]
+key = "APP_USER"
+label = "业务账号"
+group = "账号"
+type = "string"
+default = ""
+pattern = "[A-Za-z0-9_]{0,32}"
+hint = "留空 = 不创建业务库和账号"
+
+[[param]]
+key = "APP_DB"
+label = "业务库"
+group = "账号"
+type = "string"
+default = ""
+pattern = "[A-Za-z0-9_]{0,64}"
+hint = "填了业务账号就必须填"
+
+[[param]]
+key = "APP_PASSWORD"
+label = "业务账号密码"
+group = "账号"
+type = "password"
+generate = "password:24"
+pattern = "[A-Za-z0-9_@#%^*+=.,:~!-]{8,64}"
+hint = "8～64 位，只能含字母、数字和 _@#%^*+=.,:~!-。集群装好后改这里不会同步到数据库"
+
+[[param]]
+key = "APP_HOST"
+label = "业务账号允许的来源"
+group = "账号"
+type = "string"
+default = "%"
+required = true
+pattern = "[A-Za-z0-9.%_:-]+"
+
+[[param]]
+key = "VIP"
+label = "VIP 地址"
+group = "VIP"
+type = "string"
+default = ""
+pattern = "(([0-9]{1,3}\\.){3}[0-9]{1,3})?"
+hint = "留空 = 不用 VIP。要至少 2 台 Router 且在同一个二层网段；公有云的 VPC 一般不支持，请留空"
+
+[[param]]
+key = "VIP_IFACE"
+label = "VIP 网卡"
+group = "VIP"
+type = "string"
+default = ""
+pattern = "[A-Za-z0-9_.:@-]*"
+hint = "留空 = 自动取 Router 地址所在的网卡"
+
+[[param]]
+key = "VIP_PREFIX"
+label = "VIP 掩码位数"
+group = "VIP"
+type = "string"
+default = ""
+pattern = "([0-9]{1,2})?"
+hint = "留空 = 取网卡的掩码"
+
+[[param]]
+key = "VRRP_ROUTER_ID"
+label = "VRRP 编号"
+group = "VIP"
+type = "int"
+default = "53"
+min = 1
+max = 255
+hint = "同一网段里有多套 keepalived 时要唯一"
+
+[[param]]
+key = "VRRP_PASSWORD"
+label = "VRRP 通告口令"
+group = "VIP"
+type = "password"
+generate = "alnum:8"
+pattern = "[A-Za-z0-9_]{1,8}"
+hint = "最多 8 位，自动生成即可"
+
+[[param]]
+key = "LOWER_CASE_TABLE_NAMES"
+label = "表名不区分大小写"
+group = "数据库参数"
+type = "enum"
+default = "0"
+options = ["0", "1"]
+hint = "0 = 区分，1 = 不区分。只能在初始化时定，之后不能改"
+
+[[param]]
+key = "DEFAULT_TIME_ZONE"
+label = "时区"
+group = "数据库参数"
+type = "string"
+default = "+08:00"
+pattern = "([+-][0-9]{2}:[0-9]{2}|[A-Za-z_/]+)?"
+
+[[param]]
+key = "CHARACTER_SET"
+label = "字符集"
+group = "数据库参数"
+type = "string"
+default = "utf8mb4"
+required = true
+pattern = "[A-Za-z0-9_]+"
+
+[[param]]
+key = "COLLATION"
+label = "排序规则"
+group = "数据库参数"
+type = "string"
+default = "utf8mb4_0900_ai_ci"
+required = true
+pattern = "[A-Za-z0-9_]+"
+
+[[param]]
+key = "TRANSACTION_ISOLATION"
+label = "事务隔离级别"
+group = "数据库参数"
+type = "enum"
+default = "READ-COMMITTED"
+options = ["READ-COMMITTED", "REPEATABLE-READ"]
+hint = "高并发推荐 READ-COMMITTED（减少间隙锁）"
+
+[[param]]
+key = "BINLOG_EXPIRE_DAYS"
+label = "binlog 保留天数"
+group = "数据库参数"
+type = "int"
+default = "7"
+min = 1
+
+[[param]]
+key = "INSTANCE_MEM_MB"
+label = "每个实例可用内存（MB）"
+group = "数据库参数"
+type = "string"
+default = ""
+pattern = "([0-9]+)?"
+hint = "留空自动：（总内存 - 系统预留）÷ 本机实例数"
+
+[[param]]
+key = "DISK_TYPE"
+label = "数据盘类型"
+group = "数据库参数"
+type = "string"
+default = ""
+pattern = "(nvme|ssd|hdd)?"
+hint = "nvme / ssd / hdd，留空自动探测（虚拟机的盘常被误报成 hdd，可在这里纠正）"
+
+[[param]]
+key = "MAX_CONNECTIONS"
+label = "最大连接数"
+group = "数据库参数"
+type = "string"
+default = ""
+pattern = "([0-9]+)?"
+hint = "留空按内存估算（300～8000）"
+
+[[param]]
+key = "ROUTER_MAX_CONNECTIONS"
+label = "Router 总连接上限"
+group = "数据库参数"
+type = "int"
+default = "20000"
+min = 1
+
+[[param]]
+key = "MYCNF_EXTRA"
+label = "追加到 my.cnf 的参数"
+group = "数据库参数"
+type = "text"
+default = ""
+hint = "每行一个，如 long_query_time = 0.5；会覆盖自动计算的同名参数"
+
+[[param]]
+key = "MGR_CONSISTENCY"
+label = "一致性级别"
+group = "组复制"
+type = "enum"
+default = "BEFORE_ON_PRIMARY_FAILOVER"
+options = ["BEFORE_ON_PRIMARY_FAILOVER", "EVENTUAL", "BEFORE", "AFTER", "BEFORE_AND_AFTER"]
+hint = "默认值：切主后新主先应用完积压的事务再接受读写"
+
+[[param]]
+key = "MGR_EXPEL_TIMEOUT"
+label = "失联多少秒后踢出"
+group = "组复制"
+type = "int"
+default = "5"
+min = 0
+max = 3600
+hint = "越小切换越快；网络抖动大时调大"
+
+[[param]]
+key = "MGR_AUTO_REJOIN_TRIES"
+label = "被踢出后自动重新加入的次数"
+group = "组复制"
+type = "int"
+default = "3"
+min = 0
+max = 2016
+
+[[param]]
+key = "OS_TUNE"
+label = "系统调优"
+group = "系统"
+type = "bool"
+default = "true"
+hint = "内核参数、透明大页、limits、IO 调度器（保留端口不管开不开都会配）"
+
+[[param]]
+key = "FIREWALL_ACTION"
+label = "防火墙"
+group = "系统"
+type = "enum"
+default = "open"
+options = ["open", "skip"]
+hint = "open = 在 firewalld / ufw 里放行需要的端口；skip = 不动"
+
+[[param]]
+key = "SELINUX_ACTION"
+label = "SELinux"
+group = "系统"
+type = "enum"
+default = "permissive"
+options = ["permissive", "skip"]
+hint = "permissive = 改为宽容模式；skip = 不动"
+
+[[param]]
+key = "ALLOW_SMALL_CLUSTER"
+label = "允许少于 3 个实例"
+group = "系统"
+type = "bool"
+default = "false"
+hint = "少于 3 个实例容忍不了任何故障，只适合测试"
+
+# ---------------- 角色 ----------------
+# 节点表里每行：地址 SSH端口 角色(逗号分隔) 实例端口。地址必须是内网 IPv4。
+# 实例端口：留空 = 3306；同一台机器跑多个实例时写 3306,3307（逗号分隔，不能有空格）。清单里第一个实例是初始主节点。
+
+[[role]]
+id = "db"
+label = "数据库"
+min = 1
+[[role.field]]
+key = "ports"
+label = "实例端口"
+type = "string"
+
+[[role]]
+id = "router"
+label = "Router"
+min = 0
+
+# ---------------- 探测 ----------------
+
+
+# ---------------- 步骤 ----------------
+
+[[step]]
+id = "validate"
+label = "校验服务器清单和参数"
+action = "run"
+script = "remote/agent.sh"
+args = ["validate"]
+single = true
+timeout = 120
+
+[[step]]
+id = "precheck"
+label = "检查每台服务器（系统、端口、磁盘、内存、时间差、VIP 条件）"
+action = "run"
+script = "remote/agent.sh"
+args = ["precheck"]
+timeout = 300
+
+[[step]]
+id = "prepare"
+label = "系统调优、SELinux、防火墙"
+action = "run"
+script = "remote/agent.sh"
+args = ["prepare"]
+timeout = 1800
+
+[[step]]
+id = "fetch"
+label = "准备安装包"
+action = "run"
+script = "remote/agent.sh"
+args = ["fetch"]
+timeout = 7200
+
+[[step]]
+id = "install"
+label = "安装 MySQL、初始化并启动实例"
+action = "run"
+script = "remote/agent.sh"
+args = ["install"]
+on = ["db"]
+timeout = 7200
+
+[[step]]
+id = "init"
+label = "创建集群 / 补齐成员、建账号"
+action = "run"
+script = "remote/agent.sh"
+args = ["init"]
+on = ["db"]
+single = true
+timeout = 43200
+
+[[step]]
+id = "router"
+label = "部署 MySQL Router"
+action = "run"
+script = "remote/agent.sh"
+args = ["router"]
+on = ["router"]
+mode = "serial"
+timeout = 1800
+
+[[step]]
+id = "vip-check"
+label = "检查能不能部署 VIP"
+action = "run"
+script = "remote/agent.sh"
+args = ["vip-check"]
+on = ["router"]
+when = "VIP"
+timeout = 120
+
+[[step]]
+id = "vip"
+label = "部署 keepalived VIP"
+action = "run"
+script = "remote/agent.sh"
+args = ["vip"]
+on = ["router"]
+when = "VIP"
+mode = "serial"
+timeout = 900
+
+[[step]]
+id = "status"
+label = "集群状态"
+action = "run"
+script = "remote/agent.sh"
+args = ["status"]
+on = ["db"]
+single = true
+timeout = 300
+
+[[step]]
+id = "router-status"
+label = "Router / VIP 状态"
+action = "run"
+script = "remote/agent.sh"
+args = ["router-status"]
+on = ["router"]
+mode = "serial"
+timeout = 120
+
+[[step]]
+id = "access"
+label = "连接信息"
+action = "run"
+script = "remote/agent.sh"
+args = ["access"]
+single = true
+timeout = 60
+
+[[step]]
+id = "preview"
+label = "预览每台服务器会生成的配置"
+action = "run"
+script = "remote/agent.sh"
+args = ["preview"]
+mode = "serial"
+timeout = 120
+
+[[step]]
+id = "reconfigure"
+label = "按现在的参数重新计算 my.cnf（不覆盖正在用的）"
+action = "run"
+script = "remote/agent.sh"
+args = ["reconfigure"]
+on = ["db"]
+timeout = 300
+
+[[step]]
+id = "switchover"
+label = "切换主节点"
+action = "run"
+script = "remote/agent.sh"
+args = ["switchover"]
+on = ["db"]
+single = true
+timeout = 1800
+
+[[step]]
+id = "recover"
+label = "重新拉起集群"
+action = "run"
+script = "remote/agent.sh"
+args = ["recover"]
+on = ["db"]
+single = true
+timeout = 7200
+
+[[step]]
+id = "remove"
+label = "把实例移出集群"
+action = "run"
+script = "remote/agent.sh"
+args = ["remove"]
+on = ["db"]
+single = true
+timeout = 1800
+
+[[step]]
+id = "stop-removed"
+label = "停掉被移出的实例"
+action = "run"
+script = "remote/agent.sh"
+args = ["stop-removed"]
+on = ["db"]
+timeout = 1200
+
+[[step]]
+id = "uninstall"
+label = "卸载"
+action = "run"
+script = "remote/agent.sh"
+args = ["uninstall"]
+mode = "serial"
+timeout = 1800
+
+# ---------------- 命令 ----------------
+
+[[command]]
+id = "install"
+label = "安装 / 扩容"
+steps = ["validate", "precheck", "prepare", "fetch", "install", "init", "router", "vip-check", "vip", "status", "router-status", "access"]
+hint = "校验 → 检查 → 系统调优 → 准备安装包 → 装 MySQL 并启动实例 → 建集群 → Router → VIP。可重复执行；加了服务器或实例后再点一次就是扩容（新实例整库克隆后加入）"
+
+[[command]]
+id = "preview"
+label = "预览配置"
+steps = ["validate", "preview"]
+hint = "只读：按每台服务器的硬件算出的 my.cnf 和 keepalived.conf，不改动任何东西"
+
+[[command]]
+id = "reconfigure"
+label = "重新计算配置"
+steps = ["validate", "reconfigure"]
+hint = "改了数据库参数后用：新配置写到每个实例目录的 my.cnf.new，正在用的 my.cnf 不动。对比后手工替换并逐台重启"
+
+[[command]]
+id = "status"
+label = "状态"
+steps = ["status", "router-status"]
+hint = "集群成员、主节点、延迟，已注册的 Router，VIP 在哪台"
+
+[[command]]
+id = "info"
+label = "连接信息"
+steps = ["access"]
+hint = "应用该连哪个地址、哪个端口"
+
+[[command]]
+id = "switchover"
+label = "切换主节点"
+steps = ["switchover"]
+danger = true
+confirm = "会把主节点切换到你填的实例（计划内维护用）。切换瞬间写入会短暂中断，经 Router 连接的应用会自动重连到新主。确认继续？"
+[[command.param]]
+key = "TARGET"
+label = "新主节点"
+type = "string"
+required = true
+pattern = "([0-9]{1,3}\\.){3}[0-9]{1,3}:[0-9]{1,5}"
+hint = "IP:端口，如 10.0.0.12:3306"
+
+[[command]]
+id = "recover"
+label = "整体恢复"
+steps = ["recover"]
+danger = true
+confirm = "只在集群所有实例都宕过机（如机房断电）、起来后集群不自动恢复时用：以数据最新的实例为准重新拉起集群。集群其实还在线时不会做任何事。确认继续？"
+[[command.param]]
+key = "TARGET"
+label = "以哪个实例为准"
+type = "string"
+pattern = "(([0-9]{1,3}\\.){3}[0-9]{1,3}:[0-9]{1,5})?"
+hint = "可不填（自动判断）；填 IP:端口 指定数据最新的实例"
+
+[[command]]
+id = "remove-node"
+label = "移除实例"
+steps = ["remove", "stop-removed"]
+danger = true
+confirm = "会把你填的实例移出集群并停掉它（数据保留在服务器上）。做完后请把它从这个部署的服务器清单里去掉，否则下次「安装 / 扩容」会把它加回来。确认继续？"
+[[command.param]]
+key = "TARGET"
+label = "要移除的实例"
+type = "string"
+required = true
+pattern = "([0-9]{1,3}\\.){3}[0-9]{1,3}:[0-9]{1,5}"
+hint = "IP:端口"
+[[command.param]]
+key = "FORCE"
+label = "强制移除"
+type = "bool"
+default = "false"
+hint = "实例已经连不上时勾选"
+
+[[command]]
+id = "uninstall"
+label = "卸载"
+steps = ["uninstall"]
+danger = true
+confirm = "会停止并卸载这个部署在所有服务器上的 MySQL 实例、Router 和本集群的 keepalived。默认保留数据；勾选「同时删除数据」后数据不可恢复。确认继续？"
+[[command.param]]
+key = "PURGE"
+label = "同时删除数据"
+type = "bool"
+default = "false"
+hint = "连数据目录和软件一起删，不可恢复"

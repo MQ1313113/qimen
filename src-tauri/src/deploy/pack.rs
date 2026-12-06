@@ -1078,7 +1078,8 @@ required = true
             for c in &pack.commands {
                 let mut with = input.clone();
                 for p in c.params.iter().filter(|p| p.required && p.default.is_none()) {
-                    with.insert(p.key.clone(), "emqx/emqx:5.8.9".into());
+                    // 必填的命令参数：新镜像，或者「哪个实例」（MySQL 的切主 / 移除）
+                    with.insert(p.key.clone(), if p.key == "TARGET" { "10.0.0.11:3306" } else { "emqx/emqx:5.8.9" }.into());
                 }
                 if let Err(e) = pack.resolve_params(Some(&c.id), &with) {
                     panic!("{} 的命令 {}：默认参数通不过校验：{e:?}", pack.meta.id, c.id);
@@ -1087,7 +1088,7 @@ required = true
             ids.push(pack.meta.id.clone());
         }
         ids.sort();
-        assert_eq!(ids, ["clickhouse", "emqx", "kafka", "rabbitmq", "redis", "rocketmq"]);
+        assert_eq!(ids, ["clickhouse", "emqx", "kafka", "mysql", "rabbitmq", "redis", "rocketmq"]);
     }
 
     /// EMQX 包：节点清单的规则
