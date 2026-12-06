@@ -53,6 +53,9 @@ pub enum ParamKind {
     Password,
     Enum,
     Text,
+    /// 运行 Qimen 的这台电脑上的一个文件（离线镜像包、安装包、证书）。保存的是本机路径；
+    /// 由 `action = "upload"` 的步骤传到节点上，节点脚本拿到的环境变量是**文件名**（不带本机目录）
+    File,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -153,6 +156,9 @@ pub enum Action {
     Run,
     /// 把包里的一个目录推到节点
     Push,
+    /// 把用户在「文件」类型参数里选的本机文件传到节点的 `dest` 目录下（文件名不变）。
+    /// 那个参数没填时整步跳过；节点上已有内容相同的文件时不重复传
+    Upload,
     /// 反复探测直到健康
     Wait,
 }
@@ -175,9 +181,12 @@ pub struct Step {
     pub args: Vec<String>,
     #[serde(default)]
     pub src: Option<String>,
-    /// 推送的目标目录，可写 `${参数名}`
+    /// 推送 / 上传的目标目录，可写 `${参数名}`
     #[serde(default)]
     pub dest: Option<String>,
+    /// upload：要上传哪个「文件」类型的参数
+    #[serde(default)]
+    pub file: Option<String>,
     #[serde(default)]
     pub probe: Option<String>,
     /// 单台节点的超时（秒）；wait 是「最多等多久」
@@ -352,6 +361,9 @@ fn check_params(params: &[Param], seen: &mut HashSet<String>, scope: &str, errs:
                 errs.push(format!("{at}：generate 和 default 不能同时写"));
             }
         }
+        if p.kind == ParamKind::File && (p.default.is_some() || p.pattern.is_some()) {
+            errs.push(format!("{at}：file 类型不能写 default / pattern（它是用户电脑上的路径，每个人都不一样）"));
+        }
         if p.kind == ParamKind::Password && p.default.is_some() {
             errs.push(format!("{at}：密码不能在清单里写默认值（包是明文文件）"));
         }
@@ -394,6 +406,14 @@ pub fn check_value(p: &Param, v: &str) -> Result<(), String> {
                 return Err(format!("只能是：{}", p.options.join(" / ")));
             }
         }
+        ParamKind::File => {
+            if !Path::new(v).is_absolute() || v.ends_with('/') || v.ends_with('\\') {
+                return Err("要填文件的完整路径".into());
+            }
+            if file_name_of(v).is_none() {
+                return Err("文件名里不能有空白、引号这类字符（传到服务器上不好用），请先把文件改个名".into());
+            }
+        }
         ParamKind::String | ParamKind::Password | ParamKind::Text => {}
     }
     if let Some(pat) = &p.pattern
@@ -403,6 +423,14 @@ pub fn check_value(p: &Param, v: &str) -> Result<(), String> {
         return Err(p.hint.clone().unwrap_or_else(|| format!("格式不对（要求：{pat}）")));
     }
     Ok(())
+}
+
+/// 「文件」类型参数的值（本机路径）对应的文件名。只接受字母、数字、中日韩文字和 `. _ - + @`：
+/// 这个名字会交给节点脚本、拼进节点上的路径
+pub fn file_name_of(local: &str) -> Option<String> {
+    let name = Path::new(local).file_name()?.to_str()?;
+    let ok = !name.is_empty() && !name.starts_with('.') && !name.starts_with('-') && name.chars().all(|c| c.is_alphanumeric() || matches!(c, '.' | '_' | '-' | '+' | '@'));
+    ok.then(|| name.to_string())
 }
 
 impl Pack {
@@ -432,6 +460,11 @@ impl Pack {
     /// 密码类参数的名字（全局的和各命令自己的）
     pub fn secret_keys(&self) -> HashSet<&str> {
         self.params.iter().chain(self.commands.iter().flat_map(|c| &c.params)).filter(|p| p.kind == ParamKind::Password).map(|p| p.key.as_str()).collect()
+    }
+
+    /// 「文件」类型参数的名字（全局的和各命令自己的）
+    pub fn file_keys(&self) -> HashSet<&str> {
+        self.params.iter().chain(self.commands.iter().flat_map(|c| &c.params)).filter(|p| p.kind == ParamKind::File).map(|p| p.key.as_str()).collect()
     }
 
     fn file_problem(&self, rel: &str, want_dir: bool) -> Option<String> {
@@ -464,6 +497,7 @@ impl Pack {
         check_params(&self.params, &mut keys, "", &mut errs);
         let global_keys = keys.clone();
         let secrets = self.secret_keys();
+        let files = self.file_keys();
 
         let mut seen = HashSet::new();
         for r in &self.roles {
@@ -547,6 +581,21 @@ impl Pack {
                     extra("src / dest", s.src.is_some() || s.dest.is_some(), &mut errs);
                     extra("probe", s.probe.is_some(), &mut errs);
                 }
+                Action::Upload => {
+                    match &s.file {
+                        Some(k) if files.contains(k.as_str()) => {}
+                        Some(k) => errs.push(format!("{at}：file 要写一个 file 类型参数的名字，{k} 不是")),
+                        None => errs.push(format!("{at}：action = \"upload\" 必须写 file（哪个 file 类型的参数）")),
+                    }
+                    match &s.dest {
+                        Some(d) if d.starts_with('/') || d.starts_with("${") => {}
+                        Some(_) => errs.push(format!("{at}：dest 必须是绝对路径")),
+                        None => errs.push(format!("{at}：action = \"upload\" 必须写 dest（节点上的目标目录）")),
+                    }
+                    extra("script / args", s.script.is_some() || !s.args.is_empty(), &mut errs);
+                    extra("src", s.src.is_some(), &mut errs);
+                    extra("probe", s.probe.is_some(), &mut errs);
+                }
                 Action::Push => {
                     match &s.src {
                         Some(f) => errs.extend(self.file_problem(f, true).map(|e| format!("{at}：{e}"))),
@@ -569,6 +618,9 @@ impl Pack {
                     extra("script / args", s.script.is_some() || !s.args.is_empty(), &mut errs);
                     extra("src / dest", s.src.is_some() || s.dest.is_some(), &mut errs);
                 }
+            }
+            if s.file.is_some() && s.action != Action::Upload {
+                errs.push(format!("{at}：file 只在 action = \"upload\" 时有意义"));
             }
             if s.mode == Mode::Rolling && s.action != Action::Run {
                 errs.push(format!("{at}：mode = \"rolling\" 只能配 action = \"run\""));
@@ -618,6 +670,8 @@ impl Pack {
                         errs.push(format!("{at}：引用了不存在的参数 {name}"));
                     } else if secrets.contains(name.as_str()) {
                         errs.push(format!("{at}：密码类参数 {name} 不能放进 args / dest（会出现在节点的进程列表里）；脚本里直接用环境变量 ${name}"));
+                    } else if files.contains(name.as_str()) {
+                        errs.push(format!("{at}：file 类型的参数 {name} 不能放进 args / dest（它是用户电脑上的路径）；脚本里用环境变量 ${name} 拿文件名"));
                     }
                 }
             }
@@ -1055,6 +1109,74 @@ required = true
         }
         for p in &pack.probes {
             assert!(dir.join(&p.script).is_file(), "缺探测脚本 {}", p.script);
+        }
+    }
+
+    #[test]
+    fn file_params_and_upload_steps_are_checked() {
+        let base = r#"
+[pack]
+id = "f"
+name = "f"
+version = "0"
+
+[[param]]
+key = "DIR"
+label = "目录"
+type = "string"
+default = "/opt/x"
+
+[[param]]
+key = "PKG"
+label = "安装包"
+type = "file"
+
+[[role]]
+id = "a"
+label = "a"
+
+[[step]]
+id = "up"
+label = "上传"
+action = "upload"
+file = "PKG"
+dest = "${DIR}/packages"
+
+[[command]]
+id = "install"
+label = "安装"
+steps = ["up"]
+"#;
+        let load = |toml: &str| Pack::load(write_pack(toml, &[("remote/x.sh", "true\n")]).path()).map_err(|e| e.to_string());
+        let pack = load(base).unwrap();
+        assert_eq!(pack.file_keys().into_iter().collect::<Vec<_>>(), ["PKG"]);
+        // 值：要完整路径；文件名里不能有空白、引号、分号（目录里可以有）
+        let p = &pack.params[1];
+        assert!(check_value(p, "/Users/我/下载 目录/redis-7.4.tar").is_ok());
+        assert!(check_value(p, "redis.tar").unwrap_err().contains("完整路径"));
+        for bad in ["/tmp/my image.tar", "/tmp/a;b.tar", "/tmp/a'b.tar", "/tmp/.hidden", "/tmp/-rf", "/tmp/"] {
+            assert!(check_value(p, bad).is_err(), "{bad}");
+        }
+        assert_eq!(file_name_of("/a/b/mysql-8.4.6-linux-glibc2.28-x86_64.tar.xz").as_deref(), Some("mysql-8.4.6-linux-glibc2.28-x86_64.tar.xz"));
+        assert_eq!(file_name_of("/a/镜像包+v1@prod.tar").as_deref(), Some("镜像包+v1@prod.tar"));
+        assert_eq!(file_name_of(""), None);
+        // 没选也可以（不是必填）：解析出来是空的
+        assert!(pack.resolve_params(Some("install"), &BTreeMap::new()).unwrap().contains(&("PKG".to_string(), String::new())));
+
+        for (from, to, want) in [
+            ("file = \"PKG\"\n", "", "必须写 file"),
+            ("file = \"PKG\"", "file = \"DIR\"", "DIR 不是"),
+            ("file = \"PKG\"", "file = \"NOPE\"", "NOPE 不是"),
+            ("dest = \"${DIR}/packages\"\n", "", "必须写 dest"),
+            ("dest = \"${DIR}/packages\"", "dest = \"relative\"", "dest 必须是绝对路径"),
+            ("dest = \"${DIR}/packages\"", "dest = \"${PKG}/x\"", "不能放进 args / dest"),
+            ("dest = \"${DIR}/packages\"", "dest = \"${DIR}/packages\"\nscript = \"remote/x.sh\"", "script / args 对这种 action 没有意义"),
+            ("type = \"file\"", "type = \"file\"\ndefault = \"/tmp/x.tar\"", "不能写 default / pattern"),
+            ("action = \"upload\"\nfile = \"PKG\"\ndest = \"${DIR}/packages\"", "action = \"run\"\nscript = \"remote/x.sh\"\nfile = \"PKG\"", "file 只在 action = \"upload\" 时有意义"),
+        ] {
+            assert!(base.contains(from), "{from}");
+            let e = load(&base.replacen(from, to, 1)).unwrap_err();
+            assert!(e.contains(want), "把 {from:?} 换成 {to:?} 应该报「{want}」，实际：{e}");
         }
     }
 

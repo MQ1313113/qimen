@@ -117,6 +117,12 @@ test("部署：新建（草稿 → 补齐）、参数校验、安装的进度和
   await expect(dlg.getByLabel("node-1 的分片号")).toBeDisabled();
   // 密码不用自己想：留空会自动生成
   await expect(dlg.getByLabel("业务账号密码")).toHaveAttribute("placeholder", "留空 = 自动生成");
+  // 「文件」类型的参数：点「浏览…」从这台电脑上选，也可以直接粘贴路径
+  await expect(dlg.getByLabel("离线镜像包")).toHaveValue("");
+  await page.evaluate(() => Object.assign((window as unknown as { __QIMEN_MOCK__: Record<string, unknown> }).__QIMEN_MOCK__, { nextOpenPath: "/Users/test/Downloads/clickhouse-images.tar" }));
+  await dlg.getByRole("button", { name: "浏览…" }).click();
+  await expect(dlg.getByLabel("离线镜像包")).toHaveValue("/Users/test/Downloads/clickhouse-images.tar");
+  await page.evaluate(() => Object.assign((window as unknown as { __QIMEN_MOCK__: Record<string, unknown> }).__QIMEN_MOCK__, { nextOpenPath: null }));
   await dlg.getByRole("button", { name: "保存" }).click();
   await expect(dlg).toBeHidden();
 

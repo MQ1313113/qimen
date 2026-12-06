@@ -476,8 +476,18 @@ if [ -n "${QIMEN_RENDER_ONLY:-}" ]; then
 fi
 
 if [ "$mode" = up ] && ! docker image inspect "$REDIS_IMAGE" >/dev/null 2>&1; then
-  echo "拉取镜像 $REDIS_IMAGE ..."
-  docker pull -q "$REDIS_IMAGE"
+  if [ -n "${IMAGE_TAR:-}" ]; then
+    # 选了离线镜像包：前一步已经把它传到 <数据目录>/.images 下，从它导入，不联网
+    case "$IMAGE_TAR" in */* | .* | -*) die "离线镜像包的文件名不对：${IMAGE_TAR}" ;; esac
+    tar_file="$DATA_DIR/.images/$IMAGE_TAR"
+    [ -f "$tar_file" ] || die "离线镜像包没有传到这台主机：${tar_file}"
+    echo "从离线镜像包导入 ${IMAGE_TAR} ..."
+    docker load -i "$tar_file" >/dev/null || die "导入离线镜像包失败：${tar_file}"
+    docker image inspect "$REDIS_IMAGE" >/dev/null 2>&1 || die "离线镜像包里没有镜像 ${REDIS_IMAGE}：包里的镜像名要和「Redis 镜像」参数一致"
+  else
+    echo "拉取镜像 $REDIS_IMAGE ..."
+    docker pull -q "$REDIS_IMAGE"
+  fi
 fi
 
 for p in $ports; do

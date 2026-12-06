@@ -1,7 +1,7 @@
 # Redis Cluster（多主多从、同一分片的节点不放在同一台主机；每个实例一个 Docker 容器，host 网络）
 #
 # 由原来的 cluster/redis-cluster（./deploy.sh）迁移而来。
-# 和原脚本的对应关系、还没有做到的地方（离线镜像、按单个实例操作）见 README.md。
+# 和原脚本的对应关系、还没有做到的地方（按单个实例操作）见 README.md。
 
 [pack]
 id = "redis"
@@ -89,6 +89,13 @@ default = "redis:7.4"
 required = true
 pattern = "[A-Za-z0-9._/:@-]+"
 hint = "只在新建实例时使用；已有的实例不会换镜像"
+
+[[param]]
+key = "IMAGE_TAR"
+label = "离线镜像包"
+group = "镜像"
+type = "file"
+hint = "主机不能上网拉镜像时用：在能上网的机器上 docker save redis:7.4 -o redis-7.4.tar，然后在这里选它。包里的镜像名要和上面的「Redis 镜像」一致"
 
 [[param]]
 key = "REDIS_UID"
@@ -287,6 +294,14 @@ script = "remote/prepare.sh"
 timeout = 1800
 
 [[step]]
+id = "image-upload"
+label = "上传离线镜像包"
+action = "upload"
+file = "IMAGE_TAR"
+dest = "${DATA_DIR}/.images"
+timeout = 7200
+
+[[step]]
 id = "instances"
 label = "拉镜像、生成配置、启动实例"
 action = "run"
@@ -383,7 +398,7 @@ timeout = 60
 [[command]]
 id = "install"
 label = "安装 / 扩容"
-steps = ["topo-read", "plan", "check", "prepare", "instances", "create", "status"]
+steps = ["topo-read", "plan", "check", "prepare", "image-upload", "instances", "create", "status"]
 hint = "规划拓扑 → 检查 → 初始化 → 启动实例 → 建集群。可重复执行；加了主机或调大了分片数后再点一次就是在线扩容（已有实例不动，数据在线迁移）"
 
 [[command]]

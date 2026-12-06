@@ -41,7 +41,8 @@ last="${@: -1}"
 case "$1" in
   version) [ -z "${FAKE_NO_DOCKER_DAEMON:-}" ] || exit 1; echo 27.3.1; exit 0 ;;
   ps) for f in "$STATE"/c/*; do [ -f "$f" ] && [ "$(cat "$f")" = running ] && basename "$f"; done; exit 0 ;;
-  image) [ -z "${FAKE_NO_IMAGE:-}" ]; exit $? ;;
+  image) [ -z "${FAKE_NO_IMAGE:-}" ] || [ -f "$STATE/image-loaded" ]; exit $? ;;
+  load) [ -z "${FAKE_LOAD_FAIL:-}" ] || exit 1; [ -n "${FAKE_LOAD_OTHER:-}" ] || : >"$STATE/image-loaded"; exit 0 ;;
   pull) exit "${FAKE_PULL_RC:-0}" ;;
   inspect) [ -f "$STATE/c/$last" ] || exit 1; if [ "$(cat "$STATE/c/$last")" = running ]; then echo true; else echo false; fi; exit 0 ;;
   run) name=""; while [ $# -gt 0 ]; do [ "$1" = --name ] && name=$2; shift; done; echo running >"$STATE/c/$name"; echo cid; exit 0 ;;
@@ -139,7 +140,7 @@ base_env() {
   export QIMEN_COLLECT_TOPO="10.0.0.11 -
 10.0.0.12 -
 10.0.0.13 -"
-  unset FAKE_NO_IMAGE FAKE_PULL_RC FAKE_CREATE_FAIL FAKE_REBALANCE_FAIL FAKE_CHECK_RC FAKE_NODES_FAIL FAKE_FAILOVER_STUCK FAKE_LINK FAKE_NO_DOCKER_DAEMON PURGE_DATA
+  unset IMAGE_TAR FAKE_LOAD_FAIL FAKE_LOAD_OTHER FAKE_NO_IMAGE FAKE_PULL_RC FAKE_CREATE_FAIL FAKE_REBALANCE_FAIL FAKE_CHECK_RC FAKE_NODES_FAIL FAKE_FAILOVER_STUCK FAKE_LINK FAKE_NO_DOCKER_DAEMON PURGE_DATA
   rm -rf "$TMP/data" "$STATE"; mkdir -p "$STATE"; : >"$CALLS"
 }
 # 标准输入给空的：引擎执行节点脚本时就是这样，脚本不该等着读它
@@ -212,6 +213,26 @@ grep -q "^docker run -d --name rc-7000 --network host --restart unless-stopped -
   && ok "容器的名字、网络、内存上限、挂载都对" || bad "docker run 的参数不对：$(grep '^docker run' "$CALLS" | head -1)"
 grep -q "^chown 999:999 $TMP/data/7000/conf/redis.conf.tmp$" "$CALLS" && ok "配置文件归容器里的 redis 用户" || bad "没有设置配置文件的属主"
 if grep -q "$PW" "$CALLS"; then bad "密码出现在了命令行上"; else ok "密码没有出现在任何命令行上"; fi
+( # 离线镜像包（另起一套状态，不影响下面的用例）
+  rm -rf "$STATE/c" "$TMP/data/7000" "$TMP/data/7001"; : >"$CALLS"
+  export FAKE_NO_IMAGE=1 IMAGE_TAR=redis-7.4.tar
+  expect "选了离线镜像包但没传到主机：说明缺哪个文件" 1 "离线镜像包没有传到这台主机：$TMP/data/.images/redis-7.4.tar" run remote/instances.sh up
+  mkdir -p "$TMP/data/.images"; echo tar >"$TMP/data/.images/redis-7.4.tar"
+  expect "导入失败：如实失败" 1 "导入离线镜像包失败" with FAKE_LOAD_FAIL=1 'run remote/instances.sh up'
+  expect "包里不是这个镜像：说明原因" 1 "离线镜像包里没有镜像 redis:7.4" with FAKE_LOAD_OTHER=1 'run remote/instances.sh up'
+  grep -q '^docker run' "$CALLS" && bad "镜像没准备好时不该启动容器" || ok "镜像没准备好时没有启动容器"
+  : >"$CALLS"
+  expect "从离线镜像包导入后启动实例" 0 "从离线镜像包导入 redis-7.4.tar" run remote/instances.sh up
+  grep -q "^docker load -i $TMP/data/.images/redis-7.4.tar$" "$CALLS" && ! grep -q '^docker pull' "$CALLS" && ok "用 docker load 导入，没有联网拉取" || bad "离线导入的方式不对"
+  : >"$CALLS"
+  expect "镜像已经在了：不再导入" 0 "7000: 运行中" run remote/instances.sh up
+  grep -q '^docker load' "$CALLS" && bad "镜像已有时不该再导入" || ok "没有重复导入"
+  expect "文件名带目录：拒绝" 1 "文件名不对" bash -c 'rm -f "$STATE/image-loaded"; IMAGE_TAR=../x.tar bash "$0/remote/instances.sh" up </dev/null' "$PACK"
+  echo "$pass $failn" >"$TMP/sub.count"
+)
+read -r pass failn <"$TMP/sub.count"
+rm -f "$STATE/image-loaded"
+run remote/instances.sh up >/dev/null 2>&1   # 把两个实例恢复成在运行，接着测下面的
 : >"$CALLS"
 expect "再安装一次：在运行的不动" 0 "7000: 运行中" run remote/instances.sh up
 grep -q '^docker run\|^docker pull' "$CALLS" && bad "在运行的实例不该重建，也不用再拉镜像" || ok "没有重建容器，也没有再拉镜像"

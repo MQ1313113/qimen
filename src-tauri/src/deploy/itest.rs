@@ -182,6 +182,204 @@ async fn pushes_files_without_touching_the_others() {
 
 // ---------------- 整条命令 ----------------
 
+fn mode_of(p: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(p).unwrap().permissions().mode() & 0o777
+}
+
+#[tokio::test]
+#[ignore = "需要 /usr/sbin/sshd"]
+async fn uploads_a_big_file_verified_and_never_leaves_half_a_file() {
+    let server = sshd("", "ed25519");
+    let link = link_to(&server).await;
+    let local = tempfile::tempdir().unwrap();
+    let remote = tempfile::tempdir().unwrap();
+    let dest = remote.path().join("包 目录/images");
+    let dest_s = dest.to_str().unwrap();
+    let never = CancellationToken::new();
+    let t = Duration::from_secs(120);
+
+    // 6MB、内容不重复的文件：传上去内容一致，权限 600，没有留下临时文件
+    let src = local.path().join("redis-7.4.tar");
+    let data: Vec<u8> = (0..6_000_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
+    std::fs::write(&src, &data).unwrap();
+    let seen: Arc<Mutex<Vec<u64>>> = Default::default();
+    let s = seen.clone();
+    let r = transport::upload_file(&link, &src, dest_s, "redis-7.4.tar", false, t, &never, Box::new(move |p| s.lock().unwrap().push(p))).await.unwrap();
+    assert_eq!(r, transport::Uploaded::Sent);
+    assert_eq!(std::fs::read(dest.join("redis-7.4.tar")).unwrap(), data);
+    assert_eq!(mode_of(&dest.join("redis-7.4.tar")), 0o600);
+    let names = |d: &Path| -> Vec<String> { std::fs::read_dir(d).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect() };
+    assert_eq!(names(&dest), ["redis-7.4.tar"]);
+    // 进度一路往上涨，最后到 100
+    let pcts = seen.lock().unwrap().clone();
+    assert!(pcts.len() > 3 && pcts.windows(2).all(|w| w[0] < w[1]) && pcts.last() == Some(&100), "{pcts:?}");
+
+    // 再传一次：节点上已有内容相同的，不重复传（进度回调一次都不会被调用）
+    let r = transport::upload_file(&link, &src, dest_s, "redis-7.4.tar", false, t, &never, Box::new(|_| panic!("不该再读文件"))).await.unwrap();
+    assert_eq!(r, transport::Uploaded::AlreadyThere);
+
+    // 本机文件换了内容（同名）：重新传，节点上换成新的
+    std::fs::write(&src, b"new content").unwrap();
+    let r = transport::upload_file(&link, &src, dest_s, "redis-7.4.tar", false, t, &never, Box::new(|_| {})).await.unwrap();
+    assert_eq!(r, transport::Uploaded::Sent);
+    assert_eq!(std::fs::read(dest.join("redis-7.4.tar")).unwrap(), b"new content");
+
+    // 空文件也能传
+    let empty = local.path().join("empty.bin");
+    std::fs::write(&empty, b"").unwrap();
+    assert_eq!(transport::upload_file(&link, &empty, dest_s, "empty.bin", false, t, &never, Box::new(|_| {})).await.unwrap(), transport::Uploaded::Sent);
+    assert_eq!(std::fs::read(dest.join("empty.bin")).unwrap(), b"");
+
+    // 传到一半取消：节点上既没有这个文件，也没有留下临时文件；原来已有的文件不受影响
+    let big_name = format!("big-{}.tar", std::process::id());
+    let big = local.path().join(&big_name);
+    {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&big).unwrap();
+        let chunk: Vec<u8> = (0..1_048_576u32).map(|i| (i % 251) as u8).collect();
+        for _ in 0..200 {
+            f.write_all(&chunk).unwrap();
+        }
+    }
+    let cancel = CancellationToken::new();
+    let c = cancel.clone();
+    let started = Instant::now();
+    let r = transport::upload_file(&link, &big, dest_s, &big_name, false, t, &cancel, Box::new(move |p| {
+        if p >= 5 {
+            c.cancel();
+        }
+    }))
+    .await;
+    assert!(matches!(r, Err(AppError::Cancelled)), "{r:?}");
+    assert!(started.elapsed() < Duration::from_secs(60));
+    let part = dest.join(format!(".{big_name}.qimen-part"));
+    wait_for("取消后临时文件被清掉", move || !part.exists()).await;
+    assert!(!dest.join(&big_name).exists(), "取消后不该有这个文件");
+    assert_eq!(std::fs::read(dest.join("redis-7.4.tar")).unwrap(), b"new content");
+    wait_for("节点上接收文件的进程结束", || procs_with(&big_name) == 0).await;
+
+    // 节点上收到的内容和本机算的校验值对不上（比如传的过程中本机文件被改了）：不生效，原来的文件还在，不留临时文件
+    let wrong = "0".repeat(64);
+    let e = transport::send_verified(&link, Box::new(std::io::Cursor::new(b"tampered".to_vec())), &wrong, dest_s, "redis-7.4.tar", false, t, &never).await.unwrap_err();
+    assert!(e.to_string().contains("校验不对"), "{e}");
+    assert_eq!(std::fs::read(dest.join("redis-7.4.tar")).unwrap(), b"new content");
+    assert!(!dest.join(".redis-7.4.tar.qimen-part").exists());
+
+    // 本机文件不存在、目标不是绝对路径、文件名带目录：直接拒绝
+    assert!(transport::upload_file(&link, &local.path().join("nope"), dest_s, "nope", false, t, &never, Box::new(|_| {})).await.is_err());
+    assert!(transport::upload_file(&link, &src, "relative", "x", false, t, &never, Box::new(|_| {})).await.is_err());
+    assert!(transport::upload_file(&link, &src, dest_s, "../x", false, t, &never, Box::new(|_| {})).await.is_err());
+    // 目标目录建不出来（上一级是个文件）：报错并带原因
+    let e = transport::upload_file(&link, &src, dest.join("redis-7.4.tar/sub").to_str().unwrap(), "x", false, t, &never, Box::new(|_| {})).await.unwrap_err();
+    assert!(e.to_string().contains("上传 x 到"), "{e}");
+}
+
+const UPLOAD_PACK: &str = r#"
+[pack]
+id = "uptest"
+name = "上传测试包"
+version = "0.0.1"
+
+[[param]]
+key = "WORK"
+label = "工作目录"
+type = "string"
+required = true
+
+[[param]]
+key = "IMAGE_TAR"
+label = "离线镜像包"
+type = "file"
+
+[[role]]
+id = "data"
+label = "数据节点"
+min = 1
+
+[[step]]
+id = "upload"
+label = "上传离线镜像包"
+action = "upload"
+file = "IMAGE_TAR"
+dest = "${WORK}/images"
+mode = "serial"
+timeout = 120
+
+[[step]]
+id = "use"
+label = "使用"
+action = "run"
+script = "remote/use.sh"
+mode = "serial"
+
+[[command]]
+id = "install"
+label = "安装"
+steps = ["upload", "use"]
+"#;
+
+#[tokio::test]
+#[ignore = "需要 /usr/sbin/sshd"]
+async fn an_upload_step_sends_the_chosen_file_and_scripts_only_see_its_name() {
+    let server = sshd("", "ed25519");
+    let link = link_to(&server).await;
+    let pack_dir = write_pack(UPLOAD_PACK, &[("remote/use.sh", "echo \"tar=[$IMAGE_TAR]\"\nif [ -n \"$IMAGE_TAR\" ]; then wc -c <\"$WORK/images/$IMAGE_TAR\" | tr -d ' '; fi\n")]);
+    let pack = Arc::new(Pack::load(pack_dir.path()).expect("测试包应该能加载"));
+    let work = tempfile::tempdir().unwrap();
+    let local = tempfile::tempdir().unwrap();
+    let src = local.path().join("私有 目录").join("redis-7.4.tar");
+    std::fs::create_dir_all(src.parent().unwrap()).unwrap();
+    std::fs::write(&src, vec![7u8; 123_456]).unwrap();
+
+    let go = |file: &str| {
+        let events: Arc<Mutex<Vec<Event>>> = Default::default();
+        let (ev, l) = (events.clone(), link.clone());
+        let run = Run {
+            pack: pack.clone(),
+            nodes: vec![node("n1", &["data"], None), node("n2", &["data"], None)],
+            params: vec![("WORK".into(), work.path().to_str().unwrap().into()), ("IMAGE_TAR".into(), file.to_string())],
+            force: false,
+            connector: Arc::new(move |_| {
+                let l = l.clone();
+                async move { Ok(l) }.boxed()
+            }),
+            cancel: CancellationToken::new(),
+            emit: Arc::new(move |e| ev.lock().unwrap().push(e)),
+            collected: Default::default(),
+        };
+        (run, events)
+    };
+    let lines = |events: &Arc<Mutex<Vec<Event>>>| -> Vec<String> { events.lock().unwrap().iter().filter_map(|e| if let Event::Line { text, .. } = e { Some(text.clone()) } else { None }).collect() };
+
+    // 选了文件：传到节点；两台「节点」是同一台机器，第二台发现已经有了就不再传
+    let (run, events) = go(src.to_str().unwrap());
+    run.run_command("install").await.unwrap();
+    let got = lines(&events);
+    assert_eq!(std::fs::read(work.path().join("images/redis-7.4.tar")).unwrap().len(), 123_456);
+    assert_eq!(got.iter().filter(|l| l.contains("redis-7.4.tar 已传到") && l.contains("校验一致")).count(), 1, "{got:?}");
+    assert_eq!(got.iter().filter(|l| l.contains("已有内容相同的 redis-7.4.tar，不用再传")).count(), 1, "{got:?}");
+    // 节点脚本拿到的是文件名，不是这台电脑上的路径
+    assert_eq!(got.iter().filter(|l| *l == "tar=[redis-7.4.tar]").count(), 2, "{got:?}");
+    assert_eq!(got.iter().filter(|l| *l == "123456").count(), 2, "{got:?}");
+    assert!(!got.iter().any(|l| l.contains("私有 目录")), "本机的目录不该出现在输出里：{got:?}");
+
+    // 没选文件：这一步跳过，后面的照常
+    std::fs::remove_dir_all(work.path().join("images")).unwrap();
+    let (run, events) = go("");
+    run.run_command("install").await.unwrap();
+    let got = lines(&events);
+    assert_eq!(got.iter().filter(|l| *l == "没有选择文件，跳过").count(), 2, "{got:?}");
+    assert_eq!(got.iter().filter(|l| *l == "tar=[]").count(), 2, "{got:?}");
+    assert!(!work.path().join("images").exists());
+
+    // 本机文件没了：这一步失败，后面的不做
+    let (run, events) = go(local.path().join("gone.tar").to_str().unwrap());
+    let e = run.run_command("install").await.unwrap_err().to_string();
+    assert!(e.contains("读不了本机文件"), "{e}");
+    assert!(!lines(&events).iter().any(|l| l.starts_with("tar=")));
+}
+
 /// 测试用的包：每台「节点」其实都是本机，各自往 `$WORK/<节点地址>/` 下写文件，互不干扰
 const PACK: &str = r#"
 [pack]

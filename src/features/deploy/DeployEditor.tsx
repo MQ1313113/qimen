@@ -2,7 +2,7 @@
 import { Plus, Trash2 } from "lucide-react";
 import { useMemo, useState } from "react";
 
-import { Button, Checkbox, Field, Modal, Select, TextInput } from "../../components/ui";
+import { Button, Checkbox, Field, FileInput, Modal, Select, TextInput } from "../../components/ui";
 import { errorMessage, type DeployNode, type DeployPack, type DeployPackEntry, type DeployParam, type Deployment } from "../../lib/ipc";
 import { useConnections } from "../../stores/connections";
 import { useDeploy } from "../../stores/deploy";
@@ -44,6 +44,8 @@ export function ParamInput({ param, value, onChange, saved }: { param: DeployPar
           onChange={(e) => onChange(e.target.value)}
         />
       );
+    case "file":
+      return <FileInput label={label} title={`选择${label}`} value={value} onChange={onChange} placeholder="这台电脑上的文件（不选 = 不上传）" />;
     case "password":
       return (
         <TextInput

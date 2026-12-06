@@ -94,6 +94,8 @@ export function FileInput(props: {
   defaultDir?: string;
   filters?: { name: string; extensions: string[] }[];
   title?: string;
+  /** 输入框的无障碍名称（表单里用 label 包着时可以不给） */
+  label?: string;
 }) {
   const browse = async () => {
     const [{ open }, { homeDir, join }] = await Promise.all([
@@ -114,7 +116,7 @@ export function FileInput(props: {
   };
   return (
     <span className="flex gap-2">
-      <TextInput value={props.value} onChange={(e) => props.onChange(e.target.value)} placeholder={props.placeholder} />
+      <TextInput aria-label={props.label} value={props.value} onChange={(e) => props.onChange(e.target.value)} placeholder={props.placeholder} />
       <Button onClick={browse}>浏览…</Button>
     </span>
   );

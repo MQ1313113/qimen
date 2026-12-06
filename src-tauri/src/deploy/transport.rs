@@ -164,7 +164,7 @@ async fn kill_remote(link: &Link, pid: u32, sudo: bool) {
 async fn exec(
     link: &Link,
     cmd: String,
-    stdin: Vec<u8>,
+    mut stdin: Box<dyn tokio::io::AsyncRead + Send + Unpin>,
     sudo: bool,
     timeout: Duration,
     cancel: &CancellationToken,
@@ -176,7 +176,7 @@ async fn exec(
     // 写标准输入放到单独的任务里：对端一上来就失败（比如 sudo 要密码）时不读输入，
     // 在这里等着写完会和下面「读输出」互相卡死
     let writer = tokio::spawn(async move {
-        if wr.data(&stdin[..]).await.is_ok() {
+        if wr.data(&mut stdin).await.is_ok() {
             let _ = wr.eof().await;
         }
     });
@@ -247,7 +247,7 @@ async fn exec(
 
 /// 在节点上执行一段脚本，输出按行交给 `on_line`
 pub async fn run_script(link: &Link, s: &Script<'_>, cancel: &CancellationToken, on_line: &mut (dyn FnMut(Stream, &str) + Send)) -> AppResult<Exit> {
-    exec(link, command_line(s.sudo, s.args), stdin_payload(s)?, s.sudo, s.timeout, cancel, on_line).await
+    exec(link, command_line(s.sudo, s.args), Box::new(std::io::Cursor::new(stdin_payload(s)?)), s.sudo, s.timeout, cancel, on_line).await
 }
 
 // ---------------- 推送文件 ----------------
@@ -358,7 +358,7 @@ pub async fn push_files(link: &Link, files: &[FileEntry], dest: &str, sudo: bool
     let inner = "mkdir -p \"$1\" && tar -C \"$1\" -xf - --no-same-owner";
     let cmd = format!("{}sh -c {} sh {}", if sudo { "sudo -n " } else { "" }, sh_quote(inner), sh_quote(dest));
     let mut errors = Vec::new();
-    let exit = exec(link, cmd, tar, sudo, timeout, cancel, &mut |s, l| {
+    let exit = exec(link, cmd, Box::new(std::io::Cursor::new(tar)), sudo, timeout, cancel, &mut |s, l| {
         if s == Stream::Err && !l.trim().is_empty() && errors.len() < 20 {
             errors.push(l.to_string());
         }
@@ -371,9 +371,146 @@ pub async fn push_files(link: &Link, files: &[FileEntry], dest: &str, sudo: bool
     }
 }
 
+// ---------------- 上传单个大文件 ----------------
+
+/// 本机文件的大小和 SHA-256（边读边算，不把整个文件读进内存）
+pub fn local_digest(path: &Path) -> AppResult<(u64, String)> {
+    use sha2::Digest;
+    use std::io::Read;
+    let mut f = std::fs::File::open(path).map_err(|e| AppError::Invalid(format!("读不了本机文件 {}：{e}", path.display())))?;
+    let mut h = sha2::Sha256::new();
+    let mut buf = vec![0u8; 1 << 20];
+    let mut size = 0u64;
+    loop {
+        let n = f.read(&mut buf).map_err(|e| AppError::Invalid(format!("读本机文件 {} 出错：{e}", path.display())))?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+        size += n as u64;
+    }
+    Ok((size, h.finalize().iter().map(|b| format!("{b:02x}")).collect()))
+}
+
+/// 节点上算 SHA-256 的写法（Linux 是 sha256sum；没有时退到 shasum）
+const SHA_FN: &str = "h() { if command -v sha256sum >/dev/null 2>&1; then sha256sum; else shasum -a 256; fi | cut -d' ' -f1; }";
+
+/// 读了多少字节就报一次（每多 1% 至多报一次）
+struct Counting<R> {
+    inner: R,
+    done: u64,
+    total: u64,
+    last_pct: u64,
+    on_pct: Box<dyn FnMut(u64) + Send>,
+}
+
+impl<R: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for Counting<R> {
+    fn poll_read(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>, buf: &mut tokio::io::ReadBuf<'_>) -> std::task::Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let r = std::pin::Pin::new(&mut self.inner).poll_read(cx, buf);
+        let n = (buf.filled().len() - before) as u64;
+        if n > 0 {
+            self.done += n;
+            let pct = (self.done * 100).checked_div(self.total).unwrap_or(100);
+            if pct > self.last_pct {
+                self.last_pct = pct;
+                (self.on_pct)(pct);
+            }
+        }
+        r
+    }
+}
+
+/// 上传的结果
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Uploaded {
+    /// 传上去了
+    Sent,
+    /// 节点上已经有内容相同的文件，没有重复传
+    AlreadyThere,
+}
+
+/// 把本机的一个文件传到节点的 `dest_dir/name`（权限 600）。
+/// - 节点上已有同名文件且 SHA-256 相同：不传。
+/// - 先写到同目录的 `.<名字>.qimen-part`，传完在节点上核对 SHA-256，对了才改名换上去；
+///   传到一半断了、被取消、校验不对，都不会留下一个「看起来可用」的文件。
+/// - 边读边传，不把整个文件读进内存。`on_pct` 收到的是已读出的百分比。
+#[allow(clippy::too_many_arguments)]
+pub async fn upload_file(link: &Link, local: &Path, dest_dir: &str, name: &str, sudo: bool, timeout: Duration, cancel: &CancellationToken, on_pct: Box<dyn FnMut(u64) + Send>) -> AppResult<Uploaded> {
+    if !dest_dir.starts_with('/') || dest_dir.contains('\0') || dest_dir.contains('\n') {
+        return Err(AppError::Invalid(format!("目标目录必须是绝对路径：{dest_dir}")));
+    }
+    if !safe_rel_path(name) || name.contains('/') {
+        return Err(AppError::Invalid(format!("文件名不合法：{name}")));
+    }
+    let path = local.to_path_buf();
+    let (size, sha) = tokio::task::spawn_blocking(move || local_digest(&path)).await.map_err(|e| AppError::Internal(e.to_string()))??;
+    let prefix = if sudo { "sudo -n " } else { "" };
+
+    // 1) 节点上是不是已经有了
+    let probe = format!("{SHA_FN}; if [ -f \"$1/$2\" ]; then h <\"$1/$2\"; fi");
+    let cmd = format!("{prefix}sh -c {} sh {} {}", sh_quote(&probe), sh_quote(dest_dir), sh_quote(name));
+    let mut have = String::new();
+    let exit = exec(link, cmd, Box::new(tokio::io::empty()), sudo, Duration::from_secs(600).min(timeout), cancel, &mut |s, l| {
+        if s == Stream::Out && have.is_empty() {
+            have = l.trim().to_string();
+        }
+    })
+    .await?;
+    if exit.ok() && have == sha {
+        return Ok(Uploaded::AlreadyThere);
+    }
+
+    // 2) 传
+    let file = tokio::fs::File::open(local).await.map_err(|e| AppError::Invalid(format!("读不了本机文件 {}：{e}", local.display())))?;
+    let reader = Counting { inner: file, done: 0, total: size, last_pct: 0, on_pct };
+    send_verified(link, Box::new(reader), &sha, dest_dir, name, sudo, timeout, cancel).await?;
+    Ok(Uploaded::Sent)
+}
+
+/// 把一段数据写到节点的 `dest_dir/name`：先写临时文件，在节点上算出的 SHA-256 和 `sha` 一致才改名换上去
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn send_verified(link: &Link, data: Box<dyn tokio::io::AsyncRead + Send + Unpin>, sha: &str, dest_dir: &str, name: &str, sudo: bool, timeout: Duration, cancel: &CancellationToken) -> AppResult<()> {
+    let prefix = if sudo { "sudo -n " } else { "" };
+    let inner = format!(
+        "printf '\\001QIMEN-PID %s\\n' \"$$\"; {SHA_FN}; umask 077; mkdir -p \"$1\" || exit 1; t=\"$1/.$2.qimen-part\"; \
+         trap 'rm -f \"$t\"' EXIT; trap 'rm -f \"$t\"; exit 1' TERM HUP INT; cat >\"$t\" || exit 1; \
+         got=$(h <\"$t\"); if [ \"$got\" != \"$3\" ]; then echo \"传到节点上的文件校验不对（可能没传完）\" >&2; exit 1; fi; mv -f \"$t\" \"$1/$2\""
+    );
+    let cmd = format!("{prefix}sh -c {} sh {} {} {}", sh_quote(&inner), sh_quote(dest_dir), sh_quote(name), sh_quote(sha));
+    let mut errors = Vec::new();
+    let exit = exec(link, cmd, data, sudo, timeout, cancel, &mut |s, l| {
+        if s == Stream::Err && !l.trim().is_empty() && errors.len() < 20 {
+            errors.push(l.to_string());
+        }
+    })
+    .await?;
+    if exit.ok() {
+        Ok(())
+    } else {
+        Err(AppError::Ssh(format!("上传 {name} 到 {dest_dir} 失败：{}", if errors.is_empty() { format!("退出码 {:?}", exit.code) } else { errors.join("；") })))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_digest_matches_the_system_tool() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("x.bin");
+        let data: Vec<u8> = (0..3_000_000u32).map(|i| (i % 253) as u8).collect();
+        std::fs::write(&f, &data).unwrap();
+        let (size, sha) = local_digest(&f).unwrap();
+        assert_eq!(size, 3_000_000);
+        let out = std::process::Command::new("shasum").args(["-a", "256"]).arg(&f).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout).split_whitespace().next().unwrap(), sha);
+        // 空文件
+        std::fs::write(&f, b"").unwrap();
+        assert_eq!(local_digest(&f).unwrap(), (0, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".to_string()));
+        assert!(local_digest(&dir.path().join("nope")).is_err());
+    }
 
     #[test]
     fn quoting_survives_every_special_character() {

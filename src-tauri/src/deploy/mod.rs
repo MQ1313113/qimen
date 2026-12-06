@@ -334,6 +334,19 @@ pub fn prepare(state: &AppState, mgr: &DeployManager, deploy_id: &str, command: 
         }
     };
 
+    // 这条命令要上传的文件：本机上得有，而且是个普通文件（没选的不查，那一步会跳过）
+    if let Some(c) = cmd {
+        for key in c.steps.iter().filter_map(|sid| pack.step(sid)).filter_map(|s| s.file.as_deref()) {
+            let Some((_, path)) = params.iter().find(|(k, v)| k == key && !v.is_empty()) else { continue };
+            let label = pack.params.iter().chain(&c.params).find(|p| p.key == key).map_or(key, |p| p.label.as_str());
+            match std::fs::metadata(path) {
+                Ok(m) if m.is_file() => {}
+                Ok(_) => errs.push(format!("「{label}」选的不是一个文件：{path}")),
+                Err(_) => errs.push(format!("「{label}」选的文件在这台电脑上找不到了：{path}")),
+            }
+        }
+    }
+
     // 节点
     let mut nodes = Vec::new();
     let mut hops = HashMap::new();

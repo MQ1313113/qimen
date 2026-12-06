@@ -709,7 +709,8 @@ export const dbApi = {
 
 // ---------------- 部署编排（M3.5） ----------------
 
-export type DeployParamKind = "string" | "int" | "bool" | "password" | "enum" | "text";
+/** file：这台电脑上的一个文件（保存的是路径），执行时由引擎传到服务器上 */
+export type DeployParamKind = "string" | "int" | "bool" | "password" | "enum" | "text" | "file";
 
 export interface DeployParam {
   key: string;

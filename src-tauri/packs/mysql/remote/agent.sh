@@ -1800,7 +1800,7 @@ fetch_pkg() {
     return 0
   fi
   if [ "$INSTALL_MODE" = offline ]; then
-    die "离线模式：本机没有安装包 ${PKG_CACHE}/${f}，请先把它传到这台服务器的这个位置"
+    die "离线模式：这台服务器上没有安装包 ${PKG_CACHE}/${f}。请在部署参数里选这个文件（文件名要一模一样），或者手工把它放到这个位置"
   fi
   # shellcheck disable=SC2046
   agent_download "$f" $(pkg_urls "$p" "$f")

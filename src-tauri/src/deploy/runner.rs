@@ -16,7 +16,7 @@ use futures_util::future::{BoxFuture, join_all};
 use serde::Serialize;
 use tokio_util::sync::CancellationToken;
 
-use super::pack::{Action, Mode, Pack, Probe, Step, substitute};
+use super::pack::{Action, Mode, Pack, Probe, Step, file_name_of, substitute};
 use super::transport::{self, Script, Stream};
 use crate::error::{AppError, AppResult};
 use crate::ssh::client::Link;
@@ -147,9 +147,11 @@ impl Run {
             .join("\n")
     }
 
-    /// 交给节点脚本的环境变量：包的参数原样 + 引擎提供的 QIMEN_*
+    /// 交给节点脚本的环境变量：包的参数原样 + 引擎提供的 QIMEN_*。
+    /// 「文件」类型的参数给的是文件名（本机的目录对节点没有意义，也不该泄露出去）
     fn env_for(&self, node: &Node) -> Vec<(String, String)> {
-        let mut env = self.params.clone();
+        let files = self.pack.file_keys();
+        let mut env: Vec<(String, String)> = self.params.iter().map(|(k, v)| if files.contains(k.as_str()) { (k.clone(), file_name_of(v).unwrap_or_default()) } else { (k.clone(), v.clone()) }).collect();
         let index = self.nodes.iter().position(|n| n.id == node.id).unwrap_or(0);
         env.extend([
             ("QIMEN_PACK_ID".to_string(), self.pack.meta.id.clone()),
@@ -364,6 +366,32 @@ impl Run {
                 let link = (self.connector)(node.clone()).await?;
                 transport::push_files(&link, &files, &dest, node.sudo, Duration::from_secs(step.timeout), &self.cancel).await
             }
+            Action::Upload => {
+                let key = step.file.as_deref().unwrap_or_default();
+                let local = self.params.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str()).unwrap_or_default();
+                let say = |text: String| (self.emit)(Event::Line { step: step.id.clone(), node: node.id.clone(), stream: Stream::Out, text });
+                if local.is_empty() {
+                    say("没有选择文件，跳过".into());
+                    return Ok(());
+                }
+                let name = file_name_of(local).ok_or_else(|| AppError::Invalid(format!("文件名不合法：{local}")))?;
+                let dest = substitute(step.dest.as_deref().unwrap_or_default(), &self.params)?;
+                let link = (self.connector)(node.clone()).await?;
+                // 进度：每 10% 说一声
+                let (emit, step_id, node_id, shown) = (self.emit.clone(), step.id.clone(), node.id.clone(), name.clone());
+                let mut last = 0u64;
+                let on_pct = Box::new(move |pct: u64| {
+                    if pct / 10 > last / 10 && pct < 100 {
+                        emit(Event::Line { step: step_id.clone(), node: node_id.clone(), stream: Stream::Out, text: format!("{shown} 已传 {}%", pct / 10 * 10) });
+                    }
+                    last = pct;
+                });
+                match transport::upload_file(&link, std::path::Path::new(local), &dest, &name, node.sudo, Duration::from_secs(step.timeout), &self.cancel, on_pct).await? {
+                    transport::Uploaded::Sent => say(format!("{name} 已传到 {dest}，校验一致")),
+                    transport::Uploaded::AlreadyThere => say(format!("{dest} 下已有内容相同的 {name}，不用再传")),
+                }
+                Ok(())
+            }
             Action::Wait => {
                 let probe = self.pack.probe(step.probe.as_deref().unwrap_or_default()).ok_or_else(|| AppError::Internal("探测不存在".into()))?;
                 self.wait_healthy(step, probe, node, Duration::from_secs(step.timeout)).await
@@ -495,7 +523,7 @@ mod tests {
         };
         let mut step = Step {
             id: "s".into(), label: "l".into(), on: vec![], mode: Mode::Parallel, action: Action::Run, script: Some("x".into()),
-            args: vec![], src: None, dest: None, probe: None, timeout: 1, precheck: None, gate: None, gate_timeout: 1, settle: 0, interval: 1,
+            args: vec![], src: None, dest: None, file: None, probe: None, timeout: 1, precheck: None, gate: None, gate_timeout: 1, settle: 0, interval: 1,
             single: false, when: Some("VIP".into()), unless: None, collect: None, order: None, order_last: vec![],
         };
         assert!(!run(&[("VIP", "")]).applies(&step));

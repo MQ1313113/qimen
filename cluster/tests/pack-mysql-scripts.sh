@@ -224,7 +224,7 @@ expect "全都下载不到：失败" 1 "无法下载" with "FAKE_DL_FAIL=cdn.mys
 expect "下载到的不是压缩包（比如被网关换成了网页）：不当成安装包" 1 "无法下载" with FAKE_DL_GARBAGE=1 'run fetch'
 [ -z "$(ls "$OPT_DIR/packages" 2>/dev/null)" ] && ok "没有留下不完整的文件" || bad "留下了坏文件：$(ls "$OPT_DIR/packages")"
 : >"$FAKE_LOG"
-expect "离线模式、本机没有包：说明要放哪个文件" 1 "离线模式：本机没有安装包 $OPT_DIR/packages/mysql-8.4.6-linux-glibc2.28-x86_64.tar.xz" with INSTALL_MODE=offline 'run fetch'
+expect "离线模式、本机没有包：说明要放哪个文件" 1 "离线模式：这台服务器上没有安装包 $OPT_DIR/packages/mysql-8.4.6-linux-glibc2.28-x86_64.tar.xz" with INSTALL_MODE=offline 'run fetch'
 grep -q '^curl' "$FAKE_LOG" && bad "离线模式不该联网" || ok "离线模式没有联网"
 mkdir -p "$OPT_DIR/packages"; for f in mysql-8.4.6-linux-glibc2.28-x86_64.tar.xz mysql-shell-8.4.6-linux-glibc2.28-x86-64bit.tar.gz mysql-router-8.4.6-linux-glibc2.28-x86_64.tar.xz; do cp "$FAKE_TARBALL" "$OPT_DIR/packages/$f"; done
 expect "离线模式、包已经放好" 0 "本机已有 mysql-router-8.4.6-linux-glibc2.28-x86_64.tar.xz" with INSTALL_MODE=offline 'run fetch'

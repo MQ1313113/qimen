@@ -2,7 +2,7 @@
 # 官方通用二进制包安装，systemd 管理，不用 Docker。
 #
 # 由原来的 cluster/mysql-cluster（./deploy.sh）迁移而来。
-# 和原脚本的对应关系、还没有做到的地方（安装包不能从本机分发）见 README.md。
+# 和原脚本的对应关系、还没有做到的地方见 README.md。
 
 [pack]
 id = "mysql"
@@ -31,7 +31,28 @@ group = "安装"
 type = "enum"
 default = "online"
 options = ["online", "offline"]
-hint = "online = 每台服务器自己联网下载；offline = 先把安装包手工放到每台服务器的「软件目录/packages」下（文件名见说明）"
+hint = "online = 服务器上没有安装包时自己联网下载；offline = 绝不联网，只用下面选的安装包（或已经放在服务器「软件目录/packages」下的）"
+
+[[param]]
+key = "SERVER_PKG"
+label = "MySQL Server 安装包"
+group = "安装"
+type = "file"
+hint = "选了就由 Qimen 传到每台数据库服务器的「软件目录/packages」下。文件名要保持官方原名（按服务器的 CPU 架构和 glibc，见说明）"
+
+[[param]]
+key = "SHELL_PKG"
+label = "MySQL Shell 安装包"
+group = "安装"
+type = "file"
+hint = "选了就由 Qimen 传到每台数据库服务器的「软件目录/packages」下。文件名要保持官方原名（按服务器的 CPU 架构和 glibc，见说明）"
+
+[[param]]
+key = "ROUTER_PKG"
+label = "MySQL Router 安装包"
+group = "安装"
+type = "file"
+hint = "选了就由 Qimen 传到每台 Router 服务器的「软件目录/packages」下。文件名要保持官方原名（按服务器的 CPU 架构和 glibc，见说明）"
 
 [[param]]
 key = "MYSQL_VERSION"
@@ -435,6 +456,33 @@ args = ["prepare"]
 timeout = 1800
 
 [[step]]
+id = "upload-server"
+label = "上传 MySQL Server 安装包"
+on = ["db"]
+action = "upload"
+file = "SERVER_PKG"
+dest = "${OPT_DIR}/packages"
+timeout = 7200
+
+[[step]]
+id = "upload-shell"
+label = "上传 MySQL Shell 安装包"
+on = ["db"]
+action = "upload"
+file = "SHELL_PKG"
+dest = "${OPT_DIR}/packages"
+timeout = 7200
+
+[[step]]
+id = "upload-router"
+label = "上传 MySQL Router 安装包"
+on = ["router"]
+action = "upload"
+file = "ROUTER_PKG"
+dest = "${OPT_DIR}/packages"
+timeout = 7200
+
+[[step]]
 id = "fetch"
 label = "准备安装包"
 action = "run"
@@ -592,7 +640,7 @@ timeout = 1800
 [[command]]
 id = "install"
 label = "安装 / 扩容"
-steps = ["validate", "precheck", "prepare", "fetch", "install", "init", "router", "vip-check", "vip", "status", "router-status", "access"]
+steps = ["validate", "precheck", "prepare", "upload-server", "upload-shell", "upload-router", "fetch", "install", "init", "router", "vip-check", "vip", "status", "router-status", "access"]
 hint = "校验 → 检查 → 系统调优 → 准备安装包 → 装 MySQL 并启动实例 → 建集群 → Router → VIP。可重复执行；加了服务器或实例后再点一次就是扩容（新实例整库克隆后加入）"
 
 [[command]]

@@ -58,6 +58,7 @@
           dp("BASE_DIR", "部署目录", "string", { default: "/opt/chcluster", required: true, group: "基础" }),
           dp("LOG_LEVEL", "日志级别", "enum", { default: "information", options: ["information", "debug"], group: "基础" }),
           dp("METRICS", "监控指标", "bool", { default: "true", group: "基础", hint: "开启 Prometheus 指标端口" }),
+          dp("IMAGE_TAR", "离线镜像包", "file", { group: "基础", hint: "服务器不能上网时用：docker save 导出的镜像包" }),
           dp("DEFAULT_PASSWORD", "管理员密码", "password", { group: "账号", generate: "password:24" }),
           dp("APP_PASSWORD", "业务账号密码", "password", { group: "账号", generate: "password:24" }),
           dp("CH_HTTP_PORT", "HTTP 端口", "int", { default: "8123", group: "端口", min: 1, max: 65535 }),
