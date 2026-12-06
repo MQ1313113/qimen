@@ -17,7 +17,8 @@ use super::client::Link;
 use crate::error::{AppError, AppResult};
 
 /// 一段一段输出，每段前面一行 `##名字`。只读、不依赖 bash（服务器上的默认 shell 可能是 dash / ash）
-const SCRIPT: &str = "LC_ALL=C; export LC_ALL; \
+// sysctl、df 这些在 /usr/sbin、/sbin 里，有的登录环境 PATH 里没有它们
+const SCRIPT: &str = "PATH=${PATH:-/usr/bin:/bin}:/usr/local/sbin:/usr/sbin:/sbin; export PATH; LC_ALL=C; export LC_ALL; \
 echo '##os'; uname -sr 2>/dev/null; (. /etc/os-release 2>/dev/null; echo \"${PRETTY_NAME:-}\"); \
 echo '##host'; hostname 2>/dev/null; \
 echo '##cpu'; head -n 1 /proc/stat 2>/dev/null; \
