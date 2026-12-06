@@ -110,7 +110,8 @@ base_env() {
   export VIP="" VIP_IFACE="" VRRP_PASS=abc12345 MEM_WATERMARK=60 QUORUM_GROUP_SIZE=3
   export QIMEN_NODES="$SPLIT" QIMEN_NODE_HOST=10.0.0.41 QIMEN_NODE_ROLES=rabbit
   unset FAKE_CONTAINER FAKE_HEALTH FAKE_UNHEALTHY_FOR FAKE_STATUS_FAIL FAKE_RUNNING FAKE_QUORUM_RC FAKE_DRAIN_RC FAKE_FLAGS_RC FAKE_USERS_FAIL \
-    FAKE_NO_APP_USER FAKE_REBALANCE_RC FAKE_ALARM FAKE_API_DOWN FAKE_DECLARE_FAIL FAKE_ROUTED FAKE_GET IMAGE SMOKE_KEEP
+    FAKE_NO_APP_USER FAKE_REBALANCE_RC FAKE_ALARM FAKE_API_DOWN FAKE_DECLARE_FAIL FAKE_ROUTED FAKE_GET IMAGE SMOKE_KEEP \
+    TLS_CERT TLS_KEY TLS_CA TLS_VERIFY_PEER AMQPS_PORT PROXY_AMQPS_PORT QIMEN_LAYOUT
   rm -rf "$TMP/base" "$TMP/data"; mkdir -p "$TMP/base"; rm -f "$STATE"/*; : >"$CALLS"
 }
 # 标准输入给空的：引擎执行节点脚本时就是这样，脚本不该等着读它
@@ -257,6 +258,44 @@ expect "rabbit：数据目录、AMQP / 管理 / 指标 / 节点间端口" 0 "pro
 expect "入口、没有 VIP：不装 keepalived" 0 "dirs=[] ports=[5672 8405 15672 ] ka=0" with $(as 10.0.0.51 proxy) prep_vars
 expect "入口、有 VIP：装 keepalived" 0 "ka=1" with $(as 10.0.0.51 proxy) VIP=10.0.0.100 prep_vars
 expect "rabbit 节点有 VIP 也不装 keepalived" 0 "ka=0" with VIP=10.0.0.100 prep_vars
+
+echo "== TLS 证书（用户自己提供的） =="
+EMQX_PACK="$(cd "$(dirname "$0")/../.." && pwd)/src-tauri/packs/emqx"
+cmp -s "$PACK/remote/certs.sh" "$EMQX_PACK/remote/certs.sh" && ok "检查证书的脚本和 EMQX 包里的一字不差（它的用例在 pack-emqx-scripts.sh 里）" || bad "remote/certs.sh 和 EMQX 包里的不一样（几个包要一起改）"
+base_env
+expect "选了证书没选私钥" 1 "选了 TLS 证书却没有选私钥" with TLS_CERT=a.crt 'run remote/check-inventory.sh'
+expect "只选了私钥" 1 "却没有选 TLS 证书" with TLS_KEY=a.key 'run remote/check-inventory.sh'
+expect "要求客户端证书却没有 CA" 1 "就必须选 CA 证书" with TLS_CERT=a.crt TLS_KEY=a.key TLS_VERIFY_PEER=true 'run remote/check-inventory.sh'
+expect "证书和私钥都选了：通过" 0 "校验通过" with TLS_CERT=a.crt TLS_KEY=a.key 'run remote/check-inventory.sh'
+expect "TLS 端口和别的端口重复" 1 "TLS 的端口 15672 和别的端口重复了" with TLS_CERT=a.crt TLS_KEY=a.key AMQPS_PORT=15672 'run remote/check-inventory.sh'
+expect "没开 TLS 时不查 TLS 端口" 0 "校验通过" with AMQPS_PORT=15672 'run remote/check-inventory.sh'
+MIXED_NODES="10.0.0.41 22 rabbit,proxy
+10.0.0.42 22 rabbit,proxy
+10.0.0.43 22 rabbit"
+expect "入口和 rabbit 同机、开了 TLS：加密的两个端口也要错开" 1 "入口端口不能和节点端口相同（5671）" with "QIMEN_NODES=$MIXED_NODES" VIP=10.0.0.100 VIP_IFACE=eth0 PROXY_AMQP_PORT=5673 PROXY_MGMT_PORT=15673 TLS_CERT=a.crt TLS_KEY=a.key 'run remote/check-inventory.sh'
+expect "错开之后通过" 0 "校验通过" with "QIMEN_NODES=$MIXED_NODES" VIP=10.0.0.100 VIP_IFACE=eth0 PROXY_AMQP_PORT=5673 PROXY_MGMT_PORT=15673 PROXY_AMQPS_PORT=5674 TLS_CERT=a.crt TLS_KEY=a.key 'run remote/check-inventory.sh'
+expect "同机但没开 TLS：加密端口相同不算问题" 0 "校验通过" with "QIMEN_NODES=$MIXED_NODES" VIP=10.0.0.100 VIP_IFACE=eth0 PROXY_AMQP_PORT=5673 PROXY_MGMT_PORT=15673 'run remote/check-inventory.sh'
+expect "没选证书：检查那一步什么都不做" 0 "不开 TLS 接入" run remote/certs.sh
+
+expect "开了 TLS：rabbit 节点多放行 AMQPS 端口" 0 "ports=[4369 5671 5672 15672 15692 25672 35672-35682 ]" with TLS_CERT=a.crt prep_vars
+expect "开了 TLS：入口多放行入口的 AMQPS 端口" 0 "ports=[5672 5674 8405 15672 ]" with $(as 10.0.0.51 proxy) TLS_CERT=a.crt PROXY_AMQPS_PORT=5674 prep_vars
+expect "单机集群：rabbit 节点的 AMQPS 端口不对外" 0 "ports=[]" with TLS_CERT=a.crt QIMEN_LAYOUT=local prep_vars
+expect "单机集群：只有入口的 AMQPS 端口对外" 0 "ports=[5671 5672 8405 15672 ]" with $(as 10.0.0.51 proxy) TLS_CERT=a.crt QIMEN_LAYOUT=local prep_vars
+grep -q 'AMQPS_PORT:-5671' "$PACK/remote/check-node.sh" && ok "检查节点时把 TLS 端口算进去了" || bad "TLS 端口没有进节点检查"
+awk '/^id = "localize"$/{f=1} f && /^args = /{print; exit}' "$PACK/pack.toml" | grep -q '"?TLS_CERT:proxy:${PROXY_AMQPS_PORT}"' && ok "单机集群：选了证书才把入口的 AMQPS 端口映射出来" || bad "单机集群没有按条件映射 TLS 端口"
+for c in install reconfigure; do
+  awk -v c="$c" '$0 == "id = \"" c "\"" {f=1} f && /^steps = /{print; exit}' "$PACK/pack.toml" | grep -q '"cert-upload", "key-upload", "ca-upload", "certs", "render"' && ok "${c}：先传证书、检查，再生成配置" || bad "${c} 的步骤里证书没有排在生成配置之前"
+done
+
+base_env
+mkdir -p "$TMP/base/rabbitmq/tls" "$TMP/base/.incoming/rabbitmq"; echo OLDKEY >"$TMP/base/rabbitmq/tls/node.key"
+echo "x: 1" >"$TMP/base/.incoming/docker-compose.yml"; echo "A=1" >"$TMP/base/.incoming/.env"; echo conf >"$TMP/base/.incoming/rabbitmq/rabbitmq.conf"
+expect "这次的配置不带证书（TLS 关了）" 0 "配置已同步" run remote/apply.sh
+[ ! -e "$TMP/base/rabbitmq/tls" ] && ok "以前放进去的证书和私钥清掉了" || bad "TLS 关掉之后旧私钥还留在节点上"
+mkdir -p "$TMP/base/.incoming/rabbitmq/tls"; echo NEWKEY >"$TMP/base/.incoming/rabbitmq/tls/node.key"
+echo "x: 1" >"$TMP/base/.incoming/docker-compose.yml"; echo "A=1" >"$TMP/base/.incoming/.env"
+expect "这次的配置带证书" 0 "配置已同步" run remote/apply.sh
+[ "$(cat "$TMP/base/rabbitmq/tls/node.key")" = NEWKEY ] && [ "$(stat -f %Lp "$TMP/base/rabbitmq/tls/node.key" 2>/dev/null || stat -c %a "$TMP/base/rabbitmq/tls/node.key")" = 600 ] && ok "证书放进部署目录，别人读不了" || bad "证书没有放好或者权限不对"
 
 echo
 if [ "$failn" -eq 0 ]; then

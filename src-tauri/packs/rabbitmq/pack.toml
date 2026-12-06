@@ -1,7 +1,7 @@
 # RabbitMQ 高可用集群（4.x：自动组建集群 + 仲裁队列 + HAProxy 入口 + 可选 keepalived VIP；Docker Compose 部署）
 #
 # 由原来的 cluster/mq-cluster（./mq.sh rabbitmq）迁移而来。原来三个产品共用一个入口，这里拆成各自独立的包。
-# 和原脚本的对应关系、还没有做到的地方（TLS、离线镜像）见 README.md。
+# 和原脚本的对应关系、还没有做到的地方见 README.md。
 
 [pack]
 id = "rabbitmq"
@@ -228,6 +228,26 @@ min = 1
 max = 65535
 
 [[param]]
+key = "AMQPS_PORT"
+label = "AMQPS（TLS）端口"
+group = "端口"
+type = "int"
+default = "5671"
+min = 1
+max = 65535
+hint = "选了 TLS 证书才会开"
+
+[[param]]
+key = "PROXY_AMQPS_PORT"
+label = "入口 AMQPS（TLS）端口"
+group = "端口"
+type = "int"
+default = "5671"
+min = 1
+max = 65535
+hint = "选了 TLS 证书才会开。入口和 RabbitMQ 放在同一台服务器上时，要和上面那个端口不同"
+
+[[param]]
 key = "PROXY_AMQP_PORT"
 label = "入口 AMQP 端口"
 group = "端口"
@@ -256,6 +276,35 @@ default = "8405"
 min = 1
 max = 65535
 hint = "同一台机器上还有别的集群的 HAProxy 时要错开"
+
+[[param]]
+key = "TLS_CERT"
+label = "TLS 证书"
+group = "TLS 加密接入"
+type = "file"
+hint = "你自己的证书（PEM 格式，常叫 fullchain.pem 或 xxx.pem / xxx.crt）。选了它就打开加密接入：AMQPS 走 5671，原来不加密的 5672 照常能用。公共机构签的证书要用带中间证书的那份。不选 = 不开 TLS"
+
+[[param]]
+key = "TLS_KEY"
+label = "证书的私钥"
+group = "TLS 加密接入"
+type = "file"
+hint = "和证书配对的私钥（PEM 格式，常叫 privkey.pem 或 xxx.key），不能带口令。和证书要一起选"
+
+[[param]]
+key = "TLS_CA"
+label = "CA 证书"
+group = "TLS 加密接入"
+type = "file"
+hint = "一般不用选。只在「要求客户端证书」时需要：用它来验客户端出示的证书"
+
+[[param]]
+key = "TLS_VERIFY_PEER"
+label = "要求客户端证书（双向认证）"
+group = "TLS 加密接入"
+type = "bool"
+default = "false"
+hint = "打开后，客户端也必须出示由上面那张 CA 签发的证书才能连 TLS 端口。一般不用开"
 
 [[param]]
 key = "PROXY_TIMEOUT_CLIENT"
@@ -432,6 +481,41 @@ args = ["net"]
 timeout = 120
 
 [[step]]
+id = "cert-upload"
+label = "上传 TLS 证书"
+on = ["rabbit"]
+action = "upload"
+file = "TLS_CERT"
+dest = "${BASE_DIR}/.certs/cert"
+timeout = 300
+
+[[step]]
+id = "key-upload"
+label = "上传证书的私钥"
+on = ["rabbit"]
+action = "upload"
+file = "TLS_KEY"
+dest = "${BASE_DIR}/.certs/key"
+timeout = 300
+
+[[step]]
+id = "ca-upload"
+label = "上传 CA 证书"
+on = ["rabbit"]
+action = "upload"
+file = "TLS_CA"
+dest = "${BASE_DIR}/.certs/ca"
+timeout = 300
+
+[[step]]
+id = "certs"
+label = "检查 TLS 证书（格式、有没有过期、和私钥配不配）"
+on = ["rabbit"]
+action = "run"
+script = "remote/certs.sh"
+timeout = 120
+
+[[step]]
 id = "render"
 label = "在本机生成配置"
 action = "run"
@@ -444,7 +528,7 @@ label = "把各节点安排到内部网络里（只有入口对外）"
 layouts = ["local"]
 action = "run"
 script = "remote/local.sh"
-args = ["compose", "proxy:${PROXY_AMQP_PORT}", "proxy:${PROXY_MGMT_PORT}", "proxy:${PROXY_STATS_PORT}"]
+args = ["compose", "proxy:${PROXY_AMQP_PORT}", "proxy:${PROXY_MGMT_PORT}", "proxy:${PROXY_STATS_PORT}", "?TLS_CERT:proxy:${PROXY_AMQPS_PORT}"]
 timeout = 120
 
 [[step]]
@@ -663,14 +747,14 @@ timeout = 300
 [[command]]
 id = "install"
 label = "安装"
-steps = ["inventory", "check", "prepare", "local-net", "render", "localize", "vip-check", "apply", "vip-install", "image-upload", "pull", "up-rabbit", "wait-rabbit", "wait-cluster", "post-up", "up-proxy", "vip-restart", "vip-release"]
+steps = ["inventory", "check", "prepare", "local-net", "cert-upload", "key-upload", "ca-upload", "certs", "render", "localize", "vip-check", "apply", "vip-install", "image-upload", "pull", "up-rabbit", "wait-rabbit", "wait-cluster", "post-up", "up-proxy", "vip-restart", "vip-release"]
 checkConflicts = true
 hint = "校验 → 检查 → 初始化 → 生成配置 → 分发 → 拉镜像 → 启动各节点（自动组成集群）→ 等成员到齐 → 收尾 → 启动入口和 VIP"
 
 [[command]]
 id = "reconfigure"
 label = "更新配置"
-steps = ["inventory", "render", "localize", "vip-check", "apply", "vip-install"]
+steps = ["inventory", "cert-upload", "key-upload", "ca-upload", "certs", "render", "localize", "vip-check", "apply", "vip-install"]
 hint = "改了参数或节点后用：重新生成并分发配置。要再点「滚动重启」才生效"
 
 [[command]]
@@ -814,6 +898,19 @@ on = ["proxy"]
 kind = "port"
 value = "${PROXY_MGMT_PORT}"
 on = ["proxy"]
+
+[[claim]]
+kind = "port"
+value = "${PROXY_AMQPS_PORT}"
+on = ["proxy"]
+when = "TLS_CERT"
+
+[[claim]]
+kind = "port"
+value = "${AMQPS_PORT}"
+on = ["rabbit"]
+layouts = ["single", "cluster"]
+when = "TLS_CERT"
 
 [[claim]]
 kind = "port"

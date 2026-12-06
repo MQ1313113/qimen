@@ -24,6 +24,21 @@ first_rabbit() { local i; for i in $(idx_with_role rabbit); do echo "${N_HOST[$i
 # 入口地址：VIP > 第一台 proxy > 空（没有入口）
 entry_host() { local i; if [ -n "${VIP:-}" ]; then echo "$VIP"; return 0; fi; for i in $(idx_with_role proxy); do echo "${N_HOST[$i]}"; return 0; done; }
 [ "$NODE_COUNT" -gt 0 ] || die "节点清单为空"
+# TLS：证书和私钥要一起选
+is_on() { case "${1:-}" in yes | y | true | 1) return 0 ;; esac; return 1; }
+if [ -n "${TLS_CERT:-}" ] && [ -z "${TLS_KEY:-}" ]; then bad "选了 TLS 证书却没有选私钥：两样要一起选"; fi
+if [ -z "${TLS_CERT:-}" ] && { [ -n "${TLS_KEY:-}" ] || [ -n "${TLS_CA:-}" ]; }; then bad "选了私钥或 CA 证书，却没有选 TLS 证书"; fi
+if is_on "${TLS_VERIFY_PEER:-false}"; then
+  [ -n "${TLS_CERT:-}" ] || bad "打开了「要求客户端证书」，但没有选 TLS 证书"
+  [ -n "${TLS_CA:-}" ] || bad "打开了「要求客户端证书」，就必须选 CA 证书"
+fi
+if [ -n "${TLS_CERT:-}" ]; then
+  for p in "${AMQPS_PORT:-5671}" "${PROXY_AMQPS_PORT:-5671}"; do
+    for q in "${AMQP_PORT:-}" "${MGMT_PORT:-}" "${PROM_PORT:-}" "${PROXY_STATS_PORT:-}"; do
+      if [ "$p" = "$q" ]; then bad "TLS 的端口 ${p} 和别的端口重复了"; fi
+    done
+  done
+fi
 ip=0 name=0
 for ((i = 0; i < NODE_COUNT; i++)); do
   h=${N_HOST[$i]}
@@ -33,8 +48,10 @@ for ((i = 0; i < NODE_COUNT; i++)); do
   if has_role "$i" rabbit; then
     if is_ipv4 "$h"; then ip=1; else name=1; fi
     if has_role "$i" proxy; then
-      # 8883 式的 TLS 端口这一版用不上，但两个端口也先错开，以后开 TLS 时不用再改
-      for p in "${PROXY_AMQP_PORT:-}:${AMQP_PORT:-}" "${PROXY_MGMT_PORT:-}:${MGMT_PORT:-}"; do
+      pairs="${PROXY_AMQP_PORT:-}:${AMQP_PORT:-} ${PROXY_MGMT_PORT:-}:${MGMT_PORT:-}"
+      # 选了 TLS 证书：加密的那一对端口也要错开
+      if [ -n "${TLS_CERT:-}" ]; then pairs="$pairs ${PROXY_AMQPS_PORT:-5671}:${AMQPS_PORT:-5671}"; fi
+      for p in $pairs; do
         if [ "${p%:*}" = "${p#*:}" ]; then bad "${h} 同时是 rabbit 和入口节点，入口端口不能和节点端口相同（${p%:*}）"; fi
       done
     fi

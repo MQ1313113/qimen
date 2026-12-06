@@ -20,6 +20,11 @@ if my_role rabbit; then ports="$ports ${AMQP_PORT:-5672} ${MGMT_PORT:-15672} ${P
 LOCAL=0
 if [ "${QIMEN_LAYOUT:-}" = local ]; then LOCAL=1; ports=""; fi
 if my_role proxy; then ports="$ports ${PROXY_AMQP_PORT:-5672} ${PROXY_MGMT_PORT:-15672} ${PROXY_STATS_PORT:-8405}"; fi
+# 选了 TLS 证书：多出加密的端口
+if [ -n "${TLS_CERT:-}" ]; then
+  if my_role rabbit && [ "${QIMEN_LAYOUT:-}" != local ]; then ports="$ports ${AMQPS_PORT:-5671}"; fi
+  if my_role proxy; then ports="$ports ${PROXY_AMQPS_PORT:-5671}"; fi
+fi
 ours=$(docker ps -q --filter name='^rabbitmq' 2>/dev/null | wc -l | tr -d ' ')
 used=""
 for p in $(echo $ports | tr ' ' '\n' | sort -nu); do

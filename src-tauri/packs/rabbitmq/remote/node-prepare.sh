@@ -26,6 +26,11 @@ if [ $# -eq 0 ]; then
     PORTS=""
     if role_ proxy; then PORTS="${PROXY_AMQP_PORT:-5672} ${PROXY_MGMT_PORT:-15672} ${PROXY_STATS_PORT:-8405}"; fi
   fi
+  # 选了 TLS 证书：多出加密的端口（单机集群时只有入口的对外）
+  if [ -n "${TLS_CERT:-}" ]; then
+    if role_ rabbit && [ "${QIMEN_LAYOUT:-}" != local ]; then PORTS="$PORTS ${AMQPS_PORT:-5671}"; fi
+    if role_ proxy; then PORTS="$PORTS ${PROXY_AMQPS_PORT:-5671}"; fi
+  fi
   PORTS=$(echo "$PORTS" | tr ' ' '\n' | awk NF | sort -nu | tr '\n' ' ')
 fi
 while [ $# -gt 0 ]; do

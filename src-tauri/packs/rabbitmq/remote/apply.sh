@@ -17,6 +17,8 @@ case ",${QIMEN_NODE_ROLES:-}," in *,rabbit,*) is_rabbit=1 ;; esac
 if [ "$is_rabbit" = 1 ] && [ -z "${ERLANG_COOKIE:-}" ]; then die "节点间 Cookie 是空的，拒绝下发（部署目录未改动）"; fi
 
 chmod 700 "$BASE_DIR"
+# 这次的配置里没有证书（TLS 关掉了）：以前放进去的证书和私钥不留着
+if [ ! -d "$STAGE/rabbitmq/tls" ]; then rm -rf "$BASE_DIR/rabbitmq/tls"; fi
 tar -C "$STAGE" -cf - . | tar -C "$BASE_DIR" -xf - --no-same-owner
 chmod 600 "$BASE_DIR/.env"
 for d in "$BASE_DIR"/*/; do

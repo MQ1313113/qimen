@@ -30,7 +30,7 @@ TZ_NAME=Asia/Shanghai
 MEM_SHARE=$3
 SSH_USER=root
 SSH_KEY=""
-TLS_ENABLE=0
+TLS_ENABLE=${OLD_TLS:-0}
 ADMIN_USER=admin
 ADMIN_PASSWORD=Admin_Pass_12345
 APP_USER=app
@@ -102,8 +102,24 @@ compare() {
   while read -r host port roles; do
     [ -n "${host:-}" ] || continue
     n=$((n + 1))
+    # 带 TLS 的：旧工具在控制机上给每台节点签了证书；把它签的那几个文件当成「用户自己提供的」交给新渲染
+    # （引擎会把用户选的文件传到 <部署目录>/.certs/ 下），这样两边连证书文件都能比
+    local tls_env=""
+    if [ "${OLD_TLS:-0}" = 1 ]; then
+      tls_env="TLS_CERT=我的证书.crt TLS_KEY=我的证书.key TLS_CA=root-ca.pem ${NEW_TLS_ENV:-}"
+      if [ -d "$build/$host/rabbitmq/tls" ]; then
+        mkdir -p "$work/new/$host/.certs/cert" "$work/new/$host/.certs/key" "$work/new/$host/.certs/ca"
+        cp "$build/$host/rabbitmq/tls/node.crt" "$work/new/$host/.certs/cert/我的证书.crt"
+        cp "$build/$host/rabbitmq/tls/node.key" "$work/new/$host/.certs/key/我的证书.key"
+        cp "$build/$host/rabbitmq/tls/ca.crt" "$work/new/$host/.certs/ca/root-ca.pem"
+        # 旧工具另外拼的「私钥 + 证书链」合订本 RabbitMQ 用不着，新的不再生成（少放一份私钥）
+        rm -f "$build/$host/rabbitmq/tls/node.pem"
+      fi
+    fi
     ( set -a; . "$work/rabbitmq.conf"; set +a
       unset NODES
+      # shellcheck disable=SC2086
+      if [ -n "$tls_env" ]; then export $tls_env; fi
       QIMEN_NODES="$table" QIMEN_NODE_HOST="$host" QIMEN_NODE_ROLES="$roles" \
       QIMEN_ASSUME_CPU="$cpu" QIMEN_ASSUME_MEM_MB="$((memgb * 1024))" QIMEN_ALLOW_NONROOT=1 \
       BASE_DIR="$work/new/$host" bash "$NEW" ) >"$work/new-$host.log" 2>&1 \
@@ -161,6 +177,41 @@ compare "独立 proxy + VIP、单独的业务 vhost、与别的服务混部" 8 1
 compare "proxy 与 rabbit 同机 + VIP（入口换端口）" 4 8 10.0.0.100 100 / 3 5673 15673 "$MIXED"
 compare "单节点（仲裁副本数自动降为 1）" 2 4 "" 100 / 3 5672 15672 "$ONE"
 compare "节点写主机名（短名）、单 proxy" 8 16 "" 100 / 5 5672 15672 "$NAMES"
+
+# ---- 带 TLS 证书 ----
+if command -v openssl >/dev/null 2>&1; then
+  export OLD_TLS=1
+  compare "TLS + 独立 proxy + VIP" 8 16 10.0.0.100 100 / 3 5672 15672 "$SPLIT"
+  compare "TLS + proxy 与 rabbit 同机（入口换端口）" 4 8 10.0.0.100 100 / 3 5673 15673 "$MIXED"
+  f="$TMP/TLS + 独立 proxy + VIP/new/10.0.0.41/.incoming"
+  grep -q '^listeners.ssl.default = 5671$' "$f/rabbitmq/rabbitmq.conf" && grep -q '^ssl_options.verify = verify_none$' "$f/rabbitmq/rabbitmq.conf" && grep -q '^ssl_options.fail_if_no_peer_cert = false$' "$f/rabbitmq/rabbitmq.conf" \
+    && ok "选了证书：多出 AMQPS 监听，不要求客户端证书" || bad "rabbitmq.conf 里的 TLS 不对"
+  [ ! -e "$f/rabbitmq/tls/node.pem" ] && [ -s "$f/rabbitmq/tls/node.key" ] && ok "证书按固定名字放好；不另外生成带私钥的合订本" || bad "证书文件不对"
+  perm() { stat -f %Lp "$1" 2>/dev/null || stat -c %a "$1"; }
+  f="$TMP/TLS + 独立 proxy + VIP/new/10.0.0.51/.incoming"
+  grep -q 'bind \*:5674' "$f/haproxy/haproxy.cfg" && grep -q 'server .* 10.0.0.41:5671 ' "$f/haproxy/haproxy.cfg" && [ ! -e "$f/rabbitmq" ] && ok "入口多出 AMQPS 端口（原样转给节点，证书不放在入口节点上）" || bad "入口的 AMQPS 不对"
+
+  # 双向认证：旧工具没有这个开关，只验新渲染自己
+  work="$TMP/TLS + 独立 proxy + VIP"
+  render_new() { # <额外的环境变量…>
+    ( set -a; . "$work/rabbitmq.conf"; set +a; unset NODES
+      for kv in "$@"; do export "$kv"; done
+      QIMEN_NODES="10.0.0.41 22 rabbit" QIMEN_NODE_HOST=10.0.0.41 QIMEN_NODE_ROLES=rabbit QIMEN_ASSUME_CPU=8 QIMEN_ASSUME_MEM_MB=16384 QIMEN_ALLOW_NONROOT=1 \
+      BASE_DIR="$work/new/10.0.0.41" bash "$NEW" ) 2>&1
+  }
+  out=$(render_new TLS_CERT=我的证书.crt TLS_KEY=我的证书.key TLS_CA=root-ca.pem TLS_VERIFY_PEER=true); rc=$?
+  f="$work/new/10.0.0.41/.incoming"
+  [ "$rc" = 0 ] && grep -q '^ssl_options.verify = verify_peer$' "$f/rabbitmq/rabbitmq.conf" && grep -q '^ssl_options.fail_if_no_peer_cert = true$' "$f/rabbitmq/rabbitmq.conf" && cmp -s "$f/rabbitmq/tls/ca.crt" "$work/new/10.0.0.41/.certs/ca/root-ca.pem" \
+    && ok "双向认证：要求客户端证书，用用户给的 CA 来验" || bad "双向认证的配置不对（退出码 ${rc}）：${out}"
+  [ "$(perm "$f/rabbitmq/tls/node.key")" = 600 ] && [ "$(perm "$f/rabbitmq/tls/node.crt")" = 600 ] && ok "证书和私钥的权限是 600" || bad "证书或私钥的权限不是 600"
+  out=$(render_new TLS_CERT=我的证书.crt TLS_KEY=我的证书.key TLS_CA=); rc=$?
+  [ "$rc" = 0 ] && cmp -s "$f/rabbitmq/tls/ca.crt" "$work/new/10.0.0.41/.certs/cert/我的证书.crt" && ok "没给 CA：用证书文件本身（里面带着中间证书）" || bad "没给 CA 时 ca.crt 不对（退出码 ${rc}）：${out}"
+  out=$(render_new TLS_CERT=不存在.crt TLS_KEY=我的证书.key TLS_CA=); rc=$?
+  [ "$rc" != 0 ] && printf '%s' "$out" | grep -q "找不到传上来的证书或私钥" && ok "证书没传上来：渲染失败并说明原因" || bad "证书没传上来时渲染没有拦住（退出码 ${rc}）：${out}"
+  unset OLD_TLS
+else
+  echo "  [跳过] 本机没有 openssl，带 TLS 的比对没有跑"
+fi
 
 echo
 if [ "$failn" -eq 0 ]; then

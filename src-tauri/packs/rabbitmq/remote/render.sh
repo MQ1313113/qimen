@@ -18,9 +18,28 @@ for v in CLUSTER_NAME BASE_DIR DATA_DIR TZ_NAME MEM_SHARE RABBITMQ_IMAGE HAPROXY
   need "$v"
 done
 : "${VIP:=}" "${VIP_IFACE:=}" "${VIP_ROUTER_ID:=61}" "${VRRP_PASS:=}" "${AMQPS_PORT:=5671}" "${PROXY_AMQPS_PORT:=5671}"
-# TLS 这一版还不支持：证书要在本机签发再传到节点，引擎还没有「附件」。这里恒为 0
+# TLS（AMQPS）：用户自己提供证书，引擎把它们传到 <部署目录>/.certs/{cert,key,ca}/ 下（文件名不变）。
+# 选了证书 = 打开 TLS；`certs.sh` 那一步已经检查过它们能用。
+# （原脚本是在控制机上给每台节点各签一张证书；现在所有节点用同一张用户给的证书。）
+: "${TLS_CERT:=}" "${TLS_KEY:=}" "${TLS_CA:=}" "${TLS_VERIFY_PEER:=false}"
 TLS_ENABLE=0
-tls_node() { :; }
+if [ -n "$TLS_CERT" ]; then TLS_ENABLE=1; fi
+TLS_VERIFY=verify_none TLS_FAIL_NO_CERT=false
+case "$TLS_VERIFY_PEER" in yes | y | true | 1) TLS_VERIFY=verify_peer TLS_FAIL_NO_CERT=true ;; esac
+# tls_node <主机> <输出目录>：把用户的文件按固定的名字放好（node.crt / node.key / ca.crt）
+tls_node() {
+  [ "$TLS_ENABLE" = 1 ] || return 0
+  local dest=$2 src="${BASE_DIR%/}/.certs"
+  [ -n "$TLS_KEY" ] || die "选了证书却没有选私钥"
+  { [ -s "$src/cert/$TLS_CERT" ] && [ -s "$src/key/$TLS_KEY" ]; } || die "节点上找不到传上来的证书或私钥（${src}）"
+  if [ -n "$TLS_CA" ] && [ ! -s "$src/ca/$TLS_CA" ]; then die "节点上找不到传上来的 CA 证书（${src}/ca）"; fi
+  mkdir -p "$dest"
+  ( umask 077
+    cat "$src/cert/$TLS_CERT" >"$dest/node.crt"
+    cat "$src/key/$TLS_KEY" >"$dest/node.key"
+    # 没给 CA 时用证书文件本身：里面的中间证书够服务器把证书链发全，不要求客户端证书时也用不着别的
+    if [ -n "$TLS_CA" ]; then cat "$src/ca/$TLS_CA" >"$dest/ca.crt"; else cat "$src/cert/$TLS_CERT" >"$dest/ca.crt"; fi )
+}
 P_NAME=rabbitmq
 P_PREFIX=rabbitmq
 P_UID=999                      # 官方镜像内 rabbitmq 用户
@@ -180,8 +199,8 @@ num_acceptors.ssl = $(clamp "$cores" 10 64)
 ssl_options.cacertfile = /etc/rabbitmq/mq/tls/ca.crt
 ssl_options.certfile = /etc/rabbitmq/mq/tls/node.crt
 ssl_options.keyfile = /etc/rabbitmq/mq/tls/node.key
-ssl_options.verify = verify_none
-ssl_options.fail_if_no_peer_cert = false
+ssl_options.verify = $TLS_VERIFY
+ssl_options.fail_if_no_peer_cert = $TLS_FAIL_NO_CERT
 ssl_options.versions.1 = tlsv1.3
 ssl_options.versions.2 = tlsv1.2
 EOF

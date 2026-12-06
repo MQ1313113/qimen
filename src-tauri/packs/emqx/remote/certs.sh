@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# 在每台 EMQX 节点上以 root 执行（只读）：检查刚传上来的 TLS 证书能不能用。
+# 在每台要用证书的节点上以 root 执行（只读）：检查刚传上来的 TLS 证书能不能用。
+# 这个脚本在支持 TLS 的几个包（EMQX / RabbitMQ）里内容相同，改动时一起改。
 # 证书是用户自己提供的（证书、私钥，可选的 CA），由引擎传到 <部署目录>/.certs/{cert,key,ca}/ 下，文件名不变。
 # 这里只检查，不改任何东西；有问题在动配置之前就说出来——带着一张用不了的证书重启，TLS 端口会起不来。
 set -euo pipefail
@@ -29,7 +30,7 @@ done
 grep -q -- '-----BEGIN CERTIFICATE-----' "$cert" || bad "「证书」那个文件不是 PEM 格式的证书（里面没有 BEGIN CERTIFICATE）。.cer / .crt 要是二进制的 DER 格式，得先转成 PEM"
 if grep -q -- 'PRIVATE KEY-----' "$cert"; then echo "提示：「证书」那个文件里还带着私钥。能用，但证书文件一般不放私钥"; fi
 if grep -q -- '-----BEGIN ENCRYPTED PRIVATE KEY-----' "$key" || grep -q '^Proc-Type:.*ENCRYPTED' "$key"; then
-  bad "私钥带着口令，EMQX 启动时没人替它输入。请先去掉口令（openssl pkey -in 原私钥 -out 新私钥）再选"
+  bad "私钥带着口令，服务启动时没人替它输入。请先去掉口令（openssl pkey -in 原私钥 -out 新私钥）再选"
 elif ! grep -Eq -- '-----BEGIN ([A-Z]+ )?PRIVATE KEY-----' "$key"; then
   bad "「私钥」那个文件不是 PEM 格式的私钥（里面没有 BEGIN … PRIVATE KEY）。是不是和证书选反了？"
 fi
