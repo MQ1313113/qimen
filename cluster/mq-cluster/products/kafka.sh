@@ -41,7 +41,9 @@ p_validate() {
       is_uint "$(nid "$i")" || die "${N_HOST[$i]} 是 controller/broker，第 4 列 node_id 必须是数字"
     fi
   done
-  ids=$(for ((i = 0; i < NODE_COUNT; i++)); do is_uint "${N_A1[$i]}" && echo "${N_A1[$i]}"; done | sort | uniq -d)
+  # 循环体用 if：写成 `is_uint … && echo …` 时，清单最后一行如果是没有 node_id 的节点（比如单独一台 ui），
+  # 循环的退出码就是 1，在 pipefail + set -e 下整个工具会不带任何提示直接退出
+  ids=$(for ((i = 0; i < NODE_COUNT; i++)); do if is_uint "${N_A1[$i]}"; then echo "${N_A1[$i]}"; fi; done | sort | uniq -d)
   [ -z "$ids" ] || die "node_id 重复：$ids"
   cc=$(count_role controller); bc=$(broker_count)
   [ "$cc" -ge 1 ] || die "至少需要 1 个 controller（高可用需 3 个）"

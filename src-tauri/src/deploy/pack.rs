@@ -80,7 +80,8 @@ pub struct Param {
     pub group: Option<String>,
     #[serde(default)]
     pub hint: Option<String>,
-    /// 留空时自动生成一次：`password:24` / `hex:32` / `alnum:8`（冒号后是长度）
+    /// 留空时自动生成一次：`password:24` / `hex:32` / `alnum:8`（冒号后是长度）；
+    /// `b64url:16` 是 16 个随机字节的 base64url（不带填充，22 个字符；Kafka 的 KRaft 集群 ID 就是这种）
     #[serde(default)]
     pub generate: Option<String>,
 }
@@ -301,7 +302,7 @@ pub fn substitute(s: &str, vars: &[(String, String)]) -> AppResult<String> {
 
 fn check_generate(spec: &str) -> bool {
     match spec.split_once(':') {
-        Some((kind, n)) => matches!(kind, "password" | "hex" | "alnum") && n.parse::<usize>().is_ok_and(|n| (4..=128).contains(&n)),
+        Some((kind, n)) => matches!(kind, "password" | "hex" | "alnum" | "b64url") && n.parse::<usize>().is_ok_and(|n| (4..=128).contains(&n)),
         None => false,
     }
 }
@@ -1070,8 +1071,9 @@ required = true
             assert!(dir.join("README.md").is_file(), "{}：缺 README.md", pack.meta.id);
             // 每个命令都要能在「只填了自动生成的密码、其余用默认值」的情况下通过参数校验（命令自己的必填参数除外）
             let mut input: BTreeMap<String, String> = BTreeMap::new();
+            // 用真的生成器：生成出来的值必须能通过这个参数自己的格式要求
             for p in pack.params.iter().filter(|p| p.generate.is_some()) {
-                input.insert(p.key.clone(), "Generated1234567890abcdef".chars().take(match p.generate.as_deref() { Some(g) => g.split(':').nth(1).and_then(|n| n.parse().ok()).unwrap_or(16), None => 16 }).collect());
+                input.insert(p.key.clone(), crate::deploy::generate_secret(p.generate.as_deref().unwrap()).unwrap());
             }
             for c in &pack.commands {
                 let mut with = input.clone();
@@ -1085,7 +1087,7 @@ required = true
             ids.push(pack.meta.id.clone());
         }
         ids.sort();
-        assert_eq!(ids, ["clickhouse", "emqx"]);
+        assert_eq!(ids, ["clickhouse", "emqx", "kafka"]);
     }
 
     /// EMQX 包：节点清单的规则

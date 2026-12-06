@@ -611,14 +611,20 @@ async fn builtin_packs_reconfigure_through_the_engine() {
 
     // （包、这台节点的角色、角色字段、同步后部署目录里应该有的文件）
     type Case = (&'static str, &'static [&'static str], &'static [(&'static str, &'static str)], &'static [&'static str]);
-    let cases: [Case; 2] = [
+    let cases: [Case; 3] = [
         ("emqx", &["emqx"], &[], &["emqx/emqx.conf", "emqx/api_keys.txt", "docker-compose.yml", ".env", ".hardware"]),
+        ("kafka", &["controller", "broker", "ui"], &[("node-id", "1"), ("rack", "az1")], &["kafka/server.properties", "kafka/start.sh", "kafka/admin.properties", "kafka/jmx_prometheus_javaagent.jar", "docker-compose.yml", ".env"]),
         ("clickhouse", &["ch", "keeper"], &[("shard", "1"), ("replica", "1"), ("keeper-id", "1")], &["clickhouse/config.d/cluster.xml", "clickhouse/users.d/users.xml", "keeper/keeper_config.xml", "docker-compose.yml", ".env", "sql/smoke_test.sql"]),
     ];
     for (id, roles, fields, files) in cases {
         let pack = Arc::new(Pack::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("packs").join(id)).unwrap());
         let base = work.path().join(id).join("deploy dir");
         std::fs::create_dir_all(&base).unwrap();
+        if id == "kafka" {
+            // 监控用的 jar 平时由节点从网上下载；测试里先放好（脚本看到已有就不下载）
+            std::fs::create_dir_all(base.join(".cache")).unwrap();
+            std::fs::write(base.join(".cache/jmx_prometheus_javaagent-1.0.1.jar"), b"fake-jar").unwrap();
+        }
         // 参数：自动生成的密码填上，部署目录指到临时目录，其余全用清单里的默认值
         let mut input: BTreeMap<String, String> = BTreeMap::new();
         for p in pack.params.iter().filter(|p| p.generate.is_some()) {
@@ -627,7 +633,7 @@ async fn builtin_packs_reconfigure_through_the_engine() {
         input.insert("BASE_DIR".into(), base.to_str().unwrap().into());
         // BASE_DIR 的格式校验不认空格和临时目录里的字符：这里直接走引擎，不经过表单校验
         let mut params: Vec<(String, String)> = pack.params.iter().map(|p| (p.key.clone(), input.get(&p.key).cloned().or_else(|| p.default.clone()).unwrap_or_default())).collect();
-        let secret = params.iter().find(|(k, _)| k == "DASHBOARD_PASSWORD" || k == "DEFAULT_PASSWORD").unwrap().1.clone();
+        let secret = params.iter().find(|(k, _)| k == "DASHBOARD_PASSWORD" || k == "DEFAULT_PASSWORD" || k == "ADMIN_PASSWORD").unwrap().1.clone();
         params.extend([
             ("PATH".to_string(), format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", fake.display())),
             ("QIMEN_ALLOW_NONROOT".to_string(), "1".to_string()),
@@ -669,8 +675,10 @@ async fn builtin_packs_reconfigure_through_the_engine() {
         assert_eq!(ends.iter().map(|(s, _)| s.as_str()).collect::<Vec<_>>(), want, "{id}");
         assert!(ends.iter().all(|(_, ok)| *ok), "{id}: {ends:?}");
         // 被跳过的步骤只报一次结束，并带着「已跳过」的说明（曾经报两次，第二次把说明冲掉了）
-        let skipped: Vec<Option<String>> = events.lock().unwrap().iter().filter_map(|e| if let Event::StepEnd { step, message, .. } = e { (step == "vip-check").then(|| message.clone()) } else { None }).collect();
-        assert_eq!(skipped, [Some("这次的参数用不到这一步，已跳过".to_string())], "{id}");
+        if id != "kafka" {
+            let skipped: Vec<Option<String>> = events.lock().unwrap().iter().filter_map(|e| if let Event::StepEnd { step, message, .. } = e { (step == "vip-check").then(|| message.clone()) } else { None }).collect();
+            assert_eq!(skipped, [Some("这次的参数用不到这一步，已跳过".to_string())], "{id}");
+        }
         // 配置落到了部署目录，暂存目录已经清掉
         for f in files {
             assert!(base.join(f).is_file(), "{id}：部署目录里没有 {f}\n{}", lines.join("\n"));
@@ -688,6 +696,21 @@ async fn builtin_packs_reconfigure_through_the_engine() {
                 // 没有入口节点：没有 haproxy，也没有端口池监听
                 assert!(!base.join("haproxy").exists() && !conf.contains("listeners.tcp.lb0"));
                 assert!(lines.iter().any(|l| l.contains("校验通过：EMQX 1 台（core 1），入口 0 台；种子节点 10.0.0.11")), "{lines:?}");
+            }
+            "kafka" => {
+                let conf = std::fs::read_to_string(base.join("kafka/server.properties")).unwrap();
+                let cid = input.get("CLUSTER_ID").unwrap();
+                assert!(conf.contains("process.roles=broker,controller") && conf.contains("node.id=1") && conf.contains("broker.rack=az1"), "{}", &conf[..400.min(conf.len())]);
+                assert!(conf.contains("controller.quorum.voters=1@10.0.0.11:9093") && conf.contains("default.replication.factor=1"));
+                // 8 核 16GB：broker 堆 4096 + controller 堆 1638
+                assert!(conf.contains("（8核 / 堆 5734MB）"), "{conf}");
+                let start = std::fs::read_to_string(base.join("kafka/start.sh")).unwrap();
+                assert!(start.contains(&format!("format --ignore-formatted -t {cid} ")) && start.contains(&format!("name=admin,password={secret}")), "{start}");
+                assert_eq!(std::fs::read(base.join("kafka/jmx_prometheus_javaagent.jar")).unwrap(), b"fake-jar");
+                let compose = std::fs::read_to_string(base.join("docker-compose.yml")).unwrap();
+                assert!(compose.contains("  kafka:") && compose.contains("  kafka-ui:") && compose.contains("-javaagent:/etc/kafka/mq/jmx_prometheus_javaagent.jar=7071"));
+                assert!(lines.iter().any(|l| l.contains("校验通过：controller 1 台，broker 1 台，ui 1 台；副本数 1")), "{lines:?}");
+                assert!(lines.iter().any(|l| l.contains("不用下载")), "{lines:?}");
             }
             _ => {
                 let macros = std::fs::read_to_string(base.join("clickhouse/config.d/macros.xml")).unwrap();

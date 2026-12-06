@@ -84,8 +84,22 @@ kclean; : > "$FAKE_STATE/quorum_status_fail"; run kafka restart
 check "restart 失败退出，且没有重启任何节点" "[ $rc -ne 0 ] && [ \$(ups) -eq 0 ]"
 check "给出了原因（不是静默退出）" "grep -q '查询 KRaft leader 失败' $OUT"
 
+echo "== F. 清单最后一行是没有 node_id 的节点（单独一台 ui） =="
+# 只换节点清单：ui 单独一台、写在最后
+ui_last() {
+  awk '/^NODES="/{skip=1} !skip{print}' conf/kafka.conf > conf/kafka-ui-last.conf
+  printf 'NODES="\n10.0.0.11  22  controller,broker  1\n10.0.0.12  22  controller,broker  2\n10.0.0.13  22  controller,broker  3\n10.0.0.23  22  ui\n"\n' >> conf/kafka-ui-last.conf
+}
+ui_last; run kafka -c conf/kafka-ui-last.conf render --assume-cpu 8 --assume-mem-gb 16
+check "render 成功，4 台都生成了配置" "[ $rc -eq 0 ] && [ -f build/kafka-kafka_prod/10.0.0.23/docker-compose.yml ] && [ -f build/kafka-kafka_prod/10.0.0.11/kafka/server.properties ]"; [ $rc -eq 0 ] || tail -5 "$OUT"
+check "ui 节点只有管理界面，没有 kafka 服务" "grep -q 'kafka-ui:' build/kafka-kafka_prod/10.0.0.23/docker-compose.yml && ! grep -q '^  kafka:' build/kafka-kafka_prod/10.0.0.23/docker-compose.yml"
+
 if [ -n "$ORIG" ]; then
   echo "== 对照：原件的 Kafka =="
+  mk mq-old "$ORIG"
+  kafka_setup 0
+  ui_last; run kafka -c conf/kafka-ui-last.conf render --assume-cpu 8 --assume-mem-gb 16
+  check "原件：清单最后一行是单独的 ui 节点时，render 不带任何提示直接退出（缺陷存在）" "[ $rc -ne 0 ] && [ ! -s $OUT ]"
   mk mq-old "$ORIG"
   kafka_setup 1
   kclean; run kafka restart

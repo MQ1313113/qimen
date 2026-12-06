@@ -158,10 +158,16 @@ impl DeployManager {
 
 // ---------------- 自动生成的密码 ----------------
 
-/// 按清单里 `generate` 的写法生成一个值：`password:24` / `alnum:8` / `hex:32`
+/// 按清单里 `generate` 的写法生成一个值：`password:24` / `alnum:8` / `hex:32` / `b64url:16`（16 个随机字节）
 pub fn generate_secret(spec: &str) -> AppResult<String> {
     let (kind, len) = spec.split_once(':').ok_or_else(|| AppError::Internal(format!("generate 写法不对：{spec}")))?;
     let len: usize = len.parse().map_err(|_| AppError::Internal(format!("generate 写法不对：{spec}")))?;
+    if kind == "b64url" {
+        use base64::Engine;
+        let mut bytes = vec![0u8; len];
+        getrandom::fill(&mut bytes).map_err(|e| AppError::Internal(format!("取不到随机数：{e}")))?;
+        return Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes));
+    }
     let charset: &[u8] = match kind {
         "hex" => b"0123456789abcdef",
         // 只用字母和数字：各产品的配置文件（XML、YAML、shell、连接串）里都不用转义。
@@ -573,6 +579,10 @@ mod tests {
         let h = generate_secret("hex:32").unwrap();
         assert!(h.len() == 32 && h.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()), "{h}");
         assert_eq!(generate_secret("alnum:8").unwrap().len(), 8);
+        // KRaft 集群 ID：16 字节 → 22 个 base64url 字符，没有填充
+        let id = generate_secret("b64url:16").unwrap();
+        assert!(id.len() == 22 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'), "{id}");
+        assert_ne!(id, generate_secret("b64url:16").unwrap());
         // 每次都不一样
         assert_ne!(generate_secret("password:24").unwrap(), generate_secret("password:24").unwrap());
         for bad in ["uuid", "password", "password:x", "uuid:8"] {
