@@ -27,6 +27,11 @@ my_group() { if [ -n "$SELF" ]; then echo "${N_A1[$SELF]}"; fi; }
 broker_groups() { local i; for i in $(idx_with_role broker); do echo "${N_A1[$i]}"; done | sort -u; }
 group_size() { local i n=0; for i in $(idx_with_role broker); do if [ "${N_A1[$i]}" = "$1" ]; then n=$((n + 1)); fi; done; echo "$n"; }
 [ "$NODE_COUNT" -gt 0 ] || die "节点清单为空"
+
+# TLS：证书和私钥要一起选；接入方式认得两种
+case "${TLS_MODE:-permissive}" in permissive | enforcing) ;; *) bad "TLS 接入方式只能是 permissive 或 enforcing";; esac
+if [ -n "${TLS_CERT:-}" ] && [ -z "${TLS_KEY:-}" ]; then bad "选了 TLS 证书却没有选私钥：两样要一起选"; fi
+if [ -z "${TLS_CERT:-}" ] && { [ -n "${TLS_KEY:-}" ] || [ -n "${TLS_CA:-}" ]; }; then bad "选了私钥或 CA 证书，却没有选 TLS 证书"; fi
 for ((i = 0; i < NODE_COUNT; i++)); do
   h=${N_HOST[$i]}
   for r in ${N_ROLES[$i]//,/ }; do

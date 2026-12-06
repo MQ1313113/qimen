@@ -209,6 +209,69 @@ grep -q '/dev/tcp/172.30.71.12/9181' "$CALLS" && ok "探测也连节点自己的
 ( unset QIMEN_SUFFIX QIMEN_INSTANCE; export QIMEN_LAYOUT=cluster QIMEN_NODE_HOST=10.0.0.11; run remote/status.sh >/dev/null 2>&1 )
 grep -q '/dev/tcp/127.0.0.1/9181' "$CALLS" && grep -q 'docker exec -i ch-server ' "$CALLS" && ok "多机集群照旧：连 127.0.0.1，容器名不带后缀" || bad "多机集群的行为变了：$(cat "$CALLS" | tr '\n' ';')"
 
+echo "== ClickHouse：TLS 证书（用户自己提供的） =="
+cmp -s "$PACK/remote/certs.sh" "$PACKS/emqx/remote/certs.sh" && ok "检查证书的脚本和 EMQX 包里的一字不差（它的用例在 pack-emqx-scripts.sh 里）" || bad "remote/certs.sh 和 EMQX 包里的不一样（几个包要一起改）"
+base_env
+expect "入口节点、开了 TLS：对外的安全端口被占了也要拦住" 1 "端口已被别的程序占用： 8443" with QIMEN_NODE_ROLES=proxy TLS_CERT=a.crt "FAKE_BUSY=8443" chk
+expect "入口节点、没开 TLS：8443 被占不要紧" 0 "检查通过" with QIMEN_NODE_ROLES=proxy "FAKE_BUSY=8443 9440" chk
+expect "单机集群的数据节点：安全端口在内部地址上，被占不要紧" 0 "检查通过" with TLS_CERT=a.crt "FAKE_BUSY=8443 9440" chk
+expect "多机集群的数据节点、开了 TLS：安全端口被占要拦住" 1 "端口已被别的程序占用： 9440" with QIMEN_LAYOUT=cluster TLS_CERT=a.crt "FAKE_BUSY=9440" chk
+# 只取 node-prepare.sh 里「算要放行哪些端口」的那一段来执行（到「带 VIP 的 proxy 才装 keepalived」之前）
+ports_of() { ( eval "$(awk '/^# 要放行的端口/{f=1} /^# 带 VIP 的 proxy 才装 keepalived/{f=0} f' "$PACK/remote/node-prepare.sh")"; echo "ports=[$(echo $PORTS | tr ' ' '\n' | sort -n | tr '\n' ' ')]" ); }
+expect "放行防火墙：多机集群的 ClickHouse 节点多放行两个安全端口" 0 "ports=[8123 8443 9000 9009 9363 9440 ]" with ROLES=ch PORTS= QIMEN_LAYOUT=cluster TLS_CERT=a.crt ports_of
+expect "放行防火墙：单机集群只放行入口的（含两个安全端口）" 0 "ports=[8123 8405 8443 9000 9440 ]" with ROLES=proxy PORTS= TLS_CERT=a.crt ports_of
+expect "放行防火墙：没开 TLS 时不放行安全端口" 0 "ports=[8123 8405 9000 ]" with ROLES=proxy PORTS= ports_of
+awk '/^id = "localize"$/{f=1; next} f && /^id = /{exit} f && /^args = /{print; exit}' "$PACK/pack.toml" | grep -q '"?TLS_CERT:proxy:${PROXY_HTTPS_PORT}", "?TLS_CERT:proxy:${PROXY_TCP_SECURE_PORT}"' && ok "单机集群：选了证书才把入口的两个安全端口映射出来" || bad "单机集群没有按条件映射 TLS 端口"
+for c in install reconfigure; do
+  awk -v c="$c" '$0 == "id = \"" c "\"" {f=1} f && /^steps = /{print; exit}' "$PACK/pack.toml" | grep -q '"cert-upload", "key-upload", "ca-upload", "certs", "render"' && ok "${c}：先传证书、检查，再生成配置" || bad "${c} 的步骤里证书没有排在生成配置之前"
+done
+ku=$(awk '/^id = "key-upload"$/{f=1; next} f && /^id = /{exit} f && /^on = /{print; exit}' "$PACK/pack.toml")
+[ "$ku" = 'on = ["ch"]' ] && ok "私钥只传到 ClickHouse 节点（入口和 Keeper 不拿）" || bad "私钥上传的范围不对：${ku}"
+
+INV="10.0.0.11 22 ch,keeper 1 1 1
+10.0.0.12 22 ch,keeper 1 2 2
+10.0.0.13 22 keeper - - 3
+10.0.0.21 22 proxy - - -"
+inv() { ( export QIMEN_LAYOUT=cluster QIMEN_NODES="$INV" CH_HTTP_PORT=8123 CH_TCP_PORT=9000 CH_INTERSERVER_PORT=9009 CH_METRICS_PORT=9363 KEEPER_PORT=9181 KEEPER_RAFT_PORT=9234 KEEPER_METRICS_PORT=9364 \
+  PROXY_HTTP_PORT=8123 PROXY_TCP_PORT=9000 PROXY_STATS_PORT=8405 DEFAULT_PASSWORD=Admin_1234 APP_USER=app APP_PASSWORD=App_1234 RO_USER=reader RO_PASSWORD=Reader_1234 \
+  INTERSERVER_PASSWORD=Inter_1234 CLUSTER_SECRET=Secret_1234 HAPROXY_STATS_PASSWORD=Stats_1234 ALLOW_NETWORKS=::/0 BASE_DIR=/opt/chcluster DATA_DIR=/data/clickhouse KEEPER_DIR=/data/clickhouse-keeper VRRP_PASS=vrrpPass CH_IMAGE=clickhouse/clickhouse-server:25.8 KEEPER_IMAGE=clickhouse/clickhouse-keeper:25.8 HAPROXY_IMAGE=haproxy:2.8-alpine CLUSTER_NAME=ck_cluster
+  unset QIMEN_SUFFIX QIMEN_INSTANCE; for kv in "$@"; do export "$kv"; done; bash "$PACK/remote/check-inventory.sh" </dev/null ); }
+if inv >/dev/null 2>&1; then
+  expect "选了证书没选私钥" 1 "选了 TLS 证书却没有选私钥" inv TLS_CERT=a.crt
+  expect "只选了私钥" 1 "却没有选 TLS 证书" inv TLS_KEY=a.key
+  expect "要求客户端证书却没有 CA" 1 "就必须选 CA 证书" inv TLS_CERT=a.crt TLS_KEY=a.key TLS_VERIFY_PEER=true
+  expect "证书和私钥都选了：通过" 0 "" inv TLS_CERT=a.crt TLS_KEY=a.key
+  expect "TLS 端口和别的端口重复" 1 "TLS 的端口 9181 和别的端口重复了" inv TLS_CERT=a.crt TLS_KEY=a.key CH_HTTPS_PORT=9181
+  expect "两个安全端口相同" 1 "不能相同" inv TLS_CERT=a.crt TLS_KEY=a.key CH_HTTPS_PORT=9440
+  expect "没开 TLS 时不查这些端口" 0 "" inv CH_HTTPS_PORT=9181
+  MIXED_INV="10.0.0.11 22 ch,keeper,proxy 1 1 1
+10.0.0.12 22 ch,keeper,proxy 1 2 2
+10.0.0.13 22 keeper - - 3"
+  # 入口和 ClickHouse 同机时，不加密的那两对端口本来就要错开（原有的规则）；这里把它们错开，只看加密的那两对
+  mixed() { inv "QIMEN_NODES=$MIXED_INV" VIP=10.0.0.100 VIP_IFACE=eth0 PROXY_HTTP_PORT=18123 PROXY_TCP_PORT=19000 "$@"; }
+  if mixed >/dev/null 2>&1; then
+    expect "入口和 ClickHouse 同机、开了 TLS：加密的两对端口也要错开" 1 "入口 HTTPS 端口不能和 ClickHouse HTTPS 端口相同（8443）" mixed TLS_CERT=a.crt TLS_KEY=a.key
+    expect "错开之后通过" 0 "" mixed TLS_CERT=a.crt TLS_KEY=a.key PROXY_HTTPS_PORT=18443 PROXY_TCP_SECURE_PORT=19440
+    expect "同机但没开 TLS：不查" 0 "" mixed
+  else
+    echo "  [跳过] 入口和 ClickHouse 同机的基准清单没过校验：$(mixed 2>&1 | tail -1)"
+  fi
+else
+  bad "基准清单没过校验，TLS 的校验用例没法跑：$(inv 2>&1 | tail -2)"
+fi
+
+# 关掉 TLS 之后重新同步：节点上以前的证书和私钥要清掉（apply-config.sh 本来就会删「这次不再生成的旧文件」）
+AB="$TMP/apply"; rm -rf "$AB"; mkdir -p "$AB/clickhouse/tls" "$AB/clickhouse/config.d" "$AB/.incoming/clickhouse/config.d"
+echo OLDKEY >"$AB/clickhouse/tls/node.key"; echo old >"$AB/clickhouse/config.d/openssl.xml"; echo old >"$AB/clickhouse/config.d/network.xml"
+echo new >"$AB/.incoming/clickhouse/config.d/network.xml"; echo "x: 1" >"$AB/.incoming/docker-compose.yml"; echo "A=1" >"$AB/.incoming/.env"
+# macOS 上 chown 在 /usr/sbin 里（节点是 Linux，在 /usr/bin）：测试时把它补进 PATH
+if PATH="$PATH:/usr/sbin:/sbin" bash "$PACK/remote/apply-config.sh" --base-dir "$AB" --owner "$(id -u):$(id -g)" </dev/null >"$TMP/apply.log" 2>&1; then
+  [ ! -e "$AB/clickhouse/tls/node.key" ] && [ ! -e "$AB/clickhouse/config.d/openssl.xml" ] && [ "$(cat "$AB/clickhouse/config.d/network.xml")" = new ] \
+    && ok "关掉 TLS 后重新同步：节点上的私钥和 openssl.xml 清掉了，别的配置换成新的" || bad "关掉 TLS 之后旧私钥还留在节点上：$(ls "$AB/clickhouse/tls" 2>/dev/null)"
+else
+  bad "apply-config.sh 没跑成：$(tail -2 "$TMP/apply.log")"
+fi
+
 echo
 if [ "$failn" -eq 0 ]; then
   echo "全部通过：${pass} 项"

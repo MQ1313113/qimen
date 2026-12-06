@@ -83,6 +83,7 @@ base_env() {
   export INSTANCE_MEM_MB="" DISK_TYPE="" MAX_CONNECTIONS="" ROUTER_MAX_CONNECTIONS=20000 MYCNF_EXTRA="" MGR_CONSISTENCY=BEFORE_ON_PRIMARY_FAILOVER MGR_EXPEL_TIMEOUT=5 MGR_AUTO_REJOIN_TRIES=3
   export OS_TUNE=false FIREWALL_ACTION=skip SELINUX_ACTION=skip ALLOW_SMALL_CLUSTER=false
   export QIMEN_NODES="$THREE" QIMEN_ASSUME_CPU=16 QIMEN_ASSUME_MEM_MB=65536 QIMEN_NOW; QIMEN_NOW=$(date +%s)
+  unset TLS_CERT TLS_KEY TLS_CA FAKE_RELOAD_FAIL FAKE_TLS_UNKNOWN FAKE_ROUTER_DEAD
   unset TARGET FORCE PURGE FAKE_BUSY FAKE_DL_FAIL FAKE_DL_GARBAGE FAKE_ARCH FAKE_SH_RC QIMEN_ALLOW_NONROOT QIMEN_JS_ONLY
   rm -rf "$TMP/node" "$TMP/roots" "$FAKE_STATE"; mkdir -p "$FAKE_STATE"; : >"$FAKE_LOG"
   as $H1
@@ -366,6 +367,108 @@ grep -q 'mysqlrouter' "$FAKE_LOG" && bad "不是 Router 的服务器不该去停
 
 echo "== 临时目录 =="
 [ "$(tmp_left)" = "$TMP_BEFORE" ] && ok "跑了这么多次，/tmp 下没有留下任何 mysql-cluster.* 临时目录" || bad "留下了临时目录：$(ls -d /tmp/mysql-cluster.* | head -3)"
+
+echo "== TLS 证书（用户自己提供的）：换掉实例和 Router 自带的证书 =="
+cmp -s "$PACK/remote/certs.sh" "$ROOT/src-tauri/packs/emqx/remote/certs.sh" && ok "检查证书的脚本和 EMQX 包里的一字不差（它的用例在 pack-emqx-scripts.sh 里）" || bad "remote/certs.sh 和 EMQX 包里的不一样（几个包要一起改）"
+awk '/^id = "certs"$/{f=1; next} f && /^id = /{exit} f && /^args = /{print; exit}' "$PACK/pack.toml" | grep -qF 'args = ["${OPT_DIR}/.certs"]' && ok "检查证书时指到软件目录下" || bad "certs 步骤没有指定证书目录"
+awk '/^id = "tls"$/{f=1; next} f && /^id = /{exit} f && /^mode = /{print; exit}' "$PACK/pack.toml" | grep -q 'mode = "serial"' && ok "换证书是一台一台做的（两台 Router 不同时重启）" || bad "tls 步骤不是逐台执行"
+awk '$0 == "id = \"install\"" {f=1} f && /^steps = /{print; exit}' "$PACK/pack.toml" | grep -q '"vip", "cert-upload", "key-upload", "ca-upload", "certs", "tls", "status"' && ok "安装的最后也会换上证书（装之前就选好了的话）" || bad "安装的步骤里没有证书"
+
+# 假的 mysql 客户端：把收到的 SQL 记下来；「现在用的是哪张证书」按最后一次成功的 SET PERSIST ssl_cert 回答
+tls_env() {
+  base_env
+  mkdir -p "$BASE_DIR/bin" "$DATA_ROOT/3306" "$ROUTER_DIR" "$OPT_DIR/.certs/cert" "$OPT_DIR/.certs/key" "$OPT_DIR/.certs/ca"
+  cat >"$BASE_DIR/bin/mysql" <<'EOS'
+#!/bin/bash
+sql=""; while [ $# -gt 0 ]; do if [ "$1" = -e ]; then sql=$2; shift; fi; shift; done
+echo "${FAKE_HOST:-local} mysql: $sql" >>"$FAKE_LOG"
+case "$sql" in
+  *"Current_tls_cert"*) if [ -z "${FAKE_TLS_UNKNOWN:-}" ]; then cat "$FAKE_STATE/cur-cert" 2>/dev/null; fi; exit 0 ;;
+  *"SET PERSIST ssl_cert='"*)
+    # 第一次带着新证书来的重新加载可以让它失败；之后「放回原来的」那一次照常成功
+    if [ -n "${FAKE_RELOAD_FAIL:-}" ] && [ ! -e "$FAKE_STATE/reload-failed" ]; then touch "$FAKE_STATE/reload-failed"; echo "ERROR 3888 (HY000): Failed to set up SSL because of the following SSL library error: SSL_CTX_set_default_verify_paths failed" >&2; exit 1; fi
+    echo "$sql" | sed -n "s/.*SET PERSIST ssl_cert='\([^']*\)'.*/\1/p" >"$FAKE_STATE/cur-cert"; exit 0 ;;
+  *"SET GLOBAL ssl_cert=DEFAULT"*) echo server-cert.pem >"$FAKE_STATE/cur-cert"; exit 0 ;;
+esac
+exit 0
+EOS
+  chmod +x "$BASE_DIR/bin/mysql"
+  printf '#!/bin/bash\necho "${FAKE_HOST:-local} chown $*" >>"$FAKE_LOG"\n' >"$BIN/chown"; chmod +x "$BIN/chown"
+  # Router：bootstrap 时自己生成的那对证书，路径写在配置里
+  printf '[DEFAULT]\nclient_ssl_mode=PREFERRED\nclient_ssl_cert=%s/router-cert.pem\nclient_ssl_key=%s/router-key.pem\n' "$ROUTER_DIR" "$ROUTER_DIR" >"$ROUTER_DIR/mysqlrouter.conf"
+  echo ROUTER-OWN-CERT >"$ROUTER_DIR/router-cert.pem"; echo ROUTER-OWN-KEY >"$ROUTER_DIR/router-key.pem"; chmod 600 "$ROUTER_DIR/router-key.pem"
+  touch "$FAKE_STATE/$H1.active.mysqlrouter"
+  echo "CERT${1:-}" >"$OPT_DIR/.certs/cert/站点.crt"; echo "KEY${1:-}" >"$OPT_DIR/.certs/key/站点.key"; echo CA >"$OPT_DIR/.certs/ca/root.pem"
+  export TLS_CERT=站点.crt TLS_KEY=站点.key
+}
+perm() { stat -f %Lp "$1" 2>/dev/null || stat -c %a "$1"; }
+T="$TMP/node/data/mysql/3306/tls"
+
+tls_env
+expect "换上证书：实例不重启，Router 重启" 0 "实例 3306 已换成你的证书" run tls
+[ "$(cat "$T/server-cert.pem")" = CERT ] && [ "$(cat "$T/server-key.pem")" = KEY ] && [ ! -e "$T/ca.pem" ] && [ "$(perm "$T/server-key.pem")" = 600 ] && [ "$(perm "$T")" = 700 ] \
+  && ok "证书放在实例目录的 tls/ 下，私钥只有自己能读；没给 CA 就不放" || bad "实例的证书没放好或权限不对"
+grep -q "mysql: SET PERSIST ssl_cert='$T/server-cert.pem'; SET PERSIST ssl_key='$T/server-key.pem'; SET GLOBAL ssl_ca=DEFAULT; RESET PERSIST IF EXISTS ssl_ca; ALTER INSTANCE RELOAD TLS;" "$FAKE_LOG" \
+  && ok "用 SET PERSIST + ALTER INSTANCE RELOAD TLS 换（重启后也还是它）；没给 CA 时 CA 用回默认的" || bad "换证书的 SQL 不对：$(grep 'mysql:' "$FAKE_LOG" | head -2)"
+grep -q "chown -R mysql:mysql $T.new" "$FAKE_LOG" && ok "证书归 mysql 用户" || bad "没有设置证书的属主"
+! grep -q "systemctl.*restart.*mysqld\|systemctl stop" "$FAKE_LOG" && ok "没有重启任何 MySQL 实例" || bad "不该重启 MySQL"
+[ "$(cat "$ROUTER_DIR/router-cert.pem")" = CERT ] && [ "$(cat "$ROUTER_DIR/router-key.pem")" = KEY ] && [ "$(perm "$ROUTER_DIR/router-key.pem")" = 600 ] && grep -q "systemctl restart mysqlrouter" "$FAKE_LOG" \
+  && ok "Router 的那对证书换成用户的（权限不变），并重启了 Router" || bad "Router 的证书没换或没重启"
+[ "$(cat "$ROUTER_DIR/router-cert.pem.qimen-orig")" = ROUTER-OWN-CERT ] && [ ! -e "$ROUTER_DIR/router-cert.pem.qimen-prev" ] && ok "Router 自己生成的那对留了底" || bad "Router 原来的证书没有留底"
+if grep -q "KEY\b" "$FAKE_LOG" && grep -q "mysql:.*KEY$" "$FAKE_LOG"; then bad "私钥内容出现在了命令里"; else ok "私钥内容没有出现在任何命令里"; fi
+: >"$FAKE_LOG"
+expect "再来一次：已经是这张，不动" 0 "实例 3306 用的已经是这张证书" run tls
+! grep -q "SET PERSIST\|restart mysqlrouter" "$FAKE_LOG" && ok "没有重新加载，Router 也没有重启" || bad "没变时不该重新加载 / 重启"
+echo CERT2 >"$OPT_DIR/.certs/cert/站点.crt"; echo KEY2 >"$OPT_DIR/.certs/key/站点.key"
+expect "换一张新证书（快到期时）" 0 "Router 已换成你的证书并重启" run tls
+[ "$(cat "$T/server-cert.pem")" = CERT2 ] && [ "$(cat "$ROUTER_DIR/router-cert.pem")" = CERT2 ] && [ "$(cat "$ROUTER_DIR/router-cert.pem.qimen-orig")" = ROUTER-OWN-CERT ] && [ ! -e "$T.old" ] \
+  && ok "两处都换成新的；留底的仍是 Router 最初自己生成的那对" || bad "换新证书的结果不对"
+export TLS_CA=root.pem
+expect "带上 CA" 0 "实例 3306 已换成你的证书" run tls
+[ "$(cat "$T/ca.pem")" = CA ] && grep -q "SET PERSIST ssl_ca='$T/ca.pem'" "$FAKE_LOG" && ok "CA 也放进去并设上" || bad "CA 没有设上"
+unset TLS_CA
+expect "去掉 CA" 0 "实例 3306 已换成你的证书" run tls
+[ ! -e "$T/ca.pem" ] && ok "CA 文件去掉了" || bad "去掉 CA 后文件还在"
+
+tls_env
+expect "先换上" 0 "已换成你的证书" run tls
+echo BADCERT >"$OPT_DIR/.certs/cert/站点.crt"; : >"$FAKE_LOG"
+expect "MySQL 不接受新证书：放回原来的" 1 "已经放回原来的" with FAKE_RELOAD_FAIL=1 'run tls'
+[ "$(cat "$T/server-cert.pem")" = CERT ] && [ ! -e "$T.old" ] && [ ! -e "$T.new" ] && [ "$(grep -c 'ALTER INSTANCE RELOAD TLS' "$FAKE_LOG")" = 2 ] \
+  && ok "实例目录里还是原来那张，并且让 MySQL 重新加载回去了" || bad "失败后没有放回原来的：$(cat "$T/server-cert.pem" 2>/dev/null)"
+[ "$(cat "$ROUTER_DIR/router-cert.pem")" = CERT ] && ! grep -q "restart mysqlrouter" "$FAKE_LOG" && ok "实例那一步失败了，Router 没有动" || bad "实例失败后不该去动 Router"
+tls_env; : >"$FAKE_LOG"
+expect "第一次换就不接受：恢复成自带的" 1 "已经放回原来的" with FAKE_RELOAD_FAIL=1 'run tls'
+[ ! -e "$T" ] && grep -q "mysql: SET GLOBAL ssl_cert=DEFAULT" "$FAKE_LOG" && ok "证书文件删掉了，MySQL 恢复用自带的" || bad "第一次失败后没有恢复成自带的"
+tls_env
+expect "Router 用新证书起不来：换回去" 1 "已经换回原来的并重启" bash -c 'rm -f "$FAKE_STATE/$FAKE_HOST.active.mysqlrouter"; bash "$0" tls </dev/null' "$AGENT"
+[ "$(cat "$ROUTER_DIR/router-cert.pem")" = ROUTER-OWN-CERT ] && [ "$(cat "$ROUTER_DIR/router-key.pem")" = ROUTER-OWN-KEY ] && [ ! -e "$ROUTER_DIR/router-cert.pem.qimen-prev" ] \
+  && ok "Router 的证书换回原来的" || bad "Router 起不来时没有换回去"
+tls_env
+expect "确认不了在用哪张：提醒，不当成成功" 0 "没能确认它在用" with FAKE_TLS_UNKNOWN=1 'run tls'
+
+tls_env
+cp -R "$TMP/node" "$TMP/node.before"
+expect "选了证书没选私钥" 1 "却没有选私钥" with TLS_KEY= 'run tls'
+expect "证书没传上来" 1 "找不到传上来的证书或私钥" with TLS_CERT=没有.crt 'run tls'
+expect "CA 没传上来" 1 "找不到传上来的 CA 证书" with TLS_CA=没有.pem 'run tls'
+expect "实例还没装" 1 "还没有安装" bash -c 'rm -rf "$DATA_ROOT/3306"; bash "$0" tls </dev/null; rc=$?; mkdir -p "$DATA_ROOT/3306"; exit $rc' "$AGENT"
+diff -r "$TMP/node.before" "$TMP/node" >/dev/null 2>&1 && ok "这些情况下服务器上什么都没动" || bad "被拒绝时不该动任何文件：$(diff -r "$TMP/node.before" "$TMP/node" | head -3)"
+rm -rf "$TMP/node.before"
+sed -i '' -e '/^client_ssl_cert/d' -e '/^client_ssl_key/d' "$ROUTER_DIR/mysqlrouter.conf" 2>/dev/null || sed -i -e '/^client_ssl_cert/d' -e '/^client_ssl_key/d' "$ROUTER_DIR/mysqlrouter.conf"
+expect "老版本 Router（配置里没有证书路径）：实例照换，Router 说明原因" 0 "没有换它的证书" run tls
+
+tls_env
+expect "先换上" 0 "已换成你的证书" run tls
+unset TLS_CERT TLS_KEY; : >"$FAKE_LOG"
+expect "不选证书再应用：恢复成自带的" 0 "已恢复成 MySQL 自带的证书" run tls
+[ ! -e "$T" ] && grep -q "RESET PERSIST IF EXISTS ssl_cert" "$FAKE_LOG" && ok "实例恢复用自带的，用户的证书和私钥从服务器上删掉了" || bad "没有恢复实例的证书"
+[ "$(cat "$ROUTER_DIR/router-cert.pem")" = ROUTER-OWN-CERT ] && [ ! -e "$ROUTER_DIR/router-cert.pem.qimen-orig" ] && grep -q "restart mysqlrouter" "$FAKE_LOG" && ok "Router 换回它自己生成的那对并重启" || bad "没有恢复 Router 的证书"
+: >"$FAKE_LOG"
+expect "从没换过、也没选证书：什么都不做" 0 "用它们自带的证书" run tls
+! grep -q "mysql:\|restart" "$FAKE_LOG" && ok "没有执行 SQL，也没有重启 Router" || bad "没换过时不该做任何事：$(cat "$FAKE_LOG")"
+expect "只选了私钥" 1 "却没有选 TLS 证书" with TLS_KEY=站点.key 'run tls'
+rm -f "$BIN/chown"
 
 echo
 if [ "$failn" -eq 0 ]; then

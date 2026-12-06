@@ -1987,6 +1987,152 @@ act_stop_removed() {
 }
 
 # 按现在的参数和本机硬件重新算 my.cnf：不覆盖正在用的，结果写到旁边的 my.cnf.new
+# ---- TLS 证书（用户自己提供的）----
+# MySQL 8 本来就自带一张自己签的证书，连接默认就能加密；这里做的是把它换成用户给的那张
+# （应用要校验服务器证书时才用得上）。两处都换：
+#   实例：证书放到 <实例目录>/tls/，SET PERSIST ssl_cert / ssl_key（/ ssl_ca）后 ALTER INSTANCE RELOAD TLS——不重启、不改 my.cnf；
+#         重新加载失败就放回原来的。集群内部的复制用的是「加密但不校验证书」，换证书不影响它。
+#   Router：把 Router 自己生成的那对证书换掉（原件留一份 .qimen-orig），重启 Router；起不来就换回去。
+# 没选证书时：以前换过的恢复成自带的，没换过的什么都不做。
+tls_sql_for() { # tls_sql_for <证书目录>：让实例用这个目录里的证书
+  local t=$1 sql
+  sql="SET PERSIST ssl_cert='$t/server-cert.pem'; SET PERSIST ssl_key='$t/server-key.pem';"
+  if [ -f "$t/ca.pem" ]; then sql="$sql SET PERSIST ssl_ca='$t/ca.pem';"; else sql="$sql SET GLOBAL ssl_ca=DEFAULT; RESET PERSIST IF EXISTS ssl_ca;"; fi
+  echo "$sql ALTER INSTANCE RELOAD TLS;"
+}
+TLS_OFF_SQL="SET GLOBAL ssl_cert=DEFAULT; SET GLOBAL ssl_key=DEFAULT; SET GLOBAL ssl_ca=DEFAULT; RESET PERSIST IF EXISTS ssl_cert; RESET PERSIST IF EXISTS ssl_key; RESET PERSIST IF EXISTS ssl_ca; ALTER INSTANCE RELOAD TLS;"
+
+tls_instance() { # tls_instance <端口> <证书> <私钥> <CA 或空>
+  local port=$1 cert=$2 key=$3 ca=$4 d t out cur
+  d=$(inst_dir "$port")
+  [ -d "$d" ] || die "实例 ${port} 还没有安装（先执行「安装 / 扩容」）"
+  t="$d/tls"
+  case "$t" in *"'"* | *"\\"*) die "实例目录里有引号或反斜杠，不能用：${t}" ;; esac
+  if [ -d "$t" ] && cmp -s "$cert" "$t/server-cert.pem" && cmp -s "$key" "$t/server-key.pem" && { if [ -n "$ca" ]; then cmp -s "$ca" "$t/ca.pem"; else [ ! -e "$t/ca.pem" ]; fi; }; then
+    log_ok "实例 ${port} 用的已经是这张证书"
+    return 0
+  fi
+  rm -rf "$t.new"
+  mkdir -p "$t.new"
+  ( umask 077
+    cat "$cert" >"$t.new/server-cert.pem"
+    cat "$key" >"$t.new/server-key.pem"
+    if [ -n "$ca" ]; then cat "$ca" >"$t.new/ca.pem"; fi ) || die "放证书失败：${t}"
+  chown -R mysql:mysql "$t.new"
+  chmod 700 "$t.new"
+  # 换上去之前留着旧的：重新加载失败时好放回去
+  rm -rf "$t.old"
+  if [ -d "$t" ]; then mv "$t" "$t.old"; fi
+  mv "$t.new" "$t"
+  if ! out=$(mysql_root "$port" -e "$(tls_sql_for "$t")" 2>&1); then
+    rm -rf "$t"
+    if [ -d "$t.old" ]; then
+      mv "$t.old" "$t"
+      mysql_root "$port" -e "$(tls_sql_for "$t")" >/dev/null 2>&1 || log_warn "实例 ${port}：放回原来的证书时也出错了，请人工检查（SHOW VARIABLES LIKE 'ssl_%'）"
+    else
+      mysql_root "$port" -e "$TLS_OFF_SQL" >/dev/null 2>&1 || log_warn "实例 ${port}：恢复自带证书时也出错了，请人工检查（SHOW VARIABLES LIKE 'ssl_%'）"
+    fi
+    printf '%s\n' "$out" >&2
+    die "实例 ${port} 不接受这张证书（上面是 MySQL 的原话），已经放回原来的，没有影响在用的连接"
+  fi
+  rm -rf "$t.old"
+  # 确认它真的在用新的那张
+  cur=$(mysql_root "$port" -e "SELECT VALUE FROM performance_schema.tls_channel_status WHERE CHANNEL='mysql_main' AND PROPERTY='Current_tls_cert'" 2>/dev/null || true)
+  if [ "$cur" = "$t/server-cert.pem" ]; then
+    log_ok "实例 ${port} 已换成你的证书（不用重启，新连接就用新证书）"
+  else
+    log_warn "实例 ${port}：证书已经设置，但没能确认它在用（查到的是「${cur:-空}」），请人工检查"
+  fi
+}
+
+tls_instance_off() {
+  local port=$1 t
+  t="$(inst_dir "$port")/tls"
+  [ -d "$t" ] || return 0
+  mysql_root "$port" -e "$TLS_OFF_SQL" >/dev/null || die "实例 ${port} 恢复自带证书失败，没有删掉证书文件"
+  rm -rf "$t"
+  log_ok "实例 ${port} 已恢复成 MySQL 自带的证书，你的证书和私钥已从这台服务器上删掉"
+}
+
+router_conf_value() { sed -n "s/^$1[[:space:]]*=[[:space:]]*//p" "$ROUTER_DIR/mysqlrouter.conf" | head -n 1; }
+router_restart_ok() {
+  systemctl restart mysqlrouter || return 1
+  sleep 3
+  systemctl is-active -q mysqlrouter
+}
+tls_router() { # tls_router <证书> <私钥>
+  local cert=$1 key=$2 rc rk
+  [ -f "$ROUTER_DIR/mysqlrouter.conf" ] || die "这台服务器上的 Router 还没有安装（先执行「安装 / 扩容」）"
+  rc=$(router_conf_value client_ssl_cert)
+  rk=$(router_conf_value client_ssl_key)
+  if [ -z "$rc" ] || [ -z "$rk" ]; then
+    log_warn "这台 Router 的配置里没有 client_ssl_cert / client_ssl_key（版本太老？），没有换它的证书"
+    return 0
+  fi
+  { [ -f "$rc" ] && [ -f "$rk" ]; } || die "Router 配置里写的证书文件不存在：${rc}"
+  if cmp -s "$cert" "$rc" && cmp -s "$key" "$rk"; then
+    log_ok "Router 用的已经是这张证书"
+    return 0
+  fi
+  # Router 自己生成的那一对只在第一次留底
+  [ -f "$rc.qimen-orig" ] || cp -p "$rc" "$rc.qimen-orig"
+  [ -f "$rk.qimen-orig" ] || cp -p "$rk" "$rk.qimen-orig"
+  cp -p "$rc" "$rc.qimen-prev"
+  cp -p "$rk" "$rk.qimen-prev"
+  # 用 cat 写进去：保留原文件的属主和权限
+  cat "$cert" >"$rc"
+  cat "$key" >"$rk"
+  if ! router_restart_ok; then
+    cat "$rc.qimen-prev" >"$rc"
+    cat "$rk.qimen-prev" >"$rk"
+    rm -f "$rc.qimen-prev" "$rk.qimen-prev"
+    systemctl restart mysqlrouter || true
+    die "Router 用新证书起不来，已经换回原来的并重启（看 journalctl -u mysqlrouter）"
+  fi
+  rm -f "$rc.qimen-prev" "$rk.qimen-prev"
+  log_ok "Router 已换成你的证书并重启（重启的一两秒里经它的连接会断开重连）"
+}
+tls_router_off() {
+  local rc rk
+  [ -f "$ROUTER_DIR/mysqlrouter.conf" ] || return 0
+  rc=$(router_conf_value client_ssl_cert)
+  rk=$(router_conf_value client_ssl_key)
+  { [ -n "$rc" ] && [ -f "$rc.qimen-orig" ] && [ -f "$rk.qimen-orig" ]; } || return 0
+  cat "$rc.qimen-orig" >"$rc"
+  cat "$rk.qimen-orig" >"$rk"
+  router_restart_ok || die "Router 换回自带的证书后起不来（看 journalctl -u mysqlrouter）"
+  rm -f "$rc.qimen-orig" "$rk.qimen-orig"
+  log_ok "Router 已恢复成它自带的证书并重启"
+}
+
+act_tls() {
+  need_root
+  local src cert key ca="" port
+  : "${TLS_CERT:=}" "${TLS_KEY:=}" "${TLS_CA:=}"
+  if [ -z "$TLS_CERT" ]; then
+    if [ -n "$TLS_KEY" ] || [ -n "$TLS_CA" ]; then die "选了私钥或 CA 证书，却没有选 TLS 证书"; fi
+    if [ "$IS_DB" = 1 ]; then
+      for port in $MY_PORTS; do tls_instance_off "$port"; done
+    fi
+    if [ "$MY_ROUTER" = 1 ]; then tls_router_off; fi
+    echo "没有选 TLS 证书：MySQL 和 Router 用它们自带的证书（连接照样可以加密，只是客户端没法校验它）"
+    return 0
+  fi
+  [ -n "$TLS_KEY" ] || die "选了 TLS 证书却没有选私钥：两样要一起选"
+  src="$OPT_DIR/.certs"
+  cert="$src/cert/$TLS_CERT"
+  key="$src/key/$TLS_KEY"
+  { [ -s "$cert" ] && [ -s "$key" ]; } || die "这台服务器上找不到传上来的证书或私钥（${src}）"
+  if [ -n "$TLS_CA" ]; then
+    ca="$src/ca/$TLS_CA"
+    [ -s "$ca" ] || die "这台服务器上找不到传上来的 CA 证书（${ca}）"
+  fi
+  if [ "$IS_DB" = 1 ]; then
+    for port in $MY_PORTS; do tls_instance "$port" "$cert" "$key" "$ca"; done
+  fi
+  if [ "$MY_ROUTER" = 1 ]; then tls_router "$cert" "$key"; fi
+}
+
 act_reconfigure() {
   local port d cnf
   need_root
@@ -2054,6 +2200,7 @@ case $action in
   recover) act_recover ;;              # 全部宕机后重新拉起
   remove) act_remove ;;                # 把 TARGET 移出集群
   stop-removed) act_stop_removed ;;    # 停掉被移出的实例
+  tls) act_tls ;;                      # 换成用户自己的 TLS 证书（不选 = 恢复自带的）
   reconfigure) act_reconfigure ;;      # 重新算 my.cnf（不覆盖）
   preview) act_preview ;;              # 预览配置（只读）
   uninstall) act_uninstall ;;          # 卸载

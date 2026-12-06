@@ -246,6 +246,75 @@ min = 1
 max = 65535
 
 [[param]]
+key = "TLS_CERT"
+label = "TLS 证书"
+group = "TLS 加密接入"
+type = "file"
+hint = "你自己的证书（PEM 格式，常叫 fullchain.pem 或 xxx.pem / xxx.crt）。选了它就打开加密：HTTPS 走 8443、Native 安全端口走 9440，原来不加密的端口照常能用。公共机构签的证书要用带中间证书的那份。不选 = 不开 TLS"
+
+[[param]]
+key = "TLS_KEY"
+label = "证书的私钥"
+group = "TLS 加密接入"
+type = "file"
+hint = "和证书配对的私钥（PEM 格式，常叫 privkey.pem 或 xxx.key），不能带口令。和证书要一起选"
+
+[[param]]
+key = "TLS_CA"
+label = "CA 证书"
+group = "TLS 加密接入"
+type = "file"
+hint = "一般不用选。不选时用证书文件本身（里面带着中间证书）"
+
+[[param]]
+key = "TLS_VERIFY_PEER"
+label = "要求客户端证书（双向认证）"
+group = "TLS 加密接入"
+type = "bool"
+default = "false"
+hint = "打开后，客户端也必须出示由上面那张 CA 签发的证书才能连安全端口。一般不用开"
+
+[[param]]
+key = "CH_HTTPS_PORT"
+label = "ClickHouse HTTPS 端口"
+group = "TLS 加密接入"
+type = "int"
+default = "8443"
+min = 1
+max = 65535
+hint = "选了 TLS 证书才会开"
+
+[[param]]
+key = "CH_TCP_SECURE_PORT"
+label = "ClickHouse Native 安全端口"
+group = "TLS 加密接入"
+type = "int"
+default = "9440"
+min = 1
+max = 65535
+hint = "选了 TLS 证书才会开"
+
+[[param]]
+key = "PROXY_HTTPS_PORT"
+label = "入口 HTTPS 端口"
+group = "TLS 加密接入"
+type = "int"
+default = "8443"
+min = 1
+max = 65535
+hint = "选了 TLS 证书才会开。入口和 ClickHouse 放在同一台服务器上时，要和上面那个端口不同"
+
+[[param]]
+key = "PROXY_TCP_SECURE_PORT"
+label = "入口 Native 安全端口"
+group = "TLS 加密接入"
+type = "int"
+default = "9440"
+min = 1
+max = 65535
+hint = "选了 TLS 证书才会开。入口和 ClickHouse 放在同一台服务器上时，要和上面那个端口不同"
+
+[[param]]
 key = "PROXY_HTTP_PORT"
 label = "入口 HTTP 端口"
 group = "端口"
@@ -450,6 +519,41 @@ args = ["net"]
 timeout = 120
 
 [[step]]
+id = "cert-upload"
+label = "上传 TLS 证书"
+on = ["ch"]
+action = "upload"
+file = "TLS_CERT"
+dest = "${BASE_DIR}/.certs/cert"
+timeout = 300
+
+[[step]]
+id = "key-upload"
+label = "上传证书的私钥"
+on = ["ch"]
+action = "upload"
+file = "TLS_KEY"
+dest = "${BASE_DIR}/.certs/key"
+timeout = 300
+
+[[step]]
+id = "ca-upload"
+label = "上传 CA 证书"
+on = ["ch"]
+action = "upload"
+file = "TLS_CA"
+dest = "${BASE_DIR}/.certs/ca"
+timeout = 300
+
+[[step]]
+id = "certs"
+label = "检查 TLS 证书（格式、有没有过期、和私钥配不配）"
+on = ["ch"]
+action = "run"
+script = "remote/certs.sh"
+timeout = 120
+
+[[step]]
 id = "render"
 label = "在本机生成配置"
 action = "run"
@@ -462,7 +566,7 @@ label = "把各节点安排到内部网络里（只有入口对外）"
 layouts = ["local"]
 action = "run"
 script = "remote/local.sh"
-args = ["compose", "proxy:${PROXY_HTTP_PORT}", "proxy:${PROXY_TCP_PORT}", "proxy:${PROXY_STATS_PORT}"]
+args = ["compose", "proxy:${PROXY_HTTP_PORT}", "proxy:${PROXY_TCP_PORT}", "proxy:${PROXY_STATS_PORT}", "?TLS_CERT:proxy:${PROXY_HTTPS_PORT}", "?TLS_CERT:proxy:${PROXY_TCP_SECURE_PORT}"]
 timeout = 120
 
 [[step]]
@@ -704,14 +808,14 @@ timeout = 120
 [[command]]
 id = "install"
 label = "安装"
-steps = ["inventory", "check", "prepare", "local-net", "render", "localize", "vip-check", "apply", "vip-install", "image-upload", "pull", "up-keeper", "wait-keeper", "up-ch", "wait-ch", "zk", "up-proxy", "vip-restart", "vip-release"]
+steps = ["inventory", "check", "prepare", "local-net", "cert-upload", "key-upload", "ca-upload", "certs", "render", "localize", "vip-check", "apply", "vip-install", "image-upload", "pull", "up-keeper", "wait-keeper", "up-ch", "wait-ch", "zk", "up-proxy", "vip-restart", "vip-release"]
 checkConflicts = true
 hint = "校验 → 检查 → 初始化 → 生成配置 → 分发 → 拉镜像 → 按 Keeper → ClickHouse → HAProxy 启动"
 
 [[command]]
 id = "reconfigure"
 label = "更新配置"
-steps = ["inventory", "render", "localize", "vip-check", "apply", "vip-install"]
+steps = ["inventory", "cert-upload", "key-upload", "ca-upload", "certs", "render", "localize", "vip-check", "apply", "vip-install"]
 hint = "改了参数或节点后用：重新生成并分发配置。账号、集群拓扑等 ClickHouse 会在几秒内热加载，其余要再点「滚动重启」才生效"
 
 [[command]]
@@ -889,6 +993,32 @@ layouts = ["single", "cluster"]
 kind = "port"
 value = "${PROXY_HTTP_PORT}"
 on = ["proxy"]
+
+[[claim]]
+kind = "port"
+value = "${PROXY_HTTPS_PORT}"
+on = ["proxy"]
+when = "TLS_CERT"
+
+[[claim]]
+kind = "port"
+value = "${PROXY_TCP_SECURE_PORT}"
+on = ["proxy"]
+when = "TLS_CERT"
+
+[[claim]]
+kind = "port"
+value = "${CH_HTTPS_PORT}"
+on = ["ch"]
+layouts = ["single", "cluster"]
+when = "TLS_CERT"
+
+[[claim]]
+kind = "port"
+value = "${CH_TCP_SECURE_PORT}"
+on = ["ch"]
+layouts = ["single", "cluster"]
+when = "TLS_CERT"
 
 [[claim]]
 kind = "port"

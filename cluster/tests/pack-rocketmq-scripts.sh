@@ -107,7 +107,8 @@ base_env() {
   export GRPC_PORT=8081 PROXY_REMOTING_PORT=8082 DASHBOARD_PORT=8180 MIN_INSYNC_REPLICAS=1 AUTO_CREATE_TOPIC=false METRICS_ENABLE=true
   export QIMEN_NODES="$EXAMPLE" QIMEN_NODE_HOST=10.0.0.31 QIMEN_NODE_ROLES=namesrv,broker
   unset FAKE_CONTAINER FAKE_HEALTH FAKE_LEADER FAKE_LEADER_KNOWN_BY FAKE_NO_USER FAKE_TOPIC_FAIL FAKE_SEND_OK FAKE_CONSUME IMAGE SMOKE_KEEP \
-    FAKE_MASTER_broker_a FAKE_SYNC_broker_a FAKE_MASTER_broker_b FAKE_SYNC_broker_b
+    FAKE_MASTER_broker_a FAKE_SYNC_broker_a FAKE_MASTER_broker_b FAKE_SYNC_broker_b \
+    TLS_CERT TLS_KEY TLS_CA TLS_MODE
   rm -rf "$TMP/base"; mkdir -p "$TMP/base"; rm -f "$STATE"/*; : >"$CALLS"
 }
 # 标准输入给空的：引擎执行节点脚本时就是这样，脚本不该等着读它
@@ -240,6 +241,33 @@ base_env
 expect "namesrv + broker" 0 "product=rocketmq dirs=[/data/rocketmq/controller:3000 /data/rocketmq/logs-namesrv:3000 /data/rocketmq/store:3000 /data/rocketmq/logs-broker:3000] ports=[5557 9876 9878 10909 10911 10912 ]" prep_vars
 expect "broker + grpc + 管理界面" 0 "dirs=[/data/rocketmq/store:3000 /data/rocketmq/logs-broker:3000 /data/rocketmq/logs-proxy:3000 /data/rocketmq/dashboard:0] ports=[5557 5558 8081 8082 8180 10909 10911 10912 ]" with $(as 10.0.0.34 broker,grpc,dashboard) prep_vars
 expect "关掉监控就不放行指标端口" 0 "ports=[8081 8082 ]" with $(as 10.0.0.41 grpc) METRICS_ENABLE=false prep_vars
+
+echo "== TLS 证书（用户自己提供的） =="
+EMQX_PACK="$(cd "$(dirname "$0")/../.." && pwd)/src-tauri/packs/emqx"
+cmp -s "$PACK/remote/certs.sh" "$EMQX_PACK/remote/certs.sh" && ok "检查证书的脚本和 EMQX 包里的一字不差（它的用例在 pack-emqx-scripts.sh 里）" || bad "remote/certs.sh 和 EMQX 包里的不一样（几个包要一起改）"
+base_env
+expect "选了证书没选私钥" 1 "选了 TLS 证书却没有选私钥" with TLS_CERT=a.crt 'run remote/check-inventory.sh'
+expect "只选了私钥" 1 "却没有选 TLS 证书" with TLS_KEY=a.key 'run remote/check-inventory.sh'
+expect "证书和私钥都选了：通过" 0 "" with TLS_CERT=a.crt TLS_KEY=a.key 'run remote/check-inventory.sh'
+expect "接入方式写错了" 1 "只能是 permissive 或 enforcing" with TLS_MODE=strict 'run remote/check-inventory.sh'
+ku=$(awk '/^id = "key-upload"$/{f=1; next} f && /^id = /{exit} f && /^on = /{print; exit}' "$PACK/pack.toml")
+case "$ku" in
+  *'"namesrv"'*'"broker"'*'"grpc"'*) ok "私钥只传到 namesrv / broker / grpc 节点（管理界面只拿证书和 CA）" ;;
+  *) bad "私钥上传的范围不对：${ku}" ;;
+esac
+case "$ku" in *dashboard*) bad "私钥传到了管理界面节点" ;; esac
+for c in install reconfigure; do
+  awk -v c="$c" '$0 == "id = \"" c "\"" {f=1} f && /^steps = /{print; exit}' "$PACK/pack.toml" | grep -q '"cert-upload", "key-upload", "ca-upload", "certs", "render"' && ok "${c}：先传证书、检查，再生成配置" || bad "${c} 的步骤里证书没有排在生成配置之前"
+done
+base_env
+mkdir -p "$TMP/base/rocketmq/tls"; echo OLDKEY >"$TMP/base/rocketmq/tls/node.key"
+mkdir -p "$TMP/base/.incoming/rocketmq"; echo "x: 1" >"$TMP/base/.incoming/docker-compose.yml"; echo "A=1" >"$TMP/base/.incoming/.env"; echo conf >"$TMP/base/.incoming/rocketmq/broker.conf"
+expect "这次的配置不带证书（TLS 关了）" 0 "配置已同步" run remote/apply.sh
+[ ! -e "$TMP/base/rocketmq/tls" ] && ok "以前放进去的证书和私钥清掉了" || bad "TLS 关掉之后旧私钥还留在节点上"
+mkdir -p "$TMP/base/.incoming/rocketmq/tls"; echo NEWKEY >"$TMP/base/.incoming/rocketmq/tls/node.key"
+echo "x: 1" >"$TMP/base/.incoming/docker-compose.yml"; echo "A=1" >"$TMP/base/.incoming/.env"
+expect "这次的配置带证书" 0 "配置已同步" run remote/apply.sh
+[ "$(cat "$TMP/base/rocketmq/tls/node.key")" = NEWKEY ] && [ "$(stat -f %Lp "$TMP/base/rocketmq/tls/node.key" 2>/dev/null || stat -c %a "$TMP/base/rocketmq/tls/node.key")" = 600 ] && ok "证书放进部署目录，别人读不了" || bad "证书没有放好或者权限不对"
 
 echo
 if [ "$failn" -eq 0 ]; then

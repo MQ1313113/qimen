@@ -1,7 +1,7 @@
 # RocketMQ 高可用集群（5.x：NameServer 内嵌 Controller，broker 自动主从切换；Docker Compose 部署）
 #
 # 由原来的 cluster/mq-cluster（./mq.sh rocketmq）迁移而来。原来三个产品共用一个入口，这里拆成各自独立的包。
-# 和原脚本的对应关系、还没有做到的地方（TLS、离线镜像）见 README.md。
+# 和原脚本的对应关系、还没有做到的地方见 README.md。
 
 [pack]
 id = "rocketmq"
@@ -90,6 +90,36 @@ required = true
 pattern = "[0-9]{1,3}\\.[0-9]{1,3}\\.[0-9]{1,3}"
 layouts = ["local"]
 hint = "单机集群里几个节点互相通信用的内部网段，写前三段（如 172.30.74）。和这台服务器上已有的网段撞了就换一个"
+
+[[param]]
+key = "TLS_CERT"
+label = "TLS 证书"
+group = "TLS 加密接入"
+type = "file"
+hint = "你自己的证书（PEM 格式，常叫 fullchain.pem 或 xxx.pem / xxx.crt）。选了它就打开加密：客户端把 TLS 打开后连同一个端口（Proxy 的 8081 / 8082），原来不加密的客户端照常能用（默认 permissive）。不选 = 不开 TLS"
+
+[[param]]
+key = "TLS_KEY"
+label = "证书的私钥"
+group = "TLS 加密接入"
+type = "file"
+hint = "和证书配对的私钥（PEM 格式，常叫 privkey.pem 或 xxx.key），不能带口令。和证书要一起选"
+
+[[param]]
+key = "TLS_CA"
+label = "CA 证书"
+group = "TLS 加密接入"
+type = "file"
+hint = "一般不用选。不选时用证书文件本身来验证节点之间的证书（里面带着中间证书）"
+
+[[param]]
+key = "TLS_MODE"
+label = "TLS 接入方式"
+group = "TLS 加密接入"
+type = "enum"
+default = "permissive"
+options = ["permissive", "enforcing"]
+hint = "permissive：明文和加密都接受（方便过渡）；enforcing：只接受加密连接——没开 TLS 的老客户端会连不上"
 
 [[param]]
 key = "IMAGE_TAR"
@@ -463,6 +493,41 @@ args = ["net"]
 timeout = 120
 
 [[step]]
+id = "cert-upload"
+label = "上传 TLS 证书"
+on = ["namesrv", "broker", "grpc"]
+action = "upload"
+file = "TLS_CERT"
+dest = "${BASE_DIR}/.certs/cert"
+timeout = 300
+
+[[step]]
+id = "key-upload"
+label = "上传证书的私钥"
+on = ["namesrv", "broker", "grpc"]
+action = "upload"
+file = "TLS_KEY"
+dest = "${BASE_DIR}/.certs/key"
+timeout = 300
+
+[[step]]
+id = "ca-upload"
+label = "上传 CA 证书"
+on = ["namesrv", "broker", "grpc"]
+action = "upload"
+file = "TLS_CA"
+dest = "${BASE_DIR}/.certs/ca"
+timeout = 300
+
+[[step]]
+id = "certs"
+label = "检查 TLS 证书（格式、有没有过期、和私钥配不配）"
+on = ["namesrv", "broker", "grpc"]
+action = "run"
+script = "remote/certs.sh"
+timeout = 120
+
+[[step]]
 id = "render"
 label = "在本机生成配置"
 action = "run"
@@ -718,14 +783,14 @@ timeout = 300
 [[command]]
 id = "install"
 label = "安装"
-steps = ["inventory", "check", "prepare", "local-net", "render", "localize", "apply", "image-upload", "pull", "up-namesrv", "wait-namesrv", "wait-controller", "up-broker", "wait-broker", "wait-groups", "setup-user", "up-proxy", "wait-proxy", "up-dashboard"]
+steps = ["inventory", "check", "prepare", "local-net", "cert-upload", "key-upload", "ca-upload", "certs", "render", "localize", "apply", "image-upload", "pull", "up-namesrv", "wait-namesrv", "wait-controller", "up-broker", "wait-broker", "wait-groups", "setup-user", "up-proxy", "wait-proxy", "up-dashboard"]
 checkConflicts = true
 hint = "校验 → 检查 → 初始化 → 生成配置 → 分发 → 拉镜像 → 先起 NameServer（等 Controller 选主）→ 起 broker（等各组选主并同步）→ 建业务账号 → 启动 Proxy 和管理界面"
 
 [[command]]
 id = "reconfigure"
 label = "更新配置"
-steps = ["inventory", "render", "localize", "apply"]
+steps = ["inventory", "cert-upload", "key-upload", "ca-upload", "certs", "render", "localize", "apply"]
 hint = "改了参数或节点后用：重新生成并分发配置。要再点「滚动重启」才生效"
 
 [[command]]

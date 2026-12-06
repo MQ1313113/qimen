@@ -335,6 +335,12 @@ if command -v openssl >/dev/null 2>&1; then
   expect "双向认证没给 CA：拒绝" 1 "就必须选 CA 证书" tls fullchain.pem mqtt.key "" TLS_VERIFY_PEER=true
   expect "CA 文件不是证书：拒绝" 1 "「CA 证书」那个文件不是 PEM 格式的证书" tls fullchain.pem mqtt.key mqtt.key
   expect "文件没传上来：说明原因" 1 "找不到传上来的文件" with TLS_CERT=nope.crt TLS_KEY=mqtt.key 'run remote/certs.sh'
+  # 证书目录可以由参数指定（Redis、MySQL 没有部署目录，证书放在别处）
+  mkdir -p "$TMP/elsewhere/cert" "$TMP/elsewhere/key"; cp "$C/fullchain.pem" "$TMP/elsewhere/cert/"; cp "$C/mqtt.key" "$TMP/elsewhere/key/"
+  expect "指定证书目录：到那里去找" 0 "证书检查通过" with TLS_CERT=fullchain.pem TLS_KEY=mqtt.key BASE_DIR=/nonexistent "run remote/certs.sh $TMP/elsewhere/"
+  expect "指定了目录就不看部署目录（部署目录没给也行）" 0 "证书检查通过" with TLS_CERT=fullchain.pem TLS_KEY=mqtt.key BASE_DIR= "run remote/certs.sh $TMP/elsewhere"
+  expect "指定的目录里没有：说明原因" 1 "找不到传上来的文件 $TMP/nowhere/cert/fullchain.pem" with TLS_CERT=fullchain.pem TLS_KEY=mqtt.key "run remote/certs.sh $TMP/nowhere"
+  expect "证书目录不是绝对路径：拒绝" 1 "证书目录必须是绝对路径" with TLS_CERT=fullchain.pem TLS_KEY=mqtt.key 'run remote/certs.sh relative/dir'
   # 没有 openssl 的节点：只做看得出来的检查
   NO="$TMP/no-openssl"; mkdir -p "$NO"; for t in bash grep cat sed; do ln -sf "$(command -v $t)" "$NO/$t"; done
   put fullchain.pem mqtt.key; cp "$C/locked.key" "$TMP/base/.certs/key/"

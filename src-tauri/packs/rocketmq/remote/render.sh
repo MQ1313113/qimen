@@ -17,8 +17,28 @@ for v in CLUSTER_NAME BASE_DIR DATA_DIR TZ_NAME MEM_SHARE ROCKETMQ_IMAGE DASHBOA
   need "$v"
 done
 : "${BROKER_HEAP_MB:=}" "${NAMESRV_HEAP_MB:=}" "${PROXY_HEAP_MB:=}" "${METRICS_ENABLE:=true}"
-# TLS 这一版还不支持：证书要在本机签发再传到节点，引擎还没有「附件」。这里恒为 0
+# TLS：用户自己提供证书，引擎把它们传到 <部署目录>/.certs/{cert,key,ca}/ 下（文件名不变）。
+# 选了证书 = 打开 TLS；`certs.sh` 那一步已经检查过它们能用。
+# （原脚本是在控制机上给每台节点各签一张证书；现在所有节点用同一张用户给的证书。）
+: "${TLS_CERT:=}" "${TLS_KEY:=}" "${TLS_CA:=}" "${TLS_MODE:=permissive}"
 TLS_ENABLE=0
+if [ -n "$TLS_CERT" ]; then TLS_ENABLE=1; fi
+case "$TLS_MODE" in permissive | enforcing) ;; *) die "TLS_MODE 只能是 permissive（明文和加密都收）或 enforcing（只收加密）" ;; esac
+# tls_node <主机> <输出目录>：把用户的文件放成 node.crt / node.key / ca.crt（RocketMQ 的 Netty TLS 就认这三个）
+tls_node() {
+  [ "$TLS_ENABLE" = 1 ] || return 0
+  local dest=$2 src="${BASE_DIR%/}/.certs"
+  [ -n "$TLS_KEY" ] || die "选了证书却没有选私钥"
+  { [ -s "$src/cert/$TLS_CERT" ] && [ -s "$src/key/$TLS_KEY" ]; } || die "节点上找不到传上来的证书或私钥（${src}）"
+  if [ -n "$TLS_CA" ] && [ ! -s "$src/ca/$TLS_CA" ]; then die "节点上找不到传上来的 CA 证书（${src}/ca）"; fi
+  mkdir -p "$dest"
+  ( umask 077
+    cat "$src/cert/$TLS_CERT" >"$dest/node.crt"
+    cat "$src/key/$TLS_KEY" >"$dest/node.key"
+    # 没给 CA 时用证书文件本身（里面带着中间证书），节点之间靠它互相验证
+    if [ -n "$TLS_CA" ]; then cat "$src/ca/$TLS_CA" >"$dest/ca.crt"; else cat "$src/cert/$TLS_CERT" >"$dest/ca.crt"; fi )
+  chmod 644 "$dest/ca.crt"
+}
 P_NAME=rocketmq
 P_UID=3000                     # apache/rocketmq 镜像内 rocketmq 用户
 RMQ_HOME_IN=/home/rocketmq     # 容器内用户目录（日志、存储均在其下）
@@ -235,6 +255,24 @@ EOF
 }
 
 # 启动脚本：版本目录 ROCKETMQ_HOME 由镜像决定，运行时把 tools.yml 放进去供 mqadmin 认证
+# TLS 的配置（和原脚本一字不差）：permissive 同时接受明文和 TLS，enforcing 只接受 TLS
+render_tls_props() {
+  local out=$1
+  [ "$TLS_ENABLE" = 1 ] || return 0
+  tls_node "$2" "$out/rocketmq/tls"
+  cat >"$out/rocketmq/tls.properties" <<EOF
+# RocketMQ Netty TLS（${TLS_MODE}：permissive 同时接受明文与 TLS，enforcing 只接受 TLS）
+tls.test.mode.enable=false
+tls.server.mode=$TLS_MODE
+tls.server.need.client.auth=none
+tls.server.keyPath=$RMQ_CONF_IN/tls/node.key
+tls.server.certPath=$RMQ_CONF_IN/tls/node.crt
+tls.server.trustCertPath=$RMQ_CONF_IN/tls/ca.crt
+tls.client.trustCertPath=$RMQ_CONF_IN/tls/ca.crt
+tls.client.authServer=true
+EOF
+}
+
 render_start() {
   local out=$1
   cat >"$out/rocketmq/start.sh" <<EOF
@@ -380,6 +418,7 @@ if has_role "$i" namesrv || has_role "$i" broker || has_role "$i" grpc; then
   if has_role "$i" namesrv; then render_namesrv "$i" "$out"; fi
   if has_role "$i" broker; then render_broker "$i" "$out"; fi
   if has_role "$i" grpc; then render_proxy "$out" "${N_HOST[$i]}"; fi
+  render_tls_props "$out" "${N_HOST[$i]}"
   render_start "$out"
 fi
 if has_role "$i" dashboard; then

@@ -19,6 +19,17 @@ case "$DATA_DIR" in *" "*) die "数据目录不能含空格" ;; esac
 DATA_DIR=${DATA_DIR%/}
 [ -n "$DATA_DIR" ] || die "数据目录不能是 /"
 
+# ---- TLS（客户端加密接入）：用户自己提供证书。选了证书 = 每个实例另开一个加密端口，原来的端口照常用 ----
+# 加密端口 = TLS 起始端口 +（实例端口 − 起始端口）。集群内部通信、复制、本包的管理脚本都还走原来的端口，不受影响。
+: "${TLS_CERT:=}" "${TLS_KEY:=}" "${TLS_CA:=}" "${TLS_VERIFY_PEER:=false}" "${TLS_BASE_PORT:=8000}"
+TLS_ON=0
+if [ -n "$TLS_CERT" ]; then TLS_ON=1; fi
+tls_port_of() {
+  local p=$1
+  [ "$p" -ge "$BASE_PORT" ] || die "实例端口 ${p} 比起始端口 ${BASE_PORT} 还小（装好之后改过起始端口？），算不出它的加密端口"
+  echo $((TLS_BASE_PORT + p - BASE_PORT))
+}
+
 # ---- 主机清单（每行「集群内地址 SSH端口 角色」，顺序就是规划拓扑时的主机顺序）----
 HOSTS=()
 while read -r _h _rest; do
@@ -208,6 +219,7 @@ if [ "$SA" = 1 ]; then
 密码: 在 Qimen 的部署页面上点「Redis 密码」复制
 命令行连接示例（在这台主机上）:
   docker exec -it $(cname "${T_PORT[0]}") redis-cli -h ${T_HOST[0]} -p ${T_PORT[0]} --askpass
+$(if [ "$TLS_ON" = 1 ]; then echo "加密地址（TLS）:"; echo "  ${T_HOST[0]}:$(tls_port_of "${T_PORT[0]}")"; fi)
 客户端注意:
   - 用普通（非 Cluster）模式的客户端连接
   - 已禁用的命令: ${DISABLE_COMMANDS:-无}
@@ -217,12 +229,17 @@ EOF
 fi
 nodes=""
 for i in "${!T_HOST[@]}"; do nodes="$nodes${nodes:+,}${T_HOST[$i]}:${T_PORT[$i]}"; done
+tls_nodes=""
+if [ "$TLS_ON" = 1 ]; then
+  for i in "${!T_HOST[@]}"; do tls_nodes="$tls_nodes${tls_nodes:+,}${T_HOST[$i]}:$(tls_port_of "${T_PORT[$i]}")"; done
+fi
 cat <<EOF
 集群节点（客户端配置任意几个即可，建议全部写上）:
   $nodes
 密码: 在 Qimen 的部署页面上点「Redis 密码」复制
 命令行连接示例（在任意一台集群主机上）:
   docker exec -it $(cname "${T_PORT[0]}") redis-cli -c -h ${T_HOST[0]} -p ${T_PORT[0]} --askpass
+$(if [ "$TLS_ON" = 1 ]; then echo "加密地址（TLS；客户端打开 TLS 后连这些，不要和上面的混着写）:"; echo "  $tls_nodes"; fi)
 客户端注意:
   - 必须使用 Cluster 模式客户端（Jedis Cluster / Lettuce / redis-py RedisCluster / go-redis ClusterClient）
   - 已禁用的命令: ${DISABLE_COMMANDS:-无}

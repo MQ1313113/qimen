@@ -134,6 +134,67 @@ fi
 compare "带 VIP" 10.0.0.100 eth0
 compare "不带 VIP" "" ""
 
+# ---- TLS（原脚本没有这个功能，没有旧的可比：直接检查生成的结果） ----
+echo "== 选了 TLS 证书 =="
+work="$TMP/带 VIP"
+tls_nodes=$(cd "$work" && . ./cluster.conf >/dev/null 2>&1 && printf '%s\n' "$NODES")
+# render_tls <节点地址> <角色> <分片> <副本> <keeper编号> <额外的环境变量…>
+render_tls() {
+  local host=$1 roles=$2 shard=$3 replica=$4 kid=$5; shift 5
+  local base="$TMP/tls/$host"
+  rm -rf "$base/.incoming"
+  mkdir -p "$base/.certs/cert" "$base/.certs/key" "$base/.certs/ca"
+  printf -- '-----BEGIN CERTIFICATE-----\nCERT\n-----END CERTIFICATE-----\n' >"$base/.certs/cert/我的证书.crt"
+  printf -- '-----BEGIN PRIVATE KEY-----\nKEY\n-----END PRIVATE KEY-----\n' >"$base/.certs/key/我的证书.key"
+  printf -- '-----BEGIN CERTIFICATE-----\nCA\n-----END CERTIFICATE-----\n' >"$base/.certs/ca/root-ca.pem"
+  ( cd "$work" && set -a && . ./cluster.conf && set +a
+    for kv in "$@"; do export "$kv"; done
+    QIMEN_NODES="$tls_nodes" QIMEN_NODE_HOST="$host" QIMEN_NODE_ROLES="$roles" QIMEN_NODE_INDEX=0 \
+    QIMEN_FIELD_SHARD="$shard" QIMEN_FIELD_REPLICA="$replica" QIMEN_FIELD_KEEPER_ID="$kid" \
+    QIMEN_ASSUME_CPU=8 QIMEN_ASSUME_MEM_MB=16384 QIMEN_ALLOW_NONROOT=1 BASE_DIR="$base" bash "$NEW" ) 2>&1
+}
+perm() { stat -f %Lp "$1" 2>/dev/null || stat -c %a "$1"; }
+xml_ok() { if command -v xmllint >/dev/null 2>&1; then xmllint --noout "$1" 2>/dev/null; else return 0; fi; }
+
+out=$(render_tls 10.0.0.11 ch,keeper 1 1 1 TLS_CERT=我的证书.crt TLS_KEY=我的证书.key); rc=$?
+f="$TMP/tls/10.0.0.11/.incoming"
+[ "$rc" = 0 ] && ok "ClickHouse 节点带证书渲染成功" || bad "带证书渲染失败（退出码 ${rc}）：${out}"
+grep -q '<https_port>8443</https_port>' "$f/clickhouse/config.d/network.xml" && grep -q '<tcp_port_secure>9440</tcp_port_secure>' "$f/clickhouse/config.d/network.xml" \
+  && grep -q '<http_port>8123</http_port>' "$f/clickhouse/config.d/network.xml" && grep -q '<tcp_port>9000</tcp_port>' "$f/clickhouse/config.d/network.xml" \
+  && ok "多出 HTTPS（8443）和 Native 安全端口（9440），原来不加密的两个端口还在" || bad "network.xml 里的端口不对"
+grep -q '<interserver_http_host>10.0.0.11</interserver_http_host>' "$f/clickhouse/config.d/network.xml" && grep -q '</clickhouse>' "$f/clickhouse/config.d/network.xml" && xml_ok "$f/clickhouse/config.d/network.xml" \
+  && ok "network.xml 后半截完整，是合法的 XML" || bad "network.xml 不完整或不是合法的 XML"
+o="$f/clickhouse/config.d/openssl.xml"
+grep -q '<certificateFile>/etc/clickhouse-server/tls/node.crt</certificateFile>' "$o" && grep -q '<privateKeyFile>/etc/clickhouse-server/tls/node.key</privateKeyFile>' "$o" \
+  && grep -q '<verificationMode>none</verificationMode>' "$o" && grep -q '<disableProtocols>sslv2,sslv3</disableProtocols>' "$o" && xml_ok "$o" \
+  && ok "openssl.xml：证书、私钥的位置对，不要求客户端证书，是合法的 XML" || bad "openssl.xml 不对"
+[ "$(cat "$f/clickhouse/tls/node.key")" = "$(cat "$TMP/tls/10.0.0.11/.certs/key/我的证书.key")" ] && [ "$(perm "$f/clickhouse/tls/node.key")" = 600 ] \
+  && ok "用户的文件叫什么都行，放进去时统一成 node.key；私钥只有自己能读" || bad "私钥没有放好或者权限不对"
+cmp -s "$f/clickhouse/tls/ca.crt" "$TMP/tls/10.0.0.11/.certs/cert/我的证书.crt" && ok "没给 CA：用证书文件本身" || bad "没给 CA 时 ca.crt 不对"
+grep -q -- '- ./clickhouse/tls:/etc/clickhouse-server/tls:ro' "$f/docker-compose.yml" && ok "证书目录只读挂进 ClickHouse 容器" || bad "compose 里没有挂证书目录"
+ruby -ryaml -e 'YAML.load(File.read(ARGV[0]), aliases: true) rescue YAML.load(File.read(ARGV[0]))' "$f/docker-compose.yml" 2>/dev/null && ok "docker-compose.yml 还是合法的 YAML" || bad "docker-compose.yml 不是合法的 YAML 了"
+
+out=$(render_tls 10.0.0.11 ch,keeper 1 1 1 TLS_CERT=我的证书.crt TLS_KEY=我的证书.key TLS_CA=root-ca.pem TLS_VERIFY_PEER=true CH_HTTPS_PORT=18443 CH_TCP_SECURE_PORT=19440); rc=$?
+[ "$rc" = 0 ] && grep -q '<verificationMode>strict</verificationMode>' "$f/clickhouse/config.d/openssl.xml" && cmp -s "$f/clickhouse/tls/ca.crt" "$TMP/tls/10.0.0.11/.certs/ca/root-ca.pem" \
+  && ok "双向认证：要求客户端证书，用用户给的 CA 来验" || bad "双向认证的配置不对（退出码 ${rc}）：${out}"
+grep -q '<https_port>18443</https_port>' "$f/clickhouse/config.d/network.xml" && grep -q '<tcp_port_secure>19440</tcp_port_secure>' "$f/clickhouse/config.d/network.xml" && ok "TLS 端口可以改" || bad "改了 TLS 端口没有生效"
+
+out=$(render_tls 10.0.0.21 proxy - - - TLS_CERT=我的证书.crt TLS_KEY=我的证书.key); rc=$?
+f="$TMP/tls/10.0.0.21/.incoming"
+h="$f/haproxy/haproxy.cfg"
+[ "$rc" = 0 ] && grep -q '^    bind \*:8443$' "$h" && grep -q '^    bind \*:9440$' "$h" && grep -q '^    server s1r1 10.0.0.11:8443 check port 8123 ' "$h" && grep -q '^    server s2r2 10.0.0.14:9440 check port 8123 ' "$h" \
+  && ok "入口多出 8443 / 9440 两个端口，原样转给每个 ClickHouse 的安全端口（健康检查仍走 8123）" || bad "入口的 TLS 段不对（退出码 ${rc}）：${out}"
+[ "$(grep -c '^frontend ' "$h")" = 5 ] && [ ! -e "$f/clickhouse" ] && ok "原来的三个入口还在；证书不放在入口节点上" || bad "入口节点的文件不对"
+
+out=$(render_tls 10.0.0.11 ch,keeper 1 1 1); rc=$?
+f="$TMP/tls/10.0.0.11/.incoming"
+[ "$rc" = 0 ] && [ ! -e "$f/clickhouse/config.d/openssl.xml" ] && [ ! -e "$f/clickhouse/tls" ] && ! grep -q 'https_port\|tcp_port_secure' "$f/clickhouse/config.d/network.xml" && ! grep -q 'clickhouse/tls' "$f/docker-compose.yml" \
+  && ok "没选证书：不生成任何 TLS 的东西（下次同步时节点上的旧证书会被清掉）" || bad "没选证书时还留着 TLS 的配置"
+out=$(render_tls 10.0.0.11 ch,keeper 1 1 1 TLS_CERT=不存在.crt TLS_KEY=我的证书.key); rc=$?
+[ "$rc" != 0 ] && printf '%s' "$out" | grep -q "找不到传上来的证书或私钥" && ok "证书没传上来：渲染失败并说明原因" || bad "证书没传上来时渲染没有拦住（退出码 ${rc}）：${out}"
+out=$(render_tls 10.0.0.11 ch,keeper 1 1 1 TLS_CERT=我的证书.crt); rc=$?
+[ "$rc" != 0 ] && printf '%s' "$out" | grep -q "选了证书却没有选私钥" && ok "没选私钥：渲染失败并说明原因" || bad "没选私钥时渲染没有拦住（退出码 ${rc}）：${out}"
+
 echo
 if [ "$failn" -eq 0 ]; then
   echo "全部通过：${pass} 项"

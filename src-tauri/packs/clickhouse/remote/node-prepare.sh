@@ -38,11 +38,19 @@ if [ -z "$PORTS" ]; then
     *,proxy,*) PORTS="$PORTS ${PROXY_HTTP_PORT:-8123} ${PROXY_TCP_PORT:-9000} ${PROXY_STATS_PORT:-8405}" ;;
   esac
 fi
+# 选了 TLS 证书：多出加密的端口
+if [ -n "${TLS_CERT:-}" ]; then
+  case ",$ROLES," in *,ch,*) PORTS="$PORTS ${CH_HTTPS_PORT:-8443} ${CH_TCP_SECURE_PORT:-9440}" ;; esac
+  case ",$ROLES," in *,proxy,*) PORTS="$PORTS ${PROXY_HTTPS_PORT:-8443} ${PROXY_TCP_SECURE_PORT:-9440}" ;; esac
+fi
 # 单机集群：节点的端口都在各自的内部地址上，服务器上只占入口（proxy）映射出来的那几个
 if [ "${QIMEN_LAYOUT:-}" = local ]; then
   PORTS=""
   case ",$ROLES," in
-    *,proxy,*) PORTS="${PROXY_HTTP_PORT:-8123} ${PROXY_TCP_PORT:-9000} ${PROXY_STATS_PORT:-8405}" ;;
+    *,proxy,*)
+      PORTS="${PROXY_HTTP_PORT:-8123} ${PROXY_TCP_PORT:-9000} ${PROXY_STATS_PORT:-8405}"
+      if [ -n "${TLS_CERT:-}" ]; then PORTS="$PORTS ${PROXY_HTTPS_PORT:-8443} ${PROXY_TCP_SECURE_PORT:-9440}"; fi
+      ;;
   esac
 fi
 # 带 VIP 的 proxy 才装 keepalived

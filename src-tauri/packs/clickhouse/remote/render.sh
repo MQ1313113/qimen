@@ -22,6 +22,30 @@ for v in CLUSTER_NAME BASE_DIR DATA_DIR KEEPER_DIR DEFAULT_PASSWORD APP_USER APP
   PROXY_HTTP_PORT PROXY_TCP_PORT PROXY_STATS_PORT PROXY_SERVER_MAXCONN PROXY_TIMEOUT MAX_EXECUTION_TIME \
   SYSTEM_LOG_TTL_DAYS QIMEN_NODES QIMEN_NODE_HOST QIMEN_NODE_ROLES; do
   need "$v"
+
+# TLS：用户自己提供证书，引擎把它们传到 <部署目录>/.certs/{cert,key,ca}/ 下（文件名不变）。
+# 选了证书 = 打开 TLS：多出 HTTPS（8443）和 Native 安全端口（9440），原来不加密的端口照常能用；
+# 证书在 ClickHouse 上，入口（HAProxy）原样转发。
+: "${TLS_CERT:=}" "${TLS_KEY:=}" "${TLS_CA:=}" "${TLS_VERIFY_PEER:=false}"
+: "${CH_HTTPS_PORT:=8443}" "${CH_TCP_SECURE_PORT:=9440}" "${PROXY_HTTPS_PORT:=8443}" "${PROXY_TCP_SECURE_PORT:=9440}"
+TLS_ENABLE=0
+if [ -n "$TLS_CERT" ]; then TLS_ENABLE=1; fi
+tls_enabled() { [ "$TLS_ENABLE" = 1 ]; }
+# tls_node <输出目录>：把用户的文件放成 node.crt / node.key / ca.crt（ClickHouse 的 openSSL 就认这三个）
+tls_node() {
+  tls_enabled || return 0
+  local dest=$1 src="${BASE_DIR%/}/.certs"
+  [ -n "$TLS_KEY" ] || die "选了证书却没有选私钥"
+  { [ -s "$src/cert/$TLS_CERT" ] && [ -s "$src/key/$TLS_KEY" ]; } || die "节点上找不到传上来的证书或私钥（${src}）"
+  if [ -n "$TLS_CA" ] && [ ! -s "$src/ca/$TLS_CA" ]; then die "节点上找不到传上来的 CA 证书（${src}/ca）"; fi
+  mkdir -p "$dest"
+  ( umask 077
+    cat "$src/cert/$TLS_CERT" >"$dest/node.crt"
+    cat "$src/key/$TLS_KEY" >"$dest/node.key"
+    # 没给 CA 时用证书文件本身（里面带着中间证书）
+    if [ -n "$TLS_CA" ]; then cat "$src/ca/$TLS_CA" >"$dest/ca.crt"; else cat "$src/cert/$TLS_CERT" >"$dest/ca.crt"; fi )
+  chmod 644 "$dest/ca.crt" "$dest/node.crt"
+}
 done
 
 # ---------- 节点清单（与原来 cluster.conf 的 NODES 同一格式） ----------
@@ -164,6 +188,14 @@ render_clickhouse() {
     <listen_try>1</listen_try>
     <http_port>$CH_HTTP_PORT</http_port>
     <tcp_port>$CH_TCP_PORT</tcp_port>
+EOF
+  if tls_enabled; then
+    cat >>"$cd/network.xml" <<EOF
+    <https_port>$CH_HTTPS_PORT</https_port>
+    <tcp_port_secure>$CH_TCP_SECURE_PORT</tcp_port_secure>
+EOF
+  fi
+  cat >>"$cd/network.xml" <<EOF
     <interserver_http_port>$CH_INTERSERVER_PORT</interserver_http_port>
     <!-- 其他副本通过该地址拉取数据分片，必须是对端可达的地址 -->
     <interserver_http_host>$host</interserver_http_host>
@@ -175,6 +207,28 @@ render_clickhouse() {
     <keep_alive_timeout>30</keep_alive_timeout>
 </clickhouse>
 EOF
+
+  if tls_enabled; then
+    tls_node "$out/clickhouse/tls"
+    local mode=none
+    case "$TLS_VERIFY_PEER" in yes | y | true | 1) mode=strict ;; esac
+    cat >"$cd/openssl.xml" <<EOF
+<clickhouse>
+    <openSSL>
+        <server>
+            <certificateFile>/etc/clickhouse-server/tls/node.crt</certificateFile>
+            <privateKeyFile>/etc/clickhouse-server/tls/node.key</privateKeyFile>
+            <caConfig>/etc/clickhouse-server/tls/ca.crt</caConfig>
+            <verificationMode>$mode</verificationMode>
+            <loadDefaultCAFile>false</loadDefaultCAFile>
+            <cacheSessions>true</cacheSessions>
+            <disableProtocols>sslv2,sslv3</disableProtocols>
+            <preferServerCiphers>true</preferServerCiphers>
+        </server>
+    </openSSL>
+</clickhouse>
+EOF
+  fi
 
   cat >"$cd/cluster.xml" <<EOF
 <clickhouse>
@@ -499,6 +553,37 @@ frontend stats
     stats refresh 10s
     stats auth admin:$HAPROXY_STATS_PASSWORD
 EOF
+  if tls_enabled; then
+    cat <<EOF >>"$out/haproxy/haproxy.cfg"
+
+# ---------- HTTPS / Native TLS（证书在 ClickHouse 上，入口原样转发） ----------
+frontend ch_https
+    bind *:$PROXY_HTTPS_PORT
+    mode tcp
+    option tcplog
+    option clitcpka
+    default_backend ch_https_nodes
+
+backend ch_https_nodes
+    mode tcp
+    balance leastconn
+    option srvtcpka
+$(haproxy_servers "$CH_HTTPS_PORT")
+
+frontend ch_tcp_secure
+    bind *:$PROXY_TCP_SECURE_PORT
+    mode tcp
+    option tcplog
+    option clitcpka
+    default_backend ch_tcp_secure_nodes
+
+backend ch_tcp_secure_nodes
+    mode tcp
+    balance leastconn
+    option srvtcpka
+$(haproxy_servers "$CH_TCP_SECURE_PORT")
+EOF
+  fi
 }
 
 # ---------- keepalived ----------
@@ -624,6 +709,9 @@ EOF
       - ./clickhouse/users.d:/etc/clickhouse-server/users.d
       - ./clickhouse/client.xml:/etc/clickhouse-client/config.xml:ro
       - ./clickhouse/healthcheck.sh:/healthcheck.sh:ro
+EOF
+      if tls_enabled; then echo "      - ./clickhouse/tls:/etc/clickhouse-server/tls:ro"; fi
+      cat <<'EOF'
       - ${DATA_DIR}/data:/var/lib/clickhouse
       - ${DATA_DIR}/logs:/var/log/clickhouse-server
     stop_grace_period: 2m

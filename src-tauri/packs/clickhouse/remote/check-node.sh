@@ -33,11 +33,19 @@ esac
 case ",${QIMEN_NODE_ROLES:-}," in
   *,proxy,*) ports="$ports ${PROXY_HTTP_PORT:-8123} ${PROXY_TCP_PORT:-9000} ${PROXY_STATS_PORT:-8405}" ;;
 esac
+# 选了 TLS 证书：多出加密的端口
+if [ -n "${TLS_CERT:-}" ]; then
+  case ",${QIMEN_NODE_ROLES:-}," in *,ch,*) ports="$ports ${CH_HTTPS_PORT:-8443} ${CH_TCP_SECURE_PORT:-9440}" ;; esac
+  case ",${QIMEN_NODE_ROLES:-}," in *,proxy,*) ports="$ports ${PROXY_HTTPS_PORT:-8443} ${PROXY_TCP_SECURE_PORT:-9440}" ;; esac
+fi
 # 单机集群：节点的端口都在各自的内部地址上，服务器上只占入口（proxy）映射出来的那几个
 if [ "${QIMEN_LAYOUT:-}" = local ]; then
   ports=""
   case ",${QIMEN_NODE_ROLES:-}," in
-    *,proxy,*) ports="${PROXY_HTTP_PORT:-8123} ${PROXY_TCP_PORT:-9000} ${PROXY_STATS_PORT:-8405}" ;;
+    *,proxy,*)
+      ports="${PROXY_HTTP_PORT:-8123} ${PROXY_TCP_PORT:-9000} ${PROXY_STATS_PORT:-8405}"
+      if [ -n "${TLS_CERT:-}" ]; then ports="$ports ${PROXY_HTTPS_PORT:-8443} ${PROXY_TCP_SECURE_PORT:-9440}"; fi
+      ;;
   esac
 fi
 used=""

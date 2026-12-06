@@ -145,6 +145,7 @@ base_env() {
   export QIMEN_COLLECT_TOPO="10.0.0.11 -
 10.0.0.12 -
 10.0.0.13 -"
+  unset TLS_CERT TLS_KEY TLS_CA TLS_VERIFY_PEER TLS_BASE_PORT FAKE_LISTEN
   unset STANDALONE FAKE_STANDALONE FAKE_MODE FAKE_LOADING FAKE_RDB IMAGE_TAR FAKE_LOAD_FAIL FAKE_LOAD_OTHER FAKE_NO_IMAGE FAKE_PULL_RC FAKE_CREATE_FAIL FAKE_REBALANCE_FAIL FAKE_CHECK_RC FAKE_NODES_FAIL FAKE_FAILOVER_STUCK FAKE_LINK FAKE_NO_DOCKER_DAEMON PURGE_DATA
   rm -rf "$TMP/data" "$STATE"; mkdir -p "$STATE"; : >"$CALLS"
 }
@@ -458,6 +459,152 @@ expect "端口取自拓扑，开关换成 yes / no，集群主机列全" 0 "port
 expect "关掉的开关是 no" 0 "docker=no tune=no fw=no" with INSTALL_DOCKER=false OS_TUNE=false FIREWALL_MANAGE=false prep_vars
 expect "客户端网段原样传下去" 0 "cidr=[10.1.0.0/16 192.168.5.0/24]" with "ALLOW_CIDR=10.1.0.0/16 192.168.5.0/24" prep_vars
 [ "$(prep_vars 2>/dev/null | tail -1)" -ge 5 ] 2>/dev/null && ok "内核参数内容带上了（不含注释行）" || bad "内核参数内容是空的"
+
+echo "== TLS 证书（用户自己提供的）：每个实例另开一个加密端口 =="
+REPO=$(cd "$(dirname "$0")/../.." && pwd)
+cmp -s "$PACK/remote/certs.sh" "$REPO/src-tauri/packs/emqx/remote/certs.sh" && ok "检查证书的脚本和 EMQX 包里的一字不差（它的用例在 pack-emqx-scripts.sh 里）" || bad "remote/certs.sh 和 EMQX 包里的不一样（几个包要一起改）"
+awk '/^id = "certs"$/{f=1; next} f && /^id = /{exit} f && /^args = /{print; exit}' "$PACK/pack.toml" | grep -qF 'args = ["${DATA_DIR}/.certs"]' && ok "检查证书时指到数据目录下（Redis 没有部署目录）" || bad "certs 步骤没有指定证书目录"
+awk '$0 == "id = \"install\"" {f=1} f && /^steps = /{print; exit}' "$PACK/pack.toml" | grep -q '"check", "tls-check", "cert-upload", "key-upload", "ca-upload", "certs", "prepare", "tls-open", "image-upload", "instances"' && ok "安装：先查加密端口、传证书、检查证书，再动主机" || bad "安装的步骤顺序不对"
+awk '$0 == "id = \"reconfigure\"" {f=1} f && /^steps = /{print; exit}' "$PACK/pack.toml" | grep -q '"tls-check", "cert-upload", "key-upload", "ca-upload", "certs", "tls-open", "conf"' && ok "更新配置：同样先传证书、检查（换证书走这条）" || bad "更新配置的步骤里没有证书"
+
+# 证书文件：内容随便（这里不测证书本身，测的是放到哪、配置怎么写）
+put_certs() { mkdir -p "$TMP/data/.certs/cert" "$TMP/data/.certs/key" "$TMP/data/.certs/ca"; echo "CERT${1:-}" >"$TMP/data/.certs/cert/我的证书.crt"; echo "KEY${1:-}" >"$TMP/data/.certs/key/我的证书.key"; echo CA >"$TMP/data/.certs/ca/root.pem"; }
+TLS="TLS_CERT=我的证书.crt TLS_KEY=我的证书.key"
+perm() { stat -f %Lp "$1" 2>/dev/null || stat -c %a "$1"; }
+
+planned; put_certs
+expect "更新配置：每个实例的 redis.conf 多出 TLS 的几行" 0 "7000: 已生成 redis.conf" with $TLS 'run remote/instances.sh conf'
+C="$TMP/data/7000/conf"
+grep -qx 'tls-port 8000' "$C/redis.conf" && grep -qx 'tls-cert-file /usr/local/etc/redis/tls/node.crt' "$C/redis.conf" && grep -qx 'tls-key-file /usr/local/etc/redis/tls/node.key' "$C/redis.conf" && grep -qx 'tls-auth-clients no' "$C/redis.conf" \
+  && ok "加密端口 8000（实例 7000），证书指到容器里挂载的位置，不要求客户端证书" || bad "redis.conf 里的 TLS 不对：$(grep '^tls' "$C/redis.conf" | tr '\n' ';')"
+grep -qx 'tls-port 8001' "$TMP/data/7001/conf/redis.conf" && ok "第二个实例（7001）的加密端口是 8001" || bad "第二个实例的加密端口不对"
+grep -qx 'port 7000' "$C/redis.conf" && grep -qx 'cluster-port 17000' "$C/redis.conf" && ! grep -q '^tls-cluster\|^tls-replication\|^tls-ca-cert-file' "$C/redis.conf" \
+  && ok "原来的端口和集群总线不动；集群内部不走 TLS；没给 CA 就不写 CA" || bad "不该动的配置被动了"
+[ "$(cat "$C/tls/node.crt")" = CERT ] && [ "$(cat "$C/tls/node.key")" = KEY ] && [ ! -e "$C/tls/ca.crt" ] && [ "$(perm "$C/tls/node.key")" = 600 ] && [ "$(perm "$C/tls")" = 700 ] \
+  && ok "证书按固定名字放进实例的配置目录（本来就挂进容器了），私钥只有自己能读" || bad "证书没放好或权限不对"
+grep -q "^chown -R 999:999 $C/tls.tmp$" "$CALLS" && ok "证书归容器里的 redis 用户" || bad "没有设置证书的属主"
+[ "$(perm "$C/redis.conf")" = 600 ] && ok "加了 TLS 之后 redis.conf 的权限还是 600" || bad "redis.conf 的权限变了"
+: >"$CALLS"
+out=$(with $TLS 'run remote/instances.sh conf' 2>&1)
+printf '%s' "$out" | grep -q "7000: redis.conf 没有变化" && ! printf '%s' "$out" | grep -q "证书换成新的了" && ok "再来一次：配置和证书都没变，不提醒" || bad "没变时不该提醒：${out}"
+put_certs 2
+out=$(with $TLS 'run remote/instances.sh conf' 2>&1)
+printf '%s' "$out" | grep -q "证书换成新的了，执行「滚动重启」生效" && [ "$(cat "$C/tls/node.crt")" = CERT2 ] && ok "换了证书（配置一个字没变）：换上去，并提醒要滚动重启" || bad "换证书没有提醒或没有换上去：${out}"
+expect "双向认证：要求客户端证书，写上 CA" 0 "" with $TLS TLS_CA=root.pem TLS_VERIFY_PEER=true 'run remote/instances.sh conf'
+grep -qx 'tls-auth-clients yes' "$C/redis.conf" && grep -qx 'tls-ca-cert-file /usr/local/etc/redis/tls/ca.crt' "$C/redis.conf" && [ "$(cat "$C/tls/ca.crt")" = CA ] && ok "tls-auth-clients yes + CA 文件" || bad "双向认证的配置不对"
+expect "TLS 起始端口可以改" 0 "" with $TLS TLS_BASE_PORT=16379 'run remote/instances.sh conf'
+grep -qx 'tls-port 16379' "$C/redis.conf" && grep -qx 'tls-port 16380' "$TMP/data/7001/conf/redis.conf" && ok "按新的起始端口算" || bad "改了起始端口没有生效"
+expect "关掉 TLS（不选证书）" 0 "7000: redis.conf 已更新" run remote/instances.sh conf
+! grep -q '^tls-' "$C/redis.conf" && [ ! -e "$C/tls" ] && ok "TLS 的几行没了，实例目录里的证书和私钥也清掉了" || bad "关掉 TLS 之后还留着：$(grep '^tls' "$C/redis.conf"; ls "$C/tls" 2>/dev/null)"
+
+planned; put_certs
+cp -R "$TMP/data" "$TMP/before"
+expect "选了证书没选私钥：什么都不动" 1 "却没有选私钥" with TLS_CERT=我的证书.crt 'run remote/instances.sh conf'
+expect "只选了私钥" 1 "却没有选 TLS 证书" with TLS_KEY=我的证书.key 'run remote/instances.sh conf'
+expect "要求客户端证书却没有 CA" 1 "就必须选 CA 证书" with $TLS TLS_VERIFY_PEER=true 'run remote/instances.sh conf'
+expect "证书没传上来" 1 "找不到传上来的证书或私钥" with TLS_CERT=没有.crt TLS_KEY=我的证书.key 'run remote/instances.sh conf'
+expect "加密端口和实例端口撞了" 1 "撞了" with $TLS TLS_BASE_PORT=7001 'run remote/instances.sh conf'
+expect "加密端口和集群总线端口撞了" 1 "撞了" with $TLS TLS_BASE_PORT=17000 'run remote/instances.sh conf'
+expect "加密端口超出范围" 1 "超出范围" with $TLS TLS_BASE_PORT=65535 'run remote/instances.sh conf'
+expect "Cluster 模式、Redis 7.0：拒绝（会把加密客户端引到明文端口）" 1 "要 7.2 以上" with $TLS REDIS_IMAGE=redis:7.0.15 'run remote/instances.sh conf'
+expect "Cluster 模式、Redis 6.2：拒绝" 1 "要 7.2 以上" with $TLS REDIS_IMAGE=redis:6.2 'run remote/instances.sh conf'
+diff -r "$TMP/before" "$TMP/data" >/dev/null 2>&1 && ok "这些情况下主机上什么都没动" || bad "被拒绝时不该动任何文件：$(diff -r "$TMP/before" "$TMP/data" | head -3)"
+rm -rf "$TMP/before"
+expect "Redis 7.2 可以" 0 "" with $TLS REDIS_IMAGE=redis:7.2.4 'run remote/instances.sh conf'
+expect "Redis 8 可以" 0 "" with $TLS REDIS_IMAGE=redis:8.0 'run remote/instances.sh conf'
+expect "镜像名看不出版本：提醒，不拦" 0 "看不出 Redis 的版本" with $TLS REDIS_IMAGE=registry.local/redis:prod 'run remote/instances.sh conf'
+
+base_env; export STANDALONE=true FAKE_STANDALONE=1 QIMEN_LAYOUT=single QIMEN_NODES="10.0.0.11 22 redis" QIMEN_COLLECT_TOPO="10.0.0.11 -"
+run remote/plan.sh >/dev/null 2>&1 || bad "准备单机版拓扑失败"; put_certs
+expect "单机版、老版本 Redis 也能开 TLS（没有重定向的问题）" 0 "7000: 已生成 redis.conf" with $TLS REDIS_IMAGE=redis:6.2 'run remote/instances.sh conf'
+grep -qx 'tls-port 8000' "$TMP/data/7000/conf/redis.conf" && ! grep -q '^cluster-' "$TMP/data/7000/conf/redis.conf" && ok "单机版：加密端口 8000，没有 Cluster 的配置" || bad "单机版的 TLS 配置不对"
+out=$(with $TLS 'run remote/info.sh' 2>&1)
+printf '%s' "$out" | grep -q "加密地址（TLS）" && printf '%s' "$out" | grep -q "10.0.0.11:8000" && ok "连接信息里带上加密地址" || bad "单机版的连接信息没有加密地址：${out}"
+out=$(run remote/info.sh 2>&1)
+printf '%s' "$out" | grep -q "加密地址" && bad "没开 TLS 时不该显示加密地址" || ok "没开 TLS：连接信息里没有加密地址"
+
+planned
+out=$(with $TLS 'run remote/info.sh' 2>&1)
+printf '%s' "$out" | grep -q "10.0.0.11:8000,10.0.0.12:8000,10.0.0.13:8000,10.0.0.12:8001,10.0.0.13:8001,10.0.0.11:8001" && printf '%s' "$out" | grep -q "10.0.0.11:7000,10.0.0.12:7000,10.0.0.13:7000" && ok "集群的连接信息：明文地址和加密地址各列一份" || bad "集群的连接信息不对：${out}"
+
+echo "== 加密端口：占用检查、保留、防火墙（tls-ports.sh） =="
+planned
+expect "没选证书：检查什么都不做" 0 "不开加密端口" run remote/tls-ports.sh check
+expect "没选证书：放行什么都不做" 0 "不开加密端口" run remote/tls-ports.sh open
+[ ! -s "$CALLS" ] && ok "没选证书时没有碰任何东西" || bad "没选证书时不该执行任何命令：$(cat "$CALLS")"
+# 假 ss：FAKE_LISTEN 里列的端口算有人在听
+cp "$BIN/ss" "$TMP/ss.saved" 2>/dev/null || true
+printf '#!/bin/bash\nfor p in ${FAKE_LISTEN:-}; do case "$*" in *":$p") echo "LISTEN 0 128 *:$p"; esac; done\n' >"$BIN/ss"; chmod +x "$BIN/ss"
+expect "加密端口都空着" 0 "加密端口都空着：8000 8001" with $TLS 'run remote/tls-ports.sh check'
+expect "本集群自己的实例在跑：加密端口是它占的（改配置重启的场景），不算" 0 "加密端口都空着" with $TLS FAKE_LISTEN=8001 'run remote/tls-ports.sh check'
+rm -f "$STATE/c/rc-7001"
+expect "实例没在跑、加密端口却有人在听：是别的程序，拦住" 1 "加密端口已被别的程序占用：8001" with $TLS FAKE_LISTEN=8001 'run remote/tls-ports.sh check'
+expect "别的端口有人在听不相干" 0 "加密端口都空着" with $TLS FAKE_LISTEN=8002 'run remote/tls-ports.sh check'
+echo running >"$STATE/c/rc-7001"
+expect "起始端口改过之后算不出来：说明原因" 1 "算不出它的加密端口" with $TLS BASE_PORT=7500 'run remote/tls-ports.sh check'
+expect "超出范围" 1 "超出范围" with $TLS TLS_BASE_PORT=65535 'run remote/tls-ports.sh check'
+expect "不认识的用法" 1 "只认 check / open" with $TLS 'run remote/tls-ports.sh nope'
+grep -q 'sysctl\|firewall-cmd\|ufw' "$CALLS" && bad "检查不该改任何东西" || ok "检查只读"
+if [ -f "$TMP/ss.saved" ]; then cp "$TMP/ss.saved" "$BIN/ss"; else rm -f "$BIN/ss"; fi
+
+# open：保留端口要和文件里已有的、内核当前的合并；防火墙只对集群主机和允许的网段开放
+FB="$TMP/fwbin"; mkdir -p "$FB" "$TMP/root/etc/sysctl.d"
+printf '#!/bin/bash\necho "sysctl $*" >>"$CALLS"\nif [ "$1" = -n ]; then echo "${FAKE_KERNEL_RESERVED:-}"; fi\nexit 0\n' >"$FB/sysctl"
+printf '#!/bin/bash\necho "systemctl $*" >>"$CALLS"\n[ "$1" = is-active ] && [ -n "${FAKE_FIREWALLD:-}" ]\n' >"$FB/systemctl"
+printf '#!/bin/bash\necho "firewall-cmd $*" >>"$CALLS"\nexit 0\n' >"$FB/firewall-cmd"
+chmod +x "$FB"/*
+planned
+echo "net.ipv4.ip_local_reserved_ports = 20000-20399,7000" >"$TMP/root/etc/sysctl.d/99-zz-reserved-ports.conf"
+expect "保留并放行加密端口" 0 "加密端口已加进保留端口：8000 8001" with $TLS "PATH=$FB:$PATH" QIMEN_TEST_ROOT="$TMP/root" FAKE_KERNEL_RESERVED=9100 FAKE_FIREWALLD=1 ALLOW_CIDR=192.168.0.0/16 'run remote/tls-ports.sh open'
+[ "$(sed -n 's/^net.ipv4.ip_local_reserved_ports = //p' "$TMP/root/etc/sysctl.d/99-zz-reserved-ports.conf")" = "20000-20399,7000,8000,8001,9100" ] \
+  && ok "保留端口是合并进去的：别的工具写的（20000-20399）、内核当前的（9100）都还在" || bad "保留端口被覆盖了：$(cat "$TMP/root/etc/sysctl.d/99-zz-reserved-ports.conf")"
+grep -q 'source address=10.0.0.12 port port=8000 protocol=tcp accept' "$CALLS" && grep -q 'source address=192.168.0.0/16 port port=8001 protocol=tcp accept' "$CALLS" && grep -q 'firewall-cmd -q --reload' "$CALLS" \
+  && ok "防火墙：加密端口对集群主机和「允许访问的客户端网段」开放" || bad "防火墙规则不对：$(grep firewall-cmd "$CALLS" | head -3)"
+grep -q 'port port=8000 protocol=tcp accept' "$CALLS" && ! grep -q 'firewall-cmd.*--add-port' "$CALLS" && ok "不是对所有来源开放" || bad "加密端口被开给了所有来源"
+: >"$CALLS"
+expect "防火墙没在运行：只管保留端口" 0 "未检测到启用的 firewalld/ufw" with $TLS "PATH=$FB:$PATH" QIMEN_TEST_ROOT="$TMP/root" 'run remote/tls-ports.sh open'
+expect "关了内核调优和防火墙管理：两样都不碰" 0 "" with $TLS "PATH=$FB:$PATH" QIMEN_TEST_ROOT="$TMP/root" OS_TUNE=false FIREWALL_MANAGE=false FAKE_FIREWALLD=1 ': >"$CALLS"; run remote/tls-ports.sh open'
+grep -q 'sysctl\|firewall-cmd' "$CALLS" && bad "关了开关还去改：$(cat "$CALLS")" || ok "开关关着时什么都不改"
+
+echo "== 用真的 redis-server 验证：我们生成的 TLS 配置它认不认、加密连接通不通 =="
+if command -v redis-server >/dev/null 2>&1 && command -v redis-cli >/dev/null 2>&1 && command -v openssl >/dev/null 2>&1; then
+  base_env; export STANDALONE=true FAKE_STANDALONE=1 QIMEN_LAYOUT=single QIMEN_NODES="10.0.0.11 22 redis" QIMEN_COLLECT_TOPO="10.0.0.11 -"
+  run remote/plan.sh >/dev/null 2>&1 || bad "准备单机版拓扑失败"
+  mkdir -p "$TMP/data/.certs/cert" "$TMP/data/.certs/key"
+  # 证书里要写上 127.0.0.1（新版 redis-cli 会核对名字）；用配置文件写 SAN，新老 openssl 都认
+  printf '[req]\ndistinguished_name=dn\nx509_extensions=ext\nprompt=no\n[dn]\nCN=127.0.0.1\n[ext]\nsubjectAltName=IP:127.0.0.1\n' >"$TMP/real.cnf"
+  openssl req -x509 -newkey rsa:2048 -nodes -keyout "$TMP/data/.certs/key/real.key" -out "$TMP/data/.certs/cert/real.crt" -days 2 -config "$TMP/real.cnf" >/dev/null 2>&1
+  if with TLS_CERT=real.crt TLS_KEY=real.key 'run remote/instances.sh conf' >/dev/null 2>&1; then
+    R="$TMP/real"; mkdir -p "$R"
+    # 找两个空着的高位端口（进程号取模，避开常用的）
+    rp=$((42000 + $$ % 2000)); rtp=$((rp + 1))
+    # 只换掉在开发机上没法用的东西：容器里的路径、内网地址、端口；TLS 的几行原样保留
+    sed -e "s#/usr/local/etc/redis/tls#$TMP/data/7000/conf/tls#g" -e "s#^bind .*#bind 127.0.0.1#" -e "s#^port 7000\$#port $rp#" -e "s#^tls-port 8000\$#tls-port $rtp#" \
+        -e "s#^dir /data\$#dir $R#" -e '/^io-threads/d' -e '/^jemalloc-bg-thread/d' -e '/^activedefrag/d' -e '/^active-defrag/d' "$TMP/data/7000/conf/redis.conf" >"$R/redis.conf"
+    printf 'daemonize yes\npidfile %s/redis.pid\nlogfile %s/redis.log\n' "$R" "$R" >>"$R/redis.conf"
+    [ "$(grep -c '^tls-' "$R/redis.conf")" = 5 ] && ok "交给真 Redis 的配置里，TLS 的 5 行是我们生成的原样（只换了路径和端口）" || bad "TLS 的行数不对：$(grep '^tls-' "$R/redis.conf" | tr '\n' ';')"
+    if redis-server "$R/redis.conf" >/dev/null 2>&1; then
+      i=0; while [ $i -lt 30 ] && ! REDISCLI_AUTH=$PW redis-cli -p "$rp" ping >/dev/null 2>&1; do i=$((i + 1)); sleep 0.2; done
+      [ "$(REDISCLI_AUTH=$PW redis-cli --tls --cacert "$TMP/data/.certs/cert/real.crt" -p "$rtp" ping 2>&1)" = PONG ] && ok "真 Redis 接受了这份配置；加密端口上 TLS 握手成功、能执行命令" || bad "加密连接不通：$(REDISCLI_AUTH=$PW redis-cli --tls --cacert "$TMP/data/.certs/cert/real.crt" -p "$rtp" ping 2>&1 | head -2)；日志：$(tail -3 "$R/redis.log" 2>/dev/null)"
+      [ "$(REDISCLI_AUTH=$PW redis-cli -p "$rp" ping 2>&1)" = PONG ] && ok "原来不加密的端口照常能用" || bad "不加密的端口不通了"
+      out=$(REDISCLI_AUTH=$PW redis-cli -p "$rtp" ping 2>&1 | head -1)
+      [ "$out" != PONG ] && ok "不开 TLS 的客户端连不上加密端口" || bad "加密端口居然接受了明文连接"
+      REDISCLI_AUTH=$PW redis-cli --tls --cacert "$TMP/data/.certs/cert/real.crt" -p "$rtp" set qimen:tls ok >/dev/null 2>&1
+      [ "$(REDISCLI_AUTH=$PW redis-cli -p "$rp" get qimen:tls 2>&1)" = ok ] && ok "加密端口写进去的数据，从原来的端口读得到（是同一个实例）" || bad "两个端口读到的不一样"
+      # 一定要收干净：按 pid 文件结束它，再确认没有留下
+      pid=$(cat "$R/redis.pid" 2>/dev/null)
+      REDISCLI_AUTH=$PW redis-cli -p "$rp" shutdown nosave >/dev/null 2>&1 || true
+      i=0; while [ $i -lt 50 ] && [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; do i=$((i + 1)); sleep 0.2; done
+      if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then kill -9 "$pid" 2>/dev/null; bad "测试用的 redis-server 没有正常退出（已强杀）"; else ok "测试用的 redis-server 已经收干净"; fi
+    else
+      bad "真的 redis-server 不接受我们生成的配置：$(tail -3 "$R/redis.log" 2>/dev/null)"
+    fi
+  else
+    bad "生成带 TLS 的配置失败"
+  fi
+else
+  echo "  [跳过] 本机没有 redis-server / redis-cli / openssl，真 Redis 的验证没有跑"
+fi
 
 echo
 if [ "$failn" -eq 0 ]; then

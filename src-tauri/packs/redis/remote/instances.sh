@@ -21,6 +21,17 @@ case "$DATA_DIR" in *" "*) die "数据目录不能含空格" ;; esac
 DATA_DIR=${DATA_DIR%/}
 [ -n "$DATA_DIR" ] || die "数据目录不能是 /"
 
+# ---- TLS（客户端加密接入）：用户自己提供证书。选了证书 = 每个实例另开一个加密端口，原来的端口照常用 ----
+# 加密端口 = TLS 起始端口 +（实例端口 − 起始端口）。集群内部通信、复制、本包的管理脚本都还走原来的端口，不受影响。
+: "${TLS_CERT:=}" "${TLS_KEY:=}" "${TLS_CA:=}" "${TLS_VERIFY_PEER:=false}" "${TLS_BASE_PORT:=8000}"
+TLS_ON=0
+if [ -n "$TLS_CERT" ]; then TLS_ON=1; fi
+tls_port_of() {
+  local p=$1
+  [ "$p" -ge "$BASE_PORT" ] || die "实例端口 ${p} 比起始端口 ${BASE_PORT} 还小（装好之后改过起始端口？），算不出它的加密端口"
+  echo $((TLS_BASE_PORT + p - BASE_PORT))
+}
+
 # ---- 主机清单（每行「集群内地址 SSH端口 角色」，顺序就是规划拓扑时的主机顺序）----
 HOSTS=()
 while read -r _h _rest; do
@@ -471,6 +482,45 @@ finish_conf() {
   mv -f "$1.sa" "$1"
 }
 
+# tls_conf <redis.conf> <实例端口>：选了证书时在配置末尾加上 TLS 的几行；没选就什么都不加
+tls_conf() {
+  [ "$TLS_ON" = 1 ] || return 0
+  local f=$1 tp auth=no
+  tp=$(tls_port_of "$2")
+  if is_yes "$TLS_VERIFY_PEER"; then auth=yes; fi
+  ( umask 077
+    {
+      echo
+      echo "# ---------------- TLS（客户端加密接入） ----------------"
+      echo "# 另开一个加密端口；上面的 port 照常用（集群内部通信、复制都还走它）"
+      echo "tls-port $tp"
+      echo "tls-cert-file /usr/local/etc/redis/tls/node.crt"
+      echo "tls-key-file /usr/local/etc/redis/tls/node.key"
+      if [ -n "$TLS_CA" ]; then echo "tls-ca-cert-file /usr/local/etc/redis/tls/ca.crt"; fi
+      echo "tls-auth-clients $auth"
+      echo 'tls-protocols "TLSv1.2 TLSv1.3"'
+    } >>"$f" ) || die "写 TLS 配置失败：$f"
+}
+# tls_files <实例的 conf 目录>：把用户的文件按固定名字放进去（没选证书时把以前放的清掉）
+tls_files() {
+  local dest=$1/tls src="$DATA_DIR/.certs"
+  if [ "$TLS_ON" != 1 ]; then rm -rf "$dest"; return 0; fi
+  rm -rf "$dest.tmp"
+  mkdir -p "$dest.tmp"
+  ( umask 077
+    cat "$src/cert/$TLS_CERT" >"$dest.tmp/node.crt"
+    cat "$src/key/$TLS_KEY" >"$dest.tmp/node.key"
+    if [ -n "$TLS_CA" ]; then cat "$src/ca/$TLS_CA" >"$dest.tmp/ca.crt"; fi ) || die "放证书失败：$dest"
+  chown -R "$REDIS_UID:$REDIS_UID" "$dest.tmp"
+  chmod 700 "$dest.tmp"
+  # 证书换过了（redis.conf 可能一个字都没变）：也要重启才生效
+  if [ -d "$dest" ] && ! { cmp -s "$dest/node.crt" "$dest.tmp/node.crt" && cmp -s "$dest/node.key" "$dest.tmp/node.key"; }; then
+    echo "${dest%/conf/tls}：证书换成新的了，执行「滚动重启」生效"
+  fi
+  rm -rf "$dest"
+  mv "$dest.tmp" "$dest"
+}
+
 mode=${1:-up}
 case "$mode" in up|conf) ;; *) die "instances.sh：只认 up / conf" ;; esac
 h=$QIMEN_NODE_HOST
@@ -484,8 +534,40 @@ if [ -n "${QIMEN_RENDER_ONLY:-}" ]; then
   for p in $ports; do
     render_conf "$h" "$p" "$QIMEN_RENDER_ONLY/${h}_${p}.conf"
     finish_conf "$QIMEN_RENDER_ONLY/${h}_${p}.conf"
+    tls_conf "$QIMEN_RENDER_ONLY/${h}_${p}.conf" "$p"
   done
   exit 0
+fi
+
+# ---- TLS：动任何东西之前先看清楚 ----
+if [ "$TLS_ON" = 1 ]; then
+  [ -n "$TLS_KEY" ] || die "选了 TLS 证书却没有选私钥：两样要一起选"
+  if is_yes "$TLS_VERIFY_PEER" && [ -z "$TLS_CA" ]; then die "打开了「要求客户端证书」，就必须选 CA 证书"; fi
+  case "$TLS_BASE_PORT" in '' | *[!0-9]*) die "TLS 起始端口要填数字" ;; esac
+  { [ -s "$DATA_DIR/.certs/cert/$TLS_CERT" ] && [ -s "$DATA_DIR/.certs/key/$TLS_KEY" ]; } || die "这台主机上找不到传上来的证书或私钥（$DATA_DIR/.certs）"
+  if [ -n "$TLS_CA" ] && [ ! -s "$DATA_DIR/.certs/ca/$TLS_CA" ]; then die "这台主机上找不到传上来的 CA 证书（$DATA_DIR/.certs/ca）"; fi
+  # 加密端口不能和这台主机上任何实例的端口、集群总线端口（端口 + 10000）撞
+  for p in $ports; do
+    tp=$(tls_port_of "$p")
+    [ "$tp" -le 65535 ] || die "实例 ${p} 的加密端口算出来是 ${tp}，超出范围了：把「TLS 起始端口」调小"
+    for q in $ports; do
+      if [ "$tp" = "$q" ] || [ "$tp" = "$((q + 10000))" ]; then die "实例 ${p} 的加密端口 ${tp} 和实例 ${q} 的端口（或它的集群总线端口）撞了：换一个「TLS 起始端口」"; fi
+    done
+  done
+  # Cluster 模式下「明文端口和加密端口并存」要 Redis 7.2 以上：更早的版本会把加密客户端引到明文端口上去
+  if [ "$SA" != 1 ]; then
+    ver=${REDIS_IMAGE##*:}
+    case "$ver" in
+      [0-9]*.[0-9]*)
+        maj=${ver%%.*}; rest=${ver#*.}; min=${rest%%[!0-9]*}
+        if [ "$maj" -lt 7 ] || { [ "$maj" -eq 7 ] && [ "${min:-0}" -lt 2 ]; }; then
+          die "镜像 ${REDIS_IMAGE} 是 Redis ${maj}.${min:-0}：Cluster 模式下同时开明文和加密两个端口要 7.2 以上（更早的版本会把加密客户端引到明文端口）。请换新一点的镜像，或者不开 TLS"
+        fi ;;
+      *) echo "[WARN] 从镜像名 ${REDIS_IMAGE} 看不出 Redis 的版本：Cluster 模式下开 TLS 要 7.2 以上，请自己确认" ;;
+    esac
+  fi
+elif [ -n "$TLS_KEY" ] || [ -n "$TLS_CA" ]; then
+  die "选了私钥或 CA 证书，却没有选 TLS 证书"
 fi
 
 if [ "$mode" = up ] && ! docker image inspect "$REDIS_IMAGE" >/dev/null 2>&1; then
@@ -510,6 +592,7 @@ for p in $ports; do
   tmpf="$d/conf/redis.conf.tmp"
   render_conf "$h" "$p" "$tmpf"
   finish_conf "$tmpf"
+  tls_conf "$tmpf" "$p"
   mm=$(sed -n 's/^maxmemory \([0-9]*\)mb$/\1/p' "$tmpf")
   lim=$(node_mem_limit_mb "$mm")
   if [ ! -f "$d/conf/redis.conf" ]; then changed=new
@@ -518,6 +601,7 @@ for p in $ports; do
   chmod 600 "$tmpf"; chown "$REDIS_UID:$REDIS_UID" "$tmpf"
   mv -f "$tmpf" "$d/conf/redis.conf"
   chown "$REDIS_UID:$REDIS_UID" "$d/data" "$d/conf"; chmod 700 "$d/data" "$d/conf"
+  tls_files "$d/conf"
 
   if [ "$mode" = conf ]; then
     case $changed in

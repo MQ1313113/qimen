@@ -82,5 +82,28 @@ for name in DEFAULT_PASSWORD APP_PASSWORD RO_PASSWORD INTERSERVER_PASSWORD CLUST
   case "$val" in *[[:space:]\<\>\&\"\']*) bad "$name 不能包含空白或 < > & \" ' 字符" ;; esac
 done
 
+# TLS：证书和私钥要一起选；入口和 ClickHouse 同机时加密的两对端口要错开
+is_on() { case "${1:-}" in yes | y | true | 1) return 0 ;; esac; return 1; }
+if [ -n "${TLS_CERT:-}" ] && [ -z "${TLS_KEY:-}" ]; then bad "选了 TLS 证书却没有选私钥：两样要一起选"; fi
+if [ -z "${TLS_CERT:-}" ] && { [ -n "${TLS_KEY:-}" ] || [ -n "${TLS_CA:-}" ]; }; then bad "选了私钥或 CA 证书，却没有选 TLS 证书"; fi
+if is_on "${TLS_VERIFY_PEER:-false}"; then
+  [ -n "${TLS_CERT:-}" ] || bad "打开了「要求客户端证书」，但没有选 TLS 证书"
+  [ -n "${TLS_CA:-}" ] || bad "打开了「要求客户端证书」，就必须选 CA 证书"
+fi
+if [ -n "${TLS_CERT:-}" ]; then
+  tls_ports="${CH_HTTPS_PORT:-8443} ${CH_TCP_SECURE_PORT:-9440}"
+  for p in $tls_ports; do
+    for q in "${CH_HTTP_PORT:-}" "${CH_TCP_PORT:-}" "${CH_INTERSERVER_PORT:-}" "${CH_METRICS_PORT:-}" "${KEEPER_PORT:-}" "${KEEPER_RAFT_PORT:-}" "${KEEPER_METRICS_PORT:-}"; do
+      if [ "$p" = "$q" ]; then bad "TLS 的端口 ${p} 和别的端口重复了"; fi
+    done
+  done
+  if [ "${CH_HTTPS_PORT:-8443}" = "${CH_TCP_SECURE_PORT:-9440}" ]; then bad "HTTPS 端口和 Native 安全端口不能相同"; fi
+  # 入口和 ClickHouse 放在同一台服务器上（不是单机集群那种各有各的地址）时，两边不能抢同一个端口
+  if [ "${QIMEN_LAYOUT:-}" != local ] && printf '%s\n' "${QIMEN_NODES:-}" | awk '$3 ~ /(^|,)ch(,|$)/ && $3 ~ /(^|,)proxy(,|$)/ { hit = 1 } END { exit hit ? 0 : 1 }'; then
+    if [ "${PROXY_HTTPS_PORT:-8443}" = "${CH_HTTPS_PORT:-8443}" ]; then bad "入口和 ClickHouse 在同一台服务器上：入口 HTTPS 端口不能和 ClickHouse HTTPS 端口相同（${CH_HTTPS_PORT:-8443}）"; fi
+    if [ "${PROXY_TCP_SECURE_PORT:-9440}" = "${CH_TCP_SECURE_PORT:-9440}" ]; then bad "入口和 ClickHouse 在同一台服务器上：入口 Native 安全端口不能和 ClickHouse 的相同（${CH_TCP_SECURE_PORT:-9440}）"; fi
+  fi
+fi
+
 [ $errs -eq 0 ] || die "节点清单或参数校验没有通过，请按上面的提示修改"
 echo "校验通过：${NODE_COUNT} 台节点；分片 $(for i in $(idx_with_role ch); do echo "${N_SHARD[$i]}"; done | sort -n | uniq | tr '\n' ' ')；keeper ${kcount} 台；proxy ${pcount} 台${VIP:+；VIP ${VIP}}"

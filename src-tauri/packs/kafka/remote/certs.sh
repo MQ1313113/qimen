@@ -2,6 +2,7 @@
 # 在每台要用证书的节点上以 root 执行（只读）：检查刚传上来的 TLS 证书能不能用。
 # 这个脚本在支持 TLS 的几个包（EMQX / RabbitMQ）里内容相同，改动时一起改。
 # 证书是用户自己提供的（证书、私钥，可选的 CA），由引擎传到 <部署目录>/.certs/{cert,key,ca}/ 下，文件名不变。
+# 用法：certs.sh [证书所在的目录]   不给就是 <部署目录>/.certs（没有部署目录的包，如 Redis，自己指定）
 # 这里只检查，不改任何东西；有问题在动配置之前就说出来——带着一张用不了的证书重启，TLS 端口会起不来。
 set -euo pipefail
 die() { echo "$*" >&2; exit 1; }
@@ -16,8 +17,13 @@ if [ -z "${TLS_CERT:-}" ]; then
 fi
 [ -n "${TLS_KEY:-}" ] || die "选了证书却没有选私钥：证书和私钥要一起选"
 if is_yes "${TLS_VERIFY_PEER:-false}" && [ -z "${TLS_CA:-}" ]; then die "打开了「要求客户端证书」，就必须选 CA 证书（用它来验客户端的证书）"; fi
-case "${BASE_DIR:-}" in /?*) ;; *) die "部署目录必须是绝对路径" ;; esac
-D=${BASE_DIR%/}/.certs
+D=${1:-}
+if [ -z "$D" ]; then
+  case "${BASE_DIR:-}" in /?*) ;; *) die "部署目录必须是绝对路径" ;; esac
+  D=${BASE_DIR%/}/.certs
+fi
+case "$D" in /?*) ;; *) die "证书目录必须是绝对路径" ;; esac
+D=${D%/}
 cert=$D/cert/$TLS_CERT
 key=$D/key/$TLS_KEY
 ca=""

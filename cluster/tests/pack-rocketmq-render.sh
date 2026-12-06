@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # 离线比对：新的节点侧渲染（src-tauri/packs/rocketmq/remote/render.sh）和原来控制机上的渲染
 # （cluster/mq-cluster 的 ./mq.sh rocketmq render）对同一份配置生成的每个文件必须一致。
-# 不连任何主机。TLS 不在比对范围内（新包这一版不支持）。
+# 不连任何主机。带 TLS 证书的也比（接入方式 permissive）。
 #
 # 用法：/bin/bash cluster/tests/pack-rocketmq-render.sh
 set -uo pipefail
@@ -28,7 +28,8 @@ TZ_NAME=Asia/Shanghai
 MEM_SHARE=$3
 SSH_USER=root
 SSH_KEY=""
-TLS_ENABLE=0
+TLS_ENABLE=${OLD_TLS:-0}
+RMQ_TLS_MODE=${OLD_TLS_MODE:-permissive}
 ADMIN_USER=rocketmq
 ADMIN_PASSWORD=Admin_Pass_12345
 APP_USER=app
@@ -85,8 +86,23 @@ compare() {
   while read -r host port roles a1; do
     [ -n "${host:-}" ] || continue
     n=$((n + 1))
+    # 带 TLS 的：旧工具在控制机上给每台节点签了证书；把它签的那几个文件当成「用户自己提供的」交给新渲染。
+    # 旧工具还会多文件一个 node.pem（私钥 + 证书链），RocketMQ 用不着，新的不生成
+    local tls_env=""
+    if [ "${OLD_TLS:-0}" = 1 ]; then
+      tls_env="TLS_CERT=我的证书.crt TLS_KEY=我的证书.key TLS_CA=root-ca.pem TLS_MODE=${OLD_TLS_MODE:-permissive}"
+      if [ -d "$build/$host/rocketmq/tls" ]; then
+        mkdir -p "$work/new/$host/.certs/cert" "$work/new/$host/.certs/key" "$work/new/$host/.certs/ca"
+        cp "$build/$host/rocketmq/tls/node.crt" "$work/new/$host/.certs/cert/我的证书.crt"
+        cp "$build/$host/rocketmq/tls/node.key" "$work/new/$host/.certs/key/我的证书.key"
+        cp "$build/$host/rocketmq/tls/ca.crt" "$work/new/$host/.certs/ca/root-ca.pem"
+        rm -f "$build/$host/rocketmq/tls/node.pem"
+      fi
+    fi
     ( set -a; . "$work/rocketmq.conf"; set +a
-      unset NODES
+      unset NODES TLS_ENABLE
+      # shellcheck disable=SC2086
+      if [ -n "$tls_env" ]; then export $tls_env; fi
       if [ "$metrics" = 1 ]; then METRICS_ENABLE=true; else METRICS_ENABLE=false; fi
       export METRICS_ENABLE
       QIMEN_NODES="$table" QIMEN_NODE_HOST="$host" QIMEN_NODE_ROLES="$roles" \
@@ -131,6 +147,42 @@ compare "示例配置（两个 broker 组，角色混部）" 16 64 1 100 "" fals
 compare "角色全部分开、不带监控、与别的服务混部" 8 16 0 60 "" false 2 "$SPLIT"
 compare "单机全角色、手工指定堆、自动建 topic" 4 8 1 100 3072 true 1 "$SMALL"
 compare "小内存（堆取下限）" 2 4 1 100 "" false 1 "$EXAMPLE"
+
+# ---- 带 TLS 证书（接入方式 permissive：明文和加密都收，和原脚本一样） ----
+if command -v openssl >/dev/null 2>&1; then
+  echo "  （本机的 openssl：$(openssl version)）"
+  export OLD_TLS=1 OLD_TLS_MODE=permissive
+  compare "TLS：示例配置" 16 64 1 100 "" false 1 "$EXAMPLE"
+  compare "TLS：角色全部分开" 8 16 0 60 "" false 2 "$SPLIT"
+  f="$TMP/TLS：示例配置/new/10.0.0.31/.incoming"
+  grep -q '^tls.server.mode=permissive$' "$f/rocketmq/tls.properties" && grep -q '^tls.server.keyPath=/home/rocketmq/mq-conf/tls/node.key$' "$f/rocketmq/tls.properties" && grep -q '^tls.client.authServer=true$' "$f/rocketmq/tls.properties" \
+    && ok "TLS 的配置（tls.properties）：permissive，节点之间互相验证书" || bad "tls.properties 不对"
+  grep -q -- '-Dtls.config.file=/home/rocketmq/mq-conf/tls.properties -Dtls.enable=true' "$f/docker-compose.yml" && ok "三个 Java 服务都开了 TLS" || bad "服务的 JAVA_OPT 里没有 TLS"
+  [ "$(ls "$f/rocketmq/tls" | sort | tr '\n' ' ')" = "ca.crt node.crt node.key " ] && ok "证书三个文件都在（不再生成用不着的 node.pem）" || bad "证书文件不对：$(ls "$f/rocketmq/tls")"
+  # 权限要在刚渲染出来的文件上看（上面比对时文件被重写过一遍，权限会变）
+  pc="$TMP/permcheck"; mkdir -p "$pc/.certs/cert" "$pc/.certs/key" "$pc/.certs/ca"
+  src="$TMP/TLS：示例配置/new/10.0.0.31/.certs"
+  cp "$src/cert/我的证书.crt" "$pc/.certs/cert/"; cp "$src/key/我的证书.key" "$pc/.certs/key/"; cp "$src/ca/root-ca.pem" "$pc/.certs/ca/"
+  ( set -a; . "$TMP/TLS：示例配置/rocketmq.conf"; set +a; unset NODES TLS_ENABLE
+    TLS_CERT=我的证书.crt TLS_KEY=我的证书.key TLS_CA=root-ca.pem TLS_MODE=permissive \
+    QIMEN_NODES="10.0.0.31 22 namesrv,broker broker-a" QIMEN_NODE_HOST=10.0.0.31 QIMEN_NODE_ROLES=namesrv,broker \
+    QIMEN_ASSUME_CPU=16 QIMEN_ASSUME_MEM_MB=65536 QIMEN_ALLOW_NONROOT=1 BASE_DIR="$pc" bash "$NEW" ) >/dev/null 2>&1
+  perm() { stat -f %Lp "$1" 2>/dev/null || stat -c %a "$1"; }
+  [ "$(perm "$pc/.incoming/rocketmq/tls/node.key")" = 600 ] && [ "$(perm "$pc/.incoming/rocketmq/tls/ca.crt")" = 644 ] && ok "私钥只有自己能读，CA 谁都能读" || bad "证书的权限不对"
+
+  export OLD_TLS_MODE=enforcing
+  compare "TLS enforcing：只接受加密" 8 16 1 100 "" false 1 "$EXAMPLE"
+  grep -q '^tls.server.mode=enforcing$' "$TMP/TLS enforcing：只接受加密/new/10.0.0.31/.incoming/rocketmq/tls.properties" && ok "enforcing：只接受加密连接" || bad "enforcing 的配置不对"
+  unset OLD_TLS OLD_TLS_MODE
+
+  work="$TMP/TLS：示例配置"
+  out=$( ( set -a; . "$work/rocketmq.conf"; set +a; unset NODES TLS_ENABLE
+    TLS_CERT=不存在.crt TLS_KEY=我的证书.key QIMEN_NODES="10.0.0.31 22 namesrv,broker broker-a" QIMEN_NODE_HOST=10.0.0.31 QIMEN_NODE_ROLES=namesrv,broker \
+    QIMEN_ASSUME_CPU=16 QIMEN_ASSUME_MEM_MB=65536 QIMEN_ALLOW_NONROOT=1 BASE_DIR="$work/new/10.0.0.31" bash "$NEW" ) 2>&1 ); rc=$?
+  [ "$rc" != 0 ] && printf '%s' "$out" | grep -q "找不到传上来的证书或私钥" && ok "证书没传上来：渲染失败并说明原因" || bad "证书没传上来时渲染没有拦住（退出码 ${rc}）：${out}"
+else
+  echo "  [跳过] 本机没有 openssl，带 TLS 的比对没有跑"
+fi
 
 echo
 if [ "$failn" -eq 0 ]; then

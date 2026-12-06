@@ -11,6 +11,8 @@ STAGE="$BASE_DIR/.incoming"
 [ -d "$STAGE" ] || die "找不到暂存目录 ${STAGE}（生成配置那一步没有成功？）"
 { [ -f "$STAGE/docker-compose.yml" ] && [ -f "$STAGE/.env" ]; } || die "暂存目录不完整（缺 docker-compose.yml 或 .env），部署目录未改动"
 chmod 700 "$BASE_DIR"
+# 这次的配置里没有证书（TLS 关掉了）：以前放进去的证书和私钥不留着
+if [ ! -d "$STAGE/rocketmq/tls" ]; then rm -rf "$BASE_DIR/rocketmq/tls"; fi
 tar -C "$STAGE" -cf - . | tar -C "$BASE_DIR" -xf - --no-same-owner
 chmod 600 "$BASE_DIR/.env"
 for d in "$BASE_DIR"/*/; do
