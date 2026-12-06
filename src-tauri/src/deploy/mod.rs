@@ -484,7 +484,9 @@ pub fn preset_nodes(layout: &Layout, base: &Node, params: &[(String, String)]) -
             if host.is_empty() || host.chars().any(|c| c.is_whitespace()) {
                 return Err(AppError::Invalid(format!("「{}」第 {k} 个节点的地址不能为空，也不能含空白", layout.label)));
             }
-            let overrides = p.params.iter().map(|(key, v)| Ok((key.clone(), substitute(v, params)?))).collect::<AppResult<Vec<_>>>()?;
+            let mut overrides = p.params.iter().map(|(key, v)| Ok((key.clone(), substitute(v, params)?))).collect::<AppResult<Vec<_>>>()?;
+            // 节点所在的服务器的地址：单机集群里节点自己的地址是内部的，要对外通告时（Kafka 给外面的客户端用的监听）得用这个
+            overrides.push(("QIMEN_SERVER_HOST".to_string(), base.host.clone()));
             Ok(Node {
                 id: if many { format!("{}#{k}", base.id) } else { base.id.clone() },
                 name: if many { format!("{} #{k}", base.name) } else { base.name.clone() },

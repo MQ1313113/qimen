@@ -21,7 +21,7 @@ first_rabbit() { local i; for i in $(idx_with_role rabbit); do echo "${N_HOST[$i
 # 入口地址：VIP > 第一台 proxy > 空（没有入口）
 entry_host() { local i; if [ -n "${VIP:-}" ]; then echo "$VIP"; return 0; fi; for i in $(idx_with_role proxy); do echo "${N_HOST[$i]}"; return 0; done; }
 # ---- 在本机的 rabbitmq 容器里执行管理命令（节点间用 Erlang cookie 认证，不需要账号密码）----
-rctl() { docker exec rabbitmq bash -c "$*"; }
+rctl() { docker exec "rabbitmq${QIMEN_SUFFIX:-}" bash -c "$*"; }
 # 从本机看，在线的集群节点数。docker exec 失败（容器不存在 / 没在运行）时返回非 0
 running_nodes() {
   local out
@@ -47,7 +47,7 @@ container_state() {
 }
 h=${QIMEN_NODE_HOST:?}
 echo "== ${h}（${QIMEN_NODE_ROLES:-}）=="
-docker ps -a --filter name='^rabbitmq' --format '  {{.Names}}：{{.Status}}' 2>/dev/null || echo "  Docker 不可用"
+docker ps -a --filter name="^rabbitmq.*${QIMEN_SUFFIX:-}\$" --format '  {{.Names}}：{{.Status}}' 2>/dev/null || echo "  Docker 不可用"
 if my_role proxy && [ -n "${VIP:-}" ]; then
   if ip -o addr 2>/dev/null | grep -qw "$VIP"; then echo "  VIP：${VIP} 现在在这台机器上"; else echo "  VIP：${VIP} 不在这台机器上"; fi
 fi

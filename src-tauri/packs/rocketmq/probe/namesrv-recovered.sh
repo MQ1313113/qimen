@@ -25,7 +25,7 @@ group_size() { local i n=0; for i in $(idx_with_role broker); do if [ "${N_A1[$i
 # ---- mqadmin：在本机的 RocketMQ 容器里以管理员身份执行（凭据是容器里的 tools.yml，不进命令行）----
 NS_ADDR=$(hosts_with_role namesrv "${NAMESRV_PORT:-9876}" ";")
 # 本机用哪个容器：有 broker 用 broker，其次 namesrv，再次 proxy
-rmq_container() { if my_role broker; then echo rmq-broker; elif my_role namesrv; then echo rmq-namesrv; else echo rmq-proxy; fi; }
+rmq_container() { if my_role broker; then echo "rmq-broker${QIMEN_SUFFIX:-}"; elif my_role namesrv; then echo "rmq-namesrv${QIMEN_SUFFIX:-}"; else echo "rmq-proxy${QIMEN_SUFFIX:-}"; fi; }
 # mqadmin 自己的退出码不可靠，调用方一律按输出判断；这里返回非 0 只表示「根本没跑起来」（容器不存在 / 没在运行）
 mqadmin() { docker exec "$(rmq_container)" bash -c "cd \$ROCKETMQ_HOME/bin && { ./mqadmin $* 2>&1 | grep -v -e '^OpenJDK' -e 'RocketMQLog:WARN'; true; }"; }
 # Controller 的 leader 地址（挨个问每台 namesrv，问到为止）。返回：0 并输出地址；1 还没有选出 leader；2 查不出来
@@ -67,7 +67,7 @@ container_state() {
   echo "容器 $1 状态 ${st}；日志在 ${DATA_DIR:-/data/rocketmq}/ 下的 logs-* 目录"
   return 1
 }
-container_state rmq-namesrv || exit $?
+container_state "rmq-namesrv${QIMEN_SUFFIX:-}" || exit $?
 controller_leader >/dev/null; rc=$?
 if [ $rc -eq 1 ]; then echo "Controller 还没有选出 leader"; fi
 if [ $rc -eq 2 ]; then echo "查询 Controller 失败"; fi

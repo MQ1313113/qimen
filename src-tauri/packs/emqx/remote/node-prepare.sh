@@ -52,6 +52,11 @@ if [ "$FROM_ENV" = 1 ]; then
   PEERS=$(printf '%s\n' "${QIMEN_NODES:-}" | awk 'NF { printf "%s ", $1 }')
   RESERVED_PORTS="${MQTT_PORT:-1883},${MQTTS_PORT:-8883},${WS_PORT:-8083},${WSS_PORT:-8084},${DASHBOARD_PORT:-18083},${LB_STATS_PORT:-8405},${DIST_PORT:-4370},${RPC_PORT:-5369},$base-$((base + 399))"
   if [ -n "${VIP:-}" ] && role_ lb; then KEEPALIVED=1; fi
+  # 单机集群：节点之间走内部网络，不用在服务器的防火墙上互相放行；对外只有入口映射出来的端口
+  if [ "${QIMEN_LAYOUT:-}" = local ]; then
+    PEER_PORTS="" PEERS="" PUBLIC_PORTS=""
+    if role_ lb; then PUBLIC_PORTS="$proto_ports ${DASHBOARD_PORT:-18083} ${LB_STATS_PORT:-8405}"; fi
+  fi
 fi
 
 H=$(hostname)

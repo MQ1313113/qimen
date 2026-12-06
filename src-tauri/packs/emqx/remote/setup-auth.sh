@@ -30,7 +30,7 @@ emqx_api() {
 header = \"Content-Type: application/json\"
 data-binary = \"$(printf '%s' "$body" | sed 's/\\/\\\\/g; s/"/\\"/g')\""
   fi
-  docker exec -i emqx curl -sS -m 15 -K - -X "$m" -w '\n%{http_code}' "http://$ip:${DASHBOARD_PORT:-18083}/api/v5$p" <<<"$cfg"
+  docker exec -i "emqx${QIMEN_SUFFIX:-}" curl -sS -m 15 -K - -X "$m" -w '\n%{http_code}' "http://$ip:${DASHBOARD_PORT:-18083}/api/v5$p" <<<"$cfg"
 }
 api_code() { printf '%s\n' "$1" | tail -n 1; }
 api_body() { printf '%s\n' "$1" | sed '$d'; }

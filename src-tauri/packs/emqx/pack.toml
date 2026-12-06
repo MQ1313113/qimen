@@ -70,6 +70,17 @@ required = true
 pattern = "[A-Za-z0-9._/:@-]+"
 
 [[param]]
+key = "LOCAL_SUBNET"
+label = "内部网段"
+group = "基础"
+type = "string"
+default = "172.30.72"
+required = true
+pattern = "[0-9]{1,3}\\.[0-9]{1,3}\\.[0-9]{1,3}"
+layouts = ["local"]
+hint = "单机集群里几个节点互相通信用的内部网段，写前三段（如 172.30.72）。和这台服务器上已有的网段撞了就换一个"
+
+[[param]]
 key = "IMAGE_TAR"
 label = "离线镜像包"
 group = "镜像"
@@ -416,6 +427,25 @@ script = "remote/node-prepare.sh"
 timeout = 1800
 
 [[step]]
+id = "local-net"
+label = "建好单机集群的内部网络"
+layouts = ["local"]
+single = true
+action = "run"
+script = "remote/local.sh"
+args = ["net"]
+timeout = 120
+
+[[step]]
+id = "localize"
+label = "把各节点安排到内部网络里（只有入口对外）"
+layouts = ["local"]
+action = "run"
+script = "remote/local.sh"
+args = ["compose", "lb:${MQTT_PORT}", "lb:${WS_PORT}", "lb:${DASHBOARD_PORT}", "lb:${LB_STATS_PORT}"]
+timeout = 120
+
+[[step]]
 id = "hw"
 label = "采集各节点硬件"
 action = "run"
@@ -677,13 +707,13 @@ timeout = 300
 [[command]]
 id = "install"
 label = "安装"
-steps = ["inventory", "check", "prepare", "hw", "render", "vip-check", "apply", "vip-install", "image-upload", "pull", "up-seed", "wait-seed", "up-emqx", "wait-emqx", "wait-cluster", "setup-auth", "up-lb", "vip-restart", "vip-release", "lb-settle"]
+steps = ["inventory", "check", "prepare", "local-net", "hw", "render", "localize", "vip-check", "apply", "vip-install", "image-upload", "pull", "up-seed", "wait-seed", "up-emqx", "wait-emqx", "wait-cluster", "setup-auth", "up-lb", "vip-restart", "vip-release", "lb-settle"]
 hint = "校验 → 检查 → 初始化 → 生成配置 → 分发 → 拉镜像 → 先起种子节点、再起其余节点 → 组建集群 → 建账号 → 启动入口"
 
 [[command]]
 id = "reconfigure"
 label = "更新配置"
-steps = ["inventory", "hw", "render", "vip-check", "apply", "vip-install"]
+steps = ["inventory", "hw", "render", "localize", "vip-check", "apply", "vip-install"]
 hint = "改了参数或节点后用：重新生成并分发配置。要再点「滚动重启」才生效"
 
 [[command]]
@@ -736,6 +766,37 @@ label = "单节点"
 hint = "一台服务器、一个 EMQX 节点，客户端直连它。没有备份节点；适合开发、测试"
 [[layout.node]]
 roles = ["emqx"]
+
+[[layout]]
+id = "local"
+label = "单机集群"
+hint = "一台服务器上起 3 个 EMQX 节点 + 1 个入口（HAProxy）。对外只开入口的端口（MQTT、WebSocket、管理界面、状态页）。一个节点挂了不影响服务，但防不了整台机器出问题；连接容量按 3 个节点平分"
+[layout.params]
+VIP = ""
+[[layout.node]]
+roles = ["emqx"]
+address = "${LOCAL_SUBNET}.11"
+[layout.node.params]
+BASE_DIR = "${BASE_DIR}/n1"
+DATA_DIR = "${DATA_DIR}/n1"
+[[layout.node]]
+roles = ["emqx"]
+address = "${LOCAL_SUBNET}.12"
+[layout.node.params]
+BASE_DIR = "${BASE_DIR}/n2"
+DATA_DIR = "${DATA_DIR}/n2"
+[[layout.node]]
+roles = ["emqx"]
+address = "${LOCAL_SUBNET}.13"
+[layout.node.params]
+BASE_DIR = "${BASE_DIR}/n3"
+DATA_DIR = "${DATA_DIR}/n3"
+[[layout.node]]
+roles = ["lb"]
+address = "${LOCAL_SUBNET}.14"
+[layout.node.params]
+BASE_DIR = "${BASE_DIR}/n4"
+DATA_DIR = "${DATA_DIR}/n4"
 
 [[layout]]
 id = "cluster"

@@ -879,7 +879,7 @@ async fn builtin_packs_reconfigure_through_the_engine() {
     // （包、部署方式、做完后应该有的文件）。节点的角色和字段、固定的参数都取自包里这种部署方式的预设——
     // 用户在界面上选「单节点」「单机集群」时用的就是它们
     type Case = (&'static str, &'static str, &'static [&'static str]);
-    let cases: [Case; 10] = [
+    let cases: [Case; 14] = [
         ("emqx", "single", &["emqx/emqx.conf", "emqx/api_keys.txt", "docker-compose.yml", ".env", ".hardware"]),
         ("kafka", "single", &["kafka/server.properties", "kafka/start.sh", "kafka/admin.properties", "kafka/jmx_prometheus_javaagent.jar", "docker-compose.yml", ".env"]),
         ("rocketmq", "single", &["rocketmq/namesrv.conf", "rocketmq/broker.conf", "rocketmq/rmq-proxy.json", "rocketmq/start.sh", "rocketmq/tools.yml", "dashboard/users.properties", "docker-compose.yml", ".env"]),
@@ -887,6 +887,10 @@ async fn builtin_packs_reconfigure_through_the_engine() {
         ("clickhouse", "single", &["clickhouse/config.d/cluster.xml", "clickhouse/users.d/users.xml", "keeper/keeper_config.xml", "docker-compose.yml", ".env", "sql/smoke_test.sql"]),
         // 单机集群：四个节点各有各的部署目录（n1～n4）
         ("clickhouse", "local", &["n1/clickhouse/config.d/cluster.xml", "n1/keeper/keeper_config.xml", "n1/docker-compose.yml", "n2/clickhouse/config.d/cluster.xml", "n3/keeper/keeper_config.xml", "n3/docker-compose.yml", "n4/haproxy/haproxy.cfg", "n4/docker-compose.yml"]),
+        ("emqx", "local", &["n1/emqx/emqx.conf", "n3/emqx/emqx.conf", "n3/docker-compose.yml", "n4/haproxy/haproxy.cfg", "n4/docker-compose.yml"]),
+        ("rabbitmq", "local", &["n1/rabbitmq/rabbitmq.conf", "n3/rabbitmq/definitions.json", "n3/docker-compose.yml", "n4/haproxy/haproxy.cfg", "n4/docker-compose.yml"]),
+        ("rocketmq", "local", &["n1/rocketmq/namesrv.conf", "n1/rocketmq/broker.conf", "n2/rocketmq/broker.conf", "n3/rocketmq/rmq-proxy.json", "n3/dashboard/users.properties", "n3/docker-compose.yml"]),
+        ("kafka", "local", &["n1/kafka/server.properties", "n2/kafka/server.properties", "n3/kafka/server.properties", "n3/docker-compose.yml"]),
         // MySQL 的「重新计算配置」把结果写到每个实例目录的 my.cnf.new（数据目录下）
         ("mysql", "single", &["../data/3306/my.cnf.new"]),
         ("mysql", "local", &["../data/3306/my.cnf.new", "../data/3307/my.cnf.new", "../data/3308/my.cnf.new"]),
@@ -905,9 +909,11 @@ async fn builtin_packs_reconfigure_through_the_engine() {
         let base = work.path().join(id).join("deploy dir");
         std::fs::create_dir_all(&base).unwrap();
         if id == "kafka" {
-            // 监控用的 jar 平时由节点从网上下载；测试里先放好（脚本看到已有就不下载）
-            std::fs::create_dir_all(base.join(".cache")).unwrap();
-            std::fs::write(base.join(".cache/jmx_prometheus_javaagent-1.0.1.jar"), b"fake-jar").unwrap();
+            // 监控用的 jar 平时由节点从网上下载；测试里先放好（脚本看到已有就不下载）。单机集群时每个节点各有各的部署目录
+            for dir in if layout_id == "local" { vec!["n1/.cache", "n2/.cache", "n3/.cache"] } else { vec![".cache"] } {
+                std::fs::create_dir_all(base.join(dir)).unwrap();
+                std::fs::write(base.join(dir).join("jmx_prometheus_javaagent-1.0.1.jar"), b"fake-jar").unwrap();
+            }
         }
         // 参数：自动生成的密码填上，部署目录指到临时目录，其余全用清单里的默认值
         let mut input: BTreeMap<String, String> = BTreeMap::new();
@@ -1021,6 +1027,92 @@ async fn builtin_packs_reconfigure_through_the_engine() {
                 assert!(c4.contains("    ports:\n      - \"8123:8123\"\n      - \"9000:9000\"\n      - \"8405:8405\"\n"), "{c4}");
                 assert!(lines.iter().any(|l| l.contains("节点 172.30.71.14：容器名加后缀 -4；对外的端口（服务器端口:节点端口）：8123:8123 9000:9000 8405:8405")), "{lines:?}");
                 assert!(lines.iter().any(|l| l.contains("节点 172.30.71.13：容器名加后缀 -3；不对外开端口")), "{lines:?}");
+            }
+            // ---- 四个包的单机集群：各节点的配置里是内部地址，compose 改成了共用网络，只有入口对外 ----
+            _ if layout_id == "local" && ["emqx", "rabbitmq", "rocketmq", "kafka"].contains(&id) => {
+                let read = |rel: &str| std::fs::read_to_string(base.join(rel)).unwrap_or_else(|e| panic!("{id} {rel}：{e}"));
+                let net = match id {
+                    "emqx" => "172.30.72",
+                    "kafka" => "172.30.73",
+                    "rocketmq" => "172.30.74",
+                    _ => "172.30.75",
+                };
+                // 每个节点的 compose：共用网络、容器名带后缀、项目名带序号且只有一个
+                let last = layout.nodes.len();
+                for k in 1..=last {
+                    let c = read(&format!("n{k}/docker-compose.yml"));
+                    assert!(c.contains("  network_mode: \"service:net\"\n  depends_on: [net]\n") && !c.contains("network_mode: host"), "{id} n{k}：\n{c}");
+                    assert!(c.contains(&format!("        ipv4_address: {net}.1{k}\n")) && c.contains(&format!("    name: qimen-{}\n", net.replace('.', "-"))), "{id} n{k}：\n{c}");
+                    assert_eq!(c.lines().filter(|l| l.starts_with("name: ")).count(), 1, "{id} n{k}：项目名只能有一个\n{c}");
+                    assert!(c.lines().any(|l| l.starts_with("name: ") && l.ends_with(&format!("-{k}"))), "{id} n{k}：\n{c}");
+                    for l in c.lines().filter(|l| l.trim_start().starts_with("container_name: ")) {
+                        assert!(l.ends_with(&format!("-{k}")), "{id} n{k} 的容器名没有带后缀：{l}");
+                    }
+                }
+                let ports_of = |k: usize| -> Vec<String> {
+                    let c = read(&format!("n{k}/docker-compose.yml"));
+                    c.lines().filter_map(|l| l.trim().strip_prefix("- \"").and_then(|x| x.strip_suffix('"')).filter(|x| x.split(':').all(|p| p.parse::<u16>().is_ok())).map(str::to_string)).collect()
+                };
+                match id {
+                    "emqx" => {
+                        // 三个节点互为种子，节点名用内部地址；16GB / 8 核三个节点平分
+                        let conf = read("n2/emqx/emqx.conf");
+                        assert!(conf.contains("name = \"emqx@172.30.72.12\"") && conf.contains("emqx@172.30.72.11") && conf.contains("emqx@172.30.72.13"), "{}", &conf[..600.min(conf.len())]);
+                        assert!(conf.contains("（2核 5GB，"), "硬件应该按 3 个节点平分：{}", &conf[..300.min(conf.len())]);
+                        let ha = read("n4/haproxy/haproxy.cfg");
+                        for ip in ["172.30.72.11", "172.30.72.12", "172.30.72.13"] {
+                            assert!(ha.contains(ip), "入口的后端里缺 {ip}");
+                        }
+                        // 对外只有入口：MQTT、WebSocket、管理界面、状态页
+                        assert_eq!(ports_of(4), ["1883:1883", "8083:8083", "18083:18083", "8405:8405"]);
+                        assert!((1..=3).all(|k| ports_of(k).is_empty()));
+                    }
+                    "rabbitmq" => {
+                        let conf = read("n3/rabbitmq/rabbitmq.conf");
+                        for (i, ip) in ["172.30.75.11", "172.30.75.12", "172.30.75.13"].iter().enumerate() {
+                            assert!(conf.contains(&format!("cluster_formation.classic_config.nodes.{} = rabbit@{ip}", i + 1)), "{conf}");
+                        }
+                        // 三个节点：仲裁队列 3 副本；内存告警线按 16GB ÷ 3 的 60% 算
+                        assert!(conf.contains("target_group_size = 3") && conf.contains("vm_memory_high_watermark.absolute = 3276MB"), "{conf}");
+                        // 三个节点算出来的账号定义文件完全一样（盐是从 Cookie 和密码派生的）
+                        assert_eq!(read("n1/rabbitmq/definitions.json"), read("n3/rabbitmq/definitions.json"));
+                        // 每个节点的 Cookie 在各自的数据目录里
+                        for k in 1..=3 {
+                            assert_eq!(std::fs::read_to_string(data.join(format!("n{k}/data/.erlang.cookie"))).unwrap(), *input.get("ERLANG_COOKIE").unwrap());
+                        }
+                        assert_eq!(ports_of(4), ["5672:5672", "15672:15672", "8405:8405"]);
+                        assert!((1..=3).all(|k| ports_of(k).is_empty()));
+                    }
+                    "rocketmq" => {
+                        let b1 = read("n1/rocketmq/broker.conf");
+                        let b2 = read("n2/rocketmq/broker.conf");
+                        // 两个 broker 同一个组，各用各的内部地址；三个 NameServer 都认识
+                        assert!(b1.contains("brokerName=broker-a") && b2.contains("brokerName=broker-a") && b1.contains("brokerIP1=172.30.74.11") && b2.contains("brokerIP1=172.30.74.12"), "{b1}");
+                        assert!(b1.contains("namesrvAddr=172.30.74.11:9876;172.30.74.12:9876;172.30.74.13:9876"), "{b1}");
+                        // 16GB 两个 broker 平分：每个按 8GB 算，堆取下限 2048
+                        assert!(b1.contains("堆 2048MB）"), "{b1}");
+                        assert!(!base.join("n3/rocketmq/broker.conf").exists());
+                        // 对外只有 Proxy 和管理界面（都在第 3 个节点上）
+                        assert_eq!(ports_of(3), ["8081:8081", "8082:8082", "8180:8180"]);
+                        assert!(ports_of(1).is_empty() && ports_of(2).is_empty());
+                    }
+                    _ => {
+                        for k in 1..=3usize {
+                            let conf = read(&format!("n{k}/kafka/server.properties"));
+                            let ext = 19091 + k;
+                            // 集群内用内部地址；另有一个给外面客户端的监听，通告的是服务器的地址和这个 broker 自己的对外端口
+                            assert!(conf.contains(&format!("node.id={k}\n")) && conf.contains("controller.quorum.voters=1@172.30.73.11:9093,2@172.30.73.12:9093,3@172.30.73.13:9093"), "{conf}");
+                            assert!(conf.contains(&format!("listeners=BROKER://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093,EXTERNAL://0.0.0.0:{ext}\n")), "{conf}");
+                            assert!(conf.contains(&format!("advertised.listeners=BROKER://172.30.73.1{k}:9092,EXTERNAL://10.0.0.11:{ext}\n")), "{conf}");
+                            assert!(conf.contains("listener.security.protocol.map=BROKER:SASL_PLAINTEXT,CONTROLLER:SASL_PLAINTEXT,EXTERNAL:SASL_PLAINTEXT\n"), "{conf}");
+                            assert!(conf.contains("listener.name.external.sasl.enabled.mechanisms=SCRAM-SHA-512\n") && conf.contains("listener.name.external.scram-sha-512.sasl.jaas.config="), "{conf}");
+                            // 三个 broker：副本数 3；16GB 三个平分
+                            assert!(conf.contains("default.replication.factor=3"), "{conf}");
+                            // 每个 broker 只把自己的对外端口映射出来；第 3 个节点多一个管理界面
+                            assert_eq!(ports_of(k), if k == 3 { vec![format!("{ext}:{ext}"), "8080:8080".to_string()] } else { vec![format!("{ext}:{ext}")] });
+                        }
+                    }
+                }
             }
             "emqx" => {
                 let conf = std::fs::read_to_string(base.join("emqx/emqx.conf")).unwrap();
@@ -1454,8 +1546,9 @@ async fn local_cluster_layout_runs_several_nodes_on_one_server() {
         (format!("{conn}#2"), "node-1 #2".to_string(), "172.30.9.12".to_string(), "data".to_string()),
         (format!("{conn}#3"), "node-1 #3".to_string(), "172.30.9.13".to_string(), "data".to_string()),
     ]);
-    assert_eq!(prepared.nodes[0].params, [("TAG".to_string(), "first-2".to_string())]);
-    assert!(prepared.nodes[1].params.is_empty());
+    // 每个节点还知道自己所在的服务器的地址（部署里填的「集群内地址」）
+    assert_eq!(prepared.nodes[0].params, [("TAG".to_string(), "first-2".to_string()), ("QIMEN_SERVER_HOST".to_string(), "n1".to_string())]);
+    assert_eq!(prepared.nodes[1].params, [("QIMEN_SERVER_HOST".to_string(), "n1".to_string())]);
     assert_eq!(prepared.hops.len(), 1);
 
     s.run(s.request(&d.id, "run-1", "install", false)).await.unwrap();

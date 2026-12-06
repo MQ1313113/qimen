@@ -3,7 +3,7 @@
 set -euo pipefail
 cd "${BASE_DIR:?}"
 docker compose up -d haproxy
-docker kill -s HUP emqx-haproxy >/dev/null
+docker kill -s HUP "emqx-haproxy${QIMEN_SUFFIX:-}" >/dev/null
 echo "HAProxy 已平滑 reload"
 # 给它一点时间把新进程起稳，再动下一台
 sleep 3

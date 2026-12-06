@@ -4,7 +4,7 @@
 set -euo pipefail
 die() { echo "$*" >&2; exit 1; }
 # ---- 在本机的 rabbitmq 容器里执行管理命令（节点间用 Erlang cookie 认证，不需要账号密码）----
-rctl() { docker exec rabbitmq bash -c "$*"; }
+rctl() { docker exec "rabbitmq${QIMEN_SUFFIX:-}" bash -c "$*"; }
 # 从本机看，在线的集群节点数。docker exec 失败（容器不存在 / 没在运行）时返回非 0
 running_nodes() {
   local out
@@ -31,6 +31,6 @@ container_state() {
 # 特性开关：新集群直接生效；升级后也要再执行一次
 rctl "rabbitmqctl -q enable_feature_flag all" >/dev/null || echo "[WARN] 启用特性开关失败，可以稍后在节点上手工执行 rabbitmqctl enable_feature_flag all" >&2
 rctl "rabbitmqctl -q delete_user guest" >/dev/null 2>&1 || true
-users=$(rctl "rabbitmqctl -q list_users") || die "查询账号失败（docker logs rabbitmq 看原因）"
-printf '%s\n' "$users" | grep -q "^${APP_USER:?}" || die "业务账号没有导入，检查 definitions.json 和节点日志（docker logs rabbitmq）"
+users=$(rctl "rabbitmqctl -q list_users") || die "查询账号失败（docker logs rabbitmq${QIMEN_SUFFIX:-} 看原因）"
+printf '%s\n' "$users" | grep -q "^${APP_USER:?}" || die "业务账号没有导入，检查 definitions.json 和节点日志（docker logs rabbitmq${QIMEN_SUFFIX:-}）"
 echo "账号已导入：${ADMIN_USER:-admin}（管理员）/ ${APP_USER}（业务）/ ${MONITOR_USER:-monitor}（监控）"

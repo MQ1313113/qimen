@@ -21,6 +21,11 @@ if [ $# -eq 0 ]; then
     PORTS="$PORTS ${PROXY_AMQP_PORT:-5672} ${PROXY_MGMT_PORT:-15672} ${PROXY_STATS_PORT:-8405}"
     if [ -n "${VIP:-}" ]; then KEEPALIVED=1; fi
   fi
+  # 单机集群：节点之间走内部网络；服务器的防火墙上只放行入口映射出来的端口
+  if [ "${QIMEN_LAYOUT:-}" = local ]; then
+    PORTS=""
+    if role_ proxy; then PORTS="${PROXY_AMQP_PORT:-5672} ${PROXY_MGMT_PORT:-15672} ${PROXY_STATS_PORT:-8405}"; fi
+  fi
   PORTS=$(echo "$PORTS" | tr ' ' '\n' | awk NF | sort -nu | tr '\n' ' ')
 fi
 while [ $# -gt 0 ]; do

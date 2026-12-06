@@ -362,6 +362,12 @@ else
   mem=$(awk '/MemTotal/{print int($2/1024)}' /proc/meminfo)
 fi
 
+# 单机集群：几个 broker 挤在一台服务器上，内存和 CPU 按 broker 的个数平分（不然每个都按整台机器算堆）
+if [ "${QIMEN_LAYOUT:-}" = local ] && [ "$(count_role broker)" -gt 1 ]; then
+  cores=$((cores / $(count_role broker))); mem=$((mem / $(count_role broker)))
+  if [ "$cores" -lt 1 ]; then cores=1; fi
+fi
+
 OUT="$BASE_DIR/.incoming"
 rm -rf "$OUT"
 mkdir -p "$OUT"

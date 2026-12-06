@@ -21,6 +21,12 @@ fi
 my_role broker && ports="$ports ${BROKER_PORT:-9092}"
 my_role controller && ports="$ports ${CONTROLLER_PORT:-9093}"
 my_role ui && ports="$ports ${UI_PORT:-8080} ${KAFKA_EXPORTER_PORT:-9308}"
+# 单机集群：节点的端口都在各自的内部地址上，服务器上只占映射出来的：每个 broker 给外面客户端用的端口、管理界面
+if [ "${QIMEN_LAYOUT:-}" = local ]; then
+  ports=""
+  if my_role broker && [ -n "${EXTERNAL_PORT:-}" ]; then ports="$ports $EXTERNAL_PORT"; fi
+  if my_role ui; then ports="$ports ${UI_PORT:-8080}"; fi
+fi
 ours=$(docker ps -q --filter name='^kafka' 2>/dev/null | wc -l | tr -d ' ')
 used=""
 for p in $(echo $ports | tr ' ' '\n' | sort -nu); do
@@ -29,7 +35,7 @@ done
 if [ -n "${used// /}" ]; then
   if [ "${ours:-0}" -eq 0 ]; then bad "端口已被其他程序占用：${used}"; else echo "端口已被本集群的容器占用（重启场景，正常）：${used}"; fi
 fi
-if echo "$h" | grep -Eq '^([0-9]{1,3}\.){3}[0-9]{1,3}$' && ! ip -o addr show 2>/dev/null | grep -qw "$h"; then
+if [ "${QIMEN_LAYOUT:-}" != local ] && echo "$h" | grep -Eq '^([0-9]{1,3}\.){3}[0-9]{1,3}$' && ! ip -o addr show 2>/dev/null | grep -qw "$h"; then
   warn "${h} 不是这台机器网卡上的地址（NAT / 云弹性 IP？）。集群对外通告的就是这个地址，请在部署的「集群内地址」里填内网 IP"
 fi
 if [ -n "${QIMEN_NOW:-}" ]; then

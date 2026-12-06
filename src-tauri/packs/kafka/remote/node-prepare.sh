@@ -19,6 +19,12 @@ if [ $# -eq 0 ]; then
   role_ broker && PORTS="$PORTS ${BROKER_PORT:-9092}"
   role_ controller && PORTS="$PORTS ${CONTROLLER_PORT:-9093}"
   role_ ui && PORTS="$PORTS ${UI_PORT:-8080} ${KAFKA_EXPORTER_PORT:-9308}"
+  # 单机集群：节点的端口都在各自的内部地址上，服务器上只占映射出来的：每个 broker 给外面客户端用的端口、管理界面
+  if [ "${QIMEN_LAYOUT:-}" = local ]; then
+    PORTS=""
+    if role_ broker && [ -n "${EXTERNAL_PORT:-}" ]; then PORTS="$PORTS $EXTERNAL_PORT"; fi
+    if role_ ui; then PORTS="$PORTS ${UI_PORT:-8080}"; fi
+  fi
   PORTS=$(echo "$PORTS" | tr ' ' '\n' | awk NF | sort -nu | tr '\n' ' ')
 fi
 while [ $# -gt 0 ]; do

@@ -28,13 +28,13 @@ emqx_api() {
 header = \"Content-Type: application/json\"
 data-binary = \"$(printf '%s' "$body" | sed 's/\\/\\\\/g; s/"/\\"/g')\""
   fi
-  docker exec -i emqx curl -sS -m 15 -K - -X "$m" -w '\n%{http_code}' "http://$ip:${DASHBOARD_PORT:-18083}/api/v5$p" <<<"$cfg"
+  docker exec -i "emqx${QIMEN_SUFFIX:-}" curl -sS -m 15 -K - -X "$m" -w '\n%{http_code}' "http://$ip:${DASHBOARD_PORT:-18083}/api/v5$p" <<<"$cfg"
 }
 api_code() { printf '%s\n' "$1" | tail -n 1; }
 api_body() { printf '%s\n' "$1" | sed '$d'; }
 h=${QIMEN_NODE_HOST:?}
-docker inspect emqx >/dev/null 2>&1 || { echo "容器 emqx 不存在"; exit 2; }
-docker exec emqx curl -sf -m 3 "http://$h:${DASHBOARD_PORT:-18083}/status" >/dev/null 2>&1 || { echo "EMQX 还没有就绪"; exit 1; }
+docker inspect "emqx${QIMEN_SUFFIX:-}" >/dev/null 2>&1 || { echo "容器 emqx${QIMEN_SUFFIX:-} 不存在"; exit 2; }
+docker exec "emqx${QIMEN_SUFFIX:-}" curl -sf -m 3 "http://$h:${DASHBOARD_PORT:-18083}/status" >/dev/null 2>&1 || { echo "EMQX 还没有就绪"; exit 1; }
 expect=$(emqx_ips | wc -l | tr -d ' ')
 r=$(emqx_api "$h" GET /nodes 2>/dev/null) || { echo "管理接口调不通"; exit 2; }
 [ "$(api_code "$r")" = 200 ] || { echo "管理接口返回 HTTP $(api_code "$r")（API key 还没生效，或节点刚启动）"; exit 2; }

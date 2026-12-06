@@ -26,6 +26,12 @@ if my_role grpc; then
   if metrics; then ports="$ports ${PROXY_METRICS_PORT:-5558}"; fi
 fi
 if my_role dashboard; then ports="$ports ${DASHBOARD_PORT:-8180}"; fi
+# 单机集群：节点的端口都在各自的内部地址上，服务器上只占对外入口（Proxy、管理界面）映射出来的那几个
+if [ "${QIMEN_LAYOUT:-}" = local ]; then
+  ports=""
+  if my_role grpc; then ports="$ports ${GRPC_PORT:-8081} ${PROXY_REMOTING_PORT:-8082}"; fi
+  if my_role dashboard; then ports="$ports ${DASHBOARD_PORT:-8180}"; fi
+fi
 ours=$(docker ps -q --filter name='^rmq-' 2>/dev/null | wc -l | tr -d ' ')
 used=""
 for p in $(echo $ports | tr ' ' '\n' | sort -nu); do
@@ -34,7 +40,7 @@ done
 if [ -n "${used// /}" ]; then
   if [ "${ours:-0}" -eq 0 ]; then bad "端口已被其他程序占用：${used}"; else echo "端口已被本集群的容器占用（重启场景，正常）：${used}"; fi
 fi
-if echo "$h" | grep -Eq '^([0-9]{1,3}\.){3}[0-9]{1,3}$' && ! ip -o addr show 2>/dev/null | grep -qw "$h"; then
+if [ "${QIMEN_LAYOUT:-}" != local ] && echo "$h" | grep -Eq '^([0-9]{1,3}\.){3}[0-9]{1,3}$' && ! ip -o addr show 2>/dev/null | grep -qw "$h"; then
   warn "${h} 不是这台机器网卡上的地址（NAT / 云弹性 IP？）。集群对外通告的就是这个地址，请在部署的「集群内地址」里填内网 IP"
 fi
 if [ -n "${QIMEN_NOW:-}" ]; then

@@ -473,6 +473,12 @@ else
   mem=$(awk '/MemTotal/{print int($2/1024)}' /proc/meminfo)
 fi
 
+# 单机集群：几个 RabbitMQ 节点挤在一台服务器上，内存和 CPU 按节点数平分（不然每个都按整台机器算内存告警线）
+if [ "${QIMEN_LAYOUT:-}" = local ] && [ "$(rabbit_count)" -gt 1 ]; then
+  cores=$((cores / $(rabbit_count))); mem=$((mem / $(rabbit_count)))
+  if [ "$cores" -lt 1 ]; then cores=1; fi
+fi
+
 # 仲裁队列副本数不超过节点数
 [ "$QUORUM_GROUP_SIZE" -le "$(rabbit_count)" ] || QUORUM_GROUP_SIZE=$(rabbit_count)
 [ -z "$VIP" ] || [ -n "$VIP_IFACE" ] || die "启用 VIP 时必须填写 VIP 网卡"

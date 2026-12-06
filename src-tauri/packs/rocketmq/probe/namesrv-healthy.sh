@@ -8,4 +8,4 @@ container_state() {
   echo "容器 $1 状态 ${st}；日志在 ${DATA_DIR:-/data/rocketmq}/ 下的 logs-* 目录"
   return 1
 }
-container_state rmq-namesrv
+container_state "rmq-namesrv${QIMEN_SUFFIX:-}"

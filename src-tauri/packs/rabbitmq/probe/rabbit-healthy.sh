@@ -8,4 +8,4 @@ container_state() {
   echo "容器 $1 状态 ${st}（docker logs $1 看原因）"
   return 1
 }
-container_state rabbitmq
+container_state "rabbitmq${QIMEN_SUFFIX:-}"

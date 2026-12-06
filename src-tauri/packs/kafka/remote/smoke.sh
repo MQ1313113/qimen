@@ -30,7 +30,7 @@ my_nid() { [ -n "$SELF" ] && echo "${N_A1[$SELF]}"; }
 # docker exec 会继承容器的环境变量，而 Kafka 的每个命令行工具都会把这三个变量加到自己的 JVM 上，所以先去掉：
 #   KAFKA_OPTS 带着监控用的 -javaagent，工具也会去监听同一个指标端口，端口已被 broker 占着，工具直接起不来；
 #   KAFKA_HEAP_OPTS / KAFKA_JVM_PERFORMANCE_OPTS 是给 broker 的堆大小，每查一次都要先占满同样大的内存。
-kcli() { docker exec kafka bash -c "unset KAFKA_OPTS KAFKA_HEAP_OPTS KAFKA_JVM_PERFORMANCE_OPTS; cd /opt/kafka/bin && $*"; }
+kcli() { docker exec "kafka${QIMEN_SUFFIX:-}" bash -c "unset KAFKA_OPTS KAFKA_HEAP_OPTS KAFKA_JVM_PERFORMANCE_OPTS; cd /opt/kafka/bin && $*"; }
 BOOTSTRAP=$(hosts_with_role broker "${BROKER_PORT:-9092}")
 ADMIN="--bootstrap-server $BOOTSTRAP --command-config /etc/kafka/mq/admin.properties"
 # 未同步分区数。查询本身失败（broker 连不上、认证失败、超时）时返回非 0、不输出数字：
@@ -55,9 +55,9 @@ registered_state() {
 }
 container_state() { # 返回：0 健康；1 不健康；2 容器不存在
   local st
-  st=$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' kafka 2>/dev/null) || { echo "容器 kafka 不存在"; return 2; }
+  st=$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "kafka${QIMEN_SUFFIX:-}" 2>/dev/null) || { echo "容器 kafka${QIMEN_SUFFIX:-} 不存在"; return 2; }
   case "$st" in healthy|running) return 0 ;; esac
-  echo "容器状态 ${st}；日志：docker logs kafka 或 ${DATA_DIR:-/data/kafka}/logs/"
+  echo "容器状态 ${st}；日志：docker logs kafka${QIMEN_SUFFIX:-} 或 ${DATA_DIR:-/data/kafka}/logs/"
   return 1
 }
 n=20000

@@ -167,6 +167,9 @@ base_env; printf '%s\nnetworks:\n  other: {}\n' "$COMPOSE" >"$F"
 expect "文件里已经有 networks：停下" 1 "已经有 networks 一节" run remote/local.sh compose
 base_env; printf '%s    depends_on: [keeper]\n' "$COMPOSE" >"$F"
 expect "有服务自己写了 depends_on（会盖掉对 net 的依赖）：停下" 1 "自己写了 depends_on" run remote/local.sh compose
+base_env; printf '# 注释\nname: rabbitmq-rabbit_prod\n\n%s' "$COMPOSE" >"$F"
+expect "文件里已经写了项目名（RabbitMQ / Kafka / RocketMQ 的写法）：换掉，不重复写" 0 "" run remote/local.sh compose
+[ "$(grep -c '^name: ' "$F")" = 1 ] && [ "$(y name)" = clickhouse-ck_cluster-2 ] && ok "只有一个项目名，而且带节点序号" || bad "项目名不对：$(grep '^name: ' "$F" | tr '\n' ' ')"
 base_env
 expect "集群名里有大写和点：项目名换成合规的" 0 "" with CLUSTER_NAME=Prod.CK 'run remote/local.sh compose'
 [ "$(y name)" = clickhouse-prod-ck-2 ] && ok "项目名是 clickhouse-prod-ck-2" || bad "项目名不对：$(y name)"

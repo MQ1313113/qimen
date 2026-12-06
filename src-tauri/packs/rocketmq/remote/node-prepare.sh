@@ -33,6 +33,12 @@ if [ $# -eq 0 ]; then
     DIRS="$DIRS $D/dashboard:0"
     PORTS="$PORTS ${DASHBOARD_PORT:-8180}"
   fi
+  # 单机集群：节点的端口都在各自的内部地址上，服务器上只占对外入口（Proxy、管理界面）映射出来的那几个
+  if [ "${QIMEN_LAYOUT:-}" = local ]; then
+    PORTS=""
+    if role_ grpc; then PORTS="$PORTS ${GRPC_PORT:-8081} ${PROXY_REMOTING_PORT:-8082}"; fi
+    if role_ dashboard; then PORTS="$PORTS ${DASHBOARD_PORT:-8180}"; fi
+  fi
   DIRS=${DIRS# }
   PORTS=$(echo "$PORTS" | tr ' ' '\n' | awk NF | sort -nu | tr '\n' ' ')
 fi

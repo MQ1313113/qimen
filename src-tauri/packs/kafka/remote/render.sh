@@ -89,6 +89,13 @@ render_server_properties() {
   proto=$(kafka_proto)
   [ "$b" = 1 ] && { roles=broker; listeners="BROKER://0.0.0.0:$BROKER_PORT"; }
   [ "$c" = 1 ] && { roles="$roles${roles:+,}controller"; listeners="$listeners${listeners:+,}CONTROLLER://0.0.0.0:$CONTROLLER_PORT"; }
+  # 单机集群：broker 的地址是内部的，外面的客户端连不到。另开一个监听（EXTERNAL），对外通告「服务器地址:这个 broker 的对外端口」
+  local ext=""
+  if [ "$b" = 1 ] && [ "${QIMEN_LAYOUT:-}" = local ] && [ -n "${EXTERNAL_PORT:-}" ]; then
+    ext=$EXTERNAL_PORT
+    [ -n "${QIMEN_SERVER_HOST:-}" ] || die "不知道这台服务器的地址（QIMEN_SERVER_HOST），没法给外面的客户端通告地址"
+    listeners="$listeners,EXTERNAL://0.0.0.0:$ext"
+  fi
   local voters="" j
   for j in $(idx_with_role controller); do voters="$voters${voters:+,}$(nid "$j")@${N_HOST[$j]}:$CONTROLLER_PORT"; done
   r=$(rack "$i")
@@ -103,13 +110,13 @@ controller.listener.names=CONTROLLER
 listeners=$listeners
 EOF
     if [ "$b" = 1 ]; then
-      echo "advertised.listeners=BROKER://$host:$BROKER_PORT"
+      echo "advertised.listeners=BROKER://$host:$BROKER_PORT${ext:+,EXTERNAL://$QIMEN_SERVER_HOST:$ext}"
       echo "inter.broker.listener.name=BROKER"
       echo "sasl.mechanism.inter.broker.protocol=SCRAM-SHA-512"
       [ -n "$r" ] && echo "broker.rack=$r"
     fi
     cat <<EOF
-listener.security.protocol.map=BROKER:$proto,CONTROLLER:$proto
+listener.security.protocol.map=BROKER:$proto,CONTROLLER:$proto${ext:+,EXTERNAL:$proto}
 log.dirs=/var/lib/kafka/data
 
 ############################ 认证与授权 ############################
@@ -117,6 +124,12 @@ log.dirs=/var/lib/kafka/data
 sasl.mechanism.controller.protocol=PLAIN
 listener.name.broker.sasl.enabled.mechanisms=SCRAM-SHA-512
 listener.name.broker.scram-sha-512.sasl.jaas.config=$(jaas_scram "$ADMIN_USER" "$ADMIN_PASSWORD")
+EOF
+    if [ -n "$ext" ]; then
+      echo "listener.name.external.sasl.enabled.mechanisms=SCRAM-SHA-512"
+      echo "listener.name.external.scram-sha-512.sasl.jaas.config=$(jaas_scram "$ADMIN_USER" "$ADMIN_PASSWORD")"
+    fi
+    cat <<EOF
 listener.name.controller.sasl.enabled.mechanisms=PLAIN
 listener.name.controller.plain.sasl.jaas.config=org.apache.kafka.common.security.plain.PlainLoginModule required username="$ADMIN_USER" password="$ADMIN_PASSWORD" user_$ADMIN_USER="$ADMIN_PASSWORD";
 authorizer.class.name=org.apache.kafka.metadata.authorizer.StandardAuthorizer
@@ -356,6 +369,16 @@ JMX_JAR=""
 if is_yes "$METRICS_ENABLE" && { [ "$b" = 1 ] || [ "$c" = 1 ]; }; then
   JMX_JAR="$BASE_DIR/.cache/jmx_prometheus_javaagent-$JMX_AGENT_VERSION.jar"
   [ -s "$JMX_JAR" ] || die "找不到 ${JMX_JAR}（「下载监控组件」那一步没有成功？离线环境可以手工把这个 jar 放到该路径，或在参数里关掉「监控指标」）"
+fi
+
+# 单机集群：几个 broker 挤在一台服务器上，内存和 CPU 按 broker 的个数平分（不然每个都按整台机器算堆）
+if [ "${QIMEN_LAYOUT:-}" = local ]; then
+  # shellcheck disable=SC2046
+  set -- $(idx_with_role broker)
+  if [ $# -gt 1 ]; then
+    cores=$((cores / $#)); mem=$((mem / $#))
+    if [ "$cores" -lt 1 ]; then cores=1; fi
+  fi
 fi
 
 OUT="$BASE_DIR/.incoming"

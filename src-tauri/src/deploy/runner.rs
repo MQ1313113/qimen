@@ -181,6 +181,10 @@ impl Run {
     fn env_for(&self, node: &Node) -> Vec<(String, String)> {
         let files = self.pack.file_keys();
         let mut env: Vec<(String, String)> = self.params_for(node).into_iter().map(|(k, v)| if files.contains(k.as_str()) { (k, file_name_of(&v).unwrap_or_default()) } else { (k, v) }).collect();
+        // 节点所在的服务器的地址：一般就是节点自己的地址；单机集群时由预设给出（见 `preset_nodes`）
+        if !env.iter().any(|(k, _)| k == "QIMEN_SERVER_HOST") {
+            env.push(("QIMEN_SERVER_HOST".to_string(), node.host.clone()));
+        }
         // 同一台服务器上的第几个节点：容器名之类要靠它错开（QIMEN_SUFFIX 形如 -2；只有一个节点时两个都是空的）
         let instance = instance_of(&node.id).unwrap_or_default();
         env.push(("QIMEN_INSTANCE".to_string(), instance.to_string()));

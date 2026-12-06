@@ -16,8 +16,11 @@ free_gb=$(df -Pk "$d" | awk 'NR==2{print int($4/1024/1024)}')
 docker_ver=$(docker --version 2>/dev/null | awk '{print $3}' | tr -d ,)
 echo "系统：${PRETTY_NAME:-未知} / $(uname -r)；${cpu} 核 $((mem_mb / 1024)) GB；$d 可用 ${free_gb} GB；Docker ${docker_ver:-未安装（安装步骤会自动装）}"
 
+# 单机集群：节点的地址在内部网络里（容器起来才有），端口也都在那个地址上；服务器上只占入口映射出来的那几个
+LOCAL=0
+if [ "${QIMEN_LAYOUT:-}" = local ]; then LOCAL=1; fi
 # 节点名和监听地址都用这个 IP，它必须真的在本机网卡上
-ip -o -4 addr show | grep -q " $h/" || bad "本机网卡上没有 ${h}：节点地址必须是这台机器自己的内网 IP（经公网连接的，在部署的「集群内地址」里填内网 IP）"
+[ "$LOCAL" = 1 ] || ip -o -4 addr show | grep -q " $h/" || bad "本机网卡上没有 ${h}：节点地址必须是这台机器自己的内网 IP（经公网连接的，在部署的「集群内地址」里填内网 IP）"
 
 # 端口：本集群自己的容器在跑时（改配置重启的场景）不算占用
 lb_count=$(printf '%s\n' "${QIMEN_NODES:-}" | awk '$3 ~ /(^|,)lb(,|$)/ { n++ } END { print n + 0 }')
@@ -28,6 +31,7 @@ if my_role emqx; then
   is_yes "${DIRECT_LISTENER:-true}" && ports="$ports $proto_ports"
   ports="$ports ${DASHBOARD_PORT:-18083} ${DIST_PORT:-4370} ${RPC_PORT:-5369}"
 fi
+if [ "$LOCAL" = 1 ]; then ports=""; fi
 my_role lb && ports="$ports $proto_ports ${DASHBOARD_PORT:-18083} ${LB_STATS_PORT:-8405}"
 ours=$(docker ps -q --filter name='^emqx' 2>/dev/null | wc -l | tr -d ' ')
 used=""
@@ -41,6 +45,7 @@ fi
 # 节点互通（22 端口或 ping 任一能通即可；只提醒，不拦截——有的环境两样都不开）
 unreach=""
 for peer in $(printf '%s\n' "${QIMEN_NODES:-}" | awk 'NF { print $1 }'); do
+  [ "$LOCAL" = 1 ] && continue
   [ "$peer" = "$h" ] && continue
   timeout 2 bash -c "exec 3<>/dev/tcp/$peer/22" 2>/dev/null || ping -c1 -W1 "$peer" >/dev/null 2>&1 || unreach="$unreach $peer"
 done

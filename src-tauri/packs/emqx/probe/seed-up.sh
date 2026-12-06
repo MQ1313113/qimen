@@ -18,7 +18,7 @@ seed_ip() { local i; for ((i = 0; i < NODE_COUNT; i++)); do if has_role "$i" emq
 emqx_ips() { local i; for ((i = 0; i < NODE_COUNT; i++)); do if has_role "$i" emqx; then echo "${N_IP[$i]}"; fi; done; }
 lb_ips() { local i; for ((i = 0; i < NODE_COUNT; i++)); do if has_role "$i" lb; then echo "${N_IP[$i]}"; fi; done; }
 [ "$(seed_ip)" = "${QIMEN_NODE_HOST:?}" ] || exit 0
-docker inspect emqx >/dev/null 2>&1 || { echo "容器 emqx 不存在"; exit 2; }
-docker exec emqx curl -sf -m 3 "http://$QIMEN_NODE_HOST:${DASHBOARD_PORT:-18083}/status" >/dev/null 2>&1 && exit 0
-echo "种子节点的 EMQX 还没有就绪；日志：docker logs emqx 或 ${DATA_DIR:-/data/emqx}/log/"
+docker inspect "emqx${QIMEN_SUFFIX:-}" >/dev/null 2>&1 || { echo "容器 emqx${QIMEN_SUFFIX:-} 不存在"; exit 2; }
+docker exec "emqx${QIMEN_SUFFIX:-}" curl -sf -m 3 "http://$QIMEN_NODE_HOST:${DASHBOARD_PORT:-18083}/status" >/dev/null 2>&1 && exit 0
+echo "种子节点的 EMQX 还没有就绪；日志：docker logs emqx${QIMEN_SUFFIX:-} 或 ${DATA_DIR:-/data/emqx}/log/"
 exit 1

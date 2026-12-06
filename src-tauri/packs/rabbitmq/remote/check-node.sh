@@ -16,6 +16,9 @@ echo "系统：${PRETTY_NAME:-未知}；${cpu} 核 $((mem_mb / 1024)) GB；$d �
 
 ports=""
 if my_role rabbit; then ports="$ports ${AMQP_PORT:-5672} ${MGMT_PORT:-15672} ${PROM_PORT:-15692} 4369 $((${AMQP_PORT:-5672} + 20000))"; fi
+# 单机集群：节点的端口都在各自的内部地址上，服务器上只占入口映射出来的那几个
+LOCAL=0
+if [ "${QIMEN_LAYOUT:-}" = local ]; then LOCAL=1; ports=""; fi
 if my_role proxy; then ports="$ports ${PROXY_AMQP_PORT:-5672} ${PROXY_MGMT_PORT:-15672} ${PROXY_STATS_PORT:-8405}"; fi
 ours=$(docker ps -q --filter name='^rabbitmq' 2>/dev/null | wc -l | tr -d ' ')
 used=""
@@ -25,7 +28,7 @@ done
 if [ -n "${used// /}" ]; then
   if [ "${ours:-0}" -eq 0 ]; then bad "端口已被其他程序占用：${used}"; else echo "端口已被本集群的容器占用（重启场景，正常）：${used}"; fi
 fi
-if echo "$h" | grep -Eq '^([0-9]{1,3}\.){3}[0-9]{1,3}$' && ! ip -o addr show 2>/dev/null | grep -qw "$h"; then
+if [ "$LOCAL" = 0 ] && echo "$h" | grep -Eq '^([0-9]{1,3}\.){3}[0-9]{1,3}$' && ! ip -o addr show 2>/dev/null | grep -qw "$h"; then
   warn "${h} 不是这台机器网卡上的地址（NAT / 云弹性 IP？）。节点名和 keepalived 都依赖这个地址，请在部署的「集群内地址」里填内网 IP"
 fi
 if [ -n "${QIMEN_NOW:-}" ]; then

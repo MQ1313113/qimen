@@ -2,7 +2,7 @@
 # 在第一台 rabbit 节点上以 root 执行：滚动重启之后，把仲裁队列的 leader 重新均衡到各节点上。
 set -euo pipefail
 # ---- 在本机的 rabbitmq 容器里执行管理命令（节点间用 Erlang cookie 认证，不需要账号密码）----
-rctl() { docker exec rabbitmq bash -c "$*"; }
+rctl() { docker exec "rabbitmq${QIMEN_SUFFIX:-}" bash -c "$*"; }
 # 从本机看，在线的集群节点数。docker exec 失败（容器不存在 / 没在运行）时返回非 0
 running_nodes() {
   local out

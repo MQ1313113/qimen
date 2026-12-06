@@ -82,8 +82,10 @@ case "${1:-}" in
 
     # compose 的项目名只能用小写字母、数字、- 和 _
     project=$(printf '%s-%s%s' "$QIMEN_PACK_ID" "${CLUSTER_NAME:-cluster}" "$sfx" | tr 'A-Z' 'a-z' | tr -c 'a-z0-9_\n-' '-')
-    awk -v sfx="$sfx" -v ip="$ip" -v net="$NET" -v img="$img" -v project="$project" -v pack="$QIMEN_PACK_ID" -v ports="$ports" '
-      BEGIN { print "name: " project }
+    awk -v sfx="$sfx" -v ip="$ip" -v net="$NET" -v img="$img" -v project="$project" -v pack="$QIMEN_PACK_ID" -v ports="$ports" -v has_name="$(grep -c '^name: ' "$f")" '
+      # 项目名：文件里已经有就换掉，没有就加在最前面（同一台服务器上每个节点一个项目，名字不能相同）
+      BEGIN { if (!has_name) print "name: " project }
+      /^name: / { print "name: " project; next }
       /^  network_mode: host$/ {
         print "  network_mode: \"service:net\""
         print "  depends_on: [net]"

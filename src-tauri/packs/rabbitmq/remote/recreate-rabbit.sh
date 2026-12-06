@@ -8,7 +8,7 @@
 set -euo pipefail
 die() { echo "$*" >&2; exit 1; }
 # ---- 在本机的 rabbitmq 容器里执行管理命令（节点间用 Erlang cookie 认证，不需要账号密码）----
-rctl() { docker exec rabbitmq bash -c "$*"; }
+rctl() { docker exec "rabbitmq${QIMEN_SUFFIX:-}" bash -c "$*"; }
 # 从本机看，在线的集群节点数。docker exec 失败（容器不存在 / 没在运行）时返回非 0
 running_nodes() {
   local out
@@ -51,9 +51,9 @@ docker compose up -d --force-recreate rabbitmq
 
 # 等容器健康（最多 10 分钟）
 t=0
-until container_state rabbitmq >/dev/null; do
+until container_state "rabbitmq${QIMEN_SUFFIX:-}" >/dev/null; do
   t=$((t + 3))
-  [ "$t" -lt 600 ] || die "rabbitmq 容器 600 秒内没有恢复健康：$(container_state rabbitmq || true)"
+  [ "$t" -lt 600 ] || die "rabbitmq 容器 600 秒内没有恢复健康：$(container_state "rabbitmq${QIMEN_SUFFIX:-}" || true)"
   sleep 3
 done
 rctl "rabbitmq-upgrade -q revive" >/dev/null 2>&1 || true
