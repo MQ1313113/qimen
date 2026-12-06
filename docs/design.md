@@ -188,6 +188,8 @@ trait Dialect { fn quote_ident(&str) -> String; fn page_sql(base, order, limit, 
 
 **来源与现状（2026-12-05）**：用户的五套集群部署脚本已放进仓库 `cluster/`（ClickHouse、EMQX、MQ〔Kafka / RocketMQ / RabbitMQ〕、MySQL InnoDB Cluster、Redis Cluster；原始压缩包保留在 `cluster/*.tar.gz`）。共约 1.03 万行 bash：控制机侧约 7700 行，节点侧约 2600 行（Redis 的节点侧命令是内嵌在控制机脚本里拼出来的，算在控制机侧）。逐个通读后已修掉一批缺陷（某台节点失败却报成功、查询失败被当成「健康」、同一台机器上几套工具互相覆盖 keepalived / Docker / 内核参数等），并配了离线回归 `cluster/tests/run-all.sh`（9 组 373 项：ssh / docker / systemctl 全部换成假的，不连任何主机；原始压缩包在场时还会跑「对照」，证明每个缺陷在原件里确实存在）。
 
+**进展（2026-12-06）**：引擎内核（清单 / SSH 传输 / 调度与三态探测）已实现并有集成测试；第一个部署包 ClickHouse 已迁移（`src-tauri/packs/clickhouse/`），**节点侧渲染与旧版控制机渲染逐字节一致**（`cluster/tests/pack-ch-render.sh`）。用户决定真机验证后置，命令层 / 部署状态存储 / 界面还没做。
+
 **还没做到的**：五套脚本**都没有在真实 Linux 集群上端到端跑过**。离线回归能证明流程、判断、退出码和报错文案是对的，证明不了 Docker、systemd、keepalived 和各产品本身的行为。真机验证是 M3.5 的第一步，排在引擎之前。
 
 **目标**：后续产品不止这五套。所以不做五个写死的功能，而是做「**部署包（pack）+ 通用引擎**」：新增一个产品 = 写一个包（清单 + 节点侧脚本），**不改 Rust、不发新版本**。

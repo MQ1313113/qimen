@@ -1,0 +1,720 @@
+# ClickHouse 高可用集群（Docker Compose + ClickHouse Keeper + HAProxy + 可选 keepalived VIP）
+#
+# 由原来的 cluster/clickhouse-cluster bash 脚本迁移而来：控制机上一半的事情（探测硬件、渲染配置、
+# 串行 / 滚动调度、健康检查）交给 Qimen 引擎，这个包只保留「在一台节点上做一件事」的脚本。
+# 和原脚本的对应关系、以及还没有做到的地方，见 README.md。
+
+[pack]
+id = "clickhouse"
+name = "ClickHouse 高可用集群"
+version = "0.1.0"
+description = "ClickHouse Server + Keeper + HAProxy（+ keepalived VIP），Docker Compose 部署。"
+# 一个都还没有：这个包没在真实 Linux 节点上端到端跑过
+verified = []
+
+# ---------------- 参数 ----------------
+
+[[param]]
+key = "CLUSTER_NAME"
+label = "集群名"
+group = "基础"
+type = "string"
+default = "ck_cluster"
+required = true
+pattern = "[a-z][a-z0-9_]{0,31}"
+hint = "小写字母开头，可含数字和下划线；会写进 ClickHouse 的集群名和副本路径"
+
+[[param]]
+key = "BASE_DIR"
+label = "部署目录"
+group = "基础"
+type = "string"
+default = "/opt/chcluster"
+required = true
+pattern = "/[A-Za-z0-9_./-]+"
+hint = "节点上放 compose 文件和配置的目录"
+
+[[param]]
+key = "DATA_DIR"
+label = "ClickHouse 数据目录"
+group = "基础"
+type = "string"
+default = "/data/clickhouse"
+required = true
+pattern = "/[A-Za-z0-9_./-]+"
+hint = "建议独立 SSD / NVMe 盘"
+
+[[param]]
+key = "KEEPER_DIR"
+label = "Keeper 数据目录"
+group = "基础"
+type = "string"
+default = "/data/clickhouse-keeper"
+required = true
+pattern = "/[A-Za-z0-9_./-]+"
+hint = "强烈建议与 ClickHouse 数据盘分开"
+
+[[param]]
+key = "ALLOW_NETWORKS"
+label = "允许登录的网段"
+group = "基础"
+type = "string"
+default = "::/0"
+hint = "空格分隔，如「10.0.0.0/8 192.168.0.0/16」；::/0 表示全部"
+
+[[param]]
+key = "CH_IMAGE"
+label = "ClickHouse 镜像"
+group = "镜像"
+type = "string"
+default = "clickhouse/clickhouse-server:25.8"
+required = true
+pattern = "[A-Za-z0-9._/:@-]+"
+hint = "建议 LTS 版本（x.3 / x.8）"
+
+[[param]]
+key = "KEEPER_IMAGE"
+label = "Keeper 镜像"
+group = "镜像"
+type = "string"
+default = "clickhouse/clickhouse-keeper:25.8"
+required = true
+pattern = "[A-Za-z0-9._/:@-]+"
+
+[[param]]
+key = "HAPROXY_IMAGE"
+label = "HAProxy 镜像"
+group = "镜像"
+type = "string"
+default = "haproxy:2.8-alpine"
+required = true
+pattern = "[A-Za-z0-9._/:@-]+"
+
+[[param]]
+key = "DOCKER_REPO"
+label = "Docker 安装源"
+group = "镜像"
+type = "string"
+default = "https://mirrors.aliyun.com/docker-ce"
+hint = "国内用阿里云镜像；官方源是 https://download.docker.com"
+
+[[param]]
+key = "REGISTRY_MIRROR"
+label = "镜像加速地址"
+group = "镜像"
+type = "string"
+default = ""
+hint = "如 https://docker.m.daocloud.io，多个用空格分隔"
+
+[[param]]
+key = "DEFAULT_PASSWORD"
+label = "default 管理员密码"
+group = "账号"
+type = "password"
+generate = "password:24"
+
+[[param]]
+key = "APP_USER"
+label = "业务账号"
+group = "账号"
+type = "string"
+default = "app"
+pattern = "[A-Za-z_][A-Za-z0-9_]{0,63}"
+
+[[param]]
+key = "APP_PASSWORD"
+label = "业务账号密码"
+group = "账号"
+type = "password"
+generate = "password:24"
+
+[[param]]
+key = "RO_USER"
+label = "只读账号"
+group = "账号"
+type = "string"
+default = "reader"
+pattern = "[A-Za-z_][A-Za-z0-9_]{0,63}"
+
+[[param]]
+key = "RO_PASSWORD"
+label = "只读账号密码"
+group = "账号"
+type = "password"
+generate = "password:24"
+
+[[param]]
+key = "INTERSERVER_PASSWORD"
+label = "副本间复制密码"
+group = "账号"
+type = "password"
+generate = "password:24"
+
+[[param]]
+key = "CLUSTER_SECRET"
+label = "集群节点间认证密钥"
+group = "账号"
+type = "password"
+generate = "hex:32"
+
+[[param]]
+key = "HAPROXY_STATS_PASSWORD"
+label = "HAProxy 状态页密码"
+group = "账号"
+type = "password"
+generate = "password:16"
+
+[[param]]
+key = "CH_HTTP_PORT"
+label = "ClickHouse HTTP 端口"
+group = "端口"
+type = "int"
+default = "8123"
+min = 1
+max = 65535
+
+[[param]]
+key = "CH_TCP_PORT"
+label = "ClickHouse TCP 端口"
+group = "端口"
+type = "int"
+default = "9000"
+min = 1
+max = 65535
+
+[[param]]
+key = "CH_INTERSERVER_PORT"
+label = "副本间复制端口"
+group = "端口"
+type = "int"
+default = "9009"
+min = 1
+max = 65535
+
+[[param]]
+key = "CH_METRICS_PORT"
+label = "ClickHouse 指标端口"
+group = "端口"
+type = "int"
+default = "9363"
+min = 1
+max = 65535
+
+[[param]]
+key = "KEEPER_PORT"
+label = "Keeper 端口"
+group = "端口"
+type = "int"
+default = "9181"
+min = 1
+max = 65535
+
+[[param]]
+key = "KEEPER_RAFT_PORT"
+label = "Keeper Raft 端口"
+group = "端口"
+type = "int"
+default = "9234"
+min = 1
+max = 65535
+
+[[param]]
+key = "KEEPER_METRICS_PORT"
+label = "Keeper 指标端口"
+group = "端口"
+type = "int"
+default = "9364"
+min = 1
+max = 65535
+
+[[param]]
+key = "PROXY_HTTP_PORT"
+label = "入口 HTTP 端口"
+group = "端口"
+type = "int"
+default = "8123"
+min = 1
+max = 65535
+
+[[param]]
+key = "PROXY_TCP_PORT"
+label = "入口 TCP 端口"
+group = "端口"
+type = "int"
+default = "9000"
+min = 1
+max = 65535
+
+[[param]]
+key = "PROXY_STATS_PORT"
+label = "HAProxy 状态页端口"
+group = "端口"
+type = "int"
+default = "8405"
+min = 1
+max = 65535
+hint = "同一台机器上还有别的集群的 HAProxy 时要错开"
+
+[[param]]
+key = "PROXY_SERVER_MAXCONN"
+label = "每个后端最大连接"
+group = "入口"
+type = "int"
+default = "1000"
+min = 1
+
+[[param]]
+key = "PROXY_TIMEOUT"
+label = "查询超时"
+group = "入口"
+type = "string"
+default = "900s"
+pattern = "[0-9]+(ms|s|m|h)"
+hint = "要大于业务账号的单查询上限"
+
+[[param]]
+key = "VIP"
+label = "VIP 地址"
+group = "VIP"
+type = "string"
+default = ""
+pattern = "(([0-9]{1,3}\\.){3}[0-9]{1,3})?"
+hint = "留空 = 不用 VIP；填写后两台 proxy 主备漂移。一台机器只能给一套集群做 VIP"
+
+[[param]]
+key = "VIP_IFACE"
+label = "VIP 网卡"
+group = "VIP"
+type = "string"
+default = ""
+pattern = "[A-Za-z0-9_.:@-]*"
+hint = "如 eth0；两台 proxy 上都要有这个网卡名"
+
+[[param]]
+key = "VIP_ROUTER_ID"
+label = "VRRP 编号"
+group = "VIP"
+type = "int"
+default = "51"
+min = 1
+max = 255
+hint = "同一网段里有多套 keepalived 时要唯一"
+
+[[param]]
+key = "VRRP_PASS"
+label = "VRRP 通告口令"
+group = "VIP"
+type = "string"
+default = ""
+pattern = "[A-Za-z0-9_]{0,8}"
+hint = "最多 8 位；留空则从集群密钥派生"
+
+[[param]]
+key = "MAX_CONCURRENT_QUERIES"
+label = "最大并发查询"
+group = "调优"
+type = "string"
+default = ""
+pattern = "([0-9]+)?"
+hint = "留空 = 按核数自动计算（每核约 25 个，200～1000）"
+
+[[param]]
+key = "MAX_EXECUTION_TIME"
+label = "业务账号单查询上限（秒）"
+group = "调优"
+type = "int"
+default = "600"
+min = 1
+
+[[param]]
+key = "SYSTEM_LOG_TTL_DAYS"
+label = "系统日志保留天数"
+group = "调优"
+type = "int"
+default = "30"
+min = 1
+
+# ---------------- 角色 ----------------
+# 节点表里每行：地址 SSH端口 角色(逗号分隔) 分片号 副本号 Keeper编号
+
+[[role]]
+# 角色 ID 用 ch：节点脚本按这个名字判断（和原来 cluster.conf 的写法一致）
+id = "ch"
+label = "数据节点"
+min = 1
+[[role.field]]
+key = "shard"
+label = "分片号"
+type = "int"
+required = true
+[[role.field]]
+key = "replica"
+label = "副本号"
+type = "int"
+required = true
+
+[[role]]
+id = "keeper"
+label = "协调节点"
+min = 1
+odd = true
+[[role.field]]
+key = "keeper-id"
+label = "Keeper 编号"
+type = "int"
+required = true
+unique = true
+
+[[role]]
+id = "proxy"
+label = "入口节点"
+min = 0
+
+# ---------------- 探测 ----------------
+
+[[probe]]
+id = "keeper-quorum"
+label = "Keeper 多数派"
+script = "probe/keeper-quorum.sh"
+timeout = 30
+
+[[probe]]
+id = "ch-container"
+label = "ClickHouse 容器健康"
+script = "probe/ch-container.sh"
+timeout = 30
+
+[[probe]]
+id = "ch-ready"
+label = "ClickHouse 健康且复制正常"
+script = "probe/ch-ready.sh"
+timeout = 60
+
+[[probe]]
+id = "keeper-mode"
+label = "Keeper 身份"
+script = "probe/keeper-mode.sh"
+timeout = 10
+
+# ---------------- 步骤 ----------------
+
+[[step]]
+id = "inventory"
+label = "校验节点和参数"
+single = true
+action = "run"
+script = "remote/check-inventory.sh"
+timeout = 120
+
+[[step]]
+id = "check"
+label = "检查每台节点"
+action = "run"
+script = "remote/check-node.sh"
+timeout = 120
+
+[[step]]
+id = "prepare"
+label = "初始化节点（Docker、内核、目录、端口）"
+mode = "serial"
+action = "run"
+script = "remote/node-prepare.sh"
+timeout = 1800
+
+[[step]]
+id = "render"
+label = "在本机生成配置"
+action = "run"
+script = "remote/render.sh"
+timeout = 300
+
+[[step]]
+id = "vip-check"
+label = "检查 VIP 能力"
+on = ["proxy"]
+when = "VIP"
+action = "run"
+script = "remote/vip.sh"
+args = ["check", "--owner", "clickhouse-cluster/${CLUSTER_NAME}", "--vip", "${VIP}", "--iface", "${VIP_IFACE}"]
+timeout = 120
+
+[[step]]
+id = "apply"
+label = "同步配置到部署目录"
+action = "run"
+script = "remote/apply-config.sh"
+args = ["--base-dir", "${BASE_DIR}"]
+timeout = 300
+
+[[step]]
+id = "vip-install"
+label = "安装 keepalived"
+on = ["proxy"]
+when = "VIP"
+action = "run"
+script = "remote/vip.sh"
+args = ["install", "--owner", "clickhouse-cluster/${CLUSTER_NAME}", "--vip", "${VIP}", "--iface", "${VIP_IFACE}", "--src", "${BASE_DIR}/keepalived"]
+timeout = 120
+
+[[step]]
+id = "pull"
+label = "拉取镜像"
+action = "run"
+script = "remote/pull.sh"
+timeout = 3600
+
+[[step]]
+id = "up-keeper"
+label = "启动 Keeper"
+on = ["keeper"]
+action = "run"
+script = "remote/compose.sh"
+args = ["up", "-d", "keeper"]
+timeout = 600
+
+[[step]]
+id = "wait-keeper"
+label = "等待 Keeper 形成多数派"
+on = ["keeper"]
+action = "wait"
+probe = "keeper-quorum"
+timeout = 300
+interval = 3
+
+[[step]]
+id = "up-ch"
+label = "启动 ClickHouse"
+on = ["ch"]
+action = "run"
+script = "remote/compose.sh"
+args = ["up", "-d", "clickhouse"]
+timeout = 900
+
+[[step]]
+id = "wait-ch"
+label = "等待 ClickHouse 就绪"
+on = ["ch"]
+action = "wait"
+probe = "ch-container"
+timeout = 900
+interval = 5
+
+[[step]]
+id = "zk"
+label = "检查 ClickHouse ↔ Keeper 连通"
+on = ["ch"]
+single = true
+action = "run"
+script = "remote/check-zookeeper.sh"
+timeout = 120
+
+[[step]]
+id = "up-proxy"
+label = "启动 HAProxy"
+on = ["proxy"]
+action = "run"
+script = "remote/compose.sh"
+args = ["up", "-d", "haproxy"]
+timeout = 600
+
+[[step]]
+id = "vip-restart"
+label = "启用 VIP"
+on = ["proxy"]
+when = "VIP"
+action = "run"
+script = "remote/vip.sh"
+args = ["restart", "--owner", "clickhouse-cluster/${CLUSTER_NAME}", "--vip", "${VIP}"]
+timeout = 120
+
+[[step]]
+id = "status"
+label = "状态"
+action = "run"
+script = "remote/status.sh"
+timeout = 120
+
+[[step]]
+id = "restart-keeper"
+label = "滚动重启 Keeper"
+on = ["keeper"]
+mode = "rolling"
+action = "run"
+script = "remote/compose.sh"
+args = ["up", "-d", "--force-recreate", "keeper"]
+precheck = "keeper-quorum"
+gate = "keeper-quorum"
+gate_timeout = 300
+interval = 3
+# 先 follower 后 leader：问不出身份的也排在后面（可能正是 leader）
+order = "keeper-mode"
+orderLast = ["leader"]
+
+[[step]]
+id = "restart-ch"
+label = "滚动重启 ClickHouse"
+on = ["ch"]
+mode = "rolling"
+action = "run"
+script = "remote/compose.sh"
+args = ["up", "-d", "--force-recreate", "clickhouse"]
+precheck = "ch-ready"
+gate = "ch-ready"
+gate_timeout = 600
+interval = 5
+
+[[step]]
+id = "restart-proxy"
+label = "重启 HAProxy"
+on = ["proxy"]
+mode = "serial"
+action = "run"
+script = "remote/compose.sh"
+args = ["up", "-d", "--force-recreate", "haproxy"]
+timeout = 300
+
+[[step]]
+id = "smoke"
+label = "冒烟测试"
+on = ["ch"]
+single = true
+action = "run"
+script = "remote/smoke.sh"
+timeout = 900
+
+[[step]]
+id = "stop-proxy"
+label = "停 HAProxy 并让出 VIP"
+on = ["proxy"]
+mode = "serial"
+action = "run"
+script = "remote/stop-proxy.sh"
+timeout = 300
+
+[[step]]
+id = "stop-ch"
+label = "停 ClickHouse"
+on = ["ch"]
+action = "run"
+script = "remote/compose.sh"
+args = ["stop", "clickhouse"]
+timeout = 300
+
+[[step]]
+id = "stop-keeper"
+label = "停 Keeper"
+on = ["keeper"]
+action = "run"
+script = "remote/compose.sh"
+args = ["stop", "keeper"]
+timeout = 300
+
+[[step]]
+id = "down-all"
+label = "移除容器"
+action = "run"
+script = "remote/compose.sh"
+args = ["down"]
+timeout = 300
+
+[[step]]
+id = "set-image-ch"
+label = "换 ClickHouse 镜像"
+on = ["ch"]
+action = "run"
+script = "remote/set-image.sh"
+args = ["CH_IMAGE", "${IMAGE}"]
+timeout = 3600
+
+[[step]]
+id = "set-image-keeper"
+label = "换 Keeper 镜像"
+on = ["keeper"]
+action = "run"
+script = "remote/set-image.sh"
+args = ["KEEPER_IMAGE", "${IMAGE}"]
+timeout = 3600
+
+[[step]]
+id = "vip-release"
+label = "让出 VIP（配置里已去掉 VIP）"
+on = ["proxy"]
+# 只在没填 VIP 时做：keepalived 还挂在本集群名下就停掉并让出，不是本集群的不碰
+unless = "VIP"
+action = "run"
+script = "remote/vip.sh"
+args = ["release", "--owner", "clickhouse-cluster/${CLUSTER_NAME}"]
+timeout = 120
+
+# ---------------- 命令 ----------------
+
+[[command]]
+id = "install"
+label = "安装"
+steps = ["inventory", "check", "prepare", "render", "vip-check", "apply", "vip-install", "pull", "up-keeper", "wait-keeper", "up-ch", "wait-ch", "zk", "up-proxy", "vip-restart", "vip-release"]
+hint = "校验 → 检查 → 初始化 → 生成配置 → 分发 → 拉镜像 → 按 Keeper → ClickHouse → HAProxy 启动"
+
+[[command]]
+id = "reconfigure"
+label = "更新配置"
+steps = ["inventory", "render", "vip-check", "apply", "vip-install"]
+hint = "改了参数或节点后用：重新生成并分发配置。账号、集群拓扑等 ClickHouse 会在几秒内热加载，其余要再点「滚动重启」才生效"
+
+[[command]]
+id = "status"
+label = "状态"
+steps = ["status"]
+hint = "每台节点的容器、Keeper 身份、复制延迟"
+
+[[command]]
+id = "restart"
+label = "滚动重启"
+steps = ["restart-keeper", "restart-ch", "restart-proxy", "vip-restart", "vip-release"]
+danger = true
+confirm = "会逐台重启 Keeper（先 follower 后 leader）、ClickHouse（每台恢复后才动下一台）和 HAProxy。开始前会先检查全集群，有不健康的节点就一台都不动。确认继续？"
+
+[[command]]
+id = "down"
+label = "停止集群"
+steps = ["stop-proxy", "stop-ch", "stop-keeper", "down-all"]
+danger = true
+confirm = "会停止所有容器（数据保留）。VIP 会从本集群名下的机器上让出。确认继续？"
+
+[[command]]
+id = "smoke"
+label = "冒烟测试"
+steps = ["smoke"]
+hint = "建复制表和分布式表、写 10 万行、核对各分片副本一致，完成后清理测试库"
+[[command.param]]
+key = "SMOKE_KEEP"
+label = "保留测试库"
+type = "bool"
+default = "false"
+
+[[command]]
+id = "upgrade-ch"
+label = "滚动升级 ClickHouse"
+steps = ["set-image-ch", "restart-ch"]
+danger = true
+confirm = "会按新镜像逐台重建 ClickHouse 容器，每台恢复后才动下一台。升级后记得把参数里的 ClickHouse 镜像也改成新版本，否则下次安装会回退。"
+hint = "输入新镜像，如 clickhouse/clickhouse-server:25.8"
+[[command.param]]
+key = "IMAGE"
+label = "新镜像"
+type = "string"
+required = true
+pattern = "[A-Za-z0-9._/:@-]+"
+
+[[command]]
+id = "upgrade-keeper"
+label = "滚动升级 Keeper"
+steps = ["set-image-keeper", "restart-keeper"]
+danger = true
+confirm = "会按新镜像逐台重建 Keeper 容器（先 follower 后 leader），每台之后等多数派恢复。"
+hint = "输入新镜像，如 clickhouse/clickhouse-keeper:25.8"
+[[command.param]]
+key = "IMAGE"
+label = "新镜像"
+type = "string"
+required = true
+pattern = "[A-Za-z0-9._/:@-]+"

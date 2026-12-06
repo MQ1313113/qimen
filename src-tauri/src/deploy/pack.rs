@@ -196,6 +196,21 @@ pub struct Step {
     /// wait / gate 两次探测之间隔几秒
     #[serde(default = "d3")]
     pub interval: u64,
+    /// 只在第一台目标节点上执行（冒烟测试、在任意一台节点上执行一次就行的检查）
+    #[serde(default)]
+    pub single: bool,
+    /// 只有这个参数有值（bool 参数为 true）时才执行；为空时整步跳过（如没配 VIP 就不碰 keepalived）
+    #[serde(default)]
+    pub when: Option<String>,
+    /// 和 when 相反：这个参数有值时整步跳过（如「让出 VIP」只在没填 VIP 时做）
+    #[serde(default)]
+    pub unless: Option<String>,
+    /// 滚动时先问每台节点「现在是什么身份」（探测脚本的标准输出，如 leader / follower），按身份排序再动。
+    /// 列在 order_last 里的身份、以及问不出身份的，排在最后（最危险的通常是 leader，不该先动）
+    #[serde(default)]
+    pub order: Option<String>,
+    #[serde(default, rename = "orderLast")]
+    pub order_last: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -557,6 +572,24 @@ impl Pack {
             }
             if s.settle > 0 && s.mode != Mode::Rolling {
                 errs.push(format!("{at}：settle 只在 mode = \"rolling\" 时有意义"));
+            }
+            if s.order.is_some() && s.mode != Mode::Rolling {
+                errs.push(format!("{at}：order 只在 mode = \"rolling\" 时有意义"));
+            }
+            if let Some(p) = &s.order
+                && self.probe(p).is_none()
+            {
+                errs.push(format!("{at}：order 指向的探测 {p} 没有定义"));
+            }
+            if !s.order_last.is_empty() && s.order.is_none() {
+                errs.push(format!("{at}：orderLast 要和 order 一起用"));
+            }
+            for (name, k) in [("when", &s.when), ("unless", &s.unless)] {
+                if let Some(k) = k
+                    && !global_keys.contains(k.as_str())
+                {
+                    errs.push(format!("{at}：{name} 引用了不存在的参数 {k}"));
+                }
             }
             for (name, p) in [("precheck", &s.precheck), ("gate", &s.gate)] {
                 if let Some(p) = p
@@ -956,6 +989,59 @@ required = true
         let with = pack.resolve_params(Some("upgrade"), &input(&[("ADMIN_PASSWORD", "x"), ("IMAGE", "ch:25.8")])).unwrap();
         assert!(with.contains(&("IMAGE".to_string(), "ch:25.8".to_string())));
         assert!(pack.resolve_params(Some("install"), &input(&[("ADMIN_PASSWORD", "x"), ("IMAGE", "ch:25.8")])).is_err());
+    }
+
+    /// 仓库里自带的 ClickHouse 包必须能通过全部校验（改包时这条测试守着）
+    #[test]
+    fn builtin_clickhouse_pack_is_valid() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("packs/clickhouse");
+        let pack = Pack::load(&dir).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(pack.meta.id, "clickhouse");
+        assert!(pack.meta.verified.is_empty(), "没有真机验证过就不能标已验证");
+        // 节点清单：2 分片 × 2 副本 + 3 keeper + 2 proxy，VIP 两个都填
+        let fields = |pairs: &[(&str, &str)]| pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<BTreeMap<_, _>>();
+        let mut nodes = Vec::new();
+        for (i, (shard, replica)) in [("1", "1"), ("2", "1"), ("1", "2"), ("2", "2")].iter().enumerate() {
+            // 前 3 台兼做 keeper（keeper 必须是奇数台），第 4 台只做数据节点
+            let mut roles = vec!["ch".to_string()];
+            if i < 3 {
+                roles.push("keeper".into());
+            }
+            nodes.push(NodeSpec { host: format!("10.0.0.{}", 11 + i), roles, fields: fields(&[("shard", shard), ("replica", replica), ("keeper-id", &(i + 1).to_string())]) });
+        }
+        nodes.push(NodeSpec { host: "10.0.0.21".into(), roles: vec!["proxy".into()], fields: BTreeMap::new() });
+        nodes.push(NodeSpec { host: "10.0.0.22".into(), roles: vec!["proxy".into()], fields: BTreeMap::new() });
+        assert_eq!(pack.check_nodes(&nodes), Vec::<String>::new());
+        // 参数：密码类都要自动生成，其余按默认值，VIP 要成对填
+        let got = pack.resolve_params(Some("install"), &BTreeMap::new()).unwrap_err();
+        for want in ["「default 管理员密码」不能为空", "「VIP 网卡」"] {
+            if want.contains("VIP") {
+                assert!(!got.iter().any(|e| e.contains("VIP 网卡")), "VIP 留空时不该要求网卡：{got:?}");
+            } else {
+                assert!(got.iter().any(|e| e.contains(want)), "{got:?} 应包含 {want}");
+            }
+        }
+        // 生成类参数填上之后，其余用默认值就能通过
+        let mut input: BTreeMap<String, String> = BTreeMap::new();
+        for p in pack.params.iter().filter(|p| p.generate.is_some()) {
+            input.insert(p.key.clone(), "generated-pass-1234".into());
+        }
+        let ok = pack.resolve_params(Some("install"), &input).unwrap();
+        assert!(ok.iter().any(|(k, v)| k == "CH_HTTP_PORT" && v == "8123"));
+        // 升级命令只认自己的镜像参数
+        assert!(pack.resolve_params(Some("upgrade-ch"), &input).is_err());
+        input.insert("IMAGE".into(), "clickhouse/clickhouse-server:25.9".into());
+        let up = pack.resolve_params(Some("upgrade-ch"), &input).unwrap();
+        assert!(up.iter().any(|(k, v)| k == "IMAGE" && v == "clickhouse/clickhouse-server:25.9"));
+        // 包里的脚本和清单里引用的文件都在
+        for s in &pack.steps {
+            if let Some(rel) = &s.script {
+                assert!(dir.join(rel).is_file(), "缺脚本 {rel}");
+            }
+        }
+        for p in &pack.probes {
+            assert!(dir.join(&p.script).is_file(), "缺探测脚本 {}", p.script);
+        }
     }
 
     #[test]

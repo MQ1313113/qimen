@@ -91,6 +91,23 @@ pub struct Run {
     pub emit: Emit,
 }
 
+/// 滚动顺序：身份在 `last` 里的、问不出身份的排后面；其余保持原顺序
+fn roll_order<'a>(targets: &[&'a Node], identities: &[Option<String>], last: &[String]) -> Vec<&'a Node> {
+    let mut keyed: Vec<(u8, usize, &'a Node)> = targets
+        .iter()
+        .enumerate()
+        .map(|(i, n)| {
+            let late = match identities.get(i).and_then(|x| x.as_deref()) {
+                Some(id) => last.iter().any(|l| l == id),
+                None => true,
+            };
+            (u8::from(late), i, *n)
+        })
+        .collect();
+    keyed.sort_by_key(|(late, i, _)| (*late, *i));
+    keyed.into_iter().map(|(_, _, n)| n).collect()
+}
+
 /// 把输出里出现的密码换成星号。太短的值（不到 4 个字符）不换：会把正常输出换得面目全非
 pub fn redact(line: &str, secrets: &[String]) -> String {
     let mut out = line.to_string();
@@ -136,6 +153,7 @@ impl Run {
             ("QIMEN_NODE_ROLES".to_string(), node.roles.join(",")),
             ("QIMEN_NODES".to_string(), self.nodes_table()),
             ("QIMEN_FORCE".to_string(), if self.force { "1" } else { "0" }.to_string()),
+            ("QIMEN_NOW".to_string(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0).to_string()),
         ]);
         for (k, v) in &node.fields {
             env.push((format!("QIMEN_FIELD_{}", k.to_uppercase().replace('-', "_")), v.trim().to_string()));
@@ -144,7 +162,49 @@ impl Run {
     }
 
     fn targets(&self, step: &Step) -> Vec<&Node> {
-        self.nodes.iter().filter(|n| step.on.is_empty() || n.roles.iter().any(|r| step.on.contains(r))).collect()
+        let mut v: Vec<&Node> = self.nodes.iter().filter(|n| step.on.is_empty() || n.roles.iter().any(|r| step.on.contains(r))).collect();
+        if step.single {
+            v.truncate(1);
+        }
+        v
+    }
+
+    /// 问一台节点「现在是什么身份」：探测脚本的第一行输出。问不出来时返回 None
+    async fn identify(&self, probe: &Probe, node: &Node) -> Option<String> {
+        let script = self.read_script(&probe.script).ok()?;
+        let link = match (self.connector)(node.clone()).await {
+            Ok(l) => l,
+            Err(_) => return None,
+        };
+        let env = self.env_for(node);
+        let mut first: Option<String> = None;
+        let mut on_line = |stream: Stream, text: &str| {
+            if stream == Stream::Out && first.is_none() && !text.trim().is_empty() {
+                first = Some(text.trim().to_string());
+            }
+        };
+        let req = Script { body: &script, args: &[], env: &env, sudo: node.sudo, timeout: Duration::from_secs(probe.timeout) };
+        match transport::run_script(&link, &req, &self.cancel, &mut on_line).await {
+            Ok(e) if e.code == Some(0) => first,
+            _ => None,
+        }
+    }
+
+    /// 滚动顺序：普通身份在前按原顺序；`last` 里列出的身份和问不出身份的排最后（问不出来的可能正是 leader，
+    /// 不该第一个动）。同组内保持清单顺序
+    async fn rolling_order<'a>(&self, step: &Step, targets: &[&'a Node]) -> AppResult<Vec<&'a Node>> {
+        let Some(probe) = step.order.as_deref().and_then(|p| self.pack.probe(p)) else {
+            return Ok(targets.to_vec());
+        };
+        let ids = join_all(targets.iter().map(|n| self.identify(probe, n))).await;
+        self.check_cancel()?;
+        Ok(roll_order(targets, &ids, &step.order_last))
+    }
+
+    /// 这一步要不要做：`when` 指定的参数为空（或 false）时跳过
+    fn applies(&self, step: &Step) -> bool {
+        let set = |k: &str| self.params.iter().find(|(key, _)| key == k).is_some_and(|(_, v)| !v.is_empty() && v != "false");
+        step.when.as_deref().is_none_or(set) && !step.unless.as_deref().is_some_and(set)
     }
 
     fn check_cancel(&self) -> AppResult<()> {
@@ -306,6 +366,11 @@ impl Run {
     }
 
     async fn run_step(&self, step: &Step) -> AppResult<()> {
+        if !self.applies(step) {
+            (self.emit)(Event::StepStart { step: step.id.clone(), label: step.label.clone(), nodes: vec![] });
+            (self.emit)(Event::StepEnd { step: step.id.clone(), ok: true, message: Some("这次的参数用不到这一步，已跳过".to_string()) });
+            return Ok(());
+        }
         let targets = self.targets(step);
         (self.emit)(Event::StepStart { step: step.id.clone(), label: step.label.clone(), nodes: targets.iter().map(|n| n.id.clone()).collect() });
         if targets.is_empty() {
@@ -333,6 +398,8 @@ impl Run {
                 if failed.is_empty() { Ok(()) } else { Err(AppError::Ssh(format!("「{}」在 {} 台节点上失败——{}", step.label, failed.len(), failed.join("；")))) }
             }
             Mode::Serial | Mode::Rolling => {
+                let ordered = if step.mode == Mode::Rolling { self.rolling_order(step, &targets).await? } else { targets.clone() };
+                let targets = ordered;
                 for (i, n) in targets.iter().enumerate() {
                     self.check_cancel()?;
                     if let Err(e) = self.on_node(step, n).await {
@@ -377,6 +444,55 @@ mod tests {
         // 太短的不换
         assert_eq!(redact("abc abcdef", &secrets), "abc abcdef");
         assert_eq!(redact("nothing here", &secrets), "nothing here");
+    }
+
+    #[test]
+    fn when_skips_steps_with_empty_or_false_params() {
+        let pack = Arc::new(Pack { meta: super::super::pack::Meta { id: "t".into(), name: "t".into(), version: "0".into(), description: String::new(), verified: vec![] }, params: vec![], roles: vec![], probes: vec![], steps: vec![], commands: vec![], dir: Default::default() });
+        let run = |pairs: &[(&str, &str)]| Run {
+            pack: pack.clone(),
+            nodes: vec![],
+            params: pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            force: false,
+            connector: Arc::new(|_node: Node| -> BoxFuture<'static, AppResult<Arc<Link>>> { Box::pin(async { unreachable!() }) }),
+            cancel: CancellationToken::new(),
+            emit: Arc::new(|_| {}),
+        };
+        let mut step = Step {
+            id: "s".into(), label: "l".into(), on: vec![], mode: Mode::Parallel, action: Action::Run, script: Some("x".into()),
+            args: vec![], src: None, dest: None, probe: None, timeout: 1, precheck: None, gate: None, gate_timeout: 1, settle: 0, interval: 1,
+            single: false, when: Some("VIP".into()), unless: None, order: None, order_last: vec![],
+        };
+        assert!(!run(&[("VIP", "")]).applies(&step));
+        assert!(!run(&[]).applies(&step));
+        assert!(run(&[("VIP", "10.0.0.9")]).applies(&step));
+        step.when = Some("ENABLED".into());
+        assert!(!run(&[("ENABLED", "false")]).applies(&step));
+        assert!(run(&[("ENABLED", "true")]).applies(&step));
+        step.when = None;
+        assert!(run(&[]).applies(&step));
+        // unless 正好相反
+        step.unless = Some("VIP".into());
+        assert!(run(&[("VIP", "")]).applies(&step));
+        assert!(run(&[]).applies(&step));
+        assert!(!run(&[("VIP", "10.0.0.9")]).applies(&step));
+    }
+
+    #[test]
+    fn rolling_order_puts_leaders_and_unknowns_last() {
+        let node = |h: &str| Node { id: h.into(), name: h.into(), host: h.into(), ssh_port: 22, sudo: false, roles: vec![], fields: BTreeMap::new() };
+        let all: Vec<Node> = ["a", "b", "c", "d", "e"].into_iter().map(node).collect();
+        let targets: Vec<&Node> = all.iter().collect();
+        let ids = [Some("follower".to_string()), Some("leader".to_string()), None, Some("follower".to_string()), Some("standalone".to_string())];
+        let order: Vec<&str> = roll_order(&targets, &ids, &["leader".to_string()]).iter().map(|n| n.id.as_str()).collect();
+        // a、d 先（follower，保持原顺序），然后 e、b（leader）、c（问不出来）——后两组也按原顺序
+        assert_eq!(order, ["a", "d", "e", "b", "c"]);
+        // 没有 order_last 时问不出身份的仍然排最后
+        let order: Vec<&str> = roll_order(&targets, &ids, &[]).iter().map(|n| n.id.as_str()).collect();
+        assert_eq!(order, ["a", "b", "d", "e", "c"]);
+        // 全都问不出来：保持原顺序，不慌不乱
+        let order: Vec<&str> = roll_order(&targets, &[None, None, None, None, None], &["leader".into()]).iter().map(|n| n.id.as_str()).collect();
+        assert_eq!(order, ["a", "b", "c", "d", "e"]);
     }
 
     #[test]

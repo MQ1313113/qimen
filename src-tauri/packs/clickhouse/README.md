@@ -1,0 +1,58 @@
+# ClickHouse 高可用集群（Qimen 部署包）
+
+从 `cluster/clickhouse-cluster/`（bash 版）迁移而来。同一套拓扑、同一份配置：
+
+- **ClickHouse Server**（Docker Compose，网络用 host）
+- **ClickHouse Keeper**（3 节点多数派，可与数据节点同机）
+- **HAProxy**（HTTP + Native TCP 两个入口，状态页 + Prometheus 指标）
+- **keepalived**（可选，两台 proxy 主备漂移 VIP；一台机器只能给一套集群做 VIP）
+
+**状态：未经真机验证。** 配置渲染和原来控制机上的渲染逐字节一致（见 `cluster/tests/pack-ch-render.sh`），
+但 Docker、keepalived、各产品本身在真实 Linux 节点上的行为还没有端到端跑过。
+
+## 用起来是什么样
+
+1. 选这个包，填参数（密码全部自动生成，可以在界面里查看 / 复制）。
+2. 从连接树勾选服务器、指派角色：
+   - **数据节点**：填分片号、副本号（分片从 1 连续，每个分片副本数一致）
+   - **协调节点**：填 Keeper 编号（数量必须是奇数，编号不能重复）
+   - **入口节点**：不用填；要 VIP 时恰好 2 台，并填 VIP 地址和网卡
+3. 点「安装」：引擎按顺序校验 → 检查每台 → 初始化 → 在本机生成配置 → 分发 → 拉镜像 →
+   启动 Keeper（等多数派）→ 启动 ClickHouse（等健康、确认与 Keeper 连通）→ 启动 HAProxy（启用 VIP）。
+4. 之后可以「状态」「滚动重启」「停止集群」「冒烟测试」「滚动升级」。
+
+## 原来命令的对应关系
+
+| 原 deploy.sh | 现在 |
+|---|---|
+| `check` | 安装里的「校验节点和参数」+「检查每台节点」 |
+| `prepare` | 安装里的「初始化节点」 |
+| `render` | 「在本机生成配置」（探测硬件也在节点上做） |
+| `push` | 「同步配置到部署目录」+「拉取镜像」+ VIP 检查 / 安装 |
+| `up` | 「启动 Keeper」→「等待多数派」→「启动 ClickHouse」→「等待就绪」→ Keeper 连通检查 → HAProxy → VIP |
+| `status` | 「状态」命令 |
+| `restart` | 「滚动重启」：Keeper 先 follower 后 leader（按 Keeper 自己的回答排序），ClickHouse 每台恢复后才动下一台，最后 HAProxy |
+| `down` | 「停止集群」：先让出 VIP、停 HAProxy，再停 ClickHouse、Keeper，最后移除容器（数据保留） |
+| `smoke` | 「冒烟测试」（可勾选保留测试库） |
+| `rolling-upgrade ch/keeper <镜像>` | 两个命令「滚动升级 ClickHouse / Keeper」，输入新镜像 |
+
+## 和原脚本不一样的地方
+
+- **配置在节点上渲染**：不再有控制机上的 `build/` 目录。每个节点自己探测 CPU / 内存、生成自己那份配置到
+  `$BASE_DIR/.incoming`，再由 `apply-config.sh` 原地同步（同一个逻辑，脚本原样复用）。
+- **并发与串行由引擎调度**：原来脚本里「某台失败却报成功」「查询失败当成健康」这类问题从结构上不会再出现。
+  探测分三态：健康 / 不健康（带原因）/ 查不出来；查不出来一律不放行。
+- **离线镜像目录（`OFFLINE_IMAGES_DIR`）暂不支持**：现在「拉取镜像」走 `docker compose pull`。
+  需要的话要先做「附件」上传（设计文档 §5.5）。
+- Keeper 的滚动顺序由它自己当前的身份决定（问 follower / leader），问不出来的排在最后——不假设谁是谁。
+- 参数里的密码由 Qimen 生成并加密保存（部署状态），不再有明文的 `cluster.conf`。
+
+## 文件
+
+- `pack.toml`：参数、角色、探测、步骤、命令
+- `remote/render.sh`：本机渲染（原 `lib/render.sh` + `lib/tune.sh` 合并，参数从环境变量取）
+- `remote/node-prepare.sh`：装 Docker、内核调优、目录、防火墙（原样复用，参数默认值改为从环境变量取）
+- `remote/apply-config.sh`：暂存目录原地同步进部署目录（原样复用；按目录挂载的容器配置不能删了重建）
+- `remote/vip.sh`：keepalived 归属检查、安装、启停（原样复用；三个包里内容相同）
+- `remote/compose.sh` / `pull.sh` / `set-image.sh` / `status.sh` / `smoke.sh` / `check-*.sh` / `stop-proxy.sh`
+- `probe/keeper-quorum.sh` / `keeper-mode.sh` / `ch-container.sh` / `ch-ready.sh`
