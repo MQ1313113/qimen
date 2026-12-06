@@ -1,0 +1,397 @@
+#!/usr/bin/env bash
+# 离线测试 Redis 部署包（src-tauri/packs/redis）里的节点脚本：用假的 docker 模拟容器和容器里的 redis-cli
+# （有状态：建集群、加节点、主从切换都会改一份「cluster nodes」），把拓扑规划的各种拒绝、生成配置和启动实例、
+# 建集群 / 扩容、状态和健康检查、滚动重启的先后顺序、主节点归位、探测的三种结果、启停、销毁、预检都跑一遍。
+# 不连任何主机，不往仓库里写东西。证明不了真实 Docker / Redis 的行为（那要真机）。
+#
+# 用法：/bin/bash cluster/tests/pack-redis-scripts.sh
+#       QIMEN_TEST_PACK=<副本目录> 可以指到一份改过的副本上，验证测试本身抓得到问题
+set -uo pipefail
+
+ROOT=$(cd "$(dirname "$0")/../.." && pwd)
+PACK=${QIMEN_TEST_PACK:-"$ROOT/src-tauri/packs/redis"}
+TMP=$(mktemp -d "${TMPDIR:-/tmp}/qimen-redis-scripts.XXXXXX")
+trap 'rm -rf "$TMP"' EXIT
+
+pass=0 failn=0
+ok() { echo "  [ OK ] $*"; pass=$((pass + 1)); }
+bad() { echo "  [FAIL] $*" >&2; failn=$((failn + 1)); }
+# expect <说明> <期望退出码> <输出里要有的文字（可空）> <命令…>
+expect() {
+  local what=$1 want=$2 text=$3 out rc; shift 3
+  out=$("$@" 2>&1); rc=$?
+  if [ "$rc" != "$want" ]; then bad "${what}：退出码 ${rc}，期望 ${want}"; printf '%s\n' "$out" | head -5 | sed 's/^/        /'; return; fi
+  if [ -n "$text" ] && ! printf '%s' "$out" | grep -qF -- "$text"; then bad "${what}：输出里没有「${text}」"; printf '%s\n' "$out" | head -5 | sed 's/^/        /'; return; fi
+  ok "$what"
+}
+
+# ---------------- 假命令 ----------------
+BIN="$TMP/bin"; mkdir -p "$BIN"
+STATE="$TMP/state"; mkdir -p "$STATE"
+export STATE CALLS="$TMP/calls.log"
+: >"$CALLS"
+
+cat >"$BIN/docker" <<'EOS2'
+#!/bin/bash
+# 假 docker。容器的状态在 $STATE/c/<容器名>（running / stopped）；集群的状态在 $STATE/nodes（cluster nodes 的格式）。
+echo "docker $*" >>"$CALLS"
+mkdir -p "$STATE/c"
+N="$STATE/nodes"
+last="${@: -1}"
+case "$1" in
+  version) [ -z "${FAKE_NO_DOCKER_DAEMON:-}" ] || exit 1; echo 27.3.1; exit 0 ;;
+  ps) for f in "$STATE"/c/*; do [ -f "$f" ] && [ "$(cat "$f")" = running ] && basename "$f"; done; exit 0 ;;
+  image) [ -z "${FAKE_NO_IMAGE:-}" ]; exit $? ;;
+  pull) exit "${FAKE_PULL_RC:-0}" ;;
+  inspect) [ -f "$STATE/c/$last" ] || exit 1; if [ "$(cat "$STATE/c/$last")" = running ]; then echo true; else echo false; fi; exit 0 ;;
+  run) name=""; while [ $# -gt 0 ]; do [ "$1" = --name ] && name=$2; shift; done; echo running >"$STATE/c/$name"; echo cid; exit 0 ;;
+  start|restart) [ -f "$STATE/c/$last" ] || { echo "No such container: $last" >&2; exit 1; }; echo running >"$STATE/c/$last"; exit 0 ;;
+  stop) [ -f "$STATE/c/$last" ] || { echo "No such container: $last" >&2; exit 1; }; echo stopped >"$STATE/c/$last"; exit 0 ;;
+  rm) rm -f "$STATE/c/$last"; exit 0 ;;
+  logs) echo "fake log line"; exit 0 ;;
+  exec) ;;
+  *) exit 0 ;;
+esac
+# exec <容器> sh -c <脚本> sh <参数…>
+c=$2
+[ "$(cat "$STATE/c/$c" 2>/dev/null)" = running ] || { echo "Error response from daemon: container $c is not running" >&2; exit 1; }
+script=$5; shift 6
+id_of() { echo "id-$1"; }                      # 节点 ID：id-<主机>:<端口>
+line_of() { awk -v hp="$1" '{split($2, a, "@"); if (a[1] == hp) print}' "$N" 2>/dev/null; }
+case "$script" in
+  *"--cluster create"*)
+    [ -z "${FAKE_CREATE_FAIL:-}" ] || { echo "[ERR] Node is not empty" >&2; exit 1; }
+    : >"$N"; n=0
+    for hp in "$@"; do
+      case "$hp" in --*) continue ;; esac
+      echo "$(id_of "$hp") $hp@1${hp#*:} master - 0 0 $n connected slots-$n" >>"$N"; n=$((n + 1))
+    done
+    echo "[OK] All 16384 slots covered."; exit 0 ;;
+  *"--cluster add-node"*"--cluster-slave"*)
+    echo "$(id_of "$1") $1@1${1#*:} slave $3 0 0 1 connected" >>"$N"; exit 0 ;;
+  *"--cluster add-node"*)
+    echo "$(id_of "$1") $1@1${1#*:} master - 0 0 9 connected" >>"$N"; exit 0 ;;
+  *"--cluster rebalance"*)
+    [ -z "${FAKE_REBALANCE_FAIL:-}" ] || exit 1
+    awk '$3 ~ /master/ && NF < 9 { print $0, "slots-moved"; next } { print }' "$N" >"$N.t" && mv "$N.t" "$N"; exit 0 ;;
+  *"--cluster check"*) exit "${FAKE_CHECK_RC:-0}" ;;
+esac
+# 其余都是：redis-cli -h <主机> -p <端口> <命令…>
+h=$1; p=$2; shift 2
+hp="$h:$p"
+[ ! -f "$STATE/$h.$p.down" ] || { echo "Could not connect to Redis at $hp: Connection refused" >&2; exit 1; }
+flags=$(line_of "$hp" | awk '{print $3}')
+case "$*" in
+  ping) echo PONG ;;
+  "cluster info")
+    if [ -s "$N" ]; then a=16384; else a=0; fi
+    printf 'cluster_state:%s\ncluster_slots_assigned:%s\ncluster_slots_ok:%s\ncluster_slots_pfail:0\ncluster_slots_fail:0\ncluster_known_nodes:%s\ncluster_size:3\n' \
+      "$(cat "$STATE/cluster_state" 2>/dev/null || echo ok)" "$a" "$(cat "$STATE/slots_ok" 2>/dev/null || echo "$a")" "$(wc -l <"$N" 2>/dev/null | tr -d ' ')" ;;
+  "cluster nodes") [ -z "${FAKE_NODES_FAIL:-}" ] || { echo "ERR 模拟的意外失败" >&2; exit 1; }; cat "$N" 2>/dev/null ;;
+  "cluster myid") id_of "$hp" ;;
+  "cluster failover")
+    # 让这个从节点接管：它变成主（拿走槽位），原来的主变成它的从
+    me=$(id_of "$hp"); m=$(line_of "$hp" | awk '{print $4}')
+    [ -n "$m" ] && [ "$m" != - ] || { echo "ERR You should send CLUSTER FAILOVER to a replica" >&2; exit 1; }
+    [ -z "${FAKE_FAILOVER_STUCK:-}" ] || { echo OK; exit 0; }
+    awk -v me="$me" -v m="$m" '
+      $1 == m  { slots = ""; for (i = 9; i <= NF; i++) slots = slots " " $i; old = $0 }
+      { rows[NR] = $0 }
+      END {
+        for (i = 1; i <= NR; i++) {
+          n = split(rows[i], f, " ")
+          if (f[1] == me) print f[1], f[2], "master", "-", f[5], f[6], f[7], f[8] slots
+          else if (f[1] == m) print f[1], f[2], "slave", me, f[5], f[6], f[7], f[8]
+          else if (f[4] == m) { f[4] = me; print f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8] }
+          else print rows[i]
+        }
+      }' "$N" >"$N.t" && mv "$N.t" "$N"
+    echo OK ;;
+  info | "info replication")
+    case "$flags" in
+      *master*) echo "role:master" ;;
+      *) mid=$(line_of "$hp" | awk '{print $4}'); mhp=$(awk -v m="$mid" '$1 == m {split($2, a, "@"); print a[1]}' "$N")
+         printf 'role:slave\nmaster_host:%s\nmaster_port:%s\nmaster_link_status:%s\n' "${mhp%:*}" "${mhp#*:}" "${FAKE_LINK:-up}" ;;
+    esac
+    printf 'loading:0\nused_memory_human:1.50M\nmaxmemory_human:4.00G\nconnected_clients:3\ninstantaneous_ops_per_sec:12\n' ;;
+esac
+exit 0
+EOS2
+printf '#!/bin/bash\nexit 0\n' >"$BIN/sleep"
+printf '#!/bin/bash\necho "chown $*" >>"$CALLS"\n' >"$BIN/chown"
+chmod +x "$BIN"/*
+export PATH="$BIN:$PATH"
+
+H3="10.0.0.11 22 redis
+10.0.0.12 22 redis
+10.0.0.13 22 redis"
+H5="$H3
+10.0.0.14 22 redis
+10.0.0.15 22 redis"
+PW=Redis_Pass_1234567
+
+base_env() {
+  export CLUSTER_NAME=rc DATA_DIR="$TMP/data" MASTERS=3 REPLICAS_PER_MASTER=1 BASE_PORT=7000 ALLOW_NON_HA=false
+  export REDIS_IMAGE=redis:7.4 REDIS_UID=999 REDIS_PASSWORD=$PW DISABLE_COMMANDS="FLUSHALL FLUSHDB KEYS" TZ_NAME=Asia/Shanghai
+  export MAXMEMORY_PER_NODE="" MEM_RATIO=0.6 MEM_LIMIT_FACTOR=1.5 MAXMEMORY_POLICY=allkeys-lru PERSISTENCE=both IO_THREADS="" MAXCLIENTS=50000
+  export INSTALL_DOCKER=true OS_TUNE=true FIREWALL_MANAGE=true DOCKER_REPO=https://download.docker.com REGISTRY_MIRROR="" ALLOW_CIDR=""
+  export QIMEN_NODES="$H3" QIMEN_NODE_HOST=10.0.0.11 QIMEN_NODE_ROLES=redis QIMEN_ASSUME_CPU=8 QIMEN_ASSUME_MEM_MB=16384
+  export QIMEN_COLLECT_TOPO="10.0.0.11 -
+10.0.0.12 -
+10.0.0.13 -"
+  unset FAKE_NO_IMAGE FAKE_PULL_RC FAKE_CREATE_FAIL FAKE_REBALANCE_FAIL FAKE_CHECK_RC FAKE_NODES_FAIL FAKE_FAILOVER_STUCK FAKE_LINK FAKE_NO_DOCKER_DAEMON PURGE_DATA
+  rm -rf "$TMP/data" "$STATE"; mkdir -p "$STATE"; : >"$CALLS"
+}
+# 标准输入给空的：引擎执行节点脚本时就是这样，脚本不该等着读它
+run() { bash "$PACK/$1" "${@:2}" </dev/null; }
+with() { ( for kv in "${@:1:$#-1}"; do export "$kv"; done; eval "${@: -1}" ); }
+at() { grep -n -- "$1" "$CALLS" | head -1 | cut -d: -f1; }
+TOPO6="0;master;10.0.0.11;7000,1;master;10.0.0.12;7000,2;master;10.0.0.13;7000,0;replica;10.0.0.12;7001,1;replica;10.0.0.13;7001,2;replica;10.0.0.11;7001"
+# 准备好「已经规划过」的状态：拓扑文件在，6 个容器在运行（这台测试机扮演所有主机，容器名只按端口分）
+planned() { base_env; run remote/plan.sh >/dev/null 2>&1 || bad "准备拓扑失败"; mkdir -p "$STATE/c"; echo running >"$STATE/c/rc-7000"; echo running >"$STATE/c/rc-7001"; : >"$CALLS"; }
+# 准备好「集群已经建好」的状态
+built() { planned; run remote/create.sh >/dev/null 2>&1 || bad "准备集群失败"; : >"$CALLS"; }
+
+echo "== 读取和规划拓扑 =="
+base_env
+expect "没有拓扑文件时输出 -" 0 "-" run remote/topo-read.sh
+expect "预览：给出分布，不保存" 0 "只是预览，没有保存任何东西" run remote/plan-preview.sh
+[ ! -e "$TMP/data/topology.txt" ] && ok "预览没有写拓扑文件" || bad "预览不该写拓扑文件"
+expect "规划 3 主 3 从并保存" 0 "高可用校验通过" run remote/plan.sh
+[ "$(run remote/topo-read.sh)" = "$TOPO6" ] && ok "保存下来的拓扑读回来是一行（同一分片的主从不在同一台）" || bad "读回的拓扑不对：$(run remote/topo-read.sh)"
+[ "$(stat -f %Lp "$TMP/data/topology.txt" 2>/dev/null || stat -c %a "$TMP/data/topology.txt")" = 600 ] && ok "拓扑文件权限是 600" || bad "拓扑文件权限不对"
+cp "$TMP/data/topology.txt" "$TMP/topo.before"
+ALL="10.0.0.11 $TOPO6
+10.0.0.12 $TOPO6
+10.0.0.13 $TOPO6"
+expect "再规划一次：没有新增" 0 "共 6 个实例" with "QIMEN_COLLECT_TOPO=$ALL" 'run remote/plan.sh'
+cmp -s "$TMP/data/topology.txt" "$TMP/topo.before" && ok "拓扑文件内容不变" || bad "重复规划改动了拓扑"
+expect "新主机（本机没有拓扑）用别的主机上的那份" 0 "共 6 个实例" with QIMEN_NODE_HOST=10.0.0.13 DATA_DIR="$TMP/data-new" "QIMEN_COLLECT_TOPO=10.0.0.11 $TOPO6
+10.0.0.12 $TOPO6
+10.0.0.13 -" 'run remote/plan.sh'
+cmp -s "$TMP/data-new/topology.txt" "$TMP/topo.before" && ok "新主机上保存的和别的主机一样" || bad "新主机上的拓扑不一样"
+rm -rf "$TMP/data-new"
+expect "上次扩容只在一部分主机上保存成功（一份是另一份的开头）：用长的那份" 0 "共 8 个实例" with MASTERS=4 ALLOW_NON_HA=true "QIMEN_COLLECT_TOPO=10.0.0.11 $TOPO6
+10.0.0.12 $TOPO6,3;master;10.0.0.11;7002,3;replica;10.0.0.12;7002
+10.0.0.13 $TOPO6" 'run remote/plan.sh'
+expect "两台主机上的拓扑对不上：拒绝" 1 "保存的拓扑对不上" with "QIMEN_COLLECT_TOPO=10.0.0.11 $TOPO6
+10.0.0.12 0;master;10.0.0.12;7000,1;master;10.0.0.11;7000" 'run remote/plan.sh'
+expect "已有拓扑里的主机不在清单里：拒绝" 1 "不在这次的主机清单里" with "QIMEN_NODES=10.0.0.11 22 redis
+10.0.0.12 22 redis
+10.0.0.14 22 redis" "QIMEN_COLLECT_TOPO=10.0.0.11 $TOPO6" 'run remote/plan.sh'
+expect "扩容：加 2 台、分片数 5，只追加" 0 "相对现有拓扑新增 4 个实例" with MASTERS=5 "QIMEN_NODES=$H5" "QIMEN_COLLECT_TOPO=$ALL" 'run remote/plan-preview.sh'
+expect "没拿到各主机的拓扑（上一步没执行）：拒绝，不当成全新安装" 1 "没有拿到各主机已保存的拓扑" bash -c 'unset QIMEN_COLLECT_TOPO; bash "$0/remote/plan.sh" </dev/null' "$PACK"
+base_env
+TWO="10.0.0.11 22 redis
+10.0.0.12 22 redis"
+expect "只有 2 台主机：默认拒绝" 1 "拓扑不满足高可用要求" with "QIMEN_NODES=$TWO" 'run remote/plan.sh'
+[ ! -e "$TMP/data/topology.txt" ] && ok "被拒绝时没有保存拓扑" || bad "被拒绝时不该保存拓扑"
+expect "只有 2 台主机：明确允许后可以" 0 "参数里已允许" with "QIMEN_NODES=$TWO" ALLOW_NON_HA=true 'run remote/plan.sh'
+base_env
+expect "分片数小于 3" 1 "分片数至少为 3" with MASTERS=2 'run remote/plan.sh'
+expect "密码太短" 1 "至少 12 位" with REDIS_PASSWORD=short 'run remote/plan.sh'
+expect "密码里有不允许的字符" 1 "至少 12 位" with 'REDIS_PASSWORD=bad pass"12345678' 'run remote/plan.sh'
+expect "持久化方式不认识" 1 "持久化方式只能是" with PERSISTENCE=maybe 'run remote/plan.sh'
+expect "主机重复" 1 "出现了多次" with "QIMEN_NODES=$H3
+10.0.0.11 22 redis" 'run remote/plan.sh'
+expect "数据目录是 /" 1 "不能是 /" with DATA_DIR=/ 'run remote/plan.sh'
+expect "数据目录是相对路径" 1 "必须是绝对路径" with DATA_DIR=data 'run remote/plan.sh'
+
+echo "== 生成配置、启动实例 =="
+base_env; run remote/plan.sh >/dev/null 2>&1
+expect "只更新配置：生成 redis.conf，不碰容器" 0 "7000: 已生成 redis.conf" run remote/instances.sh conf
+grep -q '^docker ' "$CALLS" && bad "只更新配置时不该调用 docker" || ok "没有调用 docker"
+f="$TMP/data/7000/conf/redis.conf"
+[ "$(stat -f %Lp "$f" 2>/dev/null || stat -c %a "$f")" = 600 ] && grep -q "^requirepass \"$PW\"$" "$f" && grep -q '^maxmemory 4915mb$' "$f" && ok "redis.conf 权限 600，密码和内存上限（16G × 0.6 ÷ 2 个实例）正确" || bad "redis.conf 不对"
+[ ! -e "$TMP/data/7000/conf/redis.conf.tmp" ] && ok "临时文件没有留下" || bad "留下了临时文件"
+expect "再来一次：没有变化" 0 "7000: redis.conf 没有变化" run remote/instances.sh conf
+: >"$CALLS"
+expect "安装：新建并启动两个实例" 0 "全部实例就绪: 7000 7001" with FAKE_NO_IMAGE=1 'run remote/instances.sh up'
+grep -q '^docker pull -q redis:7.4$' "$CALLS" && ok "本机没有镜像时先拉取" || bad "没有拉镜像"
+grep -q "^docker run -d --name rc-7000 --network host --restart unless-stopped --ulimit nofile=100000:100000 --memory 7372m --memory-swap 7372m .* -v $TMP/data/7000/conf:/usr/local/etc/redis:ro -v $TMP/data/7000/data:/data redis:7.4 redis-server /usr/local/etc/redis/redis.conf$" "$CALLS" \
+  && ok "容器的名字、网络、内存上限、挂载都对" || bad "docker run 的参数不对：$(grep '^docker run' "$CALLS" | head -1)"
+grep -q "^chown 999:999 $TMP/data/7000/conf/redis.conf.tmp$" "$CALLS" && ok "配置文件归容器里的 redis 用户" || bad "没有设置配置文件的属主"
+if grep -q "$PW" "$CALLS"; then bad "密码出现在了命令行上"; else ok "密码没有出现在任何命令行上"; fi
+: >"$CALLS"
+expect "再安装一次：在运行的不动" 0 "7000: 运行中" run remote/instances.sh up
+grep -q '^docker run\|^docker pull' "$CALLS" && bad "在运行的实例不该重建，也不用再拉镜像" || ok "没有重建容器，也没有再拉镜像"
+expect "改了参数：提示要滚动重启" 0 "7001: 运行中，配置已更新，执行「滚动重启」生效" with MAXCLIENTS=20000 'run remote/instances.sh up'
+echo stopped >"$STATE/c/rc-7001"
+expect "停着的容器：启动它" 0 "7001: 已启动（已存在的容器）" run remote/instances.sh up
+: >"$STATE/10.0.0.11.7001.down"
+expect "实例起不来：失败并带上日志" 1 "7001 未能在 30 秒内就绪" run remote/instances.sh up
+rm -f "$STATE/10.0.0.11.7001.down"
+expect "内存不够（实例太多）：拒绝" 1 "主机内存不足或实例过多" with QIMEN_ASSUME_MEM_MB=128 'run remote/instances.sh conf'
+expect "缺镜像参数：失败（退出码不能是 0）" 1 "没有 Redis 镜像参数" with REDIS_IMAGE= 'run remote/instances.sh up'
+expect "不认识的用法" 1 "只认 up / conf" run remote/instances.sh down
+expect "还没规划过" 1 "请先执行「安装」" with DATA_DIR="$TMP/nowhere" 'run remote/instances.sh up'
+expect "没有分到实例的主机直接跳过" 0 "没有分到实例" with QIMEN_NODE_HOST=10.0.0.19 "QIMEN_NODES=$H3
+10.0.0.19 22 redis" 'run remote/instances.sh up'
+
+echo "== 创建集群 =="
+planned
+expect "全新：创建集群并挂上从节点" 0 "集群就绪" run remote/create.sh
+grep -q -- "--cluster create.* sh 10.0.0.11:7000 10.0.0.12:7000 10.0.0.13:7000$" "$CALLS" && ok "只用 3 个初始主节点建集群" || bad "建集群的参数不对：$(grep -- '--cluster create' "$CALLS" | head -1)"
+want="id-10.0.0.11:7000 id-10.0.0.12:7000 id-10.0.0.13:7000"
+got=$(awk '$3 == "slave" {split($2, a, "@"); print a[1], $4}' "$STATE/nodes" | sort | tr '\n' ' ')
+[ "$got" = "10.0.0.11:7001 id-10.0.0.13:7000 10.0.0.12:7001 id-10.0.0.11:7000 10.0.0.13:7001 id-10.0.0.12:7000 " ] && ok "每个从节点挂在自己分片的主节点下（主从不在同一台主机）" || bad "从节点挂错了：$got"
+grep -q -- '--cluster check' "$CALLS" && ok "最后做了 --cluster check" || bad "没有做 --cluster check"
+if grep -q "$PW" "$CALLS"; then bad "密码出现在了命令行上"; else ok "密码没有出现在命令行上（在容器里从 redis.conf 读）"; fi
+cp "$STATE/nodes" "$TMP/nodes.before"; : >"$CALLS"
+expect "再执行一次：集群已存在，什么都不加" 0 "集群已存在" run remote/create.sh
+cmp -s "$STATE/nodes" "$TMP/nodes.before" && ! grep -q -- 'add-node\|--cluster create\|rebalance' "$CALLS" && ok "没有重复建集群或加节点" || bad "重复执行改动了集群"
+# 扩容：5 台、5 个分片
+( export MASTERS=5 QIMEN_NODES="$H5" QIMEN_COLLECT_TOPO="10.0.0.11 $TOPO6"; run remote/plan.sh >/dev/null 2>&1 ); : >"$CALLS"
+expect "扩容：加入新主节点和从节点，再迁移槽位" 0 "迁移槽位到新主节点" with MASTERS=5 "QIMEN_NODES=$H5" 'run remote/create.sh'
+[ "$(grep -c -- '--cluster add-node' "$CALLS")" = 4 ] && [ "$(grep -c -- '--cluster-slave' "$CALLS")" = 2 ] && [ "$(grep -c -- '--cluster rebalance' "$CALLS")" = 1 ] && ok "加了 2 主 2 从，rebalance 一次" || bad "扩容的命令不对"
+a=$(at '--cluster-slave'); b=$(at '--cluster rebalance'); [ -n "$a" ] && [ -n "$b" ] && [ "$a" -lt "$b" ] && ok "先把节点加齐，再迁移槽位" || bad "扩容的先后顺序不对"
+[ "$(wc -l <"$STATE/nodes" | tr -d ' ')" = 10 ] && ok "集群里现在是 10 个节点" || bad "节点数不对"
+planned
+expect "建集群失败：说明可能的原因" 1 "Node is not empty" with FAKE_CREATE_FAIL=1 'run remote/create.sh'
+: >"$STATE/10.0.0.12.7001.down"; : >"$CALLS"
+expect "有实例连不上：指出是哪个，不建集群" 1 "10.0.0.12:7001 不可用，请先执行「安装」" run remote/create.sh
+grep -q -- '--cluster create' "$CALLS" && bad "实例不齐时不该建集群" || ok "没有执行建集群"
+built
+expect "迁移槽位失败时如实失败" 1 "rebalance 失败" bash -c 'export MASTERS=4 ALLOW_NON_HA=true QIMEN_COLLECT_TOPO="10.0.0.11 '"$TOPO6"'" FAKE_REBALANCE_FAIL=1; bash "$0/remote/plan.sh" </dev/null >/dev/null 2>&1; bash "$0/remote/create.sh" </dev/null' "$PACK"
+built
+expect "--cluster check 没过要失败" 1 "--cluster check 未通过" with FAKE_CHECK_RC=1 'run remote/create.sh'
+planned; echo stopped >"$STATE/c/rc-7000"; echo stopped >"$STATE/c/rc-7001"
+expect "本机容器没在运行：失败，不当成已建好" 1 "不可用，请先执行「安装」" run remote/create.sh
+
+echo "== 状态、健康检查 =="
+built
+expect "状态：6 个实例的角色和槽位" 0 "10.0.0.12:7001" run remote/status.sh
+[ "$(run remote/status.sh 2>&1 | grep -c '10.0.0.1[123]:700[01] ')" -ge 6 ] && ok "6 个实例都列出" || bad "状态里实例不全"
+expect "健康检查通过" 0 "健康检查通过" run remote/healthcheck.sh
+: >"$STATE/10.0.0.12.7000.down"; sed -i '' 's/^\(id-10.0.0.12:7000 [^ ]* \)master\(.*\) connected/\1master,fail\2 disconnected/' "$STATE/nodes"
+expect "有实例宕机：状态里标为不可达，命令本身不失败" 0 "不可达" run remote/status.sh
+expect "有实例宕机：健康检查失败并指出是哪个" 1 "10.0.0.12:7000 状态异常" run remote/healthcheck.sh
+expect "探测：不健康，给出原因" 1 "10.0.0.12:7000 状态异常" run probe/cluster-ok.sh
+built; echo fail >"$STATE/cluster_state"
+expect "集群状态不是 ok：健康检查失败" 1 "cluster_state=fail" run remote/healthcheck.sh
+built; grep -v '10.0.0.13:7001' "$STATE/nodes" >"$STATE/n2" && mv "$STATE/n2" "$STATE/nodes"
+expect "有实例不在集群里：健康检查失败" 1 "10.0.0.13:7001 不在集群中" run remote/healthcheck.sh
+built; rm -rf "$STATE/c"
+expect "本机容器没了：状态命令失败并说明" 1 "找不到可用的集群节点" run remote/status.sh
+built
+# 让 10.0.0.12:7001（分片 0 的从）接管：主节点变成 10.0.0.12 上 2 个、10.0.0.13 上 1 个
+run_cli() { docker exec rc-7000 sh -c 'x' sh "$@" >/dev/null; }
+run_cli 10.0.0.12 7001 cluster failover
+expect "主节点过于集中：只是告警，不算失败" 0 "有告警（见上），不影响集群对外服务" run remote/healthcheck.sh
+expect "告警里指出哪台主机" 0 "主机 10.0.0.12 当前承载 2/3 个主节点" run remote/healthcheck.sh
+expect "探测：告警不拦滚动重启（集群本身是健康的）" 0 "" run probe/cluster-ok.sh
+
+echo "== 主节点归位 =="
+: >"$CALLS"
+expect "让初始主节点重新接管" 0 "10.0.0.11:7000 已恢复为主节点" run remote/restore-masters.sh
+[ "$(grep -c 'sh 10.0.0.11 7000 cluster failover$' "$CALLS")" = 1 ] && [ "$(grep -c 'cluster failover$' "$CALLS")" = 1 ] && ok "只对变成了从节点的那个初始主节点执行切换" || bad "归位执行的切换不对"
+awk '$2 ~ /^10.0.0.11:7000@/ && $3 == "master" {f=1} END {exit !f}' "$STATE/nodes" && ok "10.0.0.11:7000 又是主节点了" || bad "没有归位"
+: >"$CALLS"
+expect "已经归位：什么都不做" 0 "主节点归位完成" run remote/restore-masters.sh
+grep -q 'cluster failover$' "$CALLS" && bad "已归位时不该再切换" || ok "没有多余的切换"
+built
+expect "切换一直不成功：给出提醒" 0 "30 秒内未完成切换" bash -c 'docker exec rc-7000 sh -c x sh 10.0.0.12 7001 cluster failover >/dev/null; FAKE_FAILOVER_STUCK=1 bash "$0/remote/restore-masters.sh" </dev/null' "$PACK"
+
+echo "== 滚动重启（一台主机） =="
+built
+expect "先从后主，主节点先切走再重启" 0 "10.0.0.11:7000 已重启并完成同步" run remote/restart-host.sh
+a=$(at 'docker restart rc-7001'); b=$(at 'sh 10.0.0.12 7001 cluster failover$'); c=$(at 'docker restart rc-7000')
+[ -n "$a" ] && [ -n "$b" ] && [ -n "$c" ] && [ "$a" -lt "$b" ] && [ "$b" -lt "$c" ] && ok "顺序：重启从节点（7001）→ 让 10.0.0.12:7001 接管 → 重启原来的主节点（7000）" || bad "顺序不对：$a $b $c"
+awk '$2 ~ /^10.0.0.11:7000@/ && $3 == "slave" {f=1} END {exit !f}' "$STATE/nodes" && ok "重启时 10.0.0.11:7000 已经不是主节点" || bad "主节点没有先切走"
+built
+expect "切换超时：停下来，不重启主节点" 1 "切换超时，已停止滚动重启" with FAKE_FAILOVER_STUCK=1 'run remote/restart-host.sh'
+grep -q 'docker restart rc-7000' "$CALLS" && bad "没切走的主节点不该重启" || ok "主节点没有被重启"
+built
+expect "重启后数据一直没同步完：停下来" 1 "数据同步未完成，已停止滚动重启" with FAKE_LINK=down 'run remote/restart-host.sh'
+grep -q 'docker restart rc-7000' "$CALLS" && bad "从节点没同步完时不该接着动主节点" || ok "没有接着重启主节点"
+built; grep -v '10.0.0.12:7001' "$STATE/nodes" >"$STATE/n2" && mv "$STATE/n2" "$STATE/nodes"
+expect "主节点没有在线的从节点：提醒后照样重启" 0 "没有在线从节点，重启期间该分片不可用" run remote/restart-host.sh
+expect "没有分到实例的主机直接跳过" 0 "没有分到实例" with QIMEN_NODE_HOST=10.0.0.19 "QIMEN_NODES=$H3
+10.0.0.19 22 redis" 'run remote/restart-host.sh'
+
+echo "== 探测的三种结果 =="
+built
+expect "集群健康" 0 "" run probe/cluster-ok.sh
+expect "集群状态不是 ok = 不健康" 1 "cluster_state=fail" bash -c 'echo fail >"$STATE/cluster_state"; bash "$0/probe/cluster-ok.sh" </dev/null' "$PACK"
+built; echo 16000 >"$STATE/slots_ok"
+expect "槽位不齐 = 不健康" 1 "正常的只有 16000/16384" run probe/cluster-ok.sh
+built
+expect "节点列表查不出来 = 查不出来，不当成健康" 2 "查询节点列表失败" with FAKE_NODES_FAIL=1 'run probe/cluster-ok.sh'
+echo stopped >"$STATE/c/rc-7000"
+expect "本机有一个容器停了：用另一个照样能查" 0 "" run probe/cluster-ok.sh
+echo stopped >"$STATE/c/rc-7001"
+expect "本机容器都没在运行 = 查不出来" 2 "连不上" run probe/cluster-ok.sh
+planned
+expect "集群还没创建 = 不健康" 1 "集群还没有创建" run probe/cluster-ok.sh
+expect "还没有拓扑文件 = 查不出来" 2 "还没有拓扑文件" with DATA_DIR="$TMP/nowhere" 'run probe/cluster-ok.sh'
+expect "没有分到实例的主机算通过" 0 "" with QIMEN_NODE_HOST=10.0.0.19 "QIMEN_NODES=$H3
+10.0.0.19 22 redis" 'run probe/cluster-ok.sh'
+
+echo "== 启动、停止、销毁、连接信息 =="
+built
+expect "停止这台主机上的实例" 0 "10.0.0.11:7001 stop" run remote/ctl.sh stop
+[ "$(cat "$STATE/c/rc-7000")" = stopped ] && [ "$(cat "$STATE/c/rc-7001")" = stopped ] && ok "两个容器都停了" || bad "容器没有停"
+expect "启动" 0 "10.0.0.11:7000 start" run remote/ctl.sh start
+rm -f "$STATE/c/rc-7001"
+expect "有容器不存在：如实失败" 1 "10.0.0.11:7001 start 失败" run remote/ctl.sh start
+expect "不认识的动作" 1 "只认 start / stop" run remote/ctl.sh restart
+built; mkdir -p "$TMP/data/7000/data" "$TMP/data/7001/data"; echo x >"$TMP/data/7000/data/dump.rdb"
+expect "销毁：删容器，默认保留数据" 0 "已删除（数据保留在" run remote/destroy.sh
+[ ! -e "$STATE/c/rc-7000" ] && [ -f "$TMP/data/7000/data/dump.rdb" ] && [ -f "$TMP/data/topology.txt" ] && ok "容器没了，数据和拓扑文件还在" || bad "默认销毁的结果不对"
+expect "销毁并删除数据" 0 "已删除（含数据）" with PURGE_DATA=true 'run remote/destroy.sh'
+[ ! -e "$TMP/data/7000" ] && [ ! -e "$TMP/data/topology.txt" ] && ls "$TMP/data" | grep -q '^topology.txt.bak-' && ok "数据目录删了，拓扑文件改名备份（下次重新规划）" || bad "删除数据的结果不对：$(ls "$TMP/data")"
+expect "已经销毁过：没有东西可删" 0 "没有东西可删" run remote/destroy.sh
+built
+expect "连接信息：列出全部节点" 0 "10.0.0.11:7000,10.0.0.12:7000,10.0.0.13:7000,10.0.0.12:7001,10.0.0.13:7001,10.0.0.11:7001" run remote/info.sh
+run remote/info.sh 2>&1 | grep -q "$PW" && bad "连接信息里出现了密码" || ok "连接信息里不带密码（在部署页面上复制）"
+
+echo "== 安装前的检查 =="
+# 这个脚本读 /proc 和 /etc/os-release（Linux 才有）：换成测试用的文件再跑
+FX="$TMP/fx"; mkdir -p "$FX"
+printf 'MemTotal:       16384000 kB\n' >"$FX/meminfo"; printf 'PRETTY_NAME="Rocky Linux 9.4"\nID=rocky\n' >"$FX/os-release"
+echo "always madvise [never]" >"$FX/thp"; echo 1 >"$FX/overcommit"
+sed -e "s#/proc/meminfo#$FX/meminfo#g" -e "s#/etc/os-release#$FX/os-release#g" -e "s#/sys/kernel/mm/transparent_hugepage/enabled#$FX/thp#g" \
+  -e "s#/proc/sys/vm/overcommit_memory#$FX/overcommit#g" "$PACK/remote/check-node.sh" >"$TMP/check-node.sh"
+printf '#!/bin/bash\necho 8\n' >"$BIN/nproc"
+cat >"$BIN/ss" <<'EOS2'
+#!/bin/bash
+# ss -Hltn "sport = :端口"：FAKE_BUSY 里列出的端口有人在监听
+port=${2##*:}
+case " ${FAKE_BUSY:-} " in *" $port "*) echo "LISTEN 0 511 0.0.0.0:$port 0.0.0.0:*" ;; esac
+EOS2
+printf '#!/bin/bash\necho "${FAKE_NTP:-yes}"\n' >"$BIN/timedatectl"
+chmod +x "$BIN"/*
+chk() { bash "$TMP/check-node.sh" </dev/null; }
+base_env; run remote/plan.sh >/dev/null 2>&1; unset QIMEN_ASSUME_CPU QIMEN_ASSUME_MEM_MB
+expect "干净的主机通过，报出系统和实例" 0 "系统 Rocky Linux 9.4 / 内核" chk
+expect "列出这台主机的端口" 0 "实例 2 个（端口 7000 7001）" chk
+expect "端口被别的进程占用：不通过" 1 "错误: 端口 7001 已被其他进程占用" with FAKE_BUSY=7001 chk
+expect "总线端口（端口 + 10000）被占用也算" 1 "错误: 端口 17000 已被其他进程占用" with FAKE_BUSY=17000 chk
+mkdir -p "$STATE/c"; echo running >"$STATE/c/rc-7001"
+expect "端口是本集群自己的容器在用：不算占用（重复安装）" 0 "预检通过" with FAKE_BUSY=7001 chk
+expect "Docker 装了但没在运行：不通过" 1 "守护进程未运行" with FAKE_NO_DOCKER_DAEMON=1 chk
+expect "时间没同步只是警告" 0 "警告: 时间未同步" with FAKE_NTP=no chk
+expect "还没规划过" 1 "请先执行「安装」" with DATA_DIR="$TMP/nowhere" chk
+
+echo "== 初始化脚本从参数算出的变量 =="
+MARK='# ======== 以下原样取自 cluster/redis-cluster/lib/os_tune.sh ========'
+grep -qxF "$MARK" "$PACK/remote/prepare.sh" || bad "prepare.sh 里找不到分界线"
+if [ -f "$ROOT/cluster/redis-cluster/lib/os_tune.sh" ]; then
+  awk -v m="$MARK" 'f { print } $0 == m { f = 1 }' "$PACK/remote/prepare.sh" | cmp -s - "$ROOT/cluster/redis-cluster/lib/os_tune.sh" \
+    && ok "分界线之后和 cluster/redis-cluster/lib/os_tune.sh 一字不差（那份脚本另有离线回归）" || bad "prepare.sh 的后半段和 os_tune.sh 不一样了"
+fi
+# 只执行分界线之前「算变量」的那一段
+prep_vars() { ( eval "$(awk -v m="$MARK" '$0 == m { exit } NR > 1 { print }' "$PACK/remote/prepare.sh")"; echo "ports=[$PORTS] docker=$INSTALL_DOCKER tune=$OS_TUNE fw=$FIREWALL_MANAGE hosts=[$CLUSTER_HOSTS] cidr=[$ALLOW_CIDR]"; printf '%s\n' "$SYSCTL_CONTENT" | grep -c '^[a-z]' ); }
+base_env; run remote/plan.sh >/dev/null 2>&1
+expect "端口取自拓扑，开关换成 yes / no，集群主机列全" 0 "ports=[7000 7001] docker=yes tune=yes fw=yes hosts=[10.0.0.11 10.0.0.12 10.0.0.13] cidr=[]" prep_vars
+expect "关掉的开关是 no" 0 "docker=no tune=no fw=no" with INSTALL_DOCKER=false OS_TUNE=false FIREWALL_MANAGE=false prep_vars
+expect "客户端网段原样传下去" 0 "cidr=[10.1.0.0/16 192.168.5.0/24]" with "ALLOW_CIDR=10.1.0.0/16 192.168.5.0/24" prep_vars
+[ "$(prep_vars 2>/dev/null | tail -1)" -ge 5 ] 2>/dev/null && ok "内核参数内容带上了（不含注释行）" || bad "内核参数内容是空的"
+
+echo
+if [ "$failn" -eq 0 ]; then
+  echo "全部通过：${pass} 项"
+  exit 0
+fi
+echo "失败 ${failn} 项" >&2
+exit 1

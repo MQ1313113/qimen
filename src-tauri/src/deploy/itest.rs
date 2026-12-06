@@ -611,12 +611,14 @@ async fn builtin_packs_reconfigure_through_the_engine() {
 
     // （包、这台节点的角色、角色字段、同步后部署目录里应该有的文件）
     type Case = (&'static str, &'static [&'static str], &'static [(&'static str, &'static str)], &'static [&'static str]);
-    let cases: [Case; 5] = [
+    let cases: [Case; 6] = [
         ("emqx", &["emqx"], &[], &["emqx/emqx.conf", "emqx/api_keys.txt", "docker-compose.yml", ".env", ".hardware"]),
         ("kafka", &["controller", "broker", "ui"], &[("node-id", "1"), ("rack", "az1")], &["kafka/server.properties", "kafka/start.sh", "kafka/admin.properties", "kafka/jmx_prometheus_javaagent.jar", "docker-compose.yml", ".env"]),
         ("rocketmq", &["namesrv", "broker", "grpc", "dashboard"], &[("group", "broker-a")], &["rocketmq/namesrv.conf", "rocketmq/broker.conf", "rocketmq/rmq-proxy.json", "rocketmq/start.sh", "rocketmq/tools.yml", "dashboard/users.properties", "docker-compose.yml", ".env"]),
         ("rabbitmq", &["rabbit"], &[], &["rabbitmq/rabbitmq.conf", "rabbitmq/definitions.json", "rabbitmq/enabled_plugins", "docker-compose.yml", ".env"]),
         ("clickhouse", &["ch", "keeper"], &[("shard", "1"), ("replica", "1"), ("keeper-id", "1")], &["clickhouse/config.d/cluster.xml", "clickhouse/users.d/users.xml", "keeper/keeper_config.xml", "docker-compose.yml", ".env", "sql/smoke_test.sql"]),
+        // Redis 没有部署目录，东西都在数据目录下（和部署目录同级的 data/）
+        ("redis", &["redis"], &[], &["../data/topology.txt", "../data/7000/conf/redis.conf", "../data/7002/conf/redis.conf"]),
     ];
     for (id, roles, fields, files) in cases {
         let pack = Arc::new(Pack::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("packs").join(id)).unwrap());
@@ -636,9 +638,13 @@ async fn builtin_packs_reconfigure_through_the_engine() {
         // 数据目录也指到临时目录：RabbitMQ 的同步步骤会往里写节点间 Cookie
         let data = work.path().join(id).join("data");
         input.insert("DATA_DIR".into(), data.to_str().unwrap().into());
+        if id == "redis" {
+            // 只有一台主机：默认会因为不满足高可用被拒绝，测试里明确允许
+            input.insert("ALLOW_NON_HA".into(), "true".into());
+        }
         // BASE_DIR 的格式校验不认空格和临时目录里的字符：这里直接走引擎，不经过表单校验
         let mut params: Vec<(String, String)> = pack.params.iter().map(|p| (p.key.clone(), input.get(&p.key).cloned().or_else(|| p.default.clone()).unwrap_or_default())).collect();
-        let secret = params.iter().find(|(k, _)| k == "DASHBOARD_PASSWORD" || k == "DEFAULT_PASSWORD" || k == "ADMIN_PASSWORD").unwrap().1.clone();
+        let secret = params.iter().find(|(k, _)| k == "DASHBOARD_PASSWORD" || k == "DEFAULT_PASSWORD" || k == "ADMIN_PASSWORD" || k == "REDIS_PASSWORD").unwrap().1.clone();
         params.extend([
             ("PATH".to_string(), format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", fake.display())),
             ("QIMEN_ALLOW_NONROOT".to_string(), "1".to_string()),
@@ -680,7 +686,7 @@ async fn builtin_packs_reconfigure_through_the_engine() {
         assert_eq!(ends.iter().map(|(s, _)| s.as_str()).collect::<Vec<_>>(), want, "{id}");
         assert!(ends.iter().all(|(_, ok)| *ok), "{id}: {ends:?}");
         // 被跳过的步骤只报一次结束，并带着「已跳过」的说明（曾经报两次，第二次把说明冲掉了）
-        if id != "kafka" && id != "rocketmq" {
+        if id != "kafka" && id != "rocketmq" && id != "redis" {
             let skipped: Vec<Option<String>> = events.lock().unwrap().iter().filter_map(|e| if let Event::StepEnd { step, message, .. } = e { (step == "vip-check").then(|| message.clone()) } else { None }).collect();
             assert_eq!(skipped, [Some("这次的参数用不到这一步，已跳过".to_string())], "{id}");
         }
@@ -701,6 +707,21 @@ async fn builtin_packs_reconfigure_through_the_engine() {
                 // 没有入口节点：没有 haproxy，也没有端口池监听
                 assert!(!base.join("haproxy").exists() && !conf.contains("listeners.tcp.lb0"));
                 assert!(lines.iter().any(|l| l.contains("校验通过：EMQX 1 台（core 1），入口 0 台；种子节点 10.0.0.11")), "{lines:?}");
+            }
+            "redis" => {
+                // 「读取已有拓扑」采集到的结果真的传到了「规划」：3 主 3 从全在这一台上，端口 7000～7005
+                let topo = std::fs::read_to_string(data.join("topology.txt")).unwrap();
+                assert_eq!(topo.lines().filter(|l| !l.starts_with('#')).collect::<Vec<_>>(), ["0 master 10.0.0.11 7000", "1 master 10.0.0.11 7001", "2 master 10.0.0.11 7002", "0 replica 10.0.0.11 7003", "1 replica 10.0.0.11 7004", "2 replica 10.0.0.11 7005"]);
+                let conf = std::fs::read_to_string(data.join("7003/conf/redis.conf")).unwrap();
+                assert!(conf.contains("bind 10.0.0.11 127.0.0.1") && conf.contains("port 7003") && conf.contains("cluster-enabled yes"), "{}", &conf[..400.min(conf.len())]);
+                // 16GB × 0.6 ÷ 6 个实例
+                assert!(conf.contains("maxmemory 1638mb") && conf.contains(&format!("requirepass \"{secret}\"")), "{conf}");
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    assert_eq!(std::fs::metadata(data.join("7003/conf/redis.conf")).unwrap().permissions().mode() & 0o777, 0o600);
+                }
+                assert!(lines.iter().any(|l| l.contains("7005: 已生成 redis.conf")), "{lines:?}");
             }
             "rabbitmq" => {
                 let conf = std::fs::read_to_string(base.join("rabbitmq/rabbitmq.conf")).unwrap();

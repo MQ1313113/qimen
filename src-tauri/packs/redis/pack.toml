@@ -1,0 +1,456 @@
+# Redis Cluster（多主多从、同一分片的节点不放在同一台主机；每个实例一个 Docker 容器，host 网络）
+#
+# 由原来的 cluster/redis-cluster（./deploy.sh）迁移而来。
+# 和原脚本的对应关系、还没有做到的地方（离线镜像、按单个实例操作）见 README.md。
+
+[pack]
+id = "redis"
+name = "Redis Cluster"
+version = "0.1.0"
+description = "Redis Cluster：N 个分片、每片 1 主 + 若干从，自动分配到各主机（任意一台宕机不影响服务）。每个实例一个 Docker 容器。"
+# 一个都还没有：这个包没在真实 Linux 节点上端到端跑过
+verified = []
+
+# ---------------- 参数 ----------------
+
+[[param]]
+key = "CLUSTER_NAME"
+label = "集群名"
+group = "基础"
+type = "string"
+default = "redis-cluster"
+required = true
+pattern = "[A-Za-z0-9][A-Za-z0-9_.-]{0,47}"
+hint = "也是容器名的前缀（容器叫「集群名-端口」）。同一批主机上可以装多套，端口错开即可"
+
+[[param]]
+key = "DATA_DIR"
+label = "数据目录"
+group = "基础"
+type = "string"
+default = "/data/redis-cluster"
+required = true
+pattern = "/[A-Za-z0-9_./-]+"
+hint = "建议独立 SSD / NVMe 数据盘。拓扑文件也保存在这里。装好后不要改"
+
+[[param]]
+key = "TZ_NAME"
+label = "时区"
+group = "基础"
+type = "string"
+default = "Asia/Shanghai"
+required = true
+pattern = "[A-Za-z0-9_/+-]+"
+
+[[param]]
+key = "MASTERS"
+label = "分片数（主节点数）"
+group = "拓扑"
+type = "int"
+default = "3"
+min = 3
+max = 500
+hint = "最少 3。写入量或内存不够时调大后重新点「安装」即可在线扩容；不支持调小"
+
+[[param]]
+key = "REPLICAS_PER_MASTER"
+label = "每个主节点的从节点数"
+group = "拓扑"
+type = "int"
+default = "1"
+min = 0
+max = 5
+hint = "1 = 3 主 3 从；0 = 没有从节点，不具备高可用"
+
+[[param]]
+key = "BASE_PORT"
+label = "起始端口"
+group = "拓扑"
+type = "int"
+default = "7000"
+min = 1024
+max = 55535
+hint = "每台主机上的实例端口从这里递增；节点间通信另占「端口 + 10000」"
+
+[[param]]
+key = "ALLOW_NON_HA"
+label = "允许不满足高可用的拓扑"
+group = "拓扑"
+type = "bool"
+default = "false"
+hint = "主机不足 3 台等情况下默认拒绝安装；只是测试时可以勾上"
+
+[[param]]
+key = "REDIS_IMAGE"
+label = "Redis 镜像"
+group = "镜像"
+type = "string"
+default = "redis:7.4"
+required = true
+pattern = "[A-Za-z0-9._/:@-]+"
+hint = "只在新建实例时使用；已有的实例不会换镜像"
+
+[[param]]
+key = "REDIS_UID"
+label = "镜像内 redis 用户的 UID"
+group = "镜像"
+type = "int"
+default = "999"
+min = 0
+hint = "官方镜像是 999"
+
+[[param]]
+key = "INSTALL_DOCKER"
+label = "自动安装 Docker"
+group = "镜像"
+type = "bool"
+default = "true"
+hint = "主机上没有 Docker 时自动安装"
+
+[[param]]
+key = "DOCKER_REPO"
+label = "Docker 安装源"
+group = "镜像"
+type = "string"
+default = "https://mirrors.aliyun.com/docker-ce"
+hint = "国内用阿里云镜像；官方源是 https://download.docker.com"
+
+[[param]]
+key = "REGISTRY_MIRROR"
+label = "镜像加速地址"
+group = "镜像"
+type = "string"
+default = ""
+hint = "多个用空格分隔；只在主机没有 /etc/docker/daemon.json 时写入"
+
+[[param]]
+key = "REDIS_PASSWORD"
+label = "Redis 密码"
+group = "安全"
+type = "password"
+generate = "alnum:32"
+pattern = "[A-Za-z0-9_@#%+=.,:-]{12,}"
+hint = "至少 12 位，只能含字母、数字和 _@#%+=.,:-。集群建好后不要改"
+
+[[param]]
+key = "DISABLE_COMMANDS"
+label = "禁用的命令"
+group = "安全"
+type = "string"
+default = "FLUSHALL FLUSHDB KEYS"
+pattern = "[A-Za-z ]*"
+hint = "空格分隔；不需要禁用就留空"
+
+[[param]]
+key = "ALLOW_CIDR"
+label = "允许访问的客户端网段"
+group = "安全"
+type = "string"
+default = ""
+pattern = "[0-9./ ]*"
+hint = "空格分隔，如 10.0.0.0/8；留空 = 防火墙只放行集群主机（集群主机之间始终互通）"
+
+[[param]]
+key = "MAXMEMORY_PER_NODE"
+label = "单实例内存上限"
+group = "内存与持久化"
+type = "string"
+default = ""
+pattern = "([0-9]+([gG][bB]?|[mM][bB]?))?"
+hint = "如 8gb；留空 = 主机内存 × 下面的比例 ÷ 这台主机上的实例数"
+
+[[param]]
+key = "MEM_RATIO"
+label = "Redis 可用内存比例"
+group = "内存与持久化"
+type = "string"
+default = "0.6"
+required = true
+pattern = "(0\\.[0-9]+|1(\\.0+)?)"
+hint = "自动计算内存上限时用；其余留给 fork、复制缓冲和系统"
+
+[[param]]
+key = "MEM_LIMIT_FACTOR"
+label = "容器内存上限系数"
+group = "内存与持久化"
+type = "string"
+default = "1.5"
+required = true
+pattern = "[0-9]+(\\.[0-9]+)?"
+hint = "容器内存上限 = 单实例内存上限 × 这个系数；0 = 不限制"
+
+[[param]]
+key = "MAXMEMORY_POLICY"
+label = "内存淘汰策略"
+group = "内存与持久化"
+type = "enum"
+default = "allkeys-lru"
+options = ["allkeys-lru", "allkeys-lfu", "allkeys-random", "volatile-lru", "volatile-lfu", "volatile-random", "volatile-ttl", "noeviction"]
+hint = "纯缓存用 allkeys-lru / allkeys-lfu；当数据库用（不允许丢数据）选 noeviction"
+
+[[param]]
+key = "PERSISTENCE"
+label = "持久化"
+group = "内存与持久化"
+type = "enum"
+default = "both"
+options = ["both", "aof", "rdb", "none"]
+hint = "both = AOF（每秒刷盘）+ RDB，推荐；none = 纯缓存不落盘"
+
+[[param]]
+key = "IO_THREADS"
+label = "IO 线程数"
+group = "系统"
+type = "string"
+default = ""
+pattern = "([0-9]+)?"
+hint = "留空自动：每个实例分到的 CPU 不足 4 核时为 1，否则为核数的一半（最多 8）"
+
+[[param]]
+key = "MAXCLIENTS"
+label = "最大连接数"
+group = "系统"
+type = "int"
+default = "50000"
+min = 100
+
+[[param]]
+key = "OS_TUNE"
+label = "内核调优"
+group = "系统"
+type = "bool"
+default = "true"
+hint = "内核参数、关闭透明大页、预留端口"
+
+[[param]]
+key = "FIREWALL_MANAGE"
+label = "自动放行防火墙"
+group = "系统"
+type = "bool"
+default = "true"
+hint = "firewalld / ufw 在运行时自动放行端口，没在运行就跳过"
+
+# ---------------- 角色 ----------------
+# 节点表里每行：地址 SSH端口 角色。地址是集群内网 IP（Redis 绑定和节点间通信用），顺序就是规划拓扑时的主机顺序
+
+[[role]]
+id = "redis"
+label = "Redis 主机"
+min = 1
+
+# ---------------- 探测 ----------------
+
+[[probe]]
+id = "cluster-ok"
+label = "集群健康（状态 ok、槽位齐全、所有实例在线）"
+script = "probe/cluster-ok.sh"
+timeout = 60
+
+# ---------------- 步骤 ----------------
+
+[[step]]
+id = "topo-read"
+label = "读取各主机上已保存的拓扑"
+action = "run"
+script = "remote/topo-read.sh"
+timeout = 60
+collect = "TOPO"
+
+[[step]]
+id = "plan"
+label = "规划拓扑并保存到各主机"
+action = "run"
+script = "remote/plan.sh"
+timeout = 120
+
+[[step]]
+id = "plan-preview"
+label = "预览拓扑（不保存）"
+single = true
+action = "run"
+script = "remote/plan-preview.sh"
+timeout = 120
+
+[[step]]
+id = "check"
+label = "检查每台主机（系统、Docker、端口、磁盘）"
+action = "run"
+script = "remote/check-node.sh"
+timeout = 120
+
+[[step]]
+id = "prepare"
+label = "初始化主机（Docker、内核调优、防火墙）"
+mode = "serial"
+action = "run"
+script = "remote/prepare.sh"
+timeout = 1800
+
+[[step]]
+id = "instances"
+label = "拉镜像、生成配置、启动实例"
+action = "run"
+script = "remote/instances.sh"
+args = ["up"]
+timeout = 3600
+
+[[step]]
+id = "conf"
+label = "重新生成各实例的 redis.conf"
+action = "run"
+script = "remote/instances.sh"
+args = ["conf"]
+timeout = 300
+
+[[step]]
+id = "create"
+label = "创建集群 / 把新实例加入集群"
+single = true
+action = "run"
+script = "remote/create.sh"
+timeout = 7200
+
+[[step]]
+id = "status"
+label = "状态"
+single = true
+action = "run"
+script = "remote/status.sh"
+timeout = 300
+
+[[step]]
+id = "healthcheck"
+label = "健康检查"
+single = true
+action = "run"
+script = "remote/healthcheck.sh"
+timeout = 300
+
+[[step]]
+id = "roll"
+label = "逐台主机重启实例（先从后主，主节点先切走）"
+mode = "rolling"
+action = "run"
+script = "remote/restart-host.sh"
+timeout = 7200
+precheck = "cluster-ok"
+gate = "cluster-ok"
+gate_timeout = 300
+interval = 3
+settle = 5
+
+[[step]]
+id = "restore"
+label = "主节点归位"
+single = true
+action = "run"
+script = "remote/restore-masters.sh"
+timeout = 600
+
+[[step]]
+id = "start"
+label = "启动全部实例"
+action = "run"
+script = "remote/ctl.sh"
+args = ["start"]
+timeout = 300
+
+[[step]]
+id = "stop"
+label = "停止全部实例"
+action = "run"
+script = "remote/ctl.sh"
+args = ["stop"]
+timeout = 600
+
+[[step]]
+id = "destroy"
+label = "删除容器"
+action = "run"
+script = "remote/destroy.sh"
+timeout = 600
+
+[[step]]
+id = "info"
+label = "连接信息"
+single = true
+action = "run"
+script = "remote/info.sh"
+timeout = 60
+
+# ---------------- 命令 ----------------
+
+[[command]]
+id = "install"
+label = "安装 / 扩容"
+steps = ["topo-read", "plan", "check", "prepare", "instances", "create", "status"]
+hint = "规划拓扑 → 检查 → 初始化 → 启动实例 → 建集群。可重复执行；加了主机或调大了分片数后再点一次就是在线扩容（已有实例不动，数据在线迁移）"
+
+[[command]]
+id = "plan"
+label = "预览拓扑"
+steps = ["topo-read", "plan-preview"]
+hint = "看看每个分片的主从会放到哪台主机的哪个端口，不改动任何东西"
+
+[[command]]
+id = "reconfigure"
+label = "更新配置"
+steps = ["topo-read", "plan", "conf"]
+hint = "改了内存、持久化等参数后用：重新生成各实例的 redis.conf。要再点「滚动重启」才生效"
+
+[[command]]
+id = "status"
+label = "状态"
+steps = ["status"]
+hint = "集群概况和每个实例的角色、内存、连接数、槽位"
+
+[[command]]
+id = "check"
+label = "健康检查"
+steps = ["healthcheck"]
+hint = "集群状态、槽位、每个实例是否在线；从节点不够、主节点过于集中会给出告警"
+
+[[command]]
+id = "restart"
+label = "滚动重启"
+steps = ["roll", "restore"]
+danger = true
+confirm = "会逐台主机重启 Redis 实例：每台先重启从节点，主节点先让它的从节点接管再重启，每个实例等数据同步完成；一台主机做完、集群恢复健康后才动下一台，最后让初始主节点归位。主从切换的瞬间客户端会有短暂重试。开始前要求集群健康。确认继续？"
+
+[[command]]
+id = "restore-masters"
+label = "主节点归位"
+steps = ["restore"]
+hint = "故障转移后主节点可能集中到少数主机上；让初始主节点重新接管（不丢数据）"
+
+[[command]]
+id = "info"
+label = "连接信息"
+steps = ["info"]
+hint = "客户端要配置的节点地址和注意事项"
+
+[[command]]
+id = "start"
+label = "启动"
+steps = ["start"]
+hint = "启动全部实例（停止之后用）"
+
+[[command]]
+id = "stop"
+label = "停止集群"
+steps = ["stop"]
+danger = true
+confirm = "会停止整个 Redis 集群的全部实例（数据保留），所有客户端都会断开。确认继续？"
+
+[[command]]
+id = "destroy"
+label = "销毁集群"
+steps = ["destroy"]
+danger = true
+confirm = "会删除这个集群在所有主机上的全部容器。默认保留数据目录；勾选「同时删除数据」后数据不可恢复。确认继续？"
+[[command.param]]
+key = "PURGE_DATA"
+label = "同时删除数据"
+type = "bool"
+default = "false"
+hint = "连数据目录一起删，不可恢复"
