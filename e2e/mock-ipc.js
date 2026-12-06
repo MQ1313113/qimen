@@ -518,13 +518,15 @@
     },
     backup_export: ({ path, password }) => {
       if (password.length < 6) return err("invalid", "参数无效：备份口令至少 6 个字符");
-      db.backup = { path, password, connections: db.connections.map((c) => ({ ...c })), groups: db.groups.map((g) => ({ ...g })) };
-      return { groups: db.groups.length, connections: db.connections.length, secrets: Object.values(db.secrets).reduce((n, m) => n + Object.keys(m).length, 0), createdAt: Date.now() };
+      const clone = (v) => JSON.parse(JSON.stringify(v ?? null));
+      db.backup = { path, password, connections: db.connections.map((c) => ({ ...c })), groups: db.groups.map((g) => ({ ...g })), deployments: clone(db.deployments) ?? [], deploySecrets: clone(db.deploySecrets) ?? {}, favorites: clone(db.favorites) ?? {}, snippets: clone(db.snippets) ?? [] };
+      const count = (m) => Object.values(m ?? {}).reduce((n, x) => n + Object.keys(x).length, 0);
+      return { groups: db.groups.length, connections: db.connections.length, deployments: db.backup.deployments.length, favorites: Object.values(db.backup.favorites).flat().length, snippets: db.backup.snippets.length, secrets: count(db.secrets) + count(db.backup.deploySecrets), createdAt: Date.now() };
     },
     backup_inspect: ({ password }) => {
       if (!db.backup) return err("invalid", "这不是 Qimen 备份文件");
       if (password !== db.backup.password) return err("auth_failed", "认证失败：口令错误，或备份文件已被改动");
-      return { groups: db.backup.groups.length, connections: db.backup.connections.length, secrets: 0, createdAt: Date.now() - 86400000 };
+      return { groups: db.backup.groups.length, connections: db.backup.connections.length, deployments: db.backup.deployments.length, favorites: Object.values(db.backup.favorites).flat().length, snippets: db.backup.snippets.length, secrets: Object.values(db.backup.deploySecrets).reduce((n, x) => n + Object.keys(x).length, 0), createdAt: Date.now() - 86400000 };
     },
     backup_restore: ({ password, conflict }) => {
       if (password !== db.backup.password) return err("auth_failed", "认证失败：口令错误，或备份文件已被改动");
@@ -535,7 +537,43 @@
         else if (conflict === "overwrite") { db.connections[i] = { ...c }; updated++; }
         else skipped++;
       }
-      return { groupsCreated: 0, connectionsCreated: created, connectionsUpdated: updated, skipped, secretsRestored: 0 };
+      // 部署：按 ID 合并；名字被本机另一个部署占了就加「（来自备份）」
+      db.deployments ??= [];
+      db.deploySecrets ??= {};
+      let dCreated = 0, dUpdated = 0, secrets = 0;
+      const renamed = [];
+      for (const d of db.backup.deployments) {
+        const i = db.deployments.findIndex((x) => x.id === d.id);
+        if (i >= 0 && conflict !== "overwrite") { skipped++; continue; }
+        let name = d.name;
+        if (db.deployments.some((x) => x.name === name && x.id !== d.id)) renamed.push((name = `${d.name}（来自备份）`));
+        const copy = { ...JSON.parse(JSON.stringify(d)), name };
+        if (i >= 0) { db.deployments[i] = copy; dUpdated++; } else { db.deployments.push(copy); dCreated++; }
+        db.deploySecrets[d.id] = { ...(db.backup.deploySecrets[d.id] ?? {}) };
+        secrets += Object.keys(db.deploySecrets[d.id]).length;
+      }
+      // 查询收藏按「连接 + 名字」、命令片段按名字合并：内容一样的不算，不一样时按 conflict 处理
+      db.favorites ??= {};
+      db.snippets ??= [];
+      let favs = 0, snips = 0;
+      for (const [connId, list] of Object.entries(db.backup.favorites)) {
+        const mine = (db.favorites[connId] ??= []);
+        for (const f of list) {
+          const old = mine.find((x) => x.name === f.name);
+          if (old && old.sql === f.sql) continue;
+          if (old && conflict !== "overwrite") { skipped++; continue; }
+          if (old) old.sql = f.sql; else mine.push({ ...f, id: ++n });
+          favs++;
+        }
+      }
+      for (const s of db.backup.snippets) {
+        const old = db.snippets.find((x) => x.name === s.name);
+        if (old && old.content === s.content) continue;
+        if (old && conflict !== "overwrite") { skipped++; continue; }
+        if (old) old.content = s.content; else db.snippets.push({ ...s, id: ++n });
+        snips++;
+      }
+      return { groupsCreated: 0, connectionsCreated: created, connectionsUpdated: updated, deploymentsCreated: dCreated, deploymentsUpdated: dUpdated, deploymentsRenamed: renamed, favoritesRestored: favs, snippetsRestored: snips, skipped, secretsRestored: secrets };
     },
     // ---- Redis（内存模拟）----
     redis_connect: ({ connId }) => {

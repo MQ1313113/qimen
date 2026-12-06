@@ -130,7 +130,7 @@ impl DeployManager {
             .ok_or_else(|| AppError::NotFound(format!("部署包「{id}」（没有安装，或者它的清单有问题）")))
     }
 
-    fn is_running(&self, deploy_id: &str) -> bool {
+    pub(crate) fn is_running(&self, deploy_id: &str) -> bool {
         self.runs.lock().map(|r| r.contains_key(deploy_id)).unwrap_or(false)
     }
 

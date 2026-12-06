@@ -142,6 +142,39 @@ impl Store {
         self.get_deployment(&id)
     }
 
+    /// 从备份恢复一个部署：按原 ID 写入（已有同 ID 的就整个换成备份里的），保留原来的创建时间。
+    /// 名字被另一个部署占了时在后面加「（来自备份）」；返回最后用的名字
+    pub fn restore_deployment(&self, id: &str, input: &DeploymentInput, created_at: i64, updated_at: i64) -> AppResult<String> {
+        let base = input.name.trim();
+        if base.is_empty() || id.trim().is_empty() {
+            return Err(AppError::Invalid("备份里有一个没有名字或没有 ID 的部署".into()));
+        }
+        let taken = |name: &str| -> AppResult<bool> {
+            let other: Option<String> = self.db.query_row("SELECT id FROM deployments WHERE name = ?1", [name], |r| r.get(0)).optional()?;
+            Ok(other.is_some_and(|o| o != id))
+        };
+        let mut name = base.to_string();
+        let mut n = 1;
+        while taken(&name)? {
+            name = if n == 1 { format!("{base}（来自备份）") } else { format!("{base}（来自备份 {n}）") };
+            n += 1;
+        }
+        let params = serde_json::to_string(&input.params).map_err(|e| AppError::Internal(e.to_string()))?;
+        let nodes = serde_json::to_string(&input.nodes).map_err(|e| AppError::Internal(e.to_string()))?;
+        self.db.execute(
+            "INSERT INTO deployments (id, name, pack_id, params_json, nodes_json, prod, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT (id) DO UPDATE SET name = excluded.name, pack_id = excluded.pack_id, params_json = excluded.params_json, nodes_json = excluded.nodes_json, prod = excluded.prod, updated_at = excluded.updated_at",
+            params![id, name, input.pack_id, params, nodes, input.prod, created_at, updated_at],
+        )?;
+        Ok(name)
+    }
+
+    /// 清掉一个部署保存的全部密码（从备份覆盖时先清，结果才和备份一致）
+    pub fn clear_deploy_secrets(&self, deploy_id: &str) -> AppResult<()> {
+        self.db.execute("DELETE FROM deployment_secrets WHERE deploy_id = ?1", [deploy_id])?;
+        Ok(())
+    }
+
     /// 只删 Qimen 里的记录（连同保存的密码）；节点上的东西不动
     pub fn delete_deployment(&self, id: &str) -> AppResult<()> {
         self.db.execute("DELETE FROM deployments WHERE id = ?1", [id])?;

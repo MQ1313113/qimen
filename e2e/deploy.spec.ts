@@ -359,3 +359,61 @@ test("部署：执行中可以取消、连不上节点时什么都不做、删�
   await expect(page.getByRole("option", { name: /坏集群/ })).toBeVisible();
   expect((await mock(page)).deployments!.map((d) => d.name)).toEqual(["坏集群"]);
 });
+
+test("部署：跟着备份走——导出带部署和密码，删掉后恢复回来；重名的不覆盖本机的", async ({ page }) => {
+  await newSshConn(page, "node-1", "10.0.0.11");
+  await openDeploy(page);
+  const one: NodePlan[] = [{ conn: "node-1", roles: ["数据节点", "协调节点"], fields: { 分片号: "1", 副本号: "1", "Keeper 编号": "1" } }];
+  await createDeployment(page, "订单集群", one);
+  const before = (await mock(page)) as unknown as { deploySecrets: Record<string, Record<string, string>> };
+  const savedPw = Object.values(before.deploySecrets)[0].DEFAULT_PASSWORD;
+  expect(savedPw).toBeTruthy();
+  await closeDeploy(page);
+
+  // 导出：摘要里有部署，凭据数算上了部署的密码
+  await page.getByRole("button", { name: "设置" }).click();
+  const settings = page.getByRole("dialog", { name: "设置" });
+  await expect(settings).toContainText("部署（连同它们的密码）");
+  await settings.getByRole("button", { name: "导出备份…" }).click();
+  let dlg = page.getByRole("dialog", { name: "导出备份" });
+  await dlg.locator('input[type="password"]').nth(0).fill("secret-1");
+  await dlg.locator('input[type="password"]').nth(1).fill("secret-1");
+  await dlg.getByRole("button", { name: "选择位置并导出" }).click();
+  await expect(dlg.getByText(/已导出 1 个连接、0 个分组、1 个部署、0 条查询收藏、0 个命令片段、2 项凭据/)).toBeVisible();
+  await dlg.getByRole("button", { name: "完成" }).click();
+  await settings.getByRole("button", { name: "完成" }).click();
+
+  // 把部署删掉，再建一个同名但不是同一个的
+  await openDeploy(page);
+  await page.locator('[data-deployment="订单集群"]').getByRole("button", { name: "删除部署" }).click();
+  await page.getByRole("dialog", { name: "删除部署" }).getByRole("button", { name: "删除", exact: true }).click();
+  await expect(page.getByRole("option", { name: /订单集群/ })).toHaveCount(0);
+  await createDeployment(page, "订单集群", one);
+  await closeDeploy(page);
+
+  // 恢复：备份里的那个回来了，名字后面加了「（来自备份）」，本机新建的那个不动
+  await page.getByRole("button", { name: "设置" }).click();
+  await settings.getByRole("button", { name: "从备份恢复…" }).click();
+  dlg = page.getByRole("dialog", { name: "从备份恢复" });
+  await dlg.getByRole("button", { name: "浏览…" }).click();
+  await dlg.locator('input[type="password"]').fill("secret-1");
+  await dlg.getByRole("button", { name: "校验" }).click();
+  await expect(dlg.getByText(/1 个连接、0 个分组、1 个部署、0 条查询收藏、0 个命令片段、2 项凭据/)).toBeVisible();
+  await dlg.getByRole("button", { name: "恢复" }).click();
+  await expect(dlg.getByText(/新增 0 个连接、0 个分组、1 个部署/)).toBeVisible();
+  await expect(dlg.getByText(/跳过 1 个已存在的/)).toBeVisible();
+  await expect(dlg.locator("[data-renamed]")).toContainText("「订单集群（来自备份）」");
+  await dlg.getByRole("button", { name: "完成" }).click();
+  await settings.getByRole("button", { name: "完成" }).click();
+
+  // 不用刷新页面，部署列表里就有两个；恢复回来的那个带着原来的密码
+  await openDeploy(page);
+  await expect(page.getByRole("option", { name: /订单集群/ })).toHaveCount(2);
+  await page.getByRole("option", { name: /订单集群（来自备份）/ }).click();
+  await expect(page.locator('[data-deployment="订单集群（来自备份）"]')).toBeVisible();
+  const after = (await mock(page)) as unknown as { deployments: { id: string; name: string }[]; deploySecrets: Record<string, Record<string, string>> };
+  const restored = after.deployments.find((d) => d.name === "订单集群（来自备份）")!;
+  expect(after.deploySecrets[restored.id].DEFAULT_PASSWORD).toBe(savedPw);
+  const mine = after.deployments.find((d) => d.name === "订单集群")!;
+  expect(after.deploySecrets[mine.id].DEFAULT_PASSWORD).not.toBe(savedPw);
+});

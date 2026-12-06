@@ -183,6 +183,7 @@ pub async fn backup_inspect(path: String, password: String) -> AppResult<crate::
 #[tauri::command]
 pub async fn backup_restore(
     state: State<'_, AppState>,
+    deploys: State<'_, crate::deploy::DeployManager>,
     path: String,
     password: String,
     conflict: crate::backup::Conflict,
@@ -190,5 +191,5 @@ pub async fn backup_restore(
     let text = std::fs::read_to_string(&path).map_err(|e| AppError::Invalid(format!("无法读取备份文件：{e}")))?;
     let vault = state.vault()?;
     let store = state.store()?;
-    crate::backup::restore(&store, &vault, &text, &password, conflict)
+    crate::backup::restore(&store, &vault, &text, &password, conflict, &|id| deploys.is_running(id))
 }

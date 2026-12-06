@@ -326,6 +326,75 @@ test("备份：导出需口令一致；恢复校验口令，跳过已存在的�
   await expect(page.getByRole("treeitem", { name: /bk-1/ })).toHaveCount(1);
 });
 
+test("备份：查询收藏和命令片段也跟着走；本机改过的同名项「跳过」时保留、「覆盖」时换回", async ({ page }) => {
+  type Db = { connections: { id: string }[]; snippets: { id: number; name: string; content: string }[]; favorites: Record<string, { id: number; name: string; sql: string }[]> };
+  const db = () => page.evaluate(() => JSON.parse(JSON.stringify((window as unknown as { __QIMEN_MOCK__: Db }).__QIMEN_MOCK__, (k, v) => (v instanceof Set ? undefined : v))) as Db);
+  await page.getByTitle("新建连接").click();
+  let dlg = page.getByRole("dialog");
+  await dlg.getByPlaceholder("例如：生产-订单库").fill("bk-db");
+  await dlg.getByPlaceholder("IP 或域名").fill("b.local");
+  await dlg.getByRole("button", { name: "保存" }).click();
+  await expect(dlg).toBeHidden();
+  // 直接往模拟的配置库里放两条收藏、两个片段
+  await page.evaluate(() => {
+    const m = (window as unknown as { __QIMEN_MOCK__: Db }).__QIMEN_MOCK__;
+    m.favorites = { [m.connections[0].id]: [{ id: 901, name: "日报", sql: "SELECT 1" }, { id: 902, name: "慢查询", sql: "SHOW PROCESSLIST" }] };
+    m.snippets = [{ id: 903, name: "看负载", content: "uptime" }, { id: 904, name: "看日志", content: "tail -f app.log" }];
+  });
+
+  const settings = page.getByRole("dialog", { name: "设置" });
+  const exportBackup = async () => {
+    await settings.getByRole("button", { name: "导出备份…" }).click();
+    dlg = page.getByRole("dialog", { name: "导出备份" });
+    await dlg.locator('input[type="password"]').nth(0).fill("secret-1");
+    await dlg.locator('input[type="password"]').nth(1).fill("secret-1");
+    await dlg.getByRole("button", { name: "选择位置并导出" }).click();
+  };
+  const restore = async (mode: "跳过" | "覆盖") => {
+    await settings.getByRole("button", { name: "从备份恢复…" }).click();
+    dlg = page.getByRole("dialog", { name: "从备份恢复" });
+    await dlg.getByRole("button", { name: "浏览…" }).click();
+    await dlg.locator('input[type="password"]').fill("secret-1");
+    await dlg.getByRole("button", { name: "校验" }).click();
+    await expect(dlg.getByText(/2 条查询收藏、2 个命令片段/)).toBeVisible();
+    if (mode === "覆盖") await dlg.locator("select").selectOption("overwrite");
+    await dlg.getByRole("button", { name: "恢复" }).click();
+  };
+
+  await page.getByRole("button", { name: "设置" }).click();
+  await expect(settings).toContainText("查询收藏和命令片段");
+  await exportBackup();
+  await expect(dlg.getByText(/已导出 1 个连接、0 个分组、0 个部署、2 条查询收藏、2 个命令片段/)).toBeVisible();
+  await dlg.getByRole("button", { name: "完成" }).click();
+
+  // 本机：删掉一条收藏和一个片段，改掉另外两个的内容，再各加一个只在本机有的
+  await page.evaluate(() => {
+    const m = (window as unknown as { __QIMEN_MOCK__: Db }).__QIMEN_MOCK__;
+    const id = m.connections[0].id;
+    m.favorites[id] = [{ id: 901, name: "日报", sql: "SELECT 'mine'" }, { id: 905, name: "只在本机", sql: "SELECT 3" }];
+    m.snippets = [{ id: 903, name: "看负载", content: "uptime; w" }, { id: 906, name: "只在本机", content: "df -h" }];
+  });
+
+  // 跳过：缺的补回来，改过的保留本机的
+  await restore("跳过");
+  await expect(dlg.getByText(/1 条查询收藏、1 个命令片段/)).toBeVisible();
+  await expect(dlg.getByText(/跳过 3 个已存在的/)).toBeVisible();
+  await dlg.getByRole("button", { name: "完成" }).click();
+  let now = await db();
+  let favs = Object.values(now.favorites)[0];
+  expect(favs.map((f) => `${f.name}=${f.sql}`).sort()).toEqual(["只在本机=SELECT 3", "慢查询=SHOW PROCESSLIST", "日报=SELECT 'mine'"]);
+  expect(now.snippets.map((x) => `${x.name}=${x.content}`).sort()).toEqual(["只在本机=df -h", "看日志=tail -f app.log", "看负载=uptime; w"]);
+
+  // 覆盖：改过的换回备份里的；只在本机有的不动；不会多出同名的
+  await restore("覆盖");
+  await expect(dlg.getByText(/1 条查询收藏、1 个命令片段/)).toBeVisible();
+  await dlg.getByRole("button", { name: "完成" }).click();
+  now = await db();
+  favs = Object.values(now.favorites)[0];
+  expect(favs.map((f) => `${f.name}=${f.sql}`).sort()).toEqual(["只在本机=SELECT 3", "慢查询=SHOW PROCESSLIST", "日报=SELECT 1"]);
+  expect(now.snippets.map((x) => `${x.name}=${x.content}`).sort()).toEqual(["只在本机=df -h", "看日志=tail -f app.log", "看负载=uptime"]);
+});
+
 test("左侧栏拖拽：连接移入分组，分组移到另一分组下（多层级树）", async ({ page }) => {
   const mkGroup = async (name: string) => {
     await page.getByTitle("新建分组").click();

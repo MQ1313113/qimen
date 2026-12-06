@@ -3,6 +3,7 @@ import { useState } from "react";
 import { Button, Field, Modal, Select, TextInput } from "../../components/ui";
 import { backupApi, errorMessage, type BackupSummary, type RestoreResult } from "../../lib/ipc";
 import { useConnections } from "../../stores/connections";
+import { useDeploy } from "../../stores/deploy";
 
 function stamp() {
   const d = new Date();
@@ -21,7 +22,8 @@ export function BackupSection() {
           <Button onClick={() => setMode("import")}>从备份恢复…</Button>
         </div>
         <div className="text-[11px] text-muted">
-          备份包含全部分组、连接和已保存的密码 / 私钥口令，用你设置的口令加密（Argon2id + AES-256-GCM）。换电脑时在新电脑上恢复即可；口令忘记无法找回。
+          备份包含全部分组、连接、已保存的密码 / 私钥口令、部署（连同它们的密码）、查询收藏和命令片段，用你设置的口令加密（Argon2id + AES-256-GCM）。换电脑时在新电脑上恢复即可；口令忘记无法找回。
+          查询历史不在备份里；部署里选的本机文件（离线镜像包、安装包）只记了路径，换电脑后要重新选。
         </div>
       </div>
       {mode === "export" && <ExportDialog onClose={() => setMode(null)} />}
@@ -82,7 +84,7 @@ function ExportDialog({ onClose }: { onClose: () => void }) {
     >
       {done ? (
         <div className="selectable text-[12px] leading-relaxed">
-          已导出 {done.summary.connections} 个连接、{done.summary.groups} 个分组、{done.summary.secrets} 项凭据到
+          已导出 {done.summary.connections} 个连接、{done.summary.groups} 个分组、{done.summary.deployments} 个部署、{done.summary.favorites} 条查询收藏、{done.summary.snippets} 个命令片段、{done.summary.secrets} 项凭据到
           <br />
           <span className="font-mono break-all">{done.path}</span>
           <p className="mt-2 text-muted">请妥善保管口令；没有口令这个文件无法打开。</p>
@@ -144,7 +146,7 @@ function ImportBackupDialog({ onClose }: { onClose: () => void }) {
     setBusy(true);
     try {
       setResult(await backupApi.restore(path, pw, conflict));
-      await load();
+      await Promise.all([load(), useDeploy.getState().load()]);
     } catch (e) {
       setError(errorMessage(e));
     } finally {
@@ -177,10 +179,19 @@ function ImportBackupDialog({ onClose }: { onClose: () => void }) {
     >
       {result ? (
         <div className="text-[12px] leading-relaxed">
-          新增 {result.connectionsCreated} 个连接、{result.groupsCreated} 个分组
-          {result.connectionsUpdated > 0 && <>，覆盖 {result.connectionsUpdated} 个</>}
+          新增 {result.connectionsCreated} 个连接、{result.groupsCreated} 个分组、{result.deploymentsCreated} 个部署
+          {result.connectionsUpdated + result.deploymentsUpdated > 0 && (
+            <>
+              ，覆盖 {result.connectionsUpdated} 个连接、{result.deploymentsUpdated} 个部署
+            </>
+          )}
           {result.skipped > 0 && <>，跳过 {result.skipped} 个已存在的</>}
-          ，恢复 {result.secretsRestored} 项凭据。
+          ，恢复 {result.secretsRestored} 项凭据、{result.favoritesRestored} 条查询收藏、{result.snippetsRestored} 个命令片段。
+          {result.deploymentsRenamed.length > 0 && (
+            <p className="mt-2" data-renamed>
+              本机已有同名的部署，备份里的改名为：{result.deploymentsRenamed.map((n) => `「${n}」`).join("、")}
+            </p>
+          )}
         </div>
       ) : (
         <>
@@ -196,9 +207,9 @@ function ImportBackupDialog({ onClose }: { onClose: () => void }) {
           {summary && (
             <>
               <div className="mb-3 ml-[104px] rounded bg-panel px-3 py-2 text-[12px]">
-                备份于 {new Date(summary.createdAt).toLocaleString()}：{summary.connections} 个连接、{summary.groups} 个分组、{summary.secrets} 项凭据
+                备份于 {new Date(summary.createdAt).toLocaleString()}：{summary.connections} 个连接、{summary.groups} 个分组、{summary.deployments} 个部署、{summary.favorites} 条查询收藏、{summary.snippets} 个命令片段、{summary.secrets} 项凭据
               </div>
-              <Field label="已存在时" hint="按连接 / 分组的内部 ID 判断是否相同（同一份备份恢复多次不会重复）">
+              <Field label="已存在时" hint="连接 / 分组 / 部署按内部 ID、查询收藏和命令片段按名字判断是否相同（同一份备份恢复多次不会重复）">
                 <Select
                   value={conflict}
                   onChange={setConflict}

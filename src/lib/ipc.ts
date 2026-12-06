@@ -307,6 +307,10 @@ export const importApi = {
 export interface BackupSummary {
   groups: number;
   connections: number;
+  deployments: number;
+  favorites: number;
+  snippets: number;
+  /** 连接的凭据 + 部署保存的密码，合计 */
   secrets: number;
   createdAt: number;
 }
@@ -315,6 +319,13 @@ export interface RestoreResult {
   groupsCreated: number;
   connectionsCreated: number;
   connectionsUpdated: number;
+  deploymentsCreated: number;
+  deploymentsUpdated: number;
+  /** 因为和本机已有的部署重名而改了名的：新名字 */
+  deploymentsRenamed: string[];
+  /** 新增或覆盖的查询收藏 / 命令片段 */
+  favoritesRestored: number;
+  snippetsRestored: number;
   skipped: number;
   secretsRestored: number;
 }
