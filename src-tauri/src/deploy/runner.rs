@@ -550,7 +550,7 @@ mod tests {
 
     #[test]
     fn when_skips_steps_with_empty_or_false_params() {
-        let pack = Arc::new(Pack { meta: super::super::pack::Meta { id: "t".into(), name: "t".into(), version: "0".into(), description: String::new(), verified: vec![] }, params: vec![], roles: vec![], probes: vec![], steps: vec![], commands: vec![], layouts: vec![], dir: Default::default() });
+        let pack = Arc::new(Pack { meta: super::super::pack::Meta { id: "t".into(), name: "t".into(), version: "0".into(), description: String::new(), verified: vec![] }, params: vec![], roles: vec![], probes: vec![], steps: vec![], commands: vec![], layouts: vec![], claims: vec![], dir: Default::default() });
         let run = |pairs: &[(&str, &str)]| Run {
             pack: pack.clone(),
             nodes: vec![],

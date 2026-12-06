@@ -136,6 +136,22 @@ function DeploymentDetail({ deployment: d, entry, onEdit }: { deployment: Deploy
   }, [d.id, stamp]);
   const problems = checked?.stamp === stamp ? checked.problems : null;
 
+  // 和同一台服务器上别的部署撞不撞：别的部署改了也会变，所以按「全部部署的最后修改时间」重新查
+  const others = useDeploy((s) => s.deployments);
+  const clashStamp = `${d.id}:${others.map((x) => `${x.id}@${x.updatedAt}`).join(",")}`;
+  const [clash, setClash] = useState<{ stamp: string; list: string[] } | null>(null);
+  useEffect(() => {
+    let gone = false;
+    deployApi
+      .conflicts(d.id)
+      .then((list) => !gone && setClash({ stamp: clashStamp, list }))
+      .catch(() => !gone && setClash({ stamp: clashStamp, list: [] }));
+    return () => {
+      gone = true;
+    };
+  }, [d.id, clashStamp]);
+  const conflicts = clash?.stamp === clashStamp ? clash.list : [];
+
   const [asking, setAsking] = useState<DeployCommand | null>(null);
   const [confirm, setConfirm] = useState<{ cmd: DeployCommand; params: Record<string, string>; message: string } | null>(null);
   const [force, setForce] = useState(false);
@@ -199,6 +215,16 @@ function DeploymentDetail({ deployment: d, entry, onEdit }: { deployment: Deploy
             </div>
             {problems.map((p) => (
               <div key={p}>· {p}</div>
+            ))}
+          </div>
+        )}
+        {conflicts.length > 0 && (
+          <div className="mb-2 rounded bg-amber-500/10 px-2 py-1.5" role="alert" data-deploy-conflicts>
+            <div className="mb-0.5 flex items-center gap-1 font-medium text-amber-700">
+              <AlertTriangle size={13} /> 和别的部署撞了（装上去多半会互相打架，建议编辑部署把端口 / 目录错开）：
+            </div>
+            {conflicts.map((c) => (
+              <div key={c}>· {c}</div>
             ))}
           </div>
         )}

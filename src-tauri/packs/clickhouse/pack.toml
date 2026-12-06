@@ -705,6 +705,7 @@ timeout = 120
 id = "install"
 label = "安装"
 steps = ["inventory", "check", "prepare", "local-net", "render", "localize", "vip-check", "apply", "vip-install", "image-upload", "pull", "up-keeper", "wait-keeper", "up-ch", "wait-ch", "zk", "up-proxy", "vip-restart", "vip-release"]
+checkConflicts = true
 hint = "校验 → 检查 → 初始化 → 生成配置 → 分发 → 拉镜像 → 按 Keeper → ClickHouse → HAProxy 启动"
 
 [[command]]
@@ -837,3 +838,93 @@ KEEPER_DIR = "${KEEPER_DIR}/n4"
 id = "cluster"
 label = "多机集群"
 hint = "自己挑服务器、指派角色。生产建议 3 台 Keeper、每个分片 2 个副本"
+
+# ---------------- 在服务器上占什么 ----------------
+# 用来查同一台服务器上的几套部署会不会撞（端口、目录、内部网段、只能有一份的东西）。只是声明，不影响执行。
+# 单机集群（local）时节点的端口都在各自的内部地址上，不占服务器的；占的是映射出来的那几个。
+
+[[claim]]
+kind = "port"
+value = "${CH_HTTP_PORT}"
+on = ["ch"]
+layouts = ["single", "cluster"]
+
+[[claim]]
+kind = "port"
+value = "${CH_TCP_PORT}"
+on = ["ch"]
+layouts = ["single", "cluster"]
+
+[[claim]]
+kind = "port"
+value = "${CH_INTERSERVER_PORT}"
+on = ["ch"]
+layouts = ["single", "cluster"]
+
+[[claim]]
+kind = "port"
+value = "${CH_METRICS_PORT}"
+on = ["ch"]
+layouts = ["single", "cluster"]
+
+[[claim]]
+kind = "port"
+value = "${KEEPER_PORT}"
+on = ["keeper"]
+layouts = ["single", "cluster"]
+
+[[claim]]
+kind = "port"
+value = "${KEEPER_RAFT_PORT}"
+on = ["keeper"]
+layouts = ["single", "cluster"]
+
+[[claim]]
+kind = "port"
+value = "${KEEPER_METRICS_PORT}"
+on = ["keeper"]
+layouts = ["single", "cluster"]
+
+[[claim]]
+kind = "port"
+value = "${PROXY_HTTP_PORT}"
+on = ["proxy"]
+
+[[claim]]
+kind = "port"
+value = "${PROXY_TCP_PORT}"
+on = ["proxy"]
+
+[[claim]]
+kind = "port"
+value = "${PROXY_STATS_PORT}"
+on = ["proxy"]
+
+[[claim]]
+kind = "dir"
+value = "${BASE_DIR}"
+
+[[claim]]
+kind = "dir"
+value = "${DATA_DIR}"
+on = ["ch"]
+
+[[claim]]
+kind = "dir"
+value = "${KEEPER_DIR}"
+on = ["keeper"]
+
+[[claim]]
+kind = "subnet"
+value = "${LOCAL_SUBNET}"
+layouts = ["local"]
+
+[[claim]]
+kind = "exclusive"
+value = "keepalived（VIP）"
+on = ["proxy"]
+when = "VIP"
+
+[[claim]]
+kind = "exclusive"
+value = "ClickHouse 容器（容器名是固定的，同一台服务器上只能装一套 ClickHouse 部署）"

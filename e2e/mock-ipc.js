@@ -107,6 +107,22 @@
     { id: "my-kafka", builtin: false, pack: null, error: "参数无效：部署包「my-kafka」的清单有 1 处问题：\n步骤 start：包里没有文件「remote/start.sh」" },
   ];
   const deployView = (d) => ({ layout: "cluster", ...d, secretKeys: Object.keys(db.deploySecrets?.[d.id] ?? {}).sort() });
+  /** 和后端冲突检查同一个意思的简化版：同一台服务器上两套部署的 HTTP 端口相同就算撞 */
+  const deployClash = (did) => {
+    const me = (db.deployments ?? []).find((x) => x.id === did);
+    if (!me) return [];
+    const port = (d) => d.params.CH_HTTP_PORT || "8123";
+    const out = [];
+    for (const other of db.deployments.filter((x) => x.id !== did)) {
+      for (const n of me.nodes) {
+        if (other.nodes.some((x) => x.connId === n.connId) && port(other) === port(me)) {
+          const name = db.connections.find((c) => c.id === n.connId)?.name ?? n.connId;
+          out.push(`服务器 ${name} 上：这里的「HTTP 端口」（端口 ${port(me)}），和部署「${other.name}」的「HTTP 端口」（端口 ${port(other)}）撞了`);
+        }
+      }
+    }
+    return [...new Set(out)];
+  };
   /** 和后端 `Pack::check_nodes` 同一套规则的简化版 */
   const deployProblems = (d) => {
     const pack = deployPacks.find((e) => e.id === d.packId)?.pack;
@@ -1095,6 +1111,7 @@
       delete db.deploySecrets?.[did];
       delete db.deployHistory?.[did];
     },
+    deploy_conflicts: ({ id: did }) => deployClash(did),
     deploy_check: ({ id: did }) => {
       const d = (db.deployments ?? []).find((x) => x.id === did);
       return d ? deployProblems(d) : ["未找到：部署（可能已被删除）"];
@@ -1121,7 +1138,14 @@
       const problems = deployProblems(d);
       for (const p of cmd.params) if (p.required && !req.params[p.key]) problems.push(`「${p.label}」不能为空`);
       if (problems.length) return err("invalid", `参数无效：${problems.join("\n")}`);
-      if (cmd.danger && !req.confirmed) return err("needs_confirm", `${d.prod ? "【生产环境】" : ""}${d.name}（${d.nodes.length} 台节点）\n\n${cmd.confirm ?? `确认执行「${cmd.label}」？`}`);
+      if (!req.confirmed) {
+        // 要先确认的两种情况：安装时和别的部署撞了；危险命令
+        const ask = [];
+        const clash = cmd.id === "install" ? deployClash(d.id) : [];
+        if (clash.length) ask.push(`和 Qimen 里别的部署撞了，装上去多半会互相打架：\n${clash.map((c) => `· ${c}`).join("\n")}\n\n建议先取消，编辑部署把端口 / 目录错开。确认不要紧（比如那套部署已经不用了）再继续。`);
+        if (cmd.danger) ask.push(cmd.confirm ?? `确认执行「${cmd.label}」？`);
+        if (ask.length) return err("needs_confirm", `${d.prod ? "【生产环境】" : ""}${d.name}（${d.nodes.length} 台节点）\n\n${ask.join("\n\n")}`);
+      }
       if (db.deployRunning[d.id]) return err("invalid", "参数无效：这个部署正在执行另一条命令，等它结束（或先取消）再试");
       const me = (db.deployRunning[d.id] = { runId: req.runId, cancelled: false });
       // 执行记录：事件一边发给界面一边记下来，结束时存一条（真实程序是写到本机文件里）

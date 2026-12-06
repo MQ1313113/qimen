@@ -7,6 +7,7 @@
 //!
 //! 业务逻辑都是普通函数（集成测试直接调），`#[tauri::command]` 只是薄封装。
 
+pub mod claims;
 pub mod history;
 pub mod pack;
 pub mod runner;
@@ -501,6 +502,59 @@ pub fn preset_nodes(layout: &Layout, base: &Node, params: &[(String, String)]) -
         .collect()
 }
 
+// ---------------- 和别的部署撞不撞 ----------------
+
+/// 一套部署在各台服务器上占着什么。不解密密码、不连服务器；没填全的草稿能算多少算多少，算不了就是空的
+fn holdings_of(state: &AppState, mgr: &DeployManager, d: &Deployment) -> Vec<claims::Held> {
+    let Ok(pack) = mgr.pack(&d.pack_id) else { return Vec::new() };
+    if pack.claims.is_empty() {
+        return Vec::new();
+    }
+    let layout = pack.layout(&d.layout);
+    // 参数：这种部署方式固定的 > 保存的 > 清单里的默认值
+    let mut params: Vec<(String, String)> = pack
+        .params
+        .iter()
+        .filter(|p| !matches!(p.kind, ParamKind::Password | ParamKind::File))
+        .map(|p| {
+            let v = layout.and_then(|l| l.params.get(&p.key)).or_else(|| d.params.get(&p.key).filter(|v| !v.is_empty())).or(p.default.as_ref()).cloned().unwrap_or_default();
+            (p.key.clone(), v)
+        })
+        .collect();
+    params.push(("QIMEN_LAYOUT".to_string(), d.layout.clone()));
+    let Ok(store) = state.store() else { return Vec::new() };
+    let mut nodes: Vec<Node> = d
+        .nodes
+        .iter()
+        .filter_map(|n| {
+            let conn = store.get_connection(&n.conn_id).ok()?;
+            let host = n.address.as_deref().map(str::trim).filter(|a| !a.is_empty()).unwrap_or(conn.host.trim()).to_string();
+            Some(Node { id: n.conn_id.clone(), name: conn.name, host, ssh_port: conn.port.unwrap_or(22), sudo: false, roles: n.roles.clone(), fields: n.fields.clone(), params: Vec::new() })
+        })
+        .collect();
+    drop(store);
+    if let Some(l) = layout.filter(|l| !l.nodes.is_empty()) {
+        nodes = match nodes.first() {
+            Some(base) => preset_nodes(l, base, &params).unwrap_or_default(),
+            None => Vec::new(),
+        };
+    }
+    claims::holdings(&pack, &d.layout, &nodes, &params)
+}
+
+/// 这套部署和同一台服务器上别的部署（以及它自己放在同一台服务器上的几个节点之间）撞在哪。空 = 不撞。
+/// 只看 Qimen 里保存的部署；服务器上别的程序占着什么，由各包「检查每台节点」那一步去查
+pub fn conflicts(state: &AppState, mgr: &DeployManager, deploy_id: &str) -> AppResult<Vec<String>> {
+    let all = state.store()?.list_deployments()?;
+    let Some(me) = all.iter().find(|d| d.id == deploy_id) else { return Err(AppError::NotFound("部署（可能已被删除）".into())) };
+    let mine = holdings_of(state, mgr, me);
+    if mine.is_empty() {
+        return Ok(Vec::new());
+    }
+    let others: BTreeMap<String, Vec<claims::Held>> = all.iter().filter(|d| d.id != deploy_id).map(|d| (d.name.clone(), holdings_of(state, mgr, d))).filter(|(_, h)| !h.is_empty()).collect();
+    Ok(claims::conflicts(&mine, &others))
+}
+
 // ---------------- 执行 ----------------
 
 #[derive(Debug, Clone, Deserialize)]
@@ -524,10 +578,22 @@ pub struct RunRequest {
 pub async fn run(state: &AppState, mgr: &DeployManager, known_hosts: Arc<KnownHosts>, asker: Arc<dyn Asker>, req: RunRequest, emit: Emit) -> AppResult<()> {
     let prepared = prepare(state, mgr, &req.deploy_id, Some(&req.command), &req.params)?;
     let command = prepared.pack.command(&req.command).expect("prepare 已经确认过命令存在");
-    if command.danger && !req.confirmed {
-        let text = command.confirm.clone().unwrap_or_else(|| format!("确认执行「{}」？", command.label));
-        let prefix = if prepared.deployment.prod { "【生产环境】" } else { "" };
-        return Err(AppError::NeedsConfirm(format!("{prefix}{}（{} 台节点）\n\n{text}", prepared.deployment.name, prepared.nodes.len())));
+    if !req.confirmed {
+        // 要用户先确认的两种情况：危险命令；安装类的命令和同一台服务器上别的部署撞了
+        let mut ask: Vec<String> = Vec::new();
+        if command.check_conflicts {
+            let clash = conflicts(state, mgr, &req.deploy_id)?;
+            if !clash.is_empty() {
+                ask.push(format!("和 Qimen 里别的部署撞了，装上去多半会互相打架：\n{}\n\n建议先取消，编辑部署把端口 / 目录错开。确认不要紧（比如那套部署已经不用了）再继续。", clash.iter().map(|c| format!("· {c}")).collect::<Vec<_>>().join("\n")));
+            }
+        }
+        if command.danger {
+            ask.push(command.confirm.clone().unwrap_or_else(|| format!("确认执行「{}」？", command.label)));
+        }
+        if !ask.is_empty() {
+            let prefix = if prepared.deployment.prod { "【生产环境】" } else { "" };
+            return Err(AppError::NeedsConfirm(format!("{prefix}{}（{} 台节点）\n\n{}", prepared.deployment.name, prepared.nodes.len(), ask.join("\n\n"))));
+        }
     }
     execute(mgr, known_hosts, asker, prepared, &req, emit).await
 }
@@ -707,6 +773,12 @@ pub async fn deploy_check(state: State<'_, AppState>, mgr: State<'_, DeployManag
         Err(AppError::Invalid(m)) => m.lines().map(str::to_string).collect(),
         Err(e) => vec![e.to_string()],
     })
+}
+
+/// 这套部署和同一台服务器上别的部署撞在哪（端口、目录、内部网段、独占的东西）；空 = 不撞
+#[tauri::command]
+pub async fn deploy_conflicts(state: State<'_, AppState>, mgr: State<'_, DeployManager>, id: String) -> AppResult<Vec<String>> {
+    conflicts(&state, &mgr, &id)
 }
 
 /// 把一个密码类参数的值放进系统剪贴板（明文不经过前端），30 秒后如果剪贴板里还是它就清空

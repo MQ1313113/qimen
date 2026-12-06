@@ -897,6 +897,8 @@ export const deployApi = {
   remove: (id: string) => invoke<void>("deploy_delete", { id }),
   /** 这个部署现在能不能执行命令；返回全部问题（空 = 可以） */
   check: (id: string) => invoke<string[]>("deploy_check", { id }),
+  /** 这套部署和同一台服务器上别的部署撞在哪（端口、目录、内部网段、只能有一份的东西）；空 = 不撞 */
+  conflicts: (id: string) => invoke<string[]>("deploy_conflicts", { id }),
   /** 把密码放进系统剪贴板（明文不经过前端），30 秒后自动清空 */
   copySecret: (id: string, key: string) => invoke<void>("deploy_secret_copy", { id, key }),
   /** 执行一条命令，跑完才返回；过程经事件 `deploy://run` 送来。危险命令没确认时以 needs_confirm 拒绝 */

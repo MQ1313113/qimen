@@ -29,9 +29,60 @@ pub struct Pack {
     /// 部署方式（单节点 / 单机集群 / 多机集群）。一个都没写 = 只有「多机集群」
     #[serde(default, rename(deserialize = "layout"))]
     pub layouts: Vec<Layout>,
+    /// 这个包在服务器上占什么（端口、目录、内部网段、独占的东西）：用来查同一台服务器上几套部署会不会撞
+    #[serde(default, rename(deserialize = "claim"))]
+    pub claims: Vec<Claim>,
     /// 包所在的目录（加载时填，不在清单里）
     #[serde(skip)]
     pub dir: PathBuf,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ClaimKind {
+    /// 服务器上的一个端口或一段端口（值写「8123」或「20000-20399」）
+    Port,
+    /// 一个目录（和别人的相同、或者一个在另一个里面都算撞）
+    Dir,
+    /// 单机集群的内部网段（前三段）
+    Subnet,
+    /// 一台服务器上只能有一份的东西（值是给人看的名字，如「keepalived（VIP）」）
+    Exclusive,
+}
+
+/// 一条声明：担任 `on` 里某个角色的节点，在 `layouts` 这几种部署方式下，在它所在的服务器上占着 `value`
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct Claim {
+    pub kind: ClaimKind,
+    /// 值，可写 `${参数名}`（节点自己的参数优先）。和 `field` 二选一
+    #[serde(default)]
+    pub value: Option<String>,
+    /// 值来自节点的这个字段（逗号分隔的多个值各算一个，如 MySQL 的实例端口）；字段没填时用 `default`
+    #[serde(default)]
+    pub field: Option<String>,
+    #[serde(default)]
+    pub default: Option<String>,
+    /// 给人看的用途；不写时，值正好是一个参数就用那个参数的名字
+    #[serde(default)]
+    pub label: Option<String>,
+    /// 哪些角色；空 = 所有节点
+    #[serde(default)]
+    pub on: Vec<String>,
+    /// 哪些部署方式；空 = 都算
+    #[serde(default)]
+    pub layouts: Vec<String>,
+    /// 端口：在值上加这么多（如「AMQP 端口 + 20000」）
+    #[serde(default)]
+    pub offset: i64,
+    /// 端口：从值开始连续占这么多个（如 400 个端口的端口池）；0 和 1 都是只占一个
+    #[serde(default)]
+    pub span: u32,
+    /// 只有这个参数有值时才算（如配了 VIP 才占 keepalived）
+    #[serde(default)]
+    pub when: Option<String>,
+    #[serde(default)]
+    pub unless: Option<String>,
 }
 
 /// 没写部署方式的包、以及老的部署，都算这一种
@@ -290,6 +341,9 @@ pub struct Command {
     /// 确认框里的说明
     #[serde(default)]
     pub confirm: Option<String>,
+    /// 执行前先看和同一台服务器上别的部署撞不撞（端口、目录……）；撞了要用户确认才继续。安装类的命令打开
+    #[serde(default)]
+    pub check_conflicts: bool,
     /// 这条命令自己的参数（如升级的镜像）
     #[serde(default, rename(deserialize = "param"))]
     pub params: Vec<Param>,
@@ -523,6 +577,33 @@ impl Pack {
         }
         for s in self.steps.iter().filter(|s| !s.layouts.iter().all(known)) {
             errs.push(format!("步骤 {}：layouts 里只能写 single / local / cluster", s.id));
+        }
+        for (i, c) in self.claims.iter().enumerate() {
+            let at = format!("第 {} 条占用声明（[[claim]]）", i + 1);
+            match (&c.value, &c.field) {
+                (Some(_), Some(_)) | (None, None) => errs.push(format!("{at}：value 和 field 要写一个，也只能写一个")),
+                (None, Some(f)) if !self.roles.iter().any(|r| r.fields.iter().any(|x| &x.key == f)) => errs.push(format!("{at}：没有哪个角色有字段 {f}")),
+                _ => {}
+            }
+            if c.default.is_some() && c.field.is_none() {
+                errs.push(format!("{at}：default 只和 field 一起用"));
+            }
+            if (c.offset != 0 || c.span > 1) && c.kind != ClaimKind::Port {
+                errs.push(format!("{at}：offset / span 只对端口有意义"));
+            }
+            if !c.layouts.iter().all(known) {
+                errs.push(format!("{at}：layouts 里只能写 single / local / cluster"));
+            }
+            for r in c.on.iter().filter(|r| self.role(r).is_none()) {
+                errs.push(format!("{at}：on 里的角色 {r} 没有定义"));
+            }
+            for k in c.when.iter().chain(c.unless.iter()).chain(c.value.iter().flat_map(|v| placeholders(v)).collect::<Vec<_>>().iter()) {
+                match self.params.iter().find(|p| &p.key == k) {
+                    None => errs.push(format!("{at}：引用了不存在的参数 {k}")),
+                    Some(p) if matches!(p.kind, ParamKind::Password | ParamKind::File) => errs.push(format!("{at}：不能引用密码或文件类型的参数 {k}")),
+                    Some(_) => {}
+                }
+            }
         }
         let mut seen = HashSet::new();
         for l in &self.layouts {
@@ -1416,6 +1497,15 @@ label = "多机集群"
             ("[layout.node.fields]\nshard = \"1\"", "[layout.node.params]\nNOPE = \"x\"\n[layout.node.fields]\nshard = \"1\"", "覆盖了不存在的参数 NOPE"),
             ("action = \"run\"\nscript", "layouts = [\"locall\"]\naction = \"run\"\nscript", "步骤 go：layouts 里只能写"),
             ("default = \"3\"", "default = \"3\"\nlayouts = [\"big\"]", "参数 REPLICAS：layouts 里只能写"),
+            ("[[layout]]\nid = \"single\"", "[[claim]]\nkind = \"port\"\n\n[[layout]]\nid = \"single\"", "value 和 field 要写一个"),
+            ("[[layout]]\nid = \"single\"", "[[claim]]\nkind = \"port\"\nvalue = \"1\"\nfield = \"shard\"\n\n[[layout]]\nid = \"single\"", "value 和 field 要写一个"),
+            ("[[layout]]\nid = \"single\"", "[[claim]]\nkind = \"port\"\nfield = \"nope\"\n\n[[layout]]\nid = \"single\"", "没有哪个角色有字段 nope"),
+            ("[[layout]]\nid = \"single\"", "[[claim]]\nkind = \"port\"\nvalue = \"${NOPE}\"\n\n[[layout]]\nid = \"single\"", "占用声明（[[claim]]）：引用了不存在的参数 NOPE"),
+            ("[[layout]]\nid = \"single\"", "[[claim]]\nkind = \"dir\"\nvalue = \"/x/${PW}\"\n\n[[layout]]\nid = \"single\"", "不能引用密码或文件类型的参数 PW"),
+            ("[[layout]]\nid = \"single\"", "[[claim]]\nkind = \"dir\"\nvalue = \"/x\"\noffset = 5\n\n[[layout]]\nid = \"single\"", "offset / span 只对端口有意义"),
+            ("[[layout]]\nid = \"single\"", "[[claim]]\nkind = \"port\"\nvalue = \"1\"\non = [\"ghost\"]\n\n[[layout]]\nid = \"single\"", "on 里的角色 ghost 没有定义"),
+            ("[[layout]]\nid = \"single\"", "[[claim]]\nkind = \"port\"\nvalue = \"1\"\nwhen = \"NOPE\"\n\n[[layout]]\nid = \"single\"", "引用了不存在的参数 NOPE"),
+            ("[[layout]]\nid = \"single\"", "[[claim]]\nkind = \"socket\"\nvalue = \"1\"\n\n[[layout]]\nid = \"single\"", "pack.toml 格式有误"),
         ] {
             assert!(base.contains(from), "{from}");
             let e = load(&base.replacen(from, to, 1)).unwrap_err();

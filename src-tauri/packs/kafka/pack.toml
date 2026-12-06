@@ -687,6 +687,7 @@ timeout = 300
 id = "install"
 label = "安装"
 steps = ["inventory", "check", "prepare", "local-net", "fetch-jmx", "render", "localize", "apply", "image-upload", "pull", "up-controller", "wait-controller", "up-broker", "wait-broker", "wait-quorum", "wait-registered", "grant-acl", "up-ui"]
+checkConflicts = true
 hint = "校验 → 检查 → 初始化 → 生成配置 → 分发 → 拉镜像 → 先起 controller、再起 broker → 等仲裁和注册 → 给业务账号授权 → 启动管理界面"
 
 [[command]]
@@ -792,3 +793,62 @@ node-id = "3"
 id = "cluster"
 label = "多机集群"
 hint = "自己挑服务器、指派角色。生产建议 3 台 controller、至少 3 台 broker"
+
+# ---------------- 在服务器上占什么 ----------------
+# 用来查同一台服务器上的几套部署会不会撞（端口、目录、内部网段、只能有一份的东西）。只是声明，不影响执行。
+# 单机集群（local）时节点的端口都在各自的内部地址上，不占服务器的；占的是映射出来的那几个。
+
+[[claim]]
+kind = "port"
+value = "${BROKER_PORT}"
+on = ["broker"]
+layouts = ["single", "cluster"]
+
+[[claim]]
+kind = "port"
+value = "${CONTROLLER_PORT}"
+on = ["controller"]
+layouts = ["single", "cluster"]
+
+[[claim]]
+kind = "port"
+value = "${JMX_EXPORTER_PORT}"
+on = ["controller", "broker"]
+layouts = ["single", "cluster"]
+when = "METRICS_ENABLE"
+
+[[claim]]
+kind = "port"
+value = "${UI_PORT}"
+on = ["ui"]
+
+[[claim]]
+kind = "port"
+value = "${KAFKA_EXPORTER_PORT}"
+on = ["ui"]
+layouts = ["single", "cluster"]
+
+[[claim]]
+kind = "port"
+value = "${EXTERNAL_PORT}"
+label = "broker 的对外端口"
+on = ["broker"]
+layouts = ["local"]
+
+[[claim]]
+kind = "dir"
+value = "${BASE_DIR}"
+
+[[claim]]
+kind = "dir"
+value = "${DATA_DIR}"
+on = ["controller", "broker"]
+
+[[claim]]
+kind = "subnet"
+value = "${LOCAL_SUBNET}"
+layouts = ["local"]
+
+[[claim]]
+kind = "exclusive"
+value = "Kafka 容器（容器名是固定的，同一台服务器上只能装一套 Kafka 部署）"

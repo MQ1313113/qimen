@@ -473,6 +473,10 @@ test("部署：执行记录——以前的执行能回头看（步骤、输出�
   await createDeployment(page, "坏集群", [...one("ok-1"), { conn: "down-1", roles: ["数据节点"], fields: { 分片号: "1", 副本号: "2" } }]);
   const bad = page.locator('[data-deployment="坏集群"]');
   await bad.getByRole("button", { name: "安装" }).click();
+  // 它和「好集群」共用 ok-1、端口也一样：安装前先提醒撞了，这里坚持继续
+  const clash = page.getByRole("alertdialog").or(page.getByRole("dialog", { name: "安装" }));
+  await expect(clash).toContainText("部署「好集群」");
+  await clash.getByRole("button", { name: "继续" }).click();
   await expect(runPanel(page)).toHaveAttribute("data-deploy-run", "failed");
   await bad.getByRole("button", { name: "状态", exact: true }).click();
   await expect(runPanel(page)).toHaveAttribute("data-deploy-run", "failed");
@@ -665,4 +669,64 @@ test("部署方式：单机集群——一台服务器上起多个节点，各�
   // 执行记录里也是带序号的名字
   await detail.getByRole("button", { name: "执行记录" }).click();
   await expect(page.locator("[data-run-record]").first()).toContainText("4 台");
+});
+
+test("部署：和同一台服务器上别的部署撞了——详情里提醒，安装前要确认；错开之后提醒消失", async ({ page }) => {
+  await newSshConn(page, "shared-1", "10.0.0.51");
+  await newSshConn(page, "other-1", "10.0.0.52");
+  await openDeploy(page);
+  const one = (conn: string): NodePlan[] => [{ conn, roles: ["数据节点", "协调节点"], fields: { 分片号: "1", 副本号: "1", "Keeper 编号": "1" } }];
+  await createDeployment(page, "甲集群", one("shared-1"));
+  const a = page.locator('[data-deployment="甲集群"]');
+  // 只有一套：没有提醒，安装不用确认
+  await expect(a.locator("[data-deploy-conflicts]")).toHaveCount(0);
+  await a.getByRole("button", { name: "安装" }).click();
+  await expect(runPanel(page)).toHaveAttribute("data-deploy-run", "ok");
+
+  // 第二套装在同一台服务器上、端口一样
+  await createDeployment(page, "乙集群", one("shared-1"));
+  const b = page.locator('[data-deployment="乙集群"]');
+  const warn = b.locator("[data-deploy-conflicts]");
+  await expect(warn).toContainText("和别的部署撞了");
+  await expect(warn).toContainText("服务器 shared-1 上：这里的「HTTP 端口」（端口 8123），和部署「甲集群」的「HTTP 端口」（端口 8123）撞了");
+  await page.screenshot({ path: "e2e/shots/24-deploy-conflicts.png" });
+  // 不拦着看状态这类命令；安装要先确认，确认框里说清楚撞在哪
+  await b.getByRole("button", { name: "状态", exact: true }).click();
+  await expect(runPanel(page)).toHaveAttribute("data-deploy-run", "ok");
+  await b.getByRole("button", { name: "安装" }).click();
+  const confirm = page.getByRole("alertdialog").or(page.getByRole("dialog", { name: "安装" }));
+  await expect(confirm).toContainText("和 Qimen 里别的部署撞了");
+  await expect(confirm).toContainText("部署「甲集群」的「HTTP 端口」（端口 8123）撞了");
+  await expect(confirm).toContainText("建议先取消");
+  await confirm.getByRole("button", { name: "取消" }).click();
+  // 取消了就什么都没做：最近一次执行还是刚才的「状态」
+  await expect(runPanel(page)).toContainText("状态");
+  let runs = (await mock(page)).deployRuns!;
+  expect(runs.filter((r) => r.command === "install" && r.confirmed).length).toBe(0);
+  // 坚持要装：确认后照常执行
+  await b.getByRole("button", { name: "安装" }).click();
+  await confirm.getByRole("button", { name: "继续" }).click();
+  await expect(runPanel(page)).toHaveAttribute("data-deploy-run", "ok");
+  runs = (await mock(page)).deployRuns!;
+  expect(runs.at(-1)).toMatchObject({ command: "install", confirmed: true });
+  // 对方那一边也看得到提醒
+  await page.getByRole("option", { name: /甲集群/ }).click();
+  await expect(a.locator("[data-deploy-conflicts]")).toContainText("部署「乙集群」");
+
+  // 把乙的端口错开：两边的提醒都没了，安装也不用再确认
+  await page.getByRole("option", { name: /乙集群/ }).click();
+  await b.getByRole("button", { name: "编辑部署" }).click();
+  const dlg = page.getByRole("dialog", { name: "编辑部署「乙集群」" });
+  await dlg.getByLabel("HTTP 端口").fill("8124");
+  await dlg.getByRole("button", { name: "保存" }).click();
+  await expect(dlg).toBeHidden();
+  await expect(b.locator("[data-deploy-conflicts]")).toHaveCount(0);
+  await b.getByRole("button", { name: "安装" }).click();
+  await expect(runPanel(page)).toHaveAttribute("data-deploy-run", "ok");
+  await page.getByRole("option", { name: /甲集群/ }).click();
+  await expect(a.locator("[data-deploy-conflicts]")).toHaveCount(0);
+
+  // 装在另一台服务器上的不相干
+  await createDeployment(page, "丙集群", one("other-1"));
+  await expect(page.locator('[data-deployment="丙集群"]').locator("[data-deploy-conflicts]")).toHaveCount(0);
 });

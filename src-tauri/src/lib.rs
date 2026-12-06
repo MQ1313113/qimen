@@ -149,6 +149,7 @@ pub fn run() {
             deploy::deploy_save,
             deploy::deploy_delete,
             deploy::deploy_check,
+            deploy::deploy_conflicts,
             deploy::deploy_secret_copy,
             deploy::deploy_run,
             deploy::deploy_cancel,

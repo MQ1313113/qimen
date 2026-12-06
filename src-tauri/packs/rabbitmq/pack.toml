@@ -664,6 +664,7 @@ timeout = 300
 id = "install"
 label = "安装"
 steps = ["inventory", "check", "prepare", "local-net", "render", "localize", "vip-check", "apply", "vip-install", "image-upload", "pull", "up-rabbit", "wait-rabbit", "wait-cluster", "post-up", "up-proxy", "vip-restart", "vip-release"]
+checkConflicts = true
 hint = "校验 → 检查 → 初始化 → 生成配置 → 分发 → 拉镜像 → 启动各节点（自动组成集群）→ 等成员到齐 → 收尾 → 启动入口和 VIP"
 
 [[command]]
@@ -766,3 +767,79 @@ DATA_DIR = "${DATA_DIR}/n4"
 id = "cluster"
 label = "多机集群"
 hint = "自己挑服务器、指派角色。生产建议 3 台 rabbit 节点，前面放 2 台入口节点"
+
+# ---------------- 在服务器上占什么 ----------------
+# 用来查同一台服务器上的几套部署会不会撞（端口、目录、内部网段、只能有一份的东西）。只是声明，不影响执行。
+# 单机集群（local）时节点的端口都在各自的内部地址上，不占服务器的；占的是映射出来的那几个。
+
+[[claim]]
+kind = "port"
+value = "${AMQP_PORT}"
+on = ["rabbit"]
+layouts = ["single", "cluster"]
+
+[[claim]]
+kind = "port"
+value = "${MGMT_PORT}"
+on = ["rabbit"]
+layouts = ["single", "cluster"]
+
+[[claim]]
+kind = "port"
+value = "${PROM_PORT}"
+on = ["rabbit"]
+layouts = ["single", "cluster"]
+
+[[claim]]
+kind = "port"
+value = "${AMQP_PORT}"
+label = "节点间通信端口"
+on = ["rabbit"]
+layouts = ["single", "cluster"]
+offset = 20000
+
+[[claim]]
+kind = "port"
+value = "4369"
+label = "epmd 端口"
+on = ["rabbit"]
+layouts = ["single", "cluster"]
+
+[[claim]]
+kind = "port"
+value = "${PROXY_AMQP_PORT}"
+on = ["proxy"]
+
+[[claim]]
+kind = "port"
+value = "${PROXY_MGMT_PORT}"
+on = ["proxy"]
+
+[[claim]]
+kind = "port"
+value = "${PROXY_STATS_PORT}"
+on = ["proxy"]
+
+[[claim]]
+kind = "dir"
+value = "${BASE_DIR}"
+
+[[claim]]
+kind = "dir"
+value = "${DATA_DIR}"
+on = ["rabbit"]
+
+[[claim]]
+kind = "subnet"
+value = "${LOCAL_SUBNET}"
+layouts = ["local"]
+
+[[claim]]
+kind = "exclusive"
+value = "keepalived（VIP）"
+on = ["proxy"]
+when = "VIP"
+
+[[claim]]
+kind = "exclusive"
+value = "RabbitMQ 容器（容器名是固定的，同一台服务器上只能装一套 RabbitMQ 部署）"

@@ -719,6 +719,7 @@ timeout = 300
 id = "install"
 label = "安装"
 steps = ["inventory", "check", "prepare", "local-net", "render", "localize", "apply", "image-upload", "pull", "up-namesrv", "wait-namesrv", "wait-controller", "up-broker", "wait-broker", "wait-groups", "setup-user", "up-proxy", "wait-proxy", "up-dashboard"]
+checkConflicts = true
 hint = "校验 → 检查 → 初始化 → 生成配置 → 分发 → 拉镜像 → 先起 NameServer（等 Controller 选主）→ 起 broker（等各组选主并同步）→ 建业务账号 → 启动 Proxy 和管理界面"
 
 [[command]]
@@ -817,3 +818,85 @@ DATA_DIR = "${DATA_DIR}/n3"
 id = "cluster"
 label = "多机集群"
 hint = "自己挑服务器、指派角色。生产建议 3 台 NameServer，每个 broker 组至少 2 台"
+
+# ---------------- 在服务器上占什么 ----------------
+# 用来查同一台服务器上的几套部署会不会撞（端口、目录、内部网段、只能有一份的东西）。只是声明，不影响执行。
+# 单机集群（local）时节点的端口都在各自的内部地址上，不占服务器的；占的是映射出来的那几个。
+
+[[claim]]
+kind = "port"
+value = "${NAMESRV_PORT}"
+on = ["namesrv"]
+layouts = ["single", "cluster"]
+
+[[claim]]
+kind = "port"
+value = "${CONTROLLER_PORT}"
+on = ["namesrv"]
+layouts = ["single", "cluster"]
+
+[[claim]]
+kind = "port"
+value = "${BROKER_PORT}"
+on = ["broker"]
+layouts = ["single", "cluster"]
+
+[[claim]]
+kind = "port"
+value = "${BROKER_PORT}"
+label = "broker 的 fastRemoting 端口"
+on = ["broker"]
+layouts = ["single", "cluster"]
+offset = -2
+
+[[claim]]
+kind = "port"
+value = "${HA_PORT}"
+on = ["broker"]
+layouts = ["single", "cluster"]
+
+[[claim]]
+kind = "port"
+value = "${METRICS_PORT}"
+on = ["broker"]
+layouts = ["single", "cluster"]
+when = "METRICS_ENABLE"
+
+[[claim]]
+kind = "port"
+value = "${GRPC_PORT}"
+on = ["grpc"]
+
+[[claim]]
+kind = "port"
+value = "${PROXY_REMOTING_PORT}"
+on = ["grpc"]
+
+[[claim]]
+kind = "port"
+value = "${PROXY_METRICS_PORT}"
+on = ["grpc"]
+layouts = ["single", "cluster"]
+when = "METRICS_ENABLE"
+
+[[claim]]
+kind = "port"
+value = "${DASHBOARD_PORT}"
+on = ["dashboard"]
+
+[[claim]]
+kind = "dir"
+value = "${BASE_DIR}"
+
+[[claim]]
+kind = "dir"
+value = "${DATA_DIR}"
+
+[[claim]]
+kind = "subnet"
+value = "${LOCAL_SUBNET}"
+layouts = ["local"]
+
+[[claim]]
+kind = "exclusive"
+value = "RocketMQ 容器（容器名是固定的，同一台服务器上只能装一套 RocketMQ 部署）"

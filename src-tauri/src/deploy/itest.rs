@@ -545,6 +545,39 @@ id = "localcheck"
 label = "单机集群检查"
 steps = ["local-only"]
 
+[[param]]
+key = "PORT"
+label = "服务端口"
+type = "int"
+default = "8000"
+
+[[claim]]
+kind = "port"
+value = "${PORT}"
+on = ["proxy"]
+
+# 值里用到了「单节点」固定的参数（REPLICAS 固定为 1）
+[[claim]]
+kind = "port"
+value = "900${REPLICAS}"
+label = "副本端口"
+on = ["proxy"]
+layouts = ["single"]
+
+[[command]]
+id = "guarded"
+label = "带冲突检查的安装"
+steps = ["start"]
+checkConflicts = true
+
+[[command]]
+id = "guarded-danger"
+label = "带冲突检查的危险命令"
+steps = ["start"]
+checkConflicts = true
+danger = true
+confirm = "这是危险命令。"
+
 [[step]]
 id = "hw"
 label = "采集"
@@ -1669,4 +1702,154 @@ async fn one_command_at_a_time_and_cancel_works() {
     super::save(&s.state, &s.mgr, Some(&d.id), s.input("忙碌的集群"), &Map::new()).unwrap();
     std::fs::remove_file(s.work.path().join("n1/broken")).unwrap();
     s.run(s.request(&d.id, "run-3", "install", false)).await.unwrap();
+}
+
+// ---------------- 同一台服务器上的几套部署撞不撞 ----------------
+
+#[tokio::test]
+#[ignore = "需要 /usr/sbin/sshd"]
+async fn conflicting_deployments_need_a_confirmation_before_install() {
+    let s = stack();
+    let none = Map::new();
+    let a = super::save(&s.state, &s.mgr, None, s.input("甲"), &none).unwrap();
+    // 只有一套：不撞
+    assert!(super::conflicts(&s.state, &s.mgr, &a.id).unwrap().is_empty());
+    s.run(s.request(&a.id, "run-0", "guarded", false)).await.unwrap();
+    let run = |id: &str, run_id: &str, cmd: &str, confirmed: bool| super::run(&s.state, &s.mgr, s.ssh_env.kh.clone(), s.asker.clone(), s.request(id, run_id, cmd, confirmed), s.emit());
+
+    // 第二套用了同一批服务器、同一个端口：撞在第二台上（只有它担任 proxy）
+    let b = super::save(&s.state, &s.mgr, None, s.input("乙"), &none).unwrap();
+    let clash = super::conflicts(&s.state, &s.mgr, &b.id).unwrap();
+    assert_eq!(clash, ["服务器 node-2 上：这里的「服务端口」（端口 8000），和部署「甲」的「服务端口」（端口 8000）撞了"]);
+    assert_eq!(super::conflicts(&s.state, &s.mgr, &a.id).unwrap(), ["服务器 node-2 上：这里的「服务端口」（端口 8000），和部署「乙」的「服务端口」（端口 8000）撞了"]);
+
+    // 带冲突检查的命令：先要确认，说清楚撞在哪；没确认之前不连任何服务器
+    s.events.lock().unwrap().clear();
+    match run(&b.id, "run-1", "guarded", false).await {
+        Err(AppError::NeedsConfirm(m)) => {
+            assert!(m.starts_with("乙（3 台节点）") && m.contains("· 服务器 node-2 上：这里的「服务端口」（端口 8000），和部署「甲」的「服务端口」（端口 8000）撞了") && m.contains("建议先取消"), "{m}");
+        }
+        other => panic!("应该要求确认：{other:?}"),
+    }
+    assert!(s.events().is_empty() && s.history(&b.id).is_empty());
+    // 危险命令又撞了：一个确认框里两件事都说
+    match run(&b.id, "run-2", "guarded-danger", false).await {
+        Err(AppError::NeedsConfirm(m)) => assert!(m.contains("撞了") && m.contains("这是危险命令。"), "{m}"),
+        other => panic!("应该要求确认：{other:?}"),
+    }
+    // 不带冲突检查的命令（状态、重启这类）不受影响
+    s.run(s.request(&b.id, "run-3", "start", false)).await.unwrap();
+    // 用户确认之后照常执行
+    s.run(s.request(&b.id, "run-4", "guarded", true)).await.unwrap();
+
+    // 把端口错开：不撞了，也不用再确认
+    let mut moved = s.input("乙");
+    moved.params.insert("PORT".into(), "8001".into());
+    super::save(&s.state, &s.mgr, Some(&b.id), moved, &none).unwrap();
+    assert!(super::conflicts(&s.state, &s.mgr, &b.id).unwrap().is_empty());
+    assert!(super::conflicts(&s.state, &s.mgr, &a.id).unwrap().is_empty());
+    let prepared = super::prepare(&s.state, &s.mgr, &b.id, Some("guarded"), &none).unwrap();
+    assert!(prepared.params.contains(&("PORT".to_string(), "8001".to_string())));
+    s.run(s.request(&b.id, "run-5", "guarded", false)).await.unwrap();
+
+    // 部署方式固定的参数算数：两套「单节点」的副本数都被固定成 1（清单里的默认值是 3），所以撞的是 9001 不是 9003
+    let single = |name: &str| {
+        let mut input = s.input(name);
+        input.layout = "single".into();
+        input.nodes.truncate(1);
+        input.params.insert("PORT".into(), if name == "丁" { "8100" } else { "8200" }.into());
+        super::save(&s.state, &s.mgr, None, input, &none).unwrap()
+    };
+    let (c, d) = (single("丙"), single("丁"));
+    assert_eq!(super::conflicts(&s.state, &s.mgr, &d.id).unwrap(), ["服务器 node-1 上：这里的「副本端口」（端口 9001），和部署「丙」的「副本端口」（端口 9001）撞了"]);
+    for id in [&c.id, &d.id] {
+        s.state.store().unwrap().delete_deployment(id).unwrap();
+    }
+
+    // 把对方删掉也就不撞了；没填全的草稿（没有服务器）不参与比对，也不报错
+    super::save(&s.state, &s.mgr, Some(&b.id), s.input("乙"), &none).unwrap();
+    let mut draft = s.input("草稿");
+    draft.nodes.clear();
+    let draft = super::save(&s.state, &s.mgr, None, draft, &none).unwrap();
+    assert!(super::conflicts(&s.state, &s.mgr, &draft.id).unwrap().is_empty());
+    s.state.store().unwrap().delete_deployment(&a.id).unwrap();
+    assert!(super::conflicts(&s.state, &s.mgr, &b.id).unwrap().is_empty());
+    assert!(super::conflicts(&s.state, &s.mgr, "nope").is_err());
+}
+
+/// 用真的内置包：同一台服务器上装两套，默认参数下哪些会撞、哪些不会。不连任何服务器
+#[test]
+fn builtin_packs_report_conflicts_on_a_shared_server() {
+    let state = AppState::new(Store::open_in_memory().unwrap(), Box::new(MemorySource::default()));
+    let dirs = tempfile::tempdir().unwrap();
+    let mgr = DeployManager::new(Path::new(env!("CARGO_MANIFEST_DIR")).join("packs"), dirs.path().join("none"));
+    let conn = |name: &str| {
+        let input = ConnectionInput { group_id: None, kind: ConnectionKind::Ssh, name: name.into(), host: "10.0.0.11".into(), port: Some(22), username: "root".into(), env: ConnEnv::Local, driver_mode: DriverMode::Native, tunnel_id: None, options: serde_json::json!({ "auth": "password" }) };
+        state.store().unwrap().create_connection(&input).unwrap().id
+    };
+    let (box1, box2) = (conn("box-1"), conn("box-2"));
+    let none = Map::new();
+    let make = |name: &str, pack: &str, layout: &str, server: &str, params: &[(&str, &str)]| {
+        let input = DeploymentInput {
+            name: name.into(),
+            pack_id: pack.into(),
+            params: params.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            nodes: vec![DeployNode { conn_id: server.into(), address: None, roles: vec![], fields: Map::new() }],
+            prod: false,
+            layout: layout.into(),
+        };
+        super::save(&state, &mgr, None, input, &none).unwrap_or_else(|e| panic!("{name}：{e}")).id
+    };
+    let clash = |id: &str| super::conflicts(&state, &mgr, id).unwrap();
+
+    // 每个包的三种装法，自己和自己都不撞（单机集群里几个节点的目录、端口已经错开）
+    let mut ids = Vec::new();
+    for (i, pack) in ["clickhouse", "emqx", "kafka", "rocketmq", "rabbitmq", "redis", "mysql"].iter().enumerate() {
+        for layout in ["single", "local"] {
+            let server = conn(&format!("alone-{pack}-{layout}"));
+            let id = make(&format!("{pack}-{layout}"), pack, layout, &server, &[]);
+            assert_eq!(clash(&id), Vec::<String>::new(), "{pack} / {layout} 自己和自己撞了");
+            ids.push(id);
+        }
+        let _ = i;
+    }
+
+    // 同一台服务器上：ClickHouse 单机集群 + Kafka 单机集群，默认参数不撞
+    let ch = make("ch", "clickhouse", "local", &box1, &[]);
+    let kafka = make("kafka", "kafka", "local", &box1, &[]);
+    assert_eq!(clash(&kafka), Vec::<String>::new());
+    // 再加一套 EMQX 单机集群：它的入口状态页和 ClickHouse 的入口状态页默认都是 8405
+    let emqx = make("emqx", "emqx", "local", &box1, &[]);
+    assert_eq!(clash(&emqx), ["服务器 box-1 上：这里的「HAProxy 状态页端口」（端口 8405），和部署「ch」的「HAProxy 状态页端口」（端口 8405）撞了"]);
+    // 错开就好
+    let moved = DeploymentInput { name: "emqx".into(), pack_id: "emqx".into(), params: [("LB_STATS_PORT".to_string(), "8406".to_string())].into(), nodes: vec![DeployNode { conn_id: box1.clone(), address: None, roles: vec![], fields: Map::new() }], prod: false, layout: "local".into() };
+    super::save(&state, &mgr, Some(&emqx), moved, &none).unwrap();
+    assert_eq!(clash(&emqx), Vec::<String>::new());
+
+    // 同一台服务器上再装一套 ClickHouse（单节点）：容器名是固定的，只能有一套；目录也在对方的里面
+    let ch2 = make("ch-2", "clickhouse", "single", &box1, &[]);
+    let c = clash(&ch2);
+    assert!(c.iter().any(|l| l.contains("已经有部署「ch」的ClickHouse 容器") && l.contains("只能有一份")), "{c:?}");
+    assert!(c.iter().any(|l| l.contains("目录 /opt/chcluster") && l.contains("撞了")), "{c:?}");
+    // 数据节点的端口不算撞：单机集群那一套的 ClickHouse 端口在内部地址上，只有入口占着服务器的 8123 / 9000——
+    // 而单节点这一套的 ClickHouse 正好也用 8123 / 9000，这是真的会撞
+    assert!(c.iter().any(|l| l.contains("「ClickHouse HTTP 端口」（端口 8123）") && l.contains("部署「ch」的「入口 HTTP 端口」（端口 8123）")), "{c:?}");
+    // 换一台服务器就都没事
+    let ch3 = make("ch-3", "clickhouse", "single", &box2, &[]);
+    assert_eq!(clash(&ch3), Vec::<String>::new());
+
+    // 两套 Redis 单机集群：端口段和目录撞；改了起始端口和目录就不撞（Redis 的容器名带集群名，可以并存）
+    let r1 = make("redis-a", "redis", "local", &box2, &[]);
+    let r2 = make("redis-b", "redis", "local", &box2, &[("CLUSTER_NAME", "cache-b"), ("BASE_PORT", "7100"), ("DATA_DIR", "/data/redis-b")]);
+    assert_eq!(clash(&r2), Vec::<String>::new());
+    let r3 = make("redis-c", "redis", "local", &box2, &[("CLUSTER_NAME", "cache-c")]);
+    let c = clash(&r3);
+    assert!(c.iter().any(|l| l.contains("端口 7000-7031") && l.contains("部署「redis-a」")) && c.iter().any(|l| l.contains("目录 /data/redis-cluster")), "{c:?}");
+    // 两套 MySQL：单节点（3306）和单机集群（3306 / 3307 / 3308）在同一台上——实例端口撞，Router 也只能有一个
+    let m1 = make("mysql-a", "mysql", "single", &box2, &[]);
+    let m2 = make("mysql-b", "mysql", "local", &box2, &[]);
+    let c = clash(&m2);
+    assert!(c.iter().any(|l| l.contains("「实例端口」（端口 3306）") && l.contains("部署「mysql-a」")), "{c:?}");
+    assert!(c.iter().any(|l| l.contains("已经有部署「mysql-a」的MySQL Router")), "{c:?}");
+    let _ = (ch, r1, m1, ids);
 }

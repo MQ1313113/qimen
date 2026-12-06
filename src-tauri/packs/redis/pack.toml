@@ -407,6 +407,7 @@ timeout = 60
 id = "install"
 label = "安装 / 扩容"
 steps = ["topo-read", "plan", "check", "prepare", "image-upload", "instances", "create", "status"]
+checkConflicts = true
 hint = "规划拓扑 → 检查 → 初始化 → 启动实例 → 建集群。可重复执行；加了主机或调大了分片数后再点一次就是在线扩容（已有实例不动，数据在线迁移）"
 
 [[command]]
@@ -507,3 +508,27 @@ label = "多机集群"
 hint = "自己挑服务器、指派角色。至少 3 台主机才能做到任意一台宕机不影响服务"
 [layout.params]
 STANDALONE = "false"
+
+# ---------------- 在服务器上占什么 ----------------
+# 用来查同一台服务器上的几套部署会不会撞（端口、目录、内部网段、只能有一份的东西）。只是声明，不影响执行。
+# 单机集群（local）时节点的端口都在各自的内部地址上，不占服务器的；占的是映射出来的那几个。
+
+[[claim]]
+kind = "port"
+value = "${BASE_PORT}"
+label = "实例端口（从起始端口往上，按最多 32 个估）"
+on = ["redis"]
+span = 32
+
+[[claim]]
+kind = "port"
+value = "${BASE_PORT}"
+label = "集群总线端口（实例端口 + 10000）"
+on = ["redis"]
+layouts = ["local", "cluster"]
+offset = 10000
+span = 32
+
+[[claim]]
+kind = "dir"
+value = "${DATA_DIR}"
