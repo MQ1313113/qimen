@@ -1547,7 +1547,7 @@ label = "多机集群"
             ids.push(pack.meta.id.clone());
         }
         ids.sort();
-        assert_eq!(ids, ["clickhouse", "emqx", "kafka", "mysql", "rabbitmq", "redis", "rocketmq"]);
+        assert_eq!(ids, ["clickhouse", "emqx", "kafka", "mysql", "rabbitmq", "redis", "rocketmq", "server"]);
     }
 
     /// EMQX 包：节点清单的规则

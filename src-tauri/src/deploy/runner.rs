@@ -194,6 +194,8 @@ impl Run {
             ("QIMEN_PACK_ID".to_string(), self.pack.meta.id.clone()),
             ("QIMEN_NODE_HOST".to_string(), node.host.clone()),
             ("QIMEN_NODE_INDEX".to_string(), index.to_string()),
+            // Qimen 是从哪个端口连进这台服务器的（「关掉旧 SSH 端口」之前要靠它确认新端口已经在用）
+            ("QIMEN_NODE_SSH_PORT".to_string(), node.ssh_port.to_string()),
             ("QIMEN_NODE_ROLES".to_string(), node.roles.join(",")),
             ("QIMEN_NODES".to_string(), self.nodes_table()),
             ("QIMEN_FORCE".to_string(), if self.force { "1" } else { "0" }.to_string()),

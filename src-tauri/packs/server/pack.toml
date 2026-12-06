@@ -1,0 +1,346 @@
+# 服务器准备（装机前置）：装集群之前，先把一台刚拿到手的服务器备好。
+#
+# 和别的包不一样：这里的每条命令是一件独立的事，想做哪件点哪件，没有「安装」这样一条龙的命令。
+# 会把人锁在外面的三件事（改 SSH 端口、开防火墙、改 IP）各有保护，做法见 README.md 和 remote/agent.sh。
+
+[pack]
+id = "server"
+name = "服务器准备"
+version = "0.1.0"
+description = "装集群之前先把服务器备好：检查环境、配置软件源、装常用工具 / Docker / Nginx；系统设置：防火墙、SSH 端口、登录密码、固定 IP。每件事一个按钮，互不牵连。"
+# 一个都还没有：这个包没在真实 Linux 服务器上跑过
+verified = []
+
+# ---------------- 参数 ----------------
+
+[[param]]
+key = "REPO_MIRROR"
+label = "软件源镜像"
+group = "软件源"
+type = "enum"
+default = "keep"
+options = ["keep", "aliyun", "tsinghua", "ustc"]
+hint = "keep = 不改；aliyun = 阿里云，tsinghua = 清华，ustc = 中科大。只会配 Ubuntu、Debian、CentOS 7 / 8、Rocky Linux、AlmaLinux；Rocky 没有清华源"
+
+[[param]]
+key = "TOOLS"
+label = "常用工具"
+group = "软件"
+type = "string"
+default = "nano vim htop curl wget lrzsz unzip tar net-tools telnet rsync"
+pattern = "[A-Za-z0-9+._ -]*"
+hint = "空格分隔的软件包名。已经装了的不动"
+
+[[param]]
+key = "EPEL"
+label = "需要时加上 EPEL 源"
+group = "软件"
+type = "bool"
+default = "true"
+hint = "CentOS / Rocky / AlmaLinux 上 htop 这类工具在 EPEL 源里；系统自带的源里找不到时自动加上"
+
+[[param]]
+key = "DOCKER_REPO"
+label = "Docker 安装源"
+group = "Docker"
+type = "string"
+default = "https://mirrors.aliyun.com/docker-ce"
+required = true
+pattern = "https?://[A-Za-z0-9._/:-]+"
+hint = "国内用阿里云镜像；官方源是 https://download.docker.com"
+
+[[param]]
+key = "REGISTRY_MIRROR"
+label = "镜像加速地址"
+group = "Docker"
+type = "string"
+default = ""
+pattern = "(https?://[A-Za-z0-9._/:-]+( +https?://[A-Za-z0-9._/:-]+)*)?"
+hint = "多个用空格分隔；只在服务器上还没有 /etc/docker/daemon.json 时写入"
+
+[[param]]
+key = "NGINX_CONF"
+label = "Nginx 配置文件"
+group = "Nginx"
+type = "file"
+hint = "可不选（只安装）。选了就放到服务器的 /etc/nginx/conf.d/ 下，文件名要以 .conf 结尾，里面写 server { … } 这样的内容；Nginx 检查不通过会自动改回去"
+
+[[param]]
+key = "FIREWALL_PORTS"
+label = "要放行的端口"
+group = "防火墙"
+type = "string"
+default = "80/tcp 443/tcp"
+pattern = "([0-9]+(-[0-9]+)?(/(tcp|udp))?( +[0-9]+(-[0-9]+)?(/(tcp|udp))?)*)?"
+hint = "空格分隔，如 80 443/tcp 53/udp 8000-8010；不写协议就是 tcp。SSH 的端口不用写，打开防火墙时会自动放行"
+
+[[param]]
+key = "SSH_PORT"
+label = "新的 SSH 端口"
+group = "SSH"
+type = "int"
+min = 1
+max = 65535
+hint = "要改 SSH 端口时填。分两步做：先「SSH 加新端口」，在 Qimen 里把连接端口改成新的、确认连得上，再「关掉旧 SSH 端口」"
+
+# ---------------- 角色 ----------------
+
+[[role]]
+id = "host"
+label = "服务器"
+min = 1
+[[role.field]]
+key = "ip"
+label = "固定 IP"
+type = "string"
+[[role.field]]
+key = "gateway"
+label = "网关"
+type = "string"
+[[role.field]]
+key = "iface"
+label = "网卡"
+type = "string"
+
+# ---------------- 步骤 ----------------
+
+[[step]]
+id = "check"
+label = "检查环境（只看不改）"
+action = "run"
+script = "remote/agent.sh"
+args = ["check"]
+timeout = 120
+
+[[step]]
+id = "repo"
+label = "配置软件源"
+action = "run"
+script = "remote/agent.sh"
+args = ["repo"]
+timeout = 900
+
+[[step]]
+id = "tools"
+label = "安装常用工具"
+action = "run"
+script = "remote/agent.sh"
+args = ["tools"]
+timeout = 1800
+
+[[step]]
+id = "docker"
+label = "安装 Docker"
+action = "run"
+script = "remote/agent.sh"
+args = ["docker"]
+timeout = 1800
+
+[[step]]
+id = "nginx-upload"
+label = "上传 Nginx 配置文件"
+action = "upload"
+file = "NGINX_CONF"
+dest = "/var/lib/qimen/server/upload"
+timeout = 300
+
+[[step]]
+id = "nginx"
+label = "安装 Nginx、放好配置"
+action = "run"
+script = "remote/agent.sh"
+args = ["nginx"]
+timeout = 1800
+
+[[step]]
+id = "fw-open"
+label = "防火墙放行端口"
+action = "run"
+script = "remote/agent.sh"
+args = ["fw-open"]
+timeout = 120
+
+# 下面几步会影响「还连不连得上」：一台一台做，有一台出问题就停，不接着动别的
+[[step]]
+id = "fw-enable"
+label = "打开防火墙"
+mode = "serial"
+action = "run"
+script = "remote/agent.sh"
+args = ["fw-enable"]
+timeout = 600
+
+[[step]]
+id = "ssh-port-add"
+label = "SSH 加新端口"
+mode = "serial"
+action = "run"
+script = "remote/agent.sh"
+args = ["ssh-port-add"]
+timeout = 300
+
+[[step]]
+id = "ssh-port-drop"
+label = "关掉旧 SSH 端口"
+mode = "serial"
+action = "run"
+script = "remote/agent.sh"
+args = ["ssh-port-drop"]
+timeout = 300
+
+[[step]]
+id = "passwd"
+label = "修改登录密码"
+mode = "serial"
+action = "run"
+script = "remote/agent.sh"
+args = ["passwd"]
+timeout = 120
+
+[[step]]
+id = "ip-static"
+label = "改成固定 IP"
+mode = "serial"
+action = "run"
+script = "remote/agent.sh"
+args = ["ip-static"]
+timeout = 120
+
+[[step]]
+id = "ip-confirm"
+label = "确认新地址可用"
+action = "run"
+script = "remote/agent.sh"
+args = ["ip-confirm"]
+timeout = 120
+
+# ---------------- 命令 ----------------
+
+[[command]]
+id = "check"
+label = "检查环境"
+steps = ["check"]
+hint = "只看不改：系统、常用工具、Docker、Nginx、防火墙、SSH 端口、网络"
+
+[[command]]
+id = "repo"
+label = "配置软件源"
+steps = ["repo"]
+danger = true
+confirm = "会把系统的软件源换成参数里选的国内镜像。改之前先备份，改完当场验证，新的源用不了会自动改回去。确认继续？"
+
+[[command]]
+id = "tools"
+label = "安装常用工具"
+steps = ["tools"]
+hint = "安装参数里列的工具（nano、htop……），已经有的不动"
+
+[[command]]
+id = "docker"
+label = "安装 Docker"
+steps = ["docker"]
+hint = "安装 Docker 和 Compose 插件，设成开机启动。已经装了的不重装"
+
+[[command]]
+id = "nginx"
+label = "安装 Nginx"
+steps = ["nginx-upload", "nginx"]
+hint = "安装 Nginx 并设成开机启动；参数里选了配置文件就一起放好（检查不通过自动改回去）。改了配置文件后再点一次就是更新配置"
+
+[[command]]
+id = "fw-open"
+label = "防火墙放行端口"
+steps = ["fw-open"]
+hint = "防火墙开着时，放行参数里填的端口；没开就什么都不做"
+
+[[command]]
+id = "fw-enable"
+label = "打开防火墙"
+steps = ["fw-enable"]
+danger = true
+confirm = "会打开服务器的防火墙（CentOS 系是 firewalld，Ubuntu / Debian 是 ufw）并设成开机启动：先放行 SSH 现在用的端口和参数里填的端口，再打开。打开之后，没放行的端口从外面都连不进来——这台服务器上要是有别的服务在对外用，先把它们的端口填进「要放行的端口」。确认继续？"
+
+[[command]]
+id = "ssh-port-add"
+label = "SSH 加新端口"
+steps = ["ssh-port-add"]
+danger = true
+confirm = "会让 SSH 多听一个端口（参数里的「新的 SSH 端口」），旧端口照常能用，所以这一步不会把你关在外面。做完后：云服务器要去安全组放行新端口；然后在 Qimen 里把连接端口改成新的、确认连得上，再点「关掉旧 SSH 端口」。确认继续？"
+
+[[command]]
+id = "ssh-port-drop"
+label = "关掉旧 SSH 端口"
+steps = ["ssh-port-drop"]
+danger = true
+confirm = "会让 SSH 只听新端口，旧端口关掉。只有 Qimen 这次就是从新端口连进来的才会做；不是的话什么都不动，并告诉你原因。确认继续？"
+
+[[command]]
+id = "passwd"
+label = "修改登录密码"
+steps = ["passwd"]
+danger = true
+confirm = "会修改服务器上这个用户的登录密码。Qimen 里保存的连接密码不会跟着变，做完后要自己去连接设置里更新。确认继续？"
+[[command.param]]
+key = "TARGET_USER"
+label = "用户"
+type = "string"
+default = "root"
+required = true
+pattern = "[a-z_][a-z0-9_-]{0,31}"
+[[command.param]]
+key = "NEW_PASSWORD"
+label = "新密码"
+type = "password"
+required = true
+hint = "至少 8 位。这个部署里的每台服务器都会改成它"
+
+[[command]]
+id = "ip-static"
+label = "改成固定 IP"
+steps = ["ip-static"]
+danger = true
+confirm = "会把服务器的网卡改成固定 IP。保护：服务器上会定一个 5 分钟后的「自动改回去」，改完后你要点「确认新地址可用」才算数；没点（比如地址填错、连不上了）到点自动恢复原来的设置。地址变了的话这条连接会断，要先在 Qimen 里把连接地址改成新的。只支持 netplan 和 NetworkManager 管的网络。确认继续？"
+[[command.param]]
+key = "NEW_IP"
+label = "新地址"
+type = "string"
+pattern = "(([0-9]{1,3}\\.){3}[0-9]{1,3}(/[0-9]{1,2})?)?"
+hint = "如 10.0.0.11/24。不填 = 把现在的地址固定下来（从自动获取改成固定，地址不变）。部署里有多台服务器时这里留空，在服务器表里各填各的"
+[[command.param]]
+key = "GATEWAY"
+label = "网关"
+type = "string"
+pattern = "(([0-9]{1,3}\\.){3}[0-9]{1,3})?"
+hint = "不填 = 用现在的默认网关"
+[[command.param]]
+key = "DNS_SERVERS"
+label = "DNS"
+type = "string"
+pattern = "(([0-9]{1,3}\\.){3}[0-9]{1,3}( +([0-9]{1,3}\\.){3}[0-9]{1,3})*)?"
+hint = "空格分隔。不填 = 用现在的"
+[[command.param]]
+key = "IFACE"
+label = "网卡"
+type = "string"
+pattern = "[A-Za-z0-9_.:-]*"
+hint = "不填 = 默认路由所在的那块网卡"
+
+[[command]]
+id = "ip-confirm"
+label = "确认新地址可用"
+steps = ["ip-confirm"]
+hint = "改完固定 IP 后点它：取消「到点自动改回去」。能执行到这一步，就说明 Qimen 用新设置连得上"
+
+# ---------------- 部署方式 ----------------
+
+[[layout]]
+id = "single"
+label = "一台服务器"
+hint = "只准备一台"
+[[layout.node]]
+roles = ["host"]
+
+[[layout]]
+id = "cluster"
+label = "多台服务器"
+hint = "一批服务器一起准备：每条命令在每台上各做一遍。会影响连接的那几件事（防火墙、SSH 端口、IP）是一台一台做的，有一台出问题就停"

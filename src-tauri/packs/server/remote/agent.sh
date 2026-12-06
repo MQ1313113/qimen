@@ -1,0 +1,957 @@
+#!/usr/bin/env bash
+# 服务器准备（装机前置）：在一台刚拿到手的服务器上把环境备好、把系统设置改好。在目标服务器上以 root 执行。
+#
+#   agent.sh <动作>
+#
+#   check            只看不改：系统、软件源、常用工具、Docker、Nginx、防火墙、SSH 端口、网络
+#   repo             把软件源换成国内镜像（先备份；换完当场验证，用不了就改回去）
+#   tools            安装常用工具（nano、htop……）
+#   docker           安装 Docker（已有就不动）
+#   nginx            安装 Nginx；参数里选了配置文件就放进 conf.d（先 nginx -t，不通过就改回去）
+#   fw-open          防火墙在运行时放行端口；没在运行就什么都不做
+#   fw-enable        打开防火墙（先放行 SSH 端口和参数里的端口，再打开）
+#   ssh-port-add     让 SSH 多听一个新端口（旧端口不关）
+#   ssh-port-drop    关掉旧 SSH 端口（只有 Qimen 已经是从新端口连进来的才肯做）
+#   passwd           改一个用户的登录密码
+#   ip-static        把网卡改成固定 IP（5 分钟内没「确认」就自动改回去）
+#   ip-confirm       确认新地址可用（取消自动改回）
+#
+# 会把人锁在外面的三件事（SSH 端口、防火墙、IP）各有各的保护，见各段开头的说明。
+# 整个脚本没有在真实的 Linux 服务器上跑过。
+set -euo pipefail
+
+die() { echo "$*" >&2; exit 1; }
+note() { echo "$*"; }
+
+# 离线测试用的钩子（部署时不会设置）：把 /etc、/var 这些挪到一个临时目录下
+R=${QIMEN_TEST_ROOT:-}
+# sshd、ip、ss、semanage 这些常在 sbin 里；放在后面，不盖掉已有的
+PATH=$PATH:/usr/local/sbin:/usr/sbin:/sbin
+export PATH
+STATE=$R/var/lib/qimen/server
+SSHD_CONFIG=$R/etc/ssh/sshd_config
+
+if [ "$(id -u)" != 0 ] && [ -z "${QIMEN_ALLOW_NONROOT:-}" ]; then die "要用 root 执行（登录用户不是 root 时 Qimen 会自动走 sudo）"; fi
+ACTION=${1:-}
+[ -n "$ACTION" ] || die "agent.sh：缺少动作"
+
+# ---------------------------------------------------------------- 系统
+ID=""; ID_LIKE=""; VERSION_ID=""; PRETTY_NAME=""; NAME=""; VERSION_CODENAME=""; UBUNTU_CODENAME=""
+if [ -r "$R/etc/os-release" ]; then
+  # shellcheck disable=SC1090,SC1091
+  . "$R/etc/os-release"
+fi
+OS_FAMILY=""
+case " ${ID:-} ${ID_LIKE:-} " in
+  *" debian "* | *" ubuntu "*) OS_FAMILY=debian ;;
+  *" rhel "* | *" centos "* | *" fedora "* | *" rocky "* | *" almalinux "* | *" openEuler "* | *" kylin "* | *" anolis "*) OS_FAMILY=rhel ;;
+esac
+OS_SHOWN=${PRETTY_NAME:-${ID:-不认识的系统}}
+
+need_family() {
+  [ -n "$OS_FAMILY" ] || die "不认识这个系统（${OS_SHOWN}），只支持 Debian / Ubuntu 和 CentOS / Rocky / AlmaLinux / openEuler / 麒麟 / 龙蜥 这两大类"
+}
+
+pkg_mgr() {
+  if [ "$OS_FAMILY" = debian ]; then
+    echo apt-get
+  elif command -v dnf >/dev/null 2>&1; then
+    echo dnf
+  else
+    echo yum
+  fi
+}
+pkg_install() {
+  if [ "$OS_FAMILY" = debian ]; then
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -q "$@"
+  elif command -v dnf >/dev/null; then dnf install -y -q "$@"
+  else yum install -y -q "$@"; fi
+}
+pkg_has() {
+  if [ "$OS_FAMILY" = debian ]; then dpkg -s "$1" >/dev/null 2>&1; else rpm -q "$1" >/dev/null 2>&1; fi
+}
+# 刷新软件源的索引；也用来验证「软件源能不能用」
+pkg_refresh() {
+  if [ "$OS_FAMILY" = debian ]; then
+    apt-get update -q
+  else
+    "$(pkg_mgr)" clean all >/dev/null 2>&1 || true
+    "$(pkg_mgr)" makecache -q
+  fi
+}
+# 同一个工具在两类系统里包名不一样的那几个
+pkg_name() {
+  case "$OS_FAMILY:$1" in
+    rhel:vim) echo vim-enhanced ;;
+    rhel:netcat | rhel:nc) echo nmap-ncat ;;
+    debian:netcat | debian:nc) echo netcat-openbsd ;;
+    rhel:dnsutils) echo bind-utils ;;
+    debian:bind-utils) echo dnsutils ;;
+    *) echo "$1" ;;
+  esac
+}
+
+is_uint() { case "${1:-}" in '' | *[!0-9]*) return 1 ;; *) return 0 ;; esac; }
+is_port() { is_uint "$1" && [ "$1" -ge 1 ] && [ "$1" -le 65535 ]; }
+is_ipv4() {
+  local a b c d rest
+  case "${1:-}" in '' | *[!0-9.]* | .* | *. | *..*) return 1 ;; esac
+  IFS=. read -r a b c d rest <<EOF_IP
+$1
+EOF_IP
+  [ -z "${rest:-}" ] && [ -n "${d:-}" ] || return 1
+  for rest in "$a" "$b" "$c" "$d"; do
+    if ! is_uint "$rest" || [ "$rest" -gt 255 ]; then return 1; fi
+  done
+  return 0
+}
+stamp() { date +%Y%m%d-%H%M%S; }
+state_dir() { mkdir -p "$STATE" && chmod 700 "$STATE"; }
+
+# ---------------------------------------------------------------- 几样到处要用的「现在是什么情况」
+# sshd 现在配置的端口（一行，空格分隔，从小到大）。查不出来返回非 0——查不出来不能当成「22」
+sshd_ports_of() {
+  local out
+  out=$(sshd -T -f "$1" 2>/dev/null) || return 1
+  out=$(printf '%s\n' "$out" | awk 'tolower($1) == "port" { print $2 }' | sort -n | uniq | tr '\n' ' ')
+  out=${out% }
+  [ -n "$out" ] || return 1
+  echo "$out"
+}
+sshd_ports() { sshd_ports_of "$SSHD_CONFIG"; }
+has_word() { case " $1 " in *" $2 "*) return 0 ;; *) return 1 ;; esac; }
+
+# 在运行的防火墙：firewalld / ufw / none
+fw_kind() {
+  if command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active -q firewalld 2>/dev/null; then
+    echo firewalld
+  elif command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q '^Status: active'; then
+    echo ufw
+  else
+    echo none
+  fi
+}
+# 把「80 443/tcp 53/udp 8000-8010」整理成每行一个「端口/协议」；写法不对就报错
+fw_ports() {
+  local t port proto
+  for t in $1; do
+    case "$t" in
+      */*) port=${t%%/*}; proto=${t#*/} ;;
+      *) port=$t; proto=tcp ;;
+    esac
+    case "$proto" in tcp | udp) ;; *) die "防火墙端口「${t}」的协议只能是 tcp 或 udp" ;; esac
+    case "$port" in
+      *-*)
+        if ! is_port "${port%%-*}" || ! is_port "${port#*-}" || [ "${port%%-*}" -gt "${port#*-}" ]; then die "防火墙端口「${t}」写得不对（范围写成 8000-8010）"; fi
+        ;;
+      *) is_port "$port" || die "防火墙端口「${t}」写得不对" ;;
+    esac
+    echo "$port/$proto"
+  done
+}
+# 在当前运行的防火墙里放行一批端口（每行一个「端口/协议」）
+fw_allow() {
+  local kind=$1 list=$2 p
+  [ -n "$list" ] || return 0
+  case "$kind" in
+    firewalld)
+      for p in $list; do
+        firewall-cmd -q --permanent --add-port="$p" || die "防火墙（firewalld）放行 ${p} 失败"
+      done
+      firewall-cmd -q --reload || die "防火墙（firewalld）重新加载失败"
+      ;;
+    ufw)
+      for p in $list; do
+        # ufw 的范围用冒号
+        ufw allow "$(echo "$p" | tr - :)" >/dev/null || die "防火墙（ufw）放行 ${p} 失败"
+      done
+      ;;
+  esac
+}
+
+# 有没有程序在听这个 TCP 端口
+listening() {
+  local out
+  out=$(ss -ltn 2>/dev/null) || return 2
+  printf '%s\n' "$out" | awk 'NR > 1 { print $4 }' | grep -Eq "[:.]$1\$"
+}
+
+# ---------------------------------------------------------------- Docker
+# ======== 以下原样取自 packs/redis/remote/prepare.sh（安装 Docker 的那几个函数）========
+install_docker() {
+  if [ "$OS_FAMILY" = debian ]; then
+    local distro=$ID
+    [ "$distro" = ubuntu ] || [ "$distro" = debian ] || distro=$( [ "${ID_LIKE#*ubuntu}" != "$ID_LIKE" ] && echo ubuntu || echo debian )
+    apt-get update -q
+    pkg_install ca-certificates curl gnupg
+    install -m 0755 -d /etc/apt/keyrings
+    curl -fsSL "$DOCKER_REPO/linux/$distro/gpg" | gpg --dearmor --yes -o /etc/apt/keyrings/docker.gpg
+    local codename=${UBUNTU_CODENAME:-${VERSION_CODENAME:-}}
+    [ -n "$codename" ] || { echo "无法确定发行版代号"; return 1; }
+    echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] $DOCKER_REPO/linux/$distro $codename stable" \
+      >/etc/apt/sources.list.d/docker.list
+    apt-get update -q
+    pkg_install docker-ce docker-ce-cli containerd.io || pkg_install docker.io
+  else
+    # CentOS / Rocky / Alma / 麒麟 / openEuler 等统一用 centos 仓库
+    # 麒麟 V10、openEuler 22.03 等版本号不对应 CentOS，按 8 处理
+    local major=${VERSION_ID%%.*}
+    case "$major" in 7|8|9|10) ;; *) major=8;; esac
+    cat >/etc/yum.repos.d/docker-ce.repo <<EOF
+[docker-ce-stable]
+name=Docker CE Stable
+baseurl=$DOCKER_REPO/linux/centos/$major/\$basearch/stable
+enabled=1
+gpgcheck=1
+gpgkey=$DOCKER_REPO/linux/centos/gpg
+EOF
+    pkg_install docker-ce docker-ce-cli containerd.io || { rm -f /etc/yum.repos.d/docker-ce.repo; pkg_install docker; }
+  fi
+}
+
+
+# daemon.json 只在不存在（或为空）时写入；已存在则保持不变（可能由用户或同机其他集群工具维护）。
+DAEMON_JSON=/etc/docker/daemon.json
+write_daemon_json() {
+  local mirrors
+  daemon_json_changed=0
+  [ -n "$REGISTRY_MIRROR" ] || return 0
+  if [ -s "$DAEMON_JSON" ]; then
+    echo "提示: $DAEMON_JSON 已存在，未改动镜像加速配置"
+    return 0
+  fi
+  mkdir -p "$(dirname "$DAEMON_JSON")"
+  mirrors=$(printf '"%s",' $REGISTRY_MIRROR); mirrors=${mirrors%,}
+  printf '{\n  "registry-mirrors": [%s],\n  "live-restore": true\n}\n' "$mirrors" >"$DAEMON_JSON"
+  daemon_json_changed=1
+  echo "已写入 $DAEMON_JSON"
+}
+
+# 镜像加速是否已在运行中的 Docker 里生效（docker info 里的地址末尾带 /，两种写法都认）
+docker_mirrors_active() {
+  local have m
+  have=$(docker info --format '{{range .RegistryConfig.Mirrors}}{{.}} {{end}}' 2>/dev/null) || return 1
+  for m in $REGISTRY_MIRROR; do
+    case " $have " in
+      *" ${m%/}/ "* | *" ${m%/} "*) ;;
+      *) return 1 ;;
+    esac
+  done
+  return 0
+}
+
+# 让运行中的 Docker 用上刚写入的 daemon.json（不处理的话镜像加速要等下次重启 Docker 才生效，随后的拉镜像就会失败或很慢）。
+# 本工具只写 registry-mirrors 和 live-restore，这两项 Docker 都支持热加载（systemctl reload，即给 dockerd 发 SIGHUP），
+# 所以先 reload：守护进程不重启，本机已有的容器（可能属于别的集群）不受影响。
+# reload 之后核对镜像加速是否真的生效；没生效（Docker 太老、单元文件不支持 reload）才退回重启。
+# 注意那一次重启时 live-restore 还没生效，本机其他容器会跟着重启一次。
+apply_daemon_json() {
+  local i
+  if systemctl reload docker 2>/dev/null; then
+    for i in 1 2 3 4 5; do
+      if docker_mirrors_active; then
+        echo "已让 Docker 重新加载 daemon.json（未重启，运行中的容器不受影响）"
+        return 0
+      fi
+      sleep 1
+    done
+  fi
+  echo "Docker 热加载未生效，改为重启 Docker（本机其他容器会随之重启一次）"
+  systemctl restart docker
+}
+
+# 没在运行就启动（启动时自然会读到 daemon.json）；在运行且 daemon.json 是本次新写的，就让它生效；其余情况不动
+ensure_docker_running() {
+  systemctl enable docker >/dev/null 2>&1 || true
+  if ! systemctl is-active -q docker; then
+    systemctl start docker
+  elif [ "${daemon_json_changed:-0}" = 1 ]; then
+    apply_daemon_json
+  fi
+}
+
+# ======== 原样部分结束 ========
+
+# ---------------------------------------------------------------- 检查（只看不改）
+do_check() {
+  local t pkg have miss ports kind iface
+  note "== 系统 =="
+  note "系统：${OS_SHOWN}"
+  note "内核：$(uname -sr 2>/dev/null || echo 查不出来)　架构：$(uname -m 2>/dev/null || echo 查不出来)"
+  if [ -z "$OS_FAMILY" ]; then
+    note "!! 不认识这个系统：软件源、安装工具、Docker、Nginx 这几项做不了"
+  else
+    note "软件包管理：$(pkg_mgr)"
+  fi
+  note "时间：$(date '+%Y-%m-%d %H:%M:%S %Z')"
+  if [ -n "${QIMEN_NOW:-}" ] && is_uint "${QIMEN_NOW}"; then
+    t=$(($(date +%s) - QIMEN_NOW))
+    [ "$t" -ge 0 ] || t=$((0 - t))
+    if [ "$t" -gt 30 ]; then note "!! 和你这台电脑的时间差了 ${t} 秒（装集群之前最好先对时）"; fi
+  fi
+
+  if [ -n "$OS_FAMILY" ]; then
+    note ""
+    note "== 常用工具 =="
+    have=""; miss=""
+    for t in ${TOOLS:-}; do
+      pkg=$(pkg_name "$t")
+      if pkg_has "$pkg"; then have="$have $t"; else miss="$miss $t"; fi
+    done
+    note "已装：${have:- 无}"
+    note "没装：${miss:- 无}"
+  fi
+
+  note ""
+  note "== Docker =="
+  if command -v docker >/dev/null 2>&1; then
+    note "Docker：$(docker version --format '{{.Server.Version}}' 2>/dev/null || echo '装了，但服务没在运行')"
+    note "Compose 插件：$(docker compose version --short 2>/dev/null || echo 没装)"
+  else
+    note "没装"
+  fi
+
+  note ""
+  note "== Nginx =="
+  if command -v nginx >/dev/null 2>&1; then
+    note "$(nginx -v 2>&1 | head -n 1)"
+    if systemctl is-active -q nginx 2>/dev/null; then note "在运行"; else note "没在运行"; fi
+  else
+    note "没装"
+  fi
+
+  note ""
+  note "== 防火墙 =="
+  kind=$(fw_kind)
+  case "$kind" in
+    firewalld) note "firewalld 在运行，已放行的端口：$(firewall-cmd --list-ports 2>/dev/null || echo 查不出来)　服务：$(firewall-cmd --list-services 2>/dev/null || echo 查不出来)" ;;
+    ufw) note "ufw 在运行"; ufw status 2>/dev/null | sed -n '4,40p' ;;
+    none) note "没在运行（firewalld 和 ufw 都没开）" ;;
+  esac
+  if command -v getenforce >/dev/null 2>&1; then note "SELinux：$(getenforce 2>/dev/null || echo 查不出来)"; fi
+
+  note ""
+  note "== SSH =="
+  if ports=$(sshd_ports); then note "SSH 端口：${ports}"; else note "!! 查不出 SSH 端口（sshd -T 执行不了）"; fi
+  if [ -n "${QIMEN_NODE_SSH_PORT:-}" ]; then note "Qimen 是从端口 ${QIMEN_NODE_SSH_PORT} 连进来的"; fi
+
+  note ""
+  note "== 网络 =="
+  if iface=$(net_iface) && [ -n "$iface" ]; then
+    note "网卡：${iface}　地址：$(net_addr "$iface")　网关：$(net_gw "$iface")"
+    note "DNS：$(net_dns | tr '\n' ' ')"
+    note "由谁管：$(net_backend 2>/dev/null || echo '认不出来（改固定 IP 做不了）')　现在是：$(net_method "$iface")"
+  else
+    note "!! 找不到默认路由所在的网卡"
+  fi
+  if [ -e "$STATE/ip-pending" ]; then note "!! 有一次改 IP 还在等「确认新地址可用」，不确认会自动改回去"; fi
+}
+
+# ---------------------------------------------------------------- 软件源
+# 只改认识的那几种系统自带的源文件；改之前备份，改完当场刷新一遍索引，刷不动就全部改回去。
+MIRROR_HOSTS='mirrors\.aliyun\.com|mirrors\.cloud\.aliyuncs\.com|mirrors\.tuna\.tsinghua\.edu\.cn|mirrors\.ustc\.edu\.cn'
+do_repo() {
+  need_family
+  local m=${REPO_MIRROR:-keep} host files="" f exprs path bk changed="" tmp major
+  case "$m" in
+    keep) note "软件源：参数里选的是 keep（不改），没有动"; return 0 ;;
+    aliyun) host=mirrors.aliyun.com ;;
+    tsinghua) host=mirrors.tuna.tsinghua.edu.cn ;;
+    ustc) host=mirrors.ustc.edu.cn ;;
+    *) die "软件源只认 keep / aliyun / tsinghua / ustc（现在是「${m}」）" ;;
+  esac
+  major=${VERSION_ID%%.*}
+  case "$ID" in
+    ubuntu)
+      files="$R/etc/apt/sources.list $R/etc/apt/sources.list.d/ubuntu.sources"
+      exprs="s#(https?)://([a-z0-9-]+\\.)?(archive|security)\\.ubuntu\\.com/ubuntu#\\1://$host/ubuntu#g;s#(https?)://ports\\.ubuntu\\.com/ubuntu-ports#\\1://$host/ubuntu-ports#g;s#(https?)://($MIRROR_HOSTS)/(ubuntu-ports|ubuntu)#\\1://$host/\\3#g"
+      ;;
+    debian)
+      files="$R/etc/apt/sources.list $R/etc/apt/sources.list.d/debian.sources"
+      exprs="s#(https?)://deb\\.debian\\.org/(debian-security|debian)#\\1://$host/\\2#g;s#(https?)://security\\.debian\\.org/debian-security#\\1://$host/debian-security#g;s#(https?)://security\\.debian\\.org/?([[:space:]])#\\1://$host/debian-security\\2#g;s#(https?)://($MIRROR_HOSTS)/(debian-security|debian)#\\1://$host/\\3#g"
+      ;;
+    centos)
+      case "${NAME:-} ${PRETTY_NAME:-}" in *Stream*) die "CentOS Stream 的软件源这里不会配，没有动" ;; esac
+      case "$major" in
+        7)
+          files="$R/etc/yum.repos.d/CentOS-Base.repo"
+          path=centos-vault/7.9.2009
+          exprs="s|^mirrorlist=|#mirrorlist=|;s|^#[[:space:]]*baseurl=http://mirror\\.centos\\.org/centos/\\\$releasever|baseurl=https://$host/$path|;s#^baseurl=https?://($MIRROR_HOSTS)/$path#baseurl=https://$host/$path#"
+          ;;
+        8)
+          files="$R/etc/yum.repos.d/CentOS-Linux-BaseOS.repo $R/etc/yum.repos.d/CentOS-Linux-AppStream.repo $R/etc/yum.repos.d/CentOS-Linux-Extras.repo"
+          path=centos-vault/8.5.2111
+          exprs="s|^mirrorlist=|#mirrorlist=|;s|^#[[:space:]]*baseurl=http://mirror\\.centos\\.org/\\\$contentdir/\\\$releasever|baseurl=https://$host/$path|;s#^baseurl=https?://($MIRROR_HOSTS)/$path#baseurl=https://$host/$path#"
+          ;;
+        *) die "CentOS ${VERSION_ID} 的软件源这里不会配，没有动" ;;
+      esac
+      note "提示：CentOS ${major} 已经停止维护，用的是镜像站上的存档（${path}），不会再有安全更新"
+      ;;
+    rocky)
+      case "$m" in
+        aliyun) path=rockylinux ;;
+        ustc) path=rocky ;;
+        *) die "这个镜像站没有 Rocky Linux，请在参数里换成 aliyun 或 ustc。没有动" ;;
+      esac
+      for f in "$R"/etc/yum.repos.d/[Rr]ocky*.repo; do
+        if [ -f "$f" ]; then files="$files $f"; fi
+      done
+      exprs="s|^mirrorlist=|#mirrorlist=|;s|^#[[:space:]]*baseurl=http://dl\\.rockylinux\\.org/\\\$contentdir|baseurl=https://$host/$path|;s#^baseurl=https?://($MIRROR_HOSTS)/(rockylinux|rocky)#baseurl=https://$host/$path#"
+      ;;
+    almalinux)
+      for f in "$R"/etc/yum.repos.d/almalinux*.repo; do
+        if [ -f "$f" ]; then files="$files $f"; fi
+      done
+      exprs="s|^mirrorlist=|#mirrorlist=|;s|^#[[:space:]]*baseurl=https?://repo\\.almalinux\\.org/almalinux|baseurl=https://$host/almalinux|;s#^baseurl=https?://($MIRROR_HOSTS)/almalinux#baseurl=https://$host/almalinux#"
+      ;;
+    *) die "${OS_SHOWN} 的软件源这里不会配（只会 Ubuntu、Debian、CentOS 7 / 8、Rocky Linux、AlmaLinux），没有动" ;;
+  esac
+
+  state_dir
+  bk=$STATE/repo-backup/$(stamp)
+  for f in $files; do
+    [ -f "$f" ] || continue
+    tmp="$f.qimen-new"
+    sed -E "$exprs" "$f" >"$tmp"
+    if cmp -s "$f" "$tmp"; then
+      rm -f "$tmp"
+      continue
+    fi
+    mkdir -p "$bk"
+    cp -p "$f" "$bk/$(basename "$f")"
+    cat "$tmp" >"$f"
+    rm -f "$tmp"
+    changed="$changed $f"
+  done
+  if [ -z "$changed" ]; then
+    note "软件源：没有要改的（已经是 ${host}，或者源文件不是系统自带的写法）"
+    return 0
+  fi
+  note "已把软件源换成 ${host}：${changed# }"
+  note "原来的备份在 ${bk}"
+  if pkg_refresh; then
+    note "新的源可以用"
+  else
+    for f in $changed; do cat "$bk/$(basename "$f")" >"$f"; done
+    pkg_refresh >/dev/null 2>&1 || true
+    die "新的软件源用不了（刷新索引失败），已经改回原来的"
+  fi
+}
+
+# ---------------------------------------------------------------- 常用工具
+do_tools() {
+  need_family
+  local t pkg added="" had="" bad="" epel_tried=0
+  [ -n "${TOOLS:-}" ] || { note "参数里没有填要装的工具"; return 0; }
+  for t in $TOOLS; do
+    case "$t" in [A-Za-z0-9]*) ;; *) die "工具名「${t}」不对" ;; esac
+    case "$t" in *[!A-Za-z0-9+._-]*) die "工具名「${t}」不对" ;; esac
+  done
+  pkg_refresh || die "软件源用不了（刷新索引失败）。这台服务器能上网吗？国内的服务器可以先点「配置软件源」"
+  for t in $TOOLS; do
+    pkg=$(pkg_name "$t")
+    if pkg_has "$pkg"; then
+      had="$had $t"
+      continue
+    fi
+    if pkg_install "$pkg" >/dev/null 2>&1; then
+      added="$added $t"
+      continue
+    fi
+    # htop 这类在 CentOS / Rocky 上要先有 EPEL 源
+    if [ "$OS_FAMILY" = rhel ] && [ "$epel_tried" = 0 ] && [ "${EPEL:-true}" = true ]; then
+      epel_tried=1
+      if ! pkg_has epel-release && pkg_install epel-release >/dev/null 2>&1; then note "已加上 EPEL 源（htop 这类工具在里面）"; fi
+    fi
+    if pkg_install "$pkg" >/dev/null 2>&1; then added="$added $t"; else bad="$bad $t"; fi
+  done
+  note "本来就有：${had:- 无}"
+  note "这次装上：${added:- 无}"
+  if [ -n "$bad" ]; then die "没装上：${bad# }（软件源里没有这个名字，或者下载失败）"; fi
+}
+
+# ---------------------------------------------------------------- Docker
+do_docker() {
+  need_family
+  DOCKER_REPO=${DOCKER_REPO:-https://mirrors.aliyun.com/docker-ce}
+  REGISTRY_MIRROR=${REGISTRY_MIRROR:-}
+  if command -v docker >/dev/null 2>&1; then
+    note "Docker 已经装了，不重装"
+  else
+    note "安装 Docker（源：${DOCKER_REPO}）…"
+    install_docker || die "Docker 没装上"
+  fi
+  write_daemon_json
+  ensure_docker_running
+  note "Docker：$(docker version --format '{{.Server.Version}}')"
+  if ! docker compose version >/dev/null 2>&1; then
+    if pkg_install docker-compose-plugin >/dev/null 2>&1; then :; else note "!! Compose 插件没装上（Qimen 的集群部署要用它）"; fi
+  fi
+  if docker compose version >/dev/null 2>&1; then note "Compose 插件：$(docker compose version --short 2>/dev/null)"; fi
+}
+
+# ---------------------------------------------------------------- Nginx
+do_nginx() {
+  need_family
+  local conf=${NGINX_CONF:-} src dst bak="" had_old=0 out
+  if command -v nginx >/dev/null 2>&1; then
+    note "Nginx 已经装了：$(nginx -v 2>&1 | head -n 1)"
+  else
+    pkg_refresh || die "软件源用不了（刷新索引失败）"
+    if ! pkg_install nginx >/dev/null 2>&1; then
+      # CentOS 7 的 nginx 在 EPEL 里
+      if [ "$OS_FAMILY" = rhel ] && pkg_install epel-release >/dev/null 2>&1 && pkg_install nginx >/dev/null 2>&1; then :; else die "Nginx 没装上（软件源里没有，或者下载失败）"; fi
+    fi
+    note "已安装 $(nginx -v 2>&1 | head -n 1)"
+  fi
+  systemctl enable nginx >/dev/null 2>&1 || true
+
+  if [ -n "$conf" ]; then
+    case "$conf" in *.conf) ;; *) die "Nginx 配置文件的名字要以 .conf 结尾（现在是「${conf}」），否则 Nginx 不会加载它" ;; esac
+    src=$STATE/upload/$conf
+    dst=$R/etc/nginx/conf.d/$conf
+    [ -f "$src" ] || die "找不到传上来的配置文件 ${src}"
+    [ -d "$R/etc/nginx/conf.d" ] || die "这台服务器的 Nginx 没有 /etc/nginx/conf.d 目录，不知道配置该放哪"
+    if [ -f "$dst" ] && cmp -s "$src" "$dst"; then
+      note "配置 ${conf} 和服务器上的一样，没有动"
+    else
+      if [ -f "$dst" ]; then
+        had_old=1
+        # 备份放在 conf.d 外面：放里面的话下次可能被当成配置加载
+        state_dir
+        bak=$STATE/nginx-backup/$conf.$(stamp)
+        mkdir -p "$STATE/nginx-backup"
+        cp -p "$dst" "$bak"
+      fi
+      cp "$src" "$dst"
+      chmod 644 "$dst"
+      if out=$(nginx -t 2>&1); then
+        note "已放好 /etc/nginx/conf.d/${conf}，Nginx 检查通过"
+        if [ -n "$bak" ]; then note "原来那份备份在 ${bak}"; fi
+      else
+        if [ "$had_old" = 1 ]; then cat "$bak" >"$dst"; else rm -f "$dst"; fi
+        printf '%s\n' "$out" >&2
+        die "这份配置 Nginx 检查不通过（上面是 nginx -t 的原话），已经改回去，Nginx 没有受影响"
+      fi
+    fi
+  fi
+
+  if systemctl is-active -q nginx 2>/dev/null; then
+    out=$(nginx -t 2>&1) || { printf '%s\n' "$out" >&2; die "Nginx 现有的配置检查不通过，没有重新加载"; }
+    systemctl reload nginx || die "Nginx 重新加载失败"
+    note "Nginx 已重新加载配置"
+  else
+    systemctl start nginx || die "Nginx 启动不了（80 端口被占了？看 journalctl -u nginx）"
+    note "Nginx 已启动"
+  fi
+  if [ "$(fw_kind)" != none ]; then note "提示：这台服务器开着防火墙，要让外面访问还得放行端口（「防火墙放行端口」）"; fi
+}
+
+# ---------------------------------------------------------------- 防火墙
+do_fw_open() {
+  local kind list
+  list=$(fw_ports "${FIREWALL_PORTS:-}")
+  [ -n "$list" ] || { note "参数里没有填要放行的端口"; return 0; }
+  kind=$(fw_kind)
+  if [ "$kind" = none ]; then
+    note "防火墙没在运行（firewalld 和 ufw 都没开），端口本来就是通的，没有动"
+    return 0
+  fi
+  fw_allow "$kind" "$list"
+  note "已在 ${kind} 里放行：$(echo "$list" | tr '\n' ' ')"
+}
+
+# 打开防火墙。保护：先把 SSH 现在用的端口放行，再打开；查不出 SSH 端口就不开。
+do_fw_enable() {
+  need_family
+  local kind list ssh p via
+  ssh=$(sshd_ports) || die "查不出 SSH 现在用哪个端口（sshd -T 执行不了），不敢开防火墙：开了可能再也连不上"
+  list=$(fw_ports "${FIREWALL_PORTS:-}")
+  for p in $ssh; do list="$p/tcp
+$list"; done
+  # Qimen 这次实际连的是哪个端口（经过端口映射时和 sshd 的不一样，那种情况下服务器上看到的还是 sshd 的端口）
+  via=${SSH_CONNECTION:-}
+  via=${via##* }
+  if is_port "$via" && ! has_word "$ssh" "$via"; then list="$via/tcp
+$list"; fi
+
+  kind=$(fw_kind)
+  if [ "$kind" != none ]; then
+    fw_allow "$kind" "$list"
+    note "防火墙（${kind}）本来就开着；已放行：$(echo "$list" | tr '\n' ' ')"
+    return 0
+  fi
+  if [ "$OS_FAMILY" = rhel ]; then
+    # firewalld 启动时会清掉 Docker 写的转发规则，运行中的容器会断网，要重启 Docker 才恢复
+    if command -v docker >/dev/null 2>&1 && [ -n "$(docker ps -q 2>/dev/null)" ]; then
+      die "这台服务器上有正在运行的容器。打开 firewalld 会清掉 Docker 的网络规则、容器会断网（要重启 Docker 才恢复）。请先安排好停机时间、停掉容器再来，没有动"
+    fi
+    if ! command -v firewall-cmd >/dev/null 2>&1; then pkg_install firewalld >/dev/null 2>&1 || die "firewalld 没装上"; fi
+    for p in $list; do
+      firewall-offline-cmd --add-port="$p" >/dev/null 2>&1 || die "预先放行 ${p} 失败，没有打开防火墙"
+    done
+    systemctl enable --now firewalld >/dev/null 2>&1 || die "firewalld 启动不了"
+    kind=firewalld
+  else
+    if ! command -v ufw >/dev/null 2>&1; then pkg_install ufw >/dev/null 2>&1 || die "ufw 没装上"; fi
+    for p in $list; do
+      ufw allow "$(echo "$p" | tr - :)" >/dev/null || die "预先放行 ${p} 失败，没有打开防火墙"
+    done
+    ufw --force enable >/dev/null || die "ufw 打不开"
+    kind=ufw
+  fi
+  note "防火墙（${kind}）已打开，开机自动启动。放行了：$(echo "$list" | tr '\n' ' ')"
+  note "其余端口从外面连不进来了；以后要开别的端口用「防火墙放行端口」"
+}
+
+# ---------------------------------------------------------------- SSH 端口
+# 分两步，中间由用户自己验证：
+#   1. ssh-port-add：多听一个新端口，旧端口照常能用——这一步做坏了也还能从旧端口连
+#   2. 用户把 Qimen 里这个连接的端口改成新的，连一次
+#   3. ssh-port-drop：只有 Qimen 这次就是从新端口连进来的，才把旧端口关掉
+# 改配置都是先在一份副本上改、用 sshd 自己检查过、端口集合和预期的一模一样，才换上去。
+ssh_reload() {
+  if systemctl is-active -q ssh.socket 2>/dev/null; then
+    # 新版 Ubuntu：端口由 systemd 的 socket 听，它是照 sshd_config 生成的
+    systemctl daemon-reload && systemctl restart ssh.socket
+  elif systemctl is-active -q sshd 2>/dev/null; then
+    systemctl reload sshd
+  elif systemctl is-active -q ssh 2>/dev/null; then
+    systemctl reload ssh
+  else
+    echo "找不到在运行的 SSH 服务（sshd / ssh）" >&2
+    return 1
+  fi
+}
+selinux_allow_ssh_port() {
+  local port=$1
+  command -v getenforce >/dev/null 2>&1 || return 0
+  [ "$(getenforce 2>/dev/null)" = Enforcing ] || return 0
+  if ! command -v semanage >/dev/null 2>&1; then
+    pkg_install policycoreutils-python-utils >/dev/null 2>&1 || pkg_install policycoreutils-python >/dev/null 2>&1 || die "SELinux 开着，要先允许 sshd 用端口 ${port}，但 semanage 这个工具没有、也没装上。没有动"
+  fi
+  if semanage port -l 2>/dev/null | awk '$1 == "ssh_port_t"' | tr ',' ' ' | grep -Eq "(^|[[:space:]])$port([[:space:]]|\$)"; then return 0; fi
+  semanage port -a -t ssh_port_t -p tcp "$port" 2>/dev/null || semanage port -m -t ssh_port_t -p tcp "$port" || die "SELinux 不让 sshd 用端口 ${port}（semanage 执行失败）。没有动"
+  note "已在 SELinux 里允许 sshd 用端口 ${port}"
+}
+# 把副本换上去（保留原文件的权限和 SELinux 标签，所以用 cat 而不是 mv）
+install_sshd_config() { cat "$1" >"$SSHD_CONFIG"; }
+
+do_ssh_port_add() {
+  local new=${SSH_PORT:-} cur now want tmp bak p kind i
+  is_port "$new" || die "新 SSH 端口要填 1～65535 的数字"
+  cur=$(sshd_ports) || die "查不出 SSH 现在用哪个端口（sshd -T 执行不了），没有动"
+  kind=$(fw_kind)
+  if has_word "$cur" "$new"; then
+    if [ "$kind" != none ]; then fw_allow "$kind" "$new/tcp"; fi
+    note "SSH 已经在听端口 ${new} 了（现在的端口：${cur}），没有动"
+    return 0
+  fi
+  if listening "$new"; then die "端口 ${new} 已经被别的程序占着，换一个。没有动"; fi
+  sshd -t -f "$SSHD_CONFIG" >/dev/null 2>&1 || die "现有的 SSH 配置本身就检查不通过（sshd -t），先修好它。没有动"
+
+  state_dir
+  tmp=$STATE/sshd_config.new
+  { echo "Port $new"; cat "$SSHD_CONFIG"; } >"$tmp"
+  chmod 600 "$tmp"
+  # 原来没写 Port（用的是默认的 22）时，一写新端口默认的就没了：把原来在用的补上
+  now=$(sshd_ports_of "$tmp") || { rm -f "$tmp"; die "加了新端口之后 SSH 配置检查不通过，没有动"; }
+  for p in $cur; do
+    if ! has_word "$now" "$p"; then
+      { echo "Port $p"; cat "$tmp"; } >"$tmp.2"
+      mv -f "$tmp.2" "$tmp"
+    fi
+  done
+  want=$(printf '%s\n' $cur "$new" | sort -n | uniq | tr '\n' ' ')
+  want=${want% }
+  now=$(sshd_ports_of "$tmp") || now=""
+  if [ "$now" != "$want" ] || ! sshd -t -f "$tmp" >/dev/null 2>&1; then
+    rm -f "$tmp"
+    die "改出来的 SSH 配置和预期的不一样（应该听 ${want}，实际是 ${now:-查不出来}），没有动"
+  fi
+
+  # 配置换上去之前先把路铺好：SELinux、防火墙
+  selinux_allow_ssh_port "$new"
+  if [ "$kind" != none ]; then
+    fw_allow "$kind" "$new/tcp"
+    note "已在防火墙（${kind}）里放行 ${new}/tcp"
+  fi
+
+  bak=$STATE/sshd_config.$(stamp)
+  cp -p "$SSHD_CONFIG" "$bak"
+  install_sshd_config "$tmp"
+  rm -f "$tmp"
+  if ! ssh_reload; then
+    install_sshd_config "$bak"
+    ssh_reload || true
+    die "SSH 服务重新加载失败，配置已经改回去"
+  fi
+  i=0
+  while ! listening "$new"; do
+    i=$((i + 1))
+    if [ "$i" -ge 10 ]; then
+      install_sshd_config "$bak"
+      ssh_reload || true
+      die "等了 10 秒，SSH 还是没有在听端口 ${new}，配置已经改回去"
+    fi
+    sleep 1
+  done
+  note "SSH 现在同时听着：${want}（原来的配置备份在 ${bak}）"
+  note "接下来：1. 用的是云服务器的话，到云控制台的安全组里放行 ${new}"
+  note "　　　　2. 在 Qimen 里把这台服务器的连接端口改成 ${new}，连一次看通不通"
+  note "　　　　3. 通了再回来点「关掉旧 SSH 端口」。旧端口现在还能用，不着急"
+}
+
+do_ssh_port_drop() {
+  local new=${SSH_PORT:-} cur via tmp bak now
+  is_port "$new" || die "新 SSH 端口要填 1～65535 的数字"
+  cur=$(sshd_ports) || die "查不出 SSH 现在用哪个端口（sshd -T 执行不了），没有动"
+  has_word "$cur" "$new" || die "SSH 还没有在听端口 ${new}（现在的端口：${cur}）。先点「SSH 加新端口」。没有动"
+  if [ "$cur" = "$new" ]; then
+    note "SSH 已经只听端口 ${new} 了，没有要关的"
+    return 0
+  fi
+  # Qimen 这次是从哪个端口进来的：服务器自己看到的（SSH_CONNECTION）最准；走 sudo 时拿不到，退回 Qimen 里填的端口
+  via=${SSH_CONNECTION:-}
+  via=${via##* }
+  is_port "$via" || via=${QIMEN_NODE_SSH_PORT:-}
+  if [ "$via" != "$new" ]; then
+    die "Qimen 这次还是从端口 ${via:-（查不出来）} 连进来的，不是 ${new}。先在 Qimen 里把这台服务器的连接端口改成 ${new}、确认连得上，再来关旧端口——否则一关就再也连不上了。没有动"
+  fi
+
+  state_dir
+  tmp=$STATE/sshd_config.new
+  # 去掉主配置里所有的 Port 行，只留新端口
+  { echo "Port $new"; awk 'tolower($1) != "port"' "$SSHD_CONFIG"; } >"$tmp"
+  chmod 600 "$tmp"
+  now=$(sshd_ports_of "$tmp") || now=""
+  if [ "$now" != "$new" ] || ! sshd -t -f "$tmp" >/dev/null 2>&1; then
+    rm -f "$tmp"
+    die "改完之后 SSH 应该只听 ${new}，实际是 ${now:-查不出来}：别的配置文件（/etc/ssh/sshd_config.d/ 里）也写了 Port，要手工去掉。没有动"
+  fi
+  bak=$STATE/sshd_config.$(stamp)
+  cp -p "$SSHD_CONFIG" "$bak"
+  install_sshd_config "$tmp"
+  rm -f "$tmp"
+  if ! ssh_reload; then
+    install_sshd_config "$bak"
+    ssh_reload || true
+    die "SSH 服务重新加载失败，配置已经改回去"
+  fi
+  if ! listening "$new"; then
+    install_sshd_config "$bak"
+    ssh_reload || true
+    die "关掉旧端口之后 SSH 没有在听端口 ${new} 了，配置已经改回去"
+  fi
+  note "SSH 现在只听端口 ${new}（原来的配置备份在 ${bak}）"
+  note "防火墙和云安全组里旧端口的放行规则没有动，不用了可以自己去掉"
+}
+
+# ---------------------------------------------------------------- 改密码
+do_passwd() {
+  local u=${TARGET_USER:-root} pw=${NEW_PASSWORD:-} auth
+  case "$u" in '' | [!a-z_]* | *[!a-z0-9_-]*) die "用户名「${u}」不对" ;; esac
+  id "$u" >/dev/null 2>&1 || die "这台服务器上没有用户 ${u}。没有动"
+  [ "${#pw}" -ge 8 ] || die "新密码至少 8 位。没有动"
+  # 密码从标准输入给 chpasswd，不出现在命令行上
+  printf '%s:%s\n' "$u" "$pw" | chpasswd || die "改密码失败（密码太简单被系统拒绝了？）"
+  note "用户 ${u} 的密码已经改了"
+  note "Qimen 里保存的连接密码不会跟着变：这台服务器的连接要是用密码登录这个用户的，记得去连接设置里改成新密码"
+  auth=$(sshd -T -f "$SSHD_CONFIG" 2>/dev/null | awk 'tolower($1) == "passwordauthentication" { print $2 }') || auth=""
+  if [ "$auth" = no ]; then note "提示：这台服务器的 SSH 不允许密码登录（只能用私钥），新密码只在控制台和 sudo 时用得上"; fi
+}
+
+# ---------------------------------------------------------------- 固定 IP
+# 保护：动手之前先在服务器上定一个 5 分钟后的「自动改回去」（systemd 定时器），再改地址。
+# 改完之后 Qimen 能连上这台服务器、执行了「确认新地址可用」，才把定时器取消；
+# 否则到点自动恢复原来的网络配置——地址填错了、网关不通，等 5 分钟就能从原来的地址连回来。
+# 只支持两种管网络的方式：netplan（Ubuntu）和 NetworkManager（CentOS 7+ / Rocky / Alma / openEuler / 新版 Debian）。
+net_iface() {
+  if [ -n "${IFACE:-}" ]; then echo "$IFACE"; return 0; fi
+  if [ -n "${QIMEN_FIELD_IFACE:-}" ]; then echo "$QIMEN_FIELD_IFACE"; return 0; fi
+  ip -4 route show default 2>/dev/null | awk '{ for (i = 1; i < NF; i++) if ($i == "dev") { print $(i + 1); exit } }'
+}
+net_addr() { ip -4 -o addr show dev "$1" scope global 2>/dev/null | awk '{ print $4; exit }'; }
+net_gw() { ip -4 route show default dev "$1" 2>/dev/null | awk '{ for (i = 1; i < NF; i++) if ($i == "via") { print $(i + 1); exit } }'; }
+net_dns() {
+  local f=$R/etc/resolv.conf
+  # systemd-resolved 时 /etc/resolv.conf 里是 127.0.0.53，真正的在这里
+  if [ -r "$R/run/systemd/resolve/resolv.conf" ]; then f=$R/run/systemd/resolve/resolv.conf; fi
+  awk '$1 == "nameserver" && $2 !~ /^127\./ && $2 !~ /:/ { print $2 }' "$f" 2>/dev/null | head -n 3
+}
+net_method() {
+  if ip -4 -o addr show dev "$1" scope global 2>/dev/null | grep -q dynamic; then echo "自动获取（DHCP）"; else echo "固定地址"; fi
+}
+net_backend() {
+  if command -v netplan >/dev/null 2>&1 && ls "$R"/etc/netplan/*.yaml >/dev/null 2>&1; then
+    echo netplan
+  elif command -v nmcli >/dev/null 2>&1 && systemctl is-active -q NetworkManager 2>/dev/null; then
+    echo NetworkManager
+  else
+    return 1
+  fi
+}
+
+do_ip_static() {
+  local iface cur want gw dns d backend secs=${IP_ROLLBACK_SECS:-300} con old_method old_addr old_gw old_dns f prefix nodes apply rb
+  command -v systemd-run >/dev/null 2>&1 || die "这台服务器没有 systemd-run，做不了「到点自动改回去」的保护，所以不改 IP。没有动"
+  [ ! -e "$STATE/ip-pending" ] || die "上一次改 IP 还在等确认：能连上就点「确认新地址可用」，否则等它自动改回去之后再来。没有动"
+  backend=$(net_backend) || die "认不出这台服务器的网络是谁在管（只支持 netplan 和 NetworkManager），不敢改。没有动"
+  iface=$(net_iface)
+  [ -n "$iface" ] || die "找不到默认路由所在的网卡，请在参数里填网卡名。没有动"
+  case "$iface" in *[!A-Za-z0-9_.:-]*) die "网卡名「${iface}」不对" ;; esac
+  cur=$(net_addr "$iface")
+  [ -n "$cur" ] || die "网卡 ${iface} 上现在没有 IPv4 地址。没有动"
+
+  want=${NEW_IP:-${QIMEN_FIELD_IP:-}}
+  # 命令里填的新地址只能给一台用；几台一起做时，要么各自在服务器表里填，要么都不填（= 把各自现在的地址固定下来）
+  nodes=$(printf '%s\n' "${QIMEN_NODES:-}" | grep -c . || true)
+  if [ -n "${NEW_IP:-}" ] && [ "${nodes:-0}" -gt 1 ]; then die "这个部署里有 ${nodes} 台服务器，不能给它们填同一个新地址：请在服务器表的「固定 IP」一栏里各填各的，这里留空。没有动"; fi
+  [ -n "$want" ] || want=$cur
+  case "$want" in
+    */*) prefix=${want#*/} ;;
+    *) prefix=${cur#*/}; want=$want/$prefix ;;
+  esac
+  if ! is_ipv4 "${want%/*}" || ! is_uint "$prefix" || [ "$prefix" -lt 8 ] || [ "$prefix" -gt 30 ]; then die "固定 IP 要写成 10.0.0.11/24 这样（现在是「${want}」）。没有动"; fi
+  gw=${GATEWAY:-${QIMEN_FIELD_GATEWAY:-}}
+  [ -n "$gw" ] || gw=$(net_gw "$iface")
+  is_ipv4 "$gw" || die "网关「${gw}」不是一个 IP（没填时用现在的默认网关，现在查不出来）。没有动"
+  dns=${DNS_SERVERS:-}
+  [ -n "$dns" ] || dns=$(net_dns | tr '\n' ' ')
+  dns=$(echo $dns)
+  [ -n "$dns" ] || die "查不出现在用的 DNS，请在参数里填。没有动"
+  for d in $dns; do is_ipv4 "$d" || die "DNS「${d}」不是一个 IP。没有动"; done
+  # 换成别的地址时：这个地址要是已经有机器在用，改过去两台都会出问题
+  if [ "${want%/*}" != "${cur%/*}" ] && ping -c 1 -W 1 "${want%/*}" >/dev/null 2>&1; then die "${want%/*} 现在 ping 得通，已经有别的机器在用这个地址。没有动"; fi
+
+  state_dir
+  rb=$STATE/ip-rollback.sh
+  case "$backend" in
+    NetworkManager)
+      con=$(nmcli -g GENERAL.CONNECTION device show "$iface" 2>/dev/null | head -n 1)
+      if [ -z "$con" ] || [ "$con" = "--" ]; then die "NetworkManager 没有在管网卡 ${iface}，不敢改。没有动"; fi
+      old_method=$(nmcli -g ipv4.method connection show "$con") || die "读不出连接「${con}」现在的设置。没有动"
+      old_addr=$(nmcli -g ipv4.addresses connection show "$con")
+      old_gw=$(nmcli -g ipv4.gateway connection show "$con")
+      old_dns=$(nmcli -g ipv4.dns connection show "$con")
+      {
+        echo '#!/bin/bash'
+        echo '# 改 IP 之后没有确认：恢复原来的网络设置'
+        printf 'nmcli connection modify %q ipv4.method %q ipv4.addresses %q ipv4.gateway %q ipv4.dns %q\n' "$con" "$old_method" "$old_addr" "$old_gw" "$old_dns"
+        printf 'nmcli connection up %q\n' "$con"
+        printf 'rm -f %q\n' "$STATE/ip-pending"
+      } >"$rb"
+      apply=$(printf 'nmcli connection up %q' "$con")
+      ;;
+    netplan)
+      f=$R/etc/netplan/99-qimen-static.yaml
+      {
+        echo '#!/bin/bash'
+        echo '# 改 IP 之后没有确认：恢复原来的网络设置'
+        if [ -f "$f" ]; then
+          cp -p "$f" "$STATE/netplan-prev.yaml"
+          printf 'cat %q > %q\n' "$STATE/netplan-prev.yaml" "$f"
+        else
+          printf 'rm -f %q\n' "$f"
+        fi
+        echo 'netplan apply'
+        printf 'rm -f %q\n' "$STATE/ip-pending"
+      } >"$rb"
+      apply='netplan apply'
+      ;;
+  esac
+  chmod 700 "$rb"
+
+  # 先写好新配置（这时还没生效），写不成就不往下走
+  case "$backend" in
+    NetworkManager)
+      nmcli connection modify "$con" ipv4.method manual ipv4.addresses "$want" ipv4.gateway "$gw" ipv4.dns "$(echo "$dns" | tr ' ' ',')" || {
+        bash "$rb" >/dev/null 2>&1 || true
+        die "NetworkManager 不接受这组设置，已经改回去。没有动"
+      }
+      ;;
+    netplan)
+      {
+        echo "# 由 Qimen 的「改成固定 IP」写入"
+        echo "network:"
+        echo "  version: 2"
+        echo "  ethernets:"
+        echo "    $iface:"
+        echo "      dhcp4: false"
+        echo "      addresses: [$want]"
+        # 老版本的 netplan（Ubuntu 20.04 及更早）不认 routes 里的 default
+        if [ "${ID:-}" = ubuntu ] && is_uint "${VERSION_ID%%.*}" && [ "${VERSION_ID%%.*}" -lt 22 ]; then
+          echo "      gateway4: $gw"
+        else
+          echo "      routes:"
+          echo "        - to: default"
+          echo "          via: $gw"
+        fi
+        echo "      nameservers:"
+        echo "        addresses: [$(echo "$dns" | sed 's/ /, /g')]"
+      } >"$f"
+      chmod 600 "$f"
+      if ! netplan generate >/dev/null 2>&1; then
+        if [ -f "$STATE/netplan-prev.yaml" ]; then cat "$STATE/netplan-prev.yaml" >"$f"; else rm -f "$f"; fi
+        die "netplan 不接受这份配置（netplan generate 失败），已经改回去。没有动"
+      fi
+      ;;
+  esac
+
+  # 定好「到点自动改回去」，定不成就把刚写的配置撤掉
+  systemctl stop qimen-ip-rollback.timer >/dev/null 2>&1 || true
+  if ! systemd-run --unit=qimen-ip-rollback --on-active="$secs" /bin/bash "$rb" >/dev/null 2>&1; then
+    case "$backend" in
+      NetworkManager) nmcli connection modify "$con" ipv4.method "$old_method" ipv4.addresses "$old_addr" ipv4.gateway "$old_gw" ipv4.dns "$old_dns" >/dev/null 2>&1 || true ;;
+      netplan) if [ -f "$STATE/netplan-prev.yaml" ]; then cat "$STATE/netplan-prev.yaml" >"$f"; else rm -f "$f"; fi ;;
+    esac
+    die "定不了「到点自动改回去」的定时器，所以不改 IP，刚写的配置已经撤掉。没有动"
+  fi
+  printf '%s %s %s\n' "$iface" "${want%/*}" "$(date +%s)" >"$STATE/ip-pending"
+
+  note "网卡 ${iface}：${cur} → ${want}，网关 ${gw}，DNS ${dns}（由 ${backend} 管）"
+  note "2 秒后生效。$((secs / 60)) 分钟内没有点「确认新地址可用」，会自动改回原来的设置"
+  if [ "${want%/*}" != "${cur%/*}" ]; then
+    note "地址变了，这条连接马上会断。接下来：在 Qimen 里把这台服务器的连接地址改成 ${want%/*}，连上之后回来点「确认新地址可用」"
+  else
+    note "地址没变（只是从自动获取改成固定）。接下来：点「确认新地址可用」"
+  fi
+  # 放到后台去做：改地址时这条 SSH 连接可能断，脚本要先把上面的话说完
+  if [ -n "${QIMEN_TEST_ROOT:-}" ]; then
+    echo "$apply" >"$STATE/ip-apply.cmd"
+  else
+    (setsid nohup bash -c "sleep 2; $apply" >"$STATE/ip-apply.log" 2>&1 &)
+  fi
+}
+
+do_ip_confirm() {
+  local iface want t cur
+  if [ ! -e "$STATE/ip-pending" ]; then
+    note "没有在等确认的改动（没改过，或者已经超时自动改回去了）"
+    return 0
+  fi
+  read -r iface want t <"$STATE/ip-pending" || true
+  cur=$(net_addr "$iface")
+  if [ "${cur%/*}" != "$want" ]; then die "网卡 ${iface} 上现在的地址是 ${cur:-（没有）}，不是要改成的 ${want}：新设置还没生效，过几秒再点。没有动"; fi
+  systemctl stop qimen-ip-rollback.timer >/dev/null 2>&1 || true
+  if systemctl is-active -q qimen-ip-rollback.timer 2>/dev/null; then die "取消不了「自动改回去」的定时器（qimen-ip-rollback.timer），到点它还是会改回去"; fi
+  rm -f "$STATE/ip-pending" "$STATE/ip-rollback.sh" "$STATE/netplan-prev.yaml"
+  note "已确认：网卡 ${iface} 固定用 ${cur}，不会再自动改回去"
+}
+
+# ---------------------------------------------------------------- 入口
+case "$ACTION" in
+  check) do_check ;;
+  repo) do_repo ;;
+  tools) do_tools ;;
+  docker) do_docker ;;
+  nginx) do_nginx ;;
+  fw-open) do_fw_open ;;
+  fw-enable) do_fw_enable ;;
+  ssh-port-add) do_ssh_port_add ;;
+  ssh-port-drop) do_ssh_port_drop ;;
+  passwd) do_passwd ;;
+  ip-static) do_ip_static ;;
+  ip-confirm) do_ip_confirm ;;
+  *) die "agent.sh：不认识的动作「${ACTION}」" ;;
+esac
