@@ -44,7 +44,7 @@ while [ $# -gt 0 ]; do case "$1" in -T) mode=T ;; -t) mode=t ;; -f) f=$2; shift 
 echo "sshd -$mode" >>"$CALLS"
 [ -z "${FAKE_SSHD_FAIL:-}" ] || exit 1
 [ -f "$f" ] || exit 1
-if grep -q BROKEN "$f"; then exit 255; fi
+if grep -q BROKEN "$f" || grep -rqs BROKEN "$QIMEN_TEST_ROOT/etc/ssh/sshd_config.d" 2>/dev/null; then exit 255; fi
 if awk 'tolower($1)=="match"{m=1} m && tolower($1)=="port"{bad=1} END{exit bad?0:1}' "$f"; then echo "Directive 'Port' is not allowed within a Match block" >&2; exit 255; fi
 [ "$mode" = T ] || exit 0
 ports=$(awk 'tolower($1)=="port"{print $2}' "$f")
@@ -90,7 +90,16 @@ mk firewall-cmd <<'EOF2'
 #!/bin/bash
 echo "firewall-cmd $*" >>"$CALLS"
 [ -z "${FAKE_FW_FAIL:-}" ] || exit 1
-for a in "$@"; do case "$a" in --add-port=*) echo "${a#--add-port=}" >>"$FAKE/fw-ports" ;; --list-ports) tr '\n' ' ' <"$FAKE/fw-ports" 2>/dev/null; echo ;; esac; done
+for a in "$@"; do
+  case "$a" in
+    --add-port=*) echo "${a#--add-port=}" >>"$FAKE/fw-ports" ;;
+    --remove-port=*) grep -vxF -- "${a#--remove-port=}" "$FAKE/fw-ports" >"$FAKE/fw-ports.new" 2>/dev/null; mv -f "$FAKE/fw-ports.new" "$FAKE/fw-ports" ;;
+    --add-rich-rule=*) echo "${a#--add-rich-rule=}" >>"$FAKE/fw-rich" ;;
+    --list-ports) tr '\n' ' ' <"$FAKE/fw-ports" 2>/dev/null; echo ;;
+    --list-rich-rules) cat "$FAKE/fw-rich" 2>/dev/null ;;
+    --list-services) echo ssh ;;
+  esac
+done
 exit 0
 EOF2
 mk firewall-offline-cmd <<'EOF2'
@@ -143,6 +152,7 @@ done
 for m in dpkg rpm; do
   mk $m <<'EOF2'
 #!/bin/bash
+echo "$(basename "$0") $*" >>"$CALLS"
 grep -qxF -- "$2" "$FAKE/pkgs" 2>/dev/null
 EOF2
 done
@@ -161,7 +171,11 @@ echo "docker $*" >>"$CALLS"
 case "$1 ${2:-}" in
   "ps -q") cat "$FAKE/containers" 2>/dev/null ;;
   "version --format") echo 27.3.1 ;;
-  "compose version") echo 2.29.7 ;;
+  "compose version") [ -e "$FAKE/no-compose" ] && exit 1; echo 2.29.7 ;;
+  "info --format")
+    case "$*" in *DockerRootDir*) echo "${FAKE_DOCKER_ROOT:-/var/lib/docker}" ;; esac ;;
+  "info "*)
+    case "$*" in *RegistryConfig.Mirrors*) echo "${FAKE_MIRRORS:-https://mirror.example/ }" ;; esac ;;
 esac
 exit 0
 EOF2
@@ -210,10 +224,72 @@ echo "chpasswd $*" >>"$CALLS"
 cat >"$FAKE/chpasswd.stdin"
 [ -z "${FAKE_CHPASSWD_FAIL:-}" ]
 EOF2
+mk sysctl <<'EOF2'
+#!/bin/bash
+echo "sysctl $*" >>"$CALLS"
+[ -z "${FAKE_SYSCTL_FAIL:-}" ] || exit 1
+exit 0
+EOF2
+# 建出来的文件是真文件（测试里只用 64M 这样的大小）
+mk fallocate <<'EOF2'
+#!/bin/bash
+size=$2; f=$3; n=${size%[MmGg]}
+case "$size" in *[Gg]) n=$((n * 1024)) ;; esac
+head -c $((n * 1048576)) /dev/zero >"$f"
+EOF2
+mk du <<'EOF2'
+#!/bin/bash
+# 只被 swap 用到：du -m <文件> → 大小（MB）
+for last; do :; done
+sz=$(wc -c <"$last" 2>/dev/null || echo 0)
+echo "$(( (sz + 1048575) / 1048576 ))	$last"
+EOF2
+mk mkswap <<'EOF2'
+#!/bin/bash
+echo "mkswap $*" >>"$CALLS"
+[ -z "${FAKE_MKSWAP_FAIL:-}" ] || exit 1
+exit 0
+EOF2
+mk swapon <<'EOF2'
+#!/bin/bash
+echo "swapon $*" >>"$CALLS"
+if [ "${1:-}" = -s ]; then
+  echo "Filename Type Size Used Priority"
+  cat "$FAKE/swaps" 2>/dev/null
+  exit 0
+fi
+echo "$1" >>"$FAKE/swaps"
+EOF2
+mk swapoff <<'EOF2'
+#!/bin/bash
+echo "swapoff $*" >>"$CALLS"
+grep -vxF -- "$1" "$FAKE/swaps" >"$FAKE/swaps.new" 2>/dev/null
+mv -f "$FAKE/swaps.new" "$FAKE/swaps"
+EOF2
+mk curl <<'EOF2'
+#!/bin/bash
+echo "curl $*" >>"$CALLS"
+out=""
+while [ $# -gt 0 ]; do case "$1" in -o) out=$2; shift ;; esac; shift; done
+[ -z "${FAKE_CURL_FAIL:-}" ] || exit 1
+[ -n "$out" ] && printf '#!/bin/sh\nexit 0\n' >"$out"
+exit 0
+EOF2
 mk id <<'EOF2'
 #!/bin/bash
 [ "$1" = -u ] && { echo 1000; exit 0; }
+[ "$1" = -nG ] && { cat "$FAKE/groups-$2" 2>/dev/null || echo "$2"; exit 0; }
 grep -qxF -- "$1" "$FAKE/users"
+EOF2
+mk usermod <<'EOF2'
+#!/bin/bash
+echo "usermod $*" >>"$CALLS"
+[ -z "${FAKE_USERMOD_FAIL:-}" ] || exit 1
+# usermod -aG docker deploy
+u=${!#}
+[ "$1" = -aG ] && [ "$2" = docker ] || exit 1
+grep -qxF -- "$u" "$FAKE/users" || exit 1
+echo docker >"$FAKE/groups-$u"
 EOF2
 export PATH="$BIN:$PATH"
 
@@ -236,15 +312,19 @@ fresh() {
   esac
   unset REPO_MIRROR TOOLS EPEL NGINX_CONF FIREWALL_PORTS SSH_PORT TARGET_USER NEW_PASSWORD NEW_IP GATEWAY DNS_SERVERS IFACE SSH_CONNECTION QIMEN_NODE_SSH_PORT QIMEN_NODES QIMEN_FIELD_IP QIMEN_FIELD_GATEWAY QIMEN_FIELD_IFACE
   unset FAKE_SSHD_FAIL FAKE_PWAUTH FAKE_START_FAIL FAKE_RELOAD_FAIL FAKE_RELOAD_DEAF FAKE_FW_FAIL FAKE_SELINUX FAKE_SEMANAGE_FAIL FAKE_REFRESH_FAIL FAKE_NM_CON FAKE_NM_REJECT FAKE_NETPLAN_FAIL FAKE_TIMER_FAIL FAKE_PING_OK FAKE_CHPASSWD_FAIL
+  unset TOOLS_PRESETS REPO_FILE REPO_FILE_NAME DOCKER_REPO REGISTRY_MIRROR DOCKER_DATA_ROOT DOCKER_LOG_MAX_SIZE DOCKER_LOG_MAX_FILE DOCKER_ADDRESS_POOLS DOCKER_IPTABLES DOCKER_GROUP_USER COMPOSE_STANDALONE_URL
+  unset SITE_NAME SITE_DOMAIN SITE_TYPE SITE_ROOT SITE_BACKEND SITE_PORT SITE_TLS SITE_TLS_CERT SITE_TLS_KEY SITE_HTTPS_PORT FIREWALL_SERVICES FIREWALL_FROM
+  unset SSH_PERMIT_ROOT_LOGIN SSH_MAX_AUTH_TRIES SSH_LOGIN_GRACE_TIME SSH_CLIENT_ALIVE_INTERVAL SSH_CLIENT_ALIVE_COUNT_MAX SSH_ALLOW_TCP_FORWARDING SSH_EXTRA SWAP_SIZE SYSCTL_EXTRA LIMITS_NOFILE LIMITS_NPROC HOSTS_EXTRA CUSTOM_SCRIPT SSH_PUBKEYS
+  unset FAKE_DOCKER_ROOT FAKE_MIRRORS FAKE_USERMOD_FAIL FAKE_SYSCTL_FAIL FAKE_MKSWAP_FAIL FAKE_CURL_FAIL
 }
 ST="$R/var/lib/qimen/server"
 
 echo "== 清单和脚本 =="
 check "安装 Docker 的函数和 Redis 包里的一字不差" /bin/bash -c '
   want=$(awk "/^install_docker\\(\\) \\{/{on=1} /^if ! command -v docker/{on=0} on" "$1/../redis/remote/prepare.sh")
-  got=$(awk "/^install_docker\\(\\) \\{/{on=1} /^# daemon.json 只在不存在/{on=0} on" "$2")
+  got=$(awk "/^install_docker\\(\\) \\{/{on=1} /^# ======== 原样部分结束/{on=0} on" "$2")
   [ -n "$want" ] && [ "$want" = "$got" ]' _ "$ROOT/src-tauri/packs/server" "$AGENT"
-for a in check repo tools docker nginx fw-open fw-enable ssh-port-add ssh-port-drop passwd ip-static ip-confirm hostname timezone timesync ssh-key ssh-password-off; do
+for a in check repo tools docker nginx fw-open fw-enable ssh-port-add ssh-port-drop passwd ip-static ip-confirm hostname timezone timesync ssh-key ssh-password-off custom repo-file fw-list fw-close sshd nginx-site swap sysctl-extra limits hosts-extra; do
   grep -q "^args = \\[\"$a\"\\]\$" "$PACK/pack.toml" && grep -q "^  $a) " "$AGENT" || bad "动作 ${a} 在清单和脚本里对不上"
 done
 ok "清单里的每个动作脚本都认"
@@ -322,10 +402,23 @@ check "没有去装" hasnt "$CALLS" "apt-get install"
 echo "== Nginx =="
 fresh ubuntu; echo nginx >"$FAKE/repo"; rm "$BIN/nginx.off" 2>/dev/null; mv "$BIN/nginx" "$BIN/nginx.off"
 # 没装时 command -v nginx 要找不到：装的时候把假 nginx 放回来
+# 这个替身保留到脚本结束（后面的用例还会用到 apt-get），所以行为和上面那个通用的保持一致
 mk apt-get <<'EOF2'
 #!/bin/bash
 echo "apt-get $*" >>"$CALLS"
 case " $* " in *" install "*" nginx "*) [ -e "$(dirname "$0")/nginx.off" ] && mv "$(dirname "$0")/nginx.off" "$(dirname "$0")/nginx" ;; esac
+args=""; for a in "$@"; do case "$a" in -*) ;; *) args="$args $a" ;; esac; done
+set -- $args
+case "$1" in
+  update | makecache) [ -z "${FAKE_REFRESH_FAIL:-}" ] || exit 1; exit 0 ;;
+  clean) exit 0 ;;
+  install)
+    shift
+    for p in "$@"; do
+      if grep -qxF -- "$p" "$FAKE/repo" 2>/dev/null || { grep -qxF epel-release "$FAKE/pkgs" 2>/dev/null && grep -qxF -- "$p" "$FAKE/repo-epel" 2>/dev/null; }; then echo "$p" >>"$FAKE/pkgs"; else exit 1; fi
+    done
+    exit 0 ;;
+esac
 exit 0
 EOF2
 expect "没装：安装并启动" 0 "Nginx 已启动" nginx
@@ -632,22 +725,24 @@ check "Ubuntu 的路径和服务名" /bin/bash -c 'grep -qx "server ntp.aliyun.c
 echo "== 下发 SSH 公钥 =="
 fresh rocky; more_env; export TARGET_USER=deploy SSH_PUBKEY="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIabc+/= me@laptop"
 AK="$R/home/deploy/.ssh/authorized_keys"
-expect "加公钥" 0 "已把公钥加给用户 deploy" ssh-key
+expect "加公钥" 0 "已把 1 把公钥加给用户 deploy" ssh-key
 check "写进 authorized_keys，属主改给这个用户" /bin/bash -c '[ "$(cat "$1")" = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIabc+/= me@laptop" ] && grep -q "chown -R deploy" "$2"' _ "$AK" "$CALLS"
 check "目录 700、文件 600" /bin/bash -c '[ "$(stat -f %Lp "$1" 2>/dev/null || stat -c %a "$1")" = 700 ] && [ "$(stat -f %Lp "$2" 2>/dev/null || stat -c %a "$2")" = 600 ]' _ "$R/home/deploy/.ssh" "$AK"
 expect "再加一遍：已经有了" 0 "已经有这把公钥了" ssh-key
 SSH_PUBKEY="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIabc+/= 换了个备注" expect "同一把钥匙换了备注：也算已经有" 0 "已经有这把公钥了" ssh-key
 check "没有重复加" /bin/bash -c '[ "$(wc -l <"$1" | tr -d " ")" = 1 ]' _ "$AK"
 printf 'ssh-rsa AAAAold old' >"$AK"
-expect "原文件末尾没有换行：不和上一把连成一行" 0 "已把公钥加给用户" ssh-key
+expect "原文件末尾没有换行：不和上一把连成一行" 0 "已把 1 把公钥加给用户" ssh-key
 check "两把各占一行" /bin/bash -c '[ "$(sed -n 1p "$1")" = "ssh-rsa AAAAold old" ] && [ "$(sed -n 2p "$1")" = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIabc+/= me@laptop" ]' _ "$AK"
 cp "$AK" "$TMP/ak.orig"
 SSH_PUBKEY="-----BEGIN OPENSSH PRIVATE KEY-----" expect "填的是私钥：拒绝并提醒" 1 "不是私钥" ssh-key
 SSH_PUBKEY="ssh-ed25519 not*base64" expect "内容不对：拒绝" 1 "公钥的内容不对" ssh-key
 SSH_PUBKEY="ssh-ed25519 BBBBabc" expect "不以 AAAA 开头：拒绝" 1 "AAAA" ssh-key
-SSH_PUBKEY=$'ssh-ed25519 AAAAabc\nssh-rsa AAAAevil' expect "多行：拒绝" 1 "只能是一行" ssh-key
+SSH_PUBKEYS=$'ssh-ed25519 AAAAnew1 k1\nssh-bogus AAAAnew4' expect "多行里有一把不对：一把都不加" 1 "第 2 把公钥开头不认识" ssh-key
 TARGET_USER=ghost expect "用户不存在：拒绝" 1 "没有用户 ghost" ssh-key
 check "这几种情况文件都没动" cmp -s "$AK" "$TMP/ak.orig"
+SSH_PUBKEYS=$'ssh-ed25519 AAAAnew1 k1\nssh-rsa AAAAnew2 k2' expect "一次贴多行：都加上" 0 "已把 2 把公钥加给用户 deploy" ssh-key
+check "两把各占一行、都在" /bin/bash -c 'grep -qxF "ssh-ed25519 AAAAnew1 k1" "$1" && grep -qxF "ssh-rsa AAAAnew2 k2" "$1"' _ "$AK"
 
 echo "== 禁止密码登录 =="
 fresh rocky; more_env; cp "$R/etc/ssh/sshd_config" "$TMP/sshd.orig"
@@ -674,6 +769,172 @@ FAKE_RELOAD_FAIL=1 expect "重新加载失败：改回去" 1 "配置已经改回
 check "配置改回去了（禁止密码登录）" cmp -s "$R/etc/ssh/sshd_config" "$TMP/sshd.orig"
 FAKE_SSHD_FAIL=1 expect "查不出现在的设置：不动" 1 "查不出 SSH 现在允不允许密码登录" ssh-password-off
 check "配置没动（查不出）" cmp -s "$R/etc/ssh/sshd_config" "$TMP/sshd.orig"
+
+echo "== 工具组 =="
+fresh ubuntu
+printf 'curl\nwget\nvim\ntar\nunzip\nzip\nrsync\nextra\n' >"$FAKE/repo"
+TOOLS_PRESETS="basic" TOOLS="curl extra" expect "预设 basic + 自定义：合起来装，重复的只装一次" 0 "这次装上： curl wget vim tar unzip zip rsync extra" tools
+check "curl 只查了一次、只装了一次（去重了）" /bin/bash -c '[ "$(grep -c "dpkg -s ln:.*curl" "$1")" = 1 ] || [ "$(grep -c "^dpkg -s curl" "$1")" = 1 ]' _ "$CALLS"
+TOOLS_PRESETS=weird expect "不认识的工具组：拒绝" 1 "不认识的工具组" tools
+fresh ubuntu
+expect "没有工具组也没有自定义：不动" 0 "没有选工具组" tools
+
+echo "== Docker 选项（daemon.json） =="
+fresh ubuntu
+export REGISTRY_MIRROR="https://a.example https://b.example" DOCKER_LOG_MAX_SIZE=100m DOCKER_LOG_MAX_FILE=3 DOCKER_ADDRESS_POOLS="172.30.0.0/16/24" DOCKER_IPTABLES=false
+expect "把镜像加速、日志轮转、地址池、iptables 写进 daemon.json" 0 "已写入" docker
+DJ="$R/etc/docker/daemon.json"
+check "daemon.json 是合法 JSON" python3 -c 'import json,sys; json.load(open(sys.argv[1]))' "$DJ"
+check "各项都在" /bin/bash -c '
+  grep -q "\"registry-mirrors\": \[\"https://a.example\", \"https://b.example\"\]" "$1" &&
+  grep -q "\"live-restore\": true" "$1" &&
+  grep -q "\"max-size\": \"100m\", \"max-file\": \"3\"" "$1" &&
+  grep -q "\"base\": \"172.30.0.0/16\", \"size\": 24" "$1" &&
+  grep -q "\"iptables\": false" "$1"' _ "$DJ"
+fresh ubuntu
+FAKE_DOCKER_ROOT=/var/lib/docker DOCKER_DATA_ROOT=/data/docker expect "已经装过 Docker：不改数据目录并说明" 0 "没有改成 /data/docker" docker
+check "daemon.json 里没有 data-root" hasnt "$R/etc/docker/daemon.json" data-root
+fresh ubuntu
+FAKE_DOCKER_ROOT=/data/docker DOCKER_DATA_ROOT=/data/docker expect "数据目录本来就是它：写进去" 0 "已写入" docker
+check "有 data-root" has "$R/etc/docker/daemon.json" '"data-root": "/data/docker"'
+fresh ubuntu; mkdir -p "$R/etc/docker"; printf '{"x":1}\n' >"$R/etc/docker/daemon.json"
+REGISTRY_MIRROR=https://m.example expect "已经有 daemon.json：不动" 0 "没有改动" docker
+check "文件没动" /bin/bash -c '[ "$(cat "$1")" = "{\"x\":1}" ]' _ "$R/etc/docker/daemon.json"
+DOCKER_ADDRESS_POOLS=172.30.0.0/16 expect "地址池少写一段：拒绝" 1 "地址池写成" docker
+DOCKER_LOG_MAX_SIZE=100 expect "日志大小没写单位：拒绝" 1 "单位" docker
+DOCKER_IPTABLES=maybe expect "iptables 选项不对：拒绝" 1 "只能是" docker
+fresh ubuntu; echo deploy >>"$FAKE/users"
+DOCKER_GROUP_USER=deploy expect "把用户加进 docker 组" 0 "已把 deploy 加进 docker 组" docker
+check "usermod 调了" /bin/bash -c 'grep -q "usermod -aG docker deploy" "$1"' _ "$CALLS"
+DOCKER_GROUP_USER=deploy expect "已经在组里：不再加" 0 "已经在 docker 组里" docker
+DOCKER_GROUP_USER=ghost expect "用户不存在：拒绝" 1 "没有用户 ghost" docker
+fresh ubuntu; touch "$FAKE/no-compose"
+COMPOSE_STANDALONE_URL=https://example.com/docker-compose expect "Compose 插件装不上：下载独立版放进插件目录" 0 "已放到" docker
+check "可执行" test -x "$R/usr/local/lib/docker/cli-plugins/docker-compose"
+fresh ubuntu; touch "$FAKE/no-compose"
+FAKE_CURL_FAIL=1 COMPOSE_STANDALONE_URL=https://example.com/docker-compose expect "下载失败：说明、不当作成功" 0 "没下载下来" docker
+
+echo "== 防火墙：按服务、限来源、列出、关闭 =="
+fresh rocky; echo firewalld >>"$FAKE/active"
+FIREWALL_SERVICES="https mysql" expect "按服务放行：换成端口" 0 "443/tcp 3306/tcp" fw-open
+check "firewalld 加了端口" /bin/bash -c 'grep -qx "443/tcp" "$1" && grep -qx "3306/tcp" "$1"' _ "$FAKE/fw-ports"
+fresh rocky; echo firewalld >>"$FAKE/active"
+FIREWALL_PORTS=80/tcp FIREWALL_FROM="10.0.0.0/8 192.168.1.10" expect "限来源：走 rich rule" 0 "只让 10.0.0.0/8 192.168.1.10 访问" fw-open
+check "没有直接放行所有来源" hasnt "$FAKE/fw-ports" 80/tcp
+check "rich rule 两条都对" /bin/bash -c '[ "$(wc -l <"$1" | tr -d " ")" = 2 ] && grep -qF "source address=10.0.0.0/8 port port=80 protocol=tcp" "$1" && grep -qF "source address=192.168.1.10 port port=80 protocol=tcp" "$1"' _ "$FAKE/fw-rich"
+fresh ubuntu; touch "$FAKE/ufw-on"
+FIREWALL_SERVICES=mqtt FIREWALL_FROM=10.1.0.0/16 expect "ufw：限来源放行" 0 "只让 10.1.0.0/16 访问" fw-open
+check "ufw 的写法" /bin/bash -c 'grep -q "allow from 10.1.0.0/16 to any port 1883 proto tcp" "$1"' _ "$CALLS"
+FIREWALL_SERVICES=telnet expect "不认识的服务名：拒绝" 1 "不认识的预设服务" fw-open
+fresh rocky; echo firewalld >>"$FAKE/active"; printf '80/tcp\n443/tcp\n' >"$FAKE/fw-ports"
+FIREWALL_PORTS="80/tcp 443/tcp" expect "关闭端口" 0 "已在 firewalld 里移除" fw-close
+check "两个都移掉了（参数里写的都是要关的）" /bin/bash -c '! grep -qx "80/tcp" "$1" && ! grep -qx "443/tcp" "$1"' _ "$FAKE/fw-ports"
+fresh rocky; echo firewalld >>"$FAKE/active"; echo 80/tcp >"$FAKE/fw-ports"; echo "rule family=ipv4 source address=10.0.0.0/8 port port=80 protocol=tcp accept" >"$FAKE/fw-rich"
+expect "列出防火墙规则" 0 "限来源的规则：" fw-list
+check "端口和 rich rule 都列出来了" /bin/bash -c 'printf "%s" "$1" | grep -q "80/tcp" && printf "%s" "$1" | grep -q "source address=10.0.0.0/8"' _ "$OUT"
+
+echo "== SSH 选项（drop-in） =="
+fresh rocky; mkdir -p "$R/etc/ssh/sshd_config.d"
+export SSH_PERMIT_ROOT_LOGIN=prohibit-password SSH_MAX_AUTH_TRIES=3 SSH_CLIENT_ALIVE_INTERVAL=60 SSH_EXTRA=$'AllowUsers deploy\nX11Forwarding no'
+D="$R/etc/ssh/sshd_config.d/10-qimen.conf"
+expect "写 SSH 选项并生效" 0 "SSH 选项已生效" sshd
+check "内容对" /bin/bash -c 'grep -qx "PermitRootLogin prohibit-password" "$1" && grep -qx "MaxAuthTries 3" "$1" && grep -qx "ClientAliveInterval 60" "$1" && grep -qx "AllowUsers deploy" "$1" && grep -qx "X11Forwarding no" "$1"' _ "$D"
+check "先检查后重新加载了" /bin/bash -c 'grep -q "sshd -t" "$1" && grep -q "systemctl reload sshd" "$1"' _ "$CALLS"
+cp "$D" "$TMP/dropin.good"
+SSH_EXTRA="Port 2222" expect "自定义里写 Port：拒绝" 1 "不要写 Port" sshd
+SSH_EXTRA="Match User x" expect "自定义里写 Match：拒绝" 1 "Match / Include" sshd
+SSH_MAX_AUTH_TRIES=abc expect "要数字的地方填了字母：拒绝" 1 "要填数字" sshd
+SSH_EXTRA="BROKEN" expect "sshd 不接受：改回去" 1 "已经改回去了" sshd
+check "改回了好的那份" cmp -s "$D" "$TMP/dropin.good"
+unset SSH_PERMIT_ROOT_LOGIN SSH_MAX_AUTH_TRIES SSH_CLIENT_ALIVE_INTERVAL SSH_EXTRA
+expect "全部清空：删掉 drop-in、恢复默认" 0 "恢复默认" sshd
+check "文件删了" test ! -f "$D"
+
+echo "== Nginx 站点 =="
+fresh ubuntu
+export SITE_NAME=web SITE_DOMAIN=www.example.com SITE_TYPE=static SITE_ROOT=/srv/web SITE_PORT=80
+F="$R/etc/nginx/conf.d/web.conf"
+expect "生成静态站点" 0 "站点 web 已生效" nginx-site
+check "server_name / root / try_files" /bin/bash -c 'grep -q "server_name www.example.com;" "$1" && grep -q "root /srv/web;" "$1" && grep -q "try_files" "$1"' _ "$F"
+fresh ubuntu
+printf -- '-----BEGIN CERTIFICATE-----\nx\n-----END CERTIFICATE-----\n' >"$ST/upload/web.crt"
+printf -- '-----BEGIN PRIVATE KEY-----\nx\n-----END PRIVATE KEY-----\n' >"$ST/upload/web.key"
+SITE_NAME=web SITE_TYPE=proxy SITE_BACKEND=127.0.0.1:8080 SITE_TLS=true SITE_TLS_CERT=web.crt SITE_TLS_KEY=web.key expect "HTTPS 站点：跳转、证书、反代" 0 "HTTPS 端口 443" nginx-site
+check "配置内容对" /bin/bash -c 'grep -q "return 301 https://\$host\$request_uri;" "$1" && grep -q "ssl_certificate /etc/nginx/qimen-certs/web.crt;" "$1" && grep -q "proxy_pass http://127.0.0.1:8080;" "$1"' _ "$F"
+check "证书和私钥复制到 qimen-certs（证书 644、私钥 600）" /bin/bash -c '[ "$(stat -f %Lp "$1" 2>/dev/null || stat -c %a "$1")" = 644 ] && [ "$(stat -f %Lp "$2" 2>/dev/null || stat -c %a "$2")" = 600 ]' _ "$R/etc/nginx/qimen-certs/web.crt" "$R/etc/nginx/qimen-certs/web.key"
+SITE_NAME=p SITE_TYPE=proxy SITE_BACKEND= expect "反向代理没填后端：拒绝" 1 "要填后端地址" nginx-site
+SITE_NAME="../etc" expect "站点名字不合法：拒绝" 1 "只能用字母" nginx-site
+SITE_NAME=web SITE_TLS=true SITE_TLS_CERT=same.pem SITE_TLS_KEY=same.pem expect "证书和私钥同名：拒绝" 1 "文件名不能一样" nginx-site
+fresh ubuntu; echo "BROKEN" >"$R/etc/nginx/conf.d/broken.conf"
+SITE_NAME=web expect "Nginx 检查不过：改回去" 1 "已经改回去了" nginx-site
+check "站点文件没留下" test ! -f "$R/etc/nginx/conf.d/web.conf"
+unset SITE_NAME SITE_DOMAIN SITE_TYPE SITE_ROOT SITE_BACKEND SITE_PORT SITE_TLS SITE_TLS_CERT SITE_TLS_KEY
+
+echo "== swap =="
+fresh ubuntu
+export SWAP_SIZE=64M
+expect "建 64M swap" 0 "swap 已启用：64M" swap
+check "写进 fstab（带标记）" has "$R/etc/fstab" "# qimen-swap"
+check "文件权限 600" /bin/bash -c '[ "$(stat -f %Lp "$1" 2>/dev/null || stat -c %a "$1")" = 600 ]' _ "$R/swapfile_qimen"
+expect "再执行：大小没变，不动" 0 "已经是 64M" swap
+SWAP_SIZE=128M expect "改大小" 0 "swap 已启用：128M" swap
+SWAP_SIZE=0 expect "关掉" 0 "swap 已关闭" swap
+check "文件删了、fstab 里没有标记了" /bin/bash -c '[ ! -f "$1/swapfile_qimen" ] && ! grep -q qimen-swap "$1/etc/fstab"' _ "$R"
+SWAP_SIZE=32M expect "太小：拒绝" 1 "至少 64M" swap
+SWAP_SIZE=big expect "写法不对：拒绝" 1 "写法不对" swap
+
+echo "== 内核参数 / 资源上限 / hosts / 自定义脚本 =="
+fresh ubuntu
+SYSCTL_EXTRA=$'vm.swappiness=10\nnet.ipv4.tcp_tw_reuse=1' expect "写内核参数并当场生效" 0 "自定义内核参数已生效" sysctl-extra
+SY="$R/etc/sysctl.d/99-qimen-extra.conf"
+check "文件内容对" /bin/bash -c 'grep -qx "vm.swappiness=10" "$1" && grep -qx "net.ipv4.tcp_tw_reuse=1" "$1"' _ "$SY"
+check "调用了 sysctl -e -p" /bin/bash -c 'grep -q "sysctl -q -e -p" "$1"' _ "$CALLS"
+SYSCTL_EXTRA="vm.swappiness 10" expect "缺等号：拒绝，不留下坏文件" 1 "缺等号" sysctl-extra
+check "原来的文件没被写坏" has "$SY" "vm.swappiness=10"
+SYSCTL_EXTRA="" expect "清空：删掉文件" 0 "已清空" sysctl-extra
+check "文件删了" test ! -f "$SY"
+fresh ubuntu
+LIMITS_NOFILE=1048576 LIMITS_NPROC=65535 expect "写资源上限" 0 "资源上限已写入" limits
+LI="$R/etc/security/limits.d/99-qimen.conf"
+check "四行都在" /bin/bash -c 'grep -qx "\* soft nofile 1048576" "$1" && grep -qx "\* hard nofile 1048576" "$1" && grep -qx "\* soft nproc 65535" "$1" && grep -qx "\* hard nproc 65535" "$1"' _ "$LI"
+LIMITS_NOFILE="" LIMITS_NPROC="" expect "清空：恢复默认" 0 "已恢复默认" limits
+check "文件删了" test ! -f "$LI"
+fresh ubuntu; printf '127.0.0.1 localhost\n' >"$R/etc/hosts"
+HOSTS_EXTRA=$'10.0.0.11 db01 db01.internal\n10.0.0.12 db02' expect "写 hosts 段" 0 "自定义解析已写进" hosts-extra
+check "原有行还在、段里有两条" /bin/bash -c 'grep -qx "127.0.0.1 localhost" "$1" && grep -qx "10.0.0.11 db01 db01.internal" "$1" && grep -qx "# >>> qimen hosts" "$1"' _ "$R/etc/hosts"
+HOSTS_EXTRA=$'10.0.0.13 db03' expect "再写：整段替换" 0 "自定义解析已写进" hosts-extra
+check "旧的没了、新的在" /bin/bash -c '! grep -q db01 "$1" && grep -qx "10.0.0.13 db03" "$1" && grep -qx "127.0.0.1 localhost" "$1"' _ "$R/etc/hosts"
+HOSTS_EXTRA="badline" expect "写得不对：拒绝" 1 "每行「IP 名字" hosts-extra
+HOSTS_EXTRA="" expect "清空：段去掉了" 0 "已清空" hosts-extra
+check "段和内容都没了，原行还在" /bin/bash -c '! grep -q "qimen hosts" "$1" && ! grep -q db03 "$1" && grep -qx "127.0.0.1 localhost" "$1"' _ "$R/etc/hosts"
+fresh ubuntu
+CUSTOM_SCRIPT="touch $R/etc/custom-ran" expect "自定义脚本：跑" 0 "自定义脚本执行完毕" custom
+check "真的执行了" test -f "$R/etc/custom-ran"
+check "临时脚本删掉了" test ! -f "$ST/custom.sh"
+CUSTOM_SCRIPT="exit 3" expect "脚本失败：如实报出来" 1 "自定义脚本失败（退出码 3）" custom
+CUSTOM_SCRIPT="" expect "没填：拒绝" 1 "没有填要执行的脚本" custom
+
+echo "== 自定义软件源文件 =="
+fresh ubuntu
+printf 'deb http://mirror.example/x jammy main\n' >"$ST/upload/mine.list"
+REPO_FILE=mine.list expect "放自定义源、刷新索引" 0 "已放好自定义源" repo-file
+check "文件在 sources.list.d" /bin/bash -c 'grep -q "mirror.example/x" "$1"' _ "$R/etc/apt/sources.list.d/qimen-custom.list"
+REPO_FILE=mine.list REPO_FILE_NAME=my.list expect "按给定名字放" 0 "已放好" repo-file
+check "my.list 在" test -f "$R/etc/apt/sources.list.d/my.list"
+fresh ubuntu; printf 'x\n' >"$ST/upload/mine.list"
+FAKE_REFRESH_FAIL=1 REPO_FILE=mine.list expect "源用不了：删掉并说清楚" 1 "已经改回去了" repo-file
+check "没留下文件" test ! -f "$R/etc/apt/sources.list.d/qimen-custom.list"
+REPO_FILE="" expect "没选文件：不动" 0 "没有选自定义源文件" repo-file
+REPO_FILE_NAME="../x" REPO_FILE=mine.list expect "名字不合法：拒绝" 1 "只能用字母" repo-file
+
+echo "== 检查：新加的那几项 =="
+fresh rocky
+mkdir -p "$R/etc/docker"; printf '{"live-restore": true}\n' >"$R/etc/docker/daemon.json"
+expect "检查里列出 Qimen 写过的设置" 0 "== 系统设置（Qimen 写过的那几项） ==" check
+check "列出 daemon.json 的内容" /bin/bash -c 'printf "%s" "$1" | grep -q "live-restore"' _ "$OUT"
+fresh rocky
+expect "没有 daemon.json 时说明用的是默认设置" 0 "daemon.json：没有" check
+
 
 echo
 if [ "$failn" -eq 0 ]; then

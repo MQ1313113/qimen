@@ -23,6 +23,22 @@ options = ["keep", "aliyun", "tsinghua", "ustc"]
 hint = "keep = 不改；aliyun = 阿里云，tsinghua = 清华，ustc = 中科大。只会配 Ubuntu、Debian、CentOS 7 / 8、Rocky Linux、AlmaLinux；Rocky 没有清华源"
 
 [[param]]
+key = "REPO_FILE"
+label = "自定义软件源文件"
+group = "软件源"
+type = "file"
+hint = "更高阶：选一个源文件（Debian 系是 .list / .sources，CentOS 系是 .repo），会放到 sources.list.d / yum.repos.d 下并当场刷新索引；用不了会自动删掉 / 改回去。和上面的「软件源镜像」互不影响"
+
+[[param]]
+key = "REPO_FILE_NAME"
+label = "放到服务器上的名字"
+group = "软件源"
+type = "string"
+default = ""
+pattern = "[A-Za-z0-9._-]*"
+hint = "不填 = qimen-custom.list（Debian 系）/ qimen-custom.repo（CentOS 系）。要和自己已有的源文件区分开"
+
+[[param]]
 key = "TOOLS"
 label = "常用工具"
 group = "软件"
@@ -30,6 +46,15 @@ type = "string"
 default = "nano vim htop curl wget lrzsz unzip tar net-tools telnet rsync"
 pattern = "[A-Za-z0-9+._ -]*"
 hint = "空格分隔的软件包名。已经装了的不动"
+
+[[param]]
+key = "TOOLS_PRESETS"
+label = "工具组"
+group = "软件"
+type = "string"
+default = ""
+pattern = "((basic|troubleshoot|dev|ops)( +(basic|troubleshoot|dev|ops))*)?"
+hint = "空格分隔、可多选：basic = curl wget vim tar unzip zip rsync；troubleshoot = htop lsof tcpdump netcat telnet traceroute dnsutils；dev = git gcc g++ make autoconf automake libtool pkg-config file patch；ops = tmux screen jq ncdu iotop sysstat rsyslog。和下面的自定义列表合起来装（重复的只装一次）"
 
 [[param]]
 key = "EPEL"
@@ -59,11 +84,156 @@ pattern = "(https?://[A-Za-z0-9._/:-]+( +https?://[A-Za-z0-9._/:-]+)*)?"
 hint = "多个用空格分隔；只在服务器上还没有 /etc/docker/daemon.json 时写入"
 
 [[param]]
+key = "DOCKER_DATA_ROOT"
+label = "Docker 数据目录"
+group = "Docker"
+type = "string"
+default = ""
+pattern = "(/[A-Za-z0-9._/-]*)?"
+hint = "如 /data/docker（数据盘的大机器常用）。只对新装的 Docker 生效：已经装过 Docker 的服务器上会跳过并说明（改了的话现有镜像和容器会「看不见」）"
+
+[[param]]
+key = "DOCKER_LOG_MAX_SIZE"
+label = "容器日志单文件上限"
+group = "Docker"
+type = "string"
+default = ""
+pattern = "([0-9]+[kKmMgG])?"
+hint = "如 100m / 1g；不填 = 不限制（Docker 默认，日志会把磁盘吃满的常见原因）。和下一项一起用"
+
+[[param]]
+key = "DOCKER_LOG_MAX_FILE"
+label = "容器日志保留份数"
+group = "Docker"
+type = "string"
+default = ""
+pattern = "[0-9]*"
+hint = "如 3"
+
+[[param]]
+key = "DOCKER_ADDRESS_POOLS"
+label = "Docker 网络地址池"
+group = "Docker"
+type = "string"
+default = ""
+pattern = "([0-9]{1,3}(\\.[0-9]{1,3}){3}/[0-9]{1,2}/[0-9]{1,2}( +[0-9]{1,3}(\\.[0-9]{1,3}){3}/[0-9]{1,2}/[0-9]{1,2})*)?"
+hint = "写法「网段/掩码/每网大小」，如 172.30.0.0/16/24（可写多个、空格分隔）。Docker 给容器分地址时从这里取，避开公司内网正在用的网段"
+
+[[param]]
+key = "DOCKER_IPTABLES"
+label = "让 Docker 管 iptables"
+group = "Docker"
+type = "enum"
+default = "keep"
+options = ["keep", "true", "false"]
+hint = "一般别动。改成 false 之后 docker run -p 的端口映射不再由 Docker 写防火墙规则（要自己转发）"
+
+[[param]]
+key = "DOCKER_GROUP_USER"
+label = "加入 docker 组的用户"
+group = "Docker"
+type = "string"
+default = ""
+pattern = "([a-z_][a-z0-9_-]{0,31})?"
+hint = "填一个服务器上已存在的用户（如 deploy），把它加进 docker 组，之后不用 sudo 就能用 docker。重新登录后生效"
+
+[[param]]
+key = "COMPOSE_STANDALONE_URL"
+label = "Compose 独立版下载地址"
+group = "Docker"
+type = "string"
+default = ""
+pattern = "(https?://[A-Za-z0-9._/:#?=&+-]+)?"
+hint = "软件源里装不上 compose 插件时才会用到：从这个地址下载官方独立二进制，放进 Docker 的插件目录（docker compose 一样能用）。国内服务器不一定下得动，可以自己下载后手动放"
+
+[[param]]
 key = "NGINX_CONF"
 label = "Nginx 配置文件"
 group = "Nginx"
 type = "file"
 hint = "可不选（只安装）。选了就放到服务器的 /etc/nginx/conf.d/ 下，文件名要以 .conf 结尾，里面写 server { … } 这样的内容；Nginx 检查不通过会自动改回去"
+
+[[param]]
+key = "SITE_NAME"
+label = "站点名字"
+group = "Nginx"
+type = "string"
+default = ""
+pattern = "[A-Za-z0-9_-]*"
+hint = "「生成 Nginx 站点」用：生成 /etc/nginx/conf.d/<名字>.conf。不填 = 不做这一步"
+
+[[param]]
+key = "SITE_DOMAIN"
+label = "域名"
+group = "Nginx"
+type = "string"
+default = ""
+pattern = "[A-Za-z0-9._*-]*"
+hint = "如 www.example.com 或 *.example.com；不填 = 默认站点（_）"
+
+[[param]]
+key = "SITE_TYPE"
+label = "站点类型"
+group = "Nginx"
+type = "enum"
+default = "static"
+options = ["static", "proxy"]
+hint = "static = 静态文件；proxy = 反向代理到别的服务"
+
+[[param]]
+key = "SITE_ROOT"
+label = "网站目录（静态）"
+group = "Nginx"
+type = "string"
+default = "/usr/share/nginx/html"
+pattern = "/[A-Za-z0-9._/-]*"
+
+[[param]]
+key = "SITE_BACKEND"
+label = "后端地址（反向代理）"
+group = "Nginx"
+type = "string"
+default = ""
+pattern = "([A-Za-z0-9.:_-]*)"
+hint = "如 127.0.0.1:8080。Nginx 会把它作为 proxy_pass 的目标，并带上 Host / X-Forwarded-For 这些头"
+
+[[param]]
+key = "SITE_PORT"
+label = "HTTP 端口"
+group = "Nginx"
+type = "string"
+default = "80"
+pattern = "[0-9]*"
+
+[[param]]
+key = "SITE_TLS"
+label = "启用 HTTPS"
+group = "Nginx"
+type = "bool"
+default = "false"
+hint = "开了要把下面两个文件选上：站点用这张证书，HTTP 端口自动跳转到 HTTPS"
+
+[[param]]
+key = "SITE_TLS_CERT"
+label = "站点证书"
+group = "Nginx"
+type = "file"
+hint = "PEM 格式（可以是 fullchain）。文件复制到 /etc/nginx/qimen-certs/，名字跟站点走"
+
+[[param]]
+key = "SITE_TLS_KEY"
+label = "站点私钥"
+group = "Nginx"
+type = "file"
+hint = "不能带口令"
+
+[[param]]
+key = "SITE_HTTPS_PORT"
+label = "HTTPS 端口"
+group = "Nginx"
+type = "string"
+default = "443"
+pattern = "[0-9]*"
 
 [[param]]
 key = "FIREWALL_PORTS"
@@ -75,6 +245,23 @@ pattern = "([0-9]+(-[0-9]+)?(/(tcp|udp))?( +[0-9]+(-[0-9]+)?(/(tcp|udp))?)*)?"
 hint = "空格分隔，如 80 443/tcp 53/udp 8000-8010；不写协议就是 tcp。SSH 的端口不用写，打开防火墙时会自动放行"
 
 [[param]]
+key = "FIREWALL_SERVICES"
+label = "按服务放行"
+group = "防火墙"
+type = "string"
+default = ""
+pattern = "((http|https|ssh|sftp|mysql|mariadb|postgres|postgresql|redis|mqtt|mqtts|kafka|rabbitmq|dns|http-alt)( +(http|https|ssh|sftp|mysql|mariadb|postgres|postgresql|redis|mqtt|mqtts|kafka|rabbitmq|dns|http-alt))*)?"
+hint = "不用记端口号：http = 80、https = 443、mysql = 3306、postgres = 5432、redis = 6379、mqtt = 1883、mqtts = 8883、kafka = 9092、rabbitmq = 5672、dns = 53/udp、http-alt = 8080，ssh / sftp = 22。和上面的端口列表合起来放行"
+
+[[param]]
+key = "FIREWALL_FROM"
+label = "只允许这些来源"
+group = "防火墙"
+type = "string"
+default = ""
+hint = "填网段或地址（空格分隔，如 10.0.0.0/8 192.168.1.10）：上面的端口只让它们访问，其余来源进不来。不填 = 所有来源都能访问"
+
+[[param]]
 key = "SSH_PORT"
 label = "新的 SSH 端口"
 group = "SSH"
@@ -82,6 +269,66 @@ type = "int"
 min = 1
 max = 65535
 hint = "要改 SSH 端口时填。分两步做：先「SSH 加新端口」，在 Qimen 里把连接端口改成新的、确认连得上，再「关掉旧 SSH 端口」"
+
+[[param]]
+key = "SSH_PERMIT_ROOT_LOGIN"
+label = "root 登录"
+group = "SSH"
+type = "enum"
+default = "default"
+options = ["default", "prohibit-password", "no", "yes"]
+hint = "default = 不动；prohibit-password = 只允许 root 用密钥登录（推荐）；no = 不允许 root 登录；yes = 允许 root 用密码登录。写在 /etc/ssh/sshd_config.d/10-qimen.conf，先试过再生效，不通过自动改回去"
+
+[[param]]
+key = "SSH_MAX_AUTH_TRIES"
+label = "最多试几次认证"
+group = "SSH"
+type = "string"
+default = ""
+pattern = "[0-9]*"
+hint = "如 3。不填 = 不改"
+
+[[param]]
+key = "SSH_LOGIN_GRACE_TIME"
+label = "登录握手时限（秒）"
+group = "SSH"
+type = "string"
+default = ""
+pattern = "[0-9]*"
+
+[[param]]
+key = "SSH_CLIENT_ALIVE_INTERVAL"
+label = "空闲保活间隔（秒）"
+group = "SSH"
+type = "string"
+default = ""
+pattern = "[0-9]*"
+hint = "防止长时间不操作的连接被中间设备掐断；如 60。不填 = 不改"
+
+[[param]]
+key = "SSH_CLIENT_ALIVE_COUNT_MAX"
+label = "保活最多无回应次数"
+group = "SSH"
+type = "string"
+default = ""
+pattern = "[0-9]*"
+
+[[param]]
+key = "SSH_ALLOW_TCP_FORWARDING"
+label = "允许端口转发"
+group = "SSH"
+type = "enum"
+default = "default"
+options = ["default", "yes", "no"]
+hint = "default = 不动。Qimen 的 SSH 隧道（连数据库 / Redis 走隧道）需要 yes"
+
+[[param]]
+key = "SSH_EXTRA"
+label = "其它 SSH 选项"
+group = "SSH"
+type = "text"
+default = ""
+hint = "每行一条 sshd_config 写法，如 AllowUsers deploy git、X11Forwarding no。Port / Match / Include 不在这里写（端口用「SSH 加新端口」）。全部清空再执行 = 删掉 Qimen 写的这份配置、恢复默认"
 
 [[param]]
 key = "TZ_NAME"
@@ -100,6 +347,56 @@ type = "string"
 default = "ntp.aliyun.com ntp.tencent.com"
 pattern = "([A-Za-z0-9][A-Za-z0-9.-]*( +[A-Za-z0-9][A-Za-z0-9.-]*)*)?"
 hint = "空格分隔。留空 = 不改 chrony 的配置（用系统自带的对时服务器）；内网环境填自己的对时服务器"
+
+[[param]]
+key = "SWAP_SIZE"
+label = "swap 大小"
+group = "系统"
+type = "string"
+default = ""
+pattern = "(0|off|no|[0-9]+[MGmg]?)?"
+hint = "如 4G、512M；填 0 = 关掉 Qimen 建的 swap。不填 = 不动。已经有 swap 的机器不用先关（Qimen 自己的那个文件叫 /swapfile_qimen）"
+
+[[param]]
+key = "SYSCTL_EXTRA"
+label = "自定义内核参数"
+group = "系统"
+type = "text"
+default = ""
+hint = "每行一条 KEY=VALUE，如 vm.swappiness=10、net.ipv4.tcp_tw_reuse=1。写到 /etc/sysctl.d/99-qimen-extra.conf 并当场生效；写法不对当场报错"
+
+[[param]]
+key = "LIMITS_NOFILE"
+label = "文件句柄上限"
+group = "系统"
+type = "string"
+default = ""
+pattern = "[0-9]*"
+hint = "如 1048576（数据库、消息队列常见）。写到 /etc/security/limits.d/99-qimen.conf，重新登录后生效"
+
+[[param]]
+key = "LIMITS_NPROC"
+label = "进程数上限"
+group = "系统"
+type = "string"
+default = ""
+pattern = "[0-9]*"
+
+[[param]]
+key = "HOSTS_EXTRA"
+label = "自定义解析（hosts）"
+group = "系统"
+type = "text"
+default = ""
+hint = "每行「IP 名字…」，如 10.0.0.11 db01 db01.internal。写在 /etc/hosts 里 Qimen 自己的那一段，改完重新执行整段替换，不碰别人写的行"
+
+[[param]]
+key = "CUSTOM_SCRIPT"
+label = "自定义脚本"
+group = "自定义"
+type = "text"
+default = ""
+hint = "整段 bash 脚本，在每台服务器上以 root 运行（内容经标准输入送过去，不出现在进程列表里）。上面的功能都填不了自己的情况时用它；写多少行都行"
 
 # ---------------- 角色 ----------------
 
@@ -277,13 +574,120 @@ script = "remote/agent.sh"
 args = ["ssh-password-off"]
 timeout = 300
 
+[[step]]
+id = "repo-file-upload"
+label = "上传自定义软件源文件"
+action = "upload"
+file = "REPO_FILE"
+dest = "/var/lib/qimen/server/upload"
+timeout = 300
+
+[[step]]
+id = "repo-file"
+label = "放好自定义软件源"
+action = "run"
+script = "remote/agent.sh"
+args = ["repo-file"]
+timeout = 900
+
+[[step]]
+id = "fw-list"
+label = "列出防火墙规则（只看不改）"
+action = "run"
+script = "remote/agent.sh"
+args = ["fw-list"]
+timeout = 120
+
+[[step]]
+id = "fw-close"
+label = "防火墙关闭端口"
+mode = "serial"
+action = "run"
+script = "remote/agent.sh"
+args = ["fw-close"]
+timeout = 120
+
+[[step]]
+id = "sshd"
+label = "设置 SSH 选项"
+mode = "serial"
+action = "run"
+script = "remote/agent.sh"
+args = ["sshd"]
+timeout = 300
+
+[[step]]
+id = "site-cert-upload"
+label = "上传站点证书"
+action = "upload"
+file = "SITE_TLS_CERT"
+dest = "/var/lib/qimen/server/upload"
+timeout = 300
+
+[[step]]
+id = "site-key-upload"
+label = "上传站点私钥"
+action = "upload"
+file = "SITE_TLS_KEY"
+dest = "/var/lib/qimen/server/upload"
+timeout = 300
+
+[[step]]
+id = "nginx-site"
+label = "生成 Nginx 站点"
+action = "run"
+script = "remote/agent.sh"
+args = ["nginx-site"]
+timeout = 600
+
+[[step]]
+id = "swap"
+label = "设置 swap"
+action = "run"
+script = "remote/agent.sh"
+args = ["swap"]
+timeout = 600
+
+[[step]]
+id = "sysctl-extra"
+label = "写自定义内核参数"
+action = "run"
+script = "remote/agent.sh"
+args = ["sysctl-extra"]
+timeout = 120
+
+[[step]]
+id = "limits"
+label = "写资源上限"
+action = "run"
+script = "remote/agent.sh"
+args = ["limits"]
+timeout = 120
+
+[[step]]
+id = "hosts-extra"
+label = "写自定义解析"
+action = "run"
+script = "remote/agent.sh"
+args = ["hosts-extra"]
+timeout = 120
+
+[[step]]
+id = "custom"
+label = "运行自定义脚本"
+mode = "serial"
+action = "run"
+script = "remote/agent.sh"
+args = ["custom"]
+timeout = 1800
+
 # ---------------- 命令 ----------------
 
 [[command]]
 id = "check"
 label = "检查环境"
 steps = ["check"]
-hint = "只看不改：系统、常用工具、Docker、Nginx、防火墙、SSH 端口、网络"
+hint = "只看不改：系统、常用工具、Docker（含 daemon.json）、Nginx、防火墙（含限来源的规则）、SSH、Qimen 写过的系统设置、网络"
 
 [[command]]
 id = "repo"
@@ -296,13 +700,13 @@ confirm = "会把系统的软件源换成参数里选的国内镜像。改之前
 id = "tools"
 label = "安装常用工具"
 steps = ["tools"]
-hint = "安装参数里列的工具（nano、htop……），已经有的不动"
+hint = "安装选中的工具组和自定义列表里的工具，已经有的不动"
 
 [[command]]
 id = "docker"
 label = "安装 Docker"
 steps = ["docker"]
-hint = "安装 Docker 和 Compose 插件，设成开机启动。已经装了的不重装"
+hint = "安装 Docker 和 Compose 插件，设成开机启动；参数里的镜像加速、数据目录、日志轮转、地址池会写进 daemon.json（只在服务器上还没有这个文件时写），指定了用户就加进 docker 组。已经装了的不重装"
 
 [[command]]
 id = "nginx"
@@ -314,7 +718,7 @@ hint = "安装 Nginx 并设成开机启动；参数里选了配置文件就一�
 id = "fw-open"
 label = "防火墙放行端口"
 steps = ["fw-open"]
-hint = "防火墙开着时，放行参数里填的端口；没开就什么都不做"
+hint = "防火墙开着时，放行选中的服务 / 端口；填了「只允许这些来源」就只让它们访问。没开防火墙就什么都不做"
 
 [[command]]
 id = "fw-enable"
@@ -431,12 +835,11 @@ default = "root"
 required = true
 pattern = "[a-z_][a-z0-9_-]{0,31}"
 [[command.param]]
-key = "SSH_PUBKEY"
-label = "公钥"
-type = "string"
+key = "SSH_PUBKEYS"
+label = "公钥（一行一把，可以多把）"
+type = "text"
 required = true
-pattern = "(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)) +[A-Za-z0-9+/=]+( .*)?"
-hint = "公钥文件（.pub）里的那一行，如 ssh-ed25519 AAAA… 备注。不是私钥"
+hint = "公钥文件（.pub）里的那些行，如 ssh-ed25519 AAAA… 备注。不是私钥；一次可以贴多行，已经有的不重复加"
 
 [[command]]
 id = "ssh-password-off"
@@ -458,3 +861,69 @@ roles = ["host"]
 id = "cluster"
 label = "多台服务器"
 hint = "一批服务器一起准备：每条命令在每台上各做一遍。会影响连接的那几件事（防火墙、SSH 端口、IP）是一台一台做的，有一台出问题就停"
+
+[[command]]
+id = "repo-file"
+label = "放好自定义软件源"
+steps = ["repo-file-upload", "repo-file"]
+danger = true
+confirm = "会把选的文件放进服务器的软件源目录并当场刷新索引。刷新不了会自动删掉 / 改回去。确认继续？"
+hint = "参数里的「自定义软件源文件」没选就什么都不做"
+
+[[command]]
+id = "fw-list"
+label = "列出防火墙规则"
+steps = ["fw-list"]
+hint = "只看不改：放行的端口、服务、限来源的规则；firewalld 和 ufw 都认"
+
+[[command]]
+id = "fw-close"
+label = "防火墙关闭端口"
+steps = ["fw-close"]
+danger = true
+confirm = "会把「按服务放行 / 要放行的端口」从防火墙里移除。如果这些端口里有你连服务器或别的服务要用的，做完就可能连不上了。确认继续？"
+
+[[command]]
+id = "sshd"
+label = "设置 SSH 选项"
+steps = ["sshd"]
+danger = true
+confirm = "会按参数改 SSH 的常用选项（root 登录、认证次数、保活、端口转发、自定义选项），写在 /etc/ssh/sshd_config.d/10-qimen.conf，写完先用 sshd -t 检查、不通过自动改回去。注意「root 登录 = 不允许」之类的改动可能让现有的人登不进来。确认继续？"
+
+[[command]]
+id = "nginx-site"
+label = "生成 Nginx 站点"
+steps = ["site-cert-upload", "site-key-upload", "nginx-site"]
+hint = "按参数生成 /etc/nginx/conf.d/<站点名字>.conf；Nginx 检查不通过自动改回去。参数里选了 HTTPS 的证书和私钥会先传上去（文件复制到 /etc/nginx/qimen-certs/）"
+
+[[command]]
+id = "swap"
+label = "设置 swap"
+steps = ["swap"]
+hint = "按参数建 / 调整 / 关掉 Qimen 的 swap 文件（/swapfile_qimen），写进 /etc/fstab 开机自动挂上。填 0 = 关掉"
+
+[[command]]
+id = "sysctl-extra"
+label = "写自定义内核参数"
+steps = ["sysctl-extra"]
+hint = "把参数里的内核参数写到 /etc/sysctl.d/99-qimen-extra.conf 并当场生效；清空参数再执行 = 删掉这个文件"
+
+[[command]]
+id = "limits"
+label = "写资源上限"
+steps = ["limits"]
+hint = "把文件句柄 / 进程数上限写进 /etc/security/limits.d/99-qimen.conf（重新登录后生效）；清空参数再执行 = 删掉这个文件"
+
+[[command]]
+id = "hosts-extra"
+label = "写自定义解析"
+steps = ["hosts-extra"]
+hint = "把参数里的「IP 名字…」写进 /etc/hosts 里 Qimen 自己的那一段，整段替换，不碰别人写的行"
+
+[[command]]
+id = "custom"
+label = "运行自定义脚本"
+steps = ["custom"]
+danger = true
+confirm = "会在每台服务器上以 root 运行参数里写的脚本。脚本自己会做什么只有你清楚——确认这是你要跑的。确认继续？"
+hint = "参数里的「自定义脚本」是整段 bash；不填就什么都不做"

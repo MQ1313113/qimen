@@ -2,7 +2,7 @@
 
 装集群之前，先把一台刚拿到手的服务器备好。和别的包不一样：**每条命令是一件独立的事**，想做哪件点哪件，没有「安装」这样一条龙的命令。
 
-**状态：未经真机验证。** 节点脚本有离线测试（`cluster/tests/pack-server-scripts.sh`，系统命令全是假的），
+**状态：未经真机验证。**（「做厚」之后又扩了一批：工具组、Docker 的 daemon.json 选项、SSH 选项、Nginx 站点、swap、内核参数、limits、hosts、自定义源文件、自定义脚本。） 节点脚本有离线测试（`cluster/tests/pack-server-scripts.sh`，系统命令全是假的），
 但 apt / yum、firewalld / ufw、sshd、SELinux、NetworkManager、netplan 在真实 Linux 上的行为一次都没有跑过。
 尤其是「SSH 端口」「打开防火墙」「改成固定 IP」「禁止密码登录」这四件，第一次请在一台丢了也不心疼、能从控制台登录的机器上试。
 
@@ -12,10 +12,12 @@
 |---|---|---|
 | 检查环境 | 只看不改：系统、常用工具、Docker、Nginx、防火墙、SSH 端口、网络 | 先点它 |
 | 配置软件源 | 换成阿里云 / 清华 / 中科大镜像 | 先备份；换完当场刷新索引，刷不动自动改回去。只会配 Ubuntu、Debian、CentOS 7 / 8（用存档）、Rocky、AlmaLinux；别的系统如实说「不会配」，不动 |
-| 安装常用工具 | nano、vim、htop、curl、wget、lrzsz…（参数里可改） | 已有的不动；CentOS 系找不到时自动加 EPEL 源；装不上的列出来 |
-| 安装 Docker | Docker + Compose 插件，开机启动 | 已装的不重装；安装函数和 Redis 包里的一字不差 |
+| 安装常用工具 | 选工具组（basic / troubleshoot / dev / ops）再叠加自定义列表 | 一堆工具不用一个个记包名；和自定义列表合起来、重复的只装一次。已有的不动；CentOS 系找不到时自动加 EPEL 源；装不上的列出来 |
+| 安装 Docker | Docker + Compose 插件，开机启动；可配镜像加速、数据目录、日志轮转、网络地址池、iptables、加 docker 组、Compose 独立版下载地址 | 已装的不重装；daemon.json **只在服务器上还没有时**写（别人的不动），已装过 Docker 的机器上不改数据目录（会「看不见」现有镜像）。安装函数和 Redis 包里的一字不差 |
 | 安装 Nginx | 安装、开机启动；可带一份配置文件 | 配置放到 `/etc/nginx/conf.d/`，先 `nginx -t`，不通过自动改回去、Nginx 不受影响 |
-| 防火墙放行端口 | 防火墙开着时放行参数里的端口 | 没开就什么都不做 |
+| 生成 Nginx 站点 | 按参数直接生成一个站点：静态 / 反向代理，可选 HTTPS（你自己的证书） | 写到 `conf.d/<站点名字>.conf`，`nginx -t` 不通过自动改回去；证书复制到 `/etc/nginx/qimen-certs/`（私钥 600） |
+| 防火墙放行端口 | 防火墙开着时放行选中的服务（http / https / mysql…）和端口；可只让指定的网段 / 地址访问 | 没开就什么都不做。限来源时 firewalld 用 rich rule、ufw 用 `allow from` |
+| 防火墙关闭端口 / 列出规则 | 把服务 / 端口从防火墙里移除；列出当前放行的端口、服务和限来源的规则 | 关端口会影响能连什么，执行前要确认；列出只看不改 |
 | 打开防火墙 | CentOS 系 firewalld，Ubuntu / Debian ufw | 见下面「保护」 |
 | SSH 加新端口 / 关掉旧 SSH 端口 | 改 SSH 端口，分两步 | 见下面「保护」 |
 | 修改登录密码 | 改某个用户的密码 | 密码经标准输入交给 `chpasswd`，不进命令行、不进输出。Qimen 里保存的连接密码不会跟着变，要自己更新 |
@@ -23,8 +25,15 @@
 | 修改主机名 | 改主机名，并在 `/etc/hosts` 里加上自己 | 多台时在服务器表里各填各的 |
 | 设置时区 | 默认 Asia/Shanghai | 已经在运行的程序要重启后才按新时区算 |
 | 对时 | 安装 chrony、开机启动，对时服务器用参数里填的 | 原来的对时服务器注释掉（不删）；chrony 用新配置起不来就改回去；对时服务器留空 = 不改配置 |
-| 下发 SSH 公钥 | 把一把公钥加到某个用户的 `authorized_keys` | 已有的不重复加；会拦住误填的私钥 |
+| 设置 SSH 选项 | root 登录方式、最多试几次认证、握手时限、空闲保活、允许端口转发、任意 sshd 选项 | 写在 `/etc/ssh/sshd_config.d/10-qimen.conf`，先用 `sshd -t` 检查、不通过自动改回去；全部清空再执行 = 删掉这份配置、恢复默认 |
+| 下发 SSH 公钥 | 把一个或多个公钥加到某个用户的 `authorized_keys` | 一次可以贴多行；已有的不重复加；先整体检查，有一把不对就一把都不加；会拦住误填的私钥 |
 | 禁止密码登录 | SSH 只能用私钥登录 | 见下面「保护」 |
+| 设置 swap | 按参数建 / 调大调小 / 关掉 Qimen 的 swap 文件（`/swapfile_qimen`），写进 fstab | 大小受限检查（至少 64M）；关掉时连同 fstab 里 Qimen 写的那行一起清掉 |
+| 写自定义内核参数 | 每行一条 `KEY=VALUE` 写进 `/etc/sysctl.d/99-qimen-extra.conf` 并当场生效 | 先校验写法，不通过不动；清空再执行 = 删掉这个文件 |
+| 写资源上限 | 文件句柄 / 进程数上限写进 `/etc/security/limits.d/99-qimen.conf` | 重新登录后生效；清空再执行 = 删掉这个文件 |
+| 写自定义解析 | 每行「IP 名字…」写进 `/etc/hosts` 里 Qimen 自己的那一段 | 整段替换，不碰别人写的行 |
+| 放好自定义软件源 | 选一个源文件放进 `sources.list.d` / `yum.repos.d` 并刷新索引 | 刷不动自动删掉 / 改回去；文件名可指定 |
+| 运行自定义脚本 | 参数里写的整段 bash，在每台服务器上以 root 跑 | 内容经标准输入送过去，不出现在进程列表里；失败如实报退出码；要点确认 |
 
 ## 四件会把人关在外面的事是怎么保护的
 
@@ -57,8 +66,9 @@ CentOS 系上有容器在运行时拒绝（firewalld 启动会清掉 Docker 的�
 
 ## 还没做的
 
-- 关 swap、创建普通用户 / 配 sudo、禁止 root 登录
-- 软件源：openEuler、麒麟、龙蜥、CentOS Stream 不会配；离线环境（自建源）没有专门支持
-- Nginx 只管 `conf.d` 里的一个文件，不管证书、不管 `nginx.conf` 本身
+- 创建普通用户 / 配 sudo、改 sudo 授权
+- 软件源：openEuler、麒麟、龙蜥、CentOS Stream 不会配；离线环境（自建源）没有专门支持（可以自己拿「自定义软件源文件」放进去）
+- Nginx：生成的是单个 server 块，不管 `nginx.conf` 本身；没有「列出 / 删除 Qimen 生成的站点」
 - 固定 IP：不支持老式的 ifcfg（没有 NetworkManager）和 ifupdown；只管 IPv4
 - 离线安装（服务器不能上网时装工具 / Docker / Nginx）
+- swap 只建一个 Qimen 自己的文件；不会去调系统已有的 swap 分区

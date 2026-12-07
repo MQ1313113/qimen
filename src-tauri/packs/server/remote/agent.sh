@@ -20,6 +20,16 @@
 #   timesync         装 chrony 对时
 #   ssh-key          给一个用户加一把 SSH 公钥
 #   ssh-password-off 禁止密码登录（只有 Qimen 这次不是靠密码进来的才肯做）
+#   custom           运行自定义脚本
+#   repo-file        放一个自定义的软件源文件
+#   fw-list          列出防火墙规则（只读）
+#   fw-close         把端口从防火墙里移除
+#   sshd             写 SSH 常用选项（drop-in 文件）
+#   nginx-site       按参数生成一个 Nginx 站点
+#   swap             设置 / 关闭 swap
+#   sysctl-extra     写自定义内核参数
+#   limits           写资源上限（limits）
+#   hosts-extra      写自定义解析（/etc/hosts）
 #
 # 会把人锁在外面的三件事（SSH 端口、防火墙、IP）各有各的保护，见各段开头的说明。
 # 整个脚本没有在真实的 Linux 服务器上跑过。
@@ -97,6 +107,7 @@ pkg_name() {
 }
 
 is_uint() { case "${1:-}" in '' | *[!0-9]*) return 1 ;; *) return 0 ;; esac; }
+is_yes() { case "${1:-}" in yes | y | true | 1) return 0 ;; esac; return 1; }
 is_port() { is_uint "$1" && [ "$1" -ge 1 ] && [ "$1" -le 65535 ]; }
 is_ipv4() {
   local a b c d rest
@@ -214,20 +225,70 @@ EOF
   fi
 }
 
+# ======== 原样部分结束 ========
 
 # daemon.json 只在不存在（或为空）时写入；已存在则保持不变（可能由用户或同机其他集群工具维护）。
-DAEMON_JSON=/etc/docker/daemon.json
+# 内容 = 镜像加速 + live-restore，再加上参数里填的：数据目录、日志轮转、地址池、iptables 开关。
+DAEMON_JSON=$R/etc/docker/daemon.json
+# 把参数整理成 daemon.json 里的几项；写法不对当场报错
+daemon_json_parts() {
+  local parts="" pools="" p base rest mask size opts="" now
+  if [ -n "${REGISTRY_MIRROR:-}" ]; then
+    parts=$(printf '"registry-mirrors": [%s]' "$(printf '"%s", ' $REGISTRY_MIRROR | sed 's/, $//')")
+  fi
+  parts="$parts${parts:+, }\"live-restore\": true"
+  case "${DAEMON_DATA_ROOT:-}" in
+    '') ;;
+    /?*)
+      case "$DAEMON_DATA_ROOT" in *[!A-Za-z0-9._/-]*) die "「Docker 数据目录」写法不对：${DAEMON_DATA_ROOT}" ;; esac
+      parts="$parts, \"data-root\": \"$DAEMON_DATA_ROOT\""
+      ;;
+    *) die "「Docker 数据目录」要是绝对路径（如 /data/docker）：${DAEMON_DATA_ROOT}" ;;
+  esac
+  if [ -n "${DOCKER_LOG_MAX_SIZE:-}" ] || [ -n "${DOCKER_LOG_MAX_FILE:-}" ]; then
+    case "${DOCKER_LOG_MAX_SIZE:-}" in
+      '') ;;
+      *[!0-9kKmMgG]*) die "日志大小写成 100m / 1g 这样：${DOCKER_LOG_MAX_SIZE}" ;;
+      *) case "$DOCKER_LOG_MAX_SIZE" in [0-9]*[kKmMgG]) ;; *) die "日志大小写到单位（如 100m）：${DOCKER_LOG_MAX_SIZE}" ;; esac
+         opts="\"max-size\": \"$DOCKER_LOG_MAX_SIZE\"" ;;
+    esac
+    case "${DOCKER_LOG_MAX_FILE:-}" in
+      '') ;;
+      *[!0-9]*) die "日志保留份数要填数字：${DOCKER_LOG_MAX_FILE}" ;;
+      *) opts="$opts${opts:+, }\"max-file\": \"$DOCKER_LOG_MAX_FILE\"" ;;
+    esac
+    parts="$parts, \"log-driver\": \"json-file\", \"log-opts\": {$opts}"
+  fi
+  for p in ${DOCKER_ADDRESS_POOLS:-}; do
+    case "$p" in */*/*) ;; *) die "地址池写成「网段/掩码/每网大小」，如 172.30.0.0/16/24：${p}" ;; esac
+    base=${p%/*/*}
+    rest=${p#*/}
+    mask=${rest%%/*}
+    size=${rest#*/}
+    is_ipv4 "$base" || die "地址池的网段不对：${p}"
+    is_uint "$mask" && [ "$mask" -ge 8 ] && [ "$mask" -le 30 ] || die "地址池的掩码要在 8～30 之间：${p}"
+    is_uint "$size" && [ "$size" -ge "$mask" ] && [ "$size" -le 30 ] || die "地址池的每网掩码不对（要不小于网段掩码、不大于 30）：${p}"
+    pools="$pools${pools:+, }{\"base\": \"$base/$mask\", \"size\": $size}"
+  done
+  if [ -n "$pools" ]; then parts="$parts, \"default-address-pools\": [$pools]"; fi
+  case "${DOCKER_IPTABLES:-keep}" in
+    keep) ;;
+    true | false) parts="$parts, \"iptables\": $DOCKER_IPTABLES" ;;
+    *) die "「管理 iptables」只能是 默认 / 开 / 关（现在是「${DOCKER_IPTABLES}」）" ;;
+  esac
+  printf '%s' "$parts"
+}
+
 write_daemon_json() {
-  local mirrors
+  local parts
   daemon_json_changed=0
-  [ -n "$REGISTRY_MIRROR" ] || return 0
+  parts=$(daemon_json_parts) || exit 1
   if [ -s "$DAEMON_JSON" ]; then
-    echo "提示: $DAEMON_JSON 已存在，未改动镜像加速配置"
+    echo "提示: $DAEMON_JSON 已存在（可能是别的工具写的），没有改动；参数里的 Docker 选项这次没有写进去"
     return 0
   fi
   mkdir -p "$(dirname "$DAEMON_JSON")"
-  mirrors=$(printf '"%s",' $REGISTRY_MIRROR); mirrors=${mirrors%,}
-  printf '{\n  "registry-mirrors": [%s],\n  "live-restore": true\n}\n' "$mirrors" >"$DAEMON_JSON"
+  printf '{\n  %s\n}\n' "$parts" >"$DAEMON_JSON"
   daemon_json_changed=1
   echo "已写入 $DAEMON_JSON"
 }
@@ -246,13 +307,22 @@ docker_mirrors_active() {
 }
 
 # 让运行中的 Docker 用上刚写入的 daemon.json（不处理的话镜像加速要等下次重启 Docker 才生效，随后的拉镜像就会失败或很慢）。
-# 本工具只写 registry-mirrors 和 live-restore，这两项 Docker 都支持热加载（systemctl reload，即给 dockerd 发 SIGHUP），
+# 镜像加速、live-restore、日志轮转、地址池、iptables 这几项 Docker 都支持热加载（systemctl reload，即给 dockerd 发 SIGHUP），
 # 所以先 reload：守护进程不重启，本机已有的容器（可能属于别的集群）不受影响。
-# reload 之后核对镜像加速是否真的生效；没生效（Docker 太老、单元文件不支持 reload）才退回重启。
+# 数据目录必须重启才生效；reload 之后核对了镜像加速还是没生效（Docker 太老、单元文件不支持 reload），也退回重启。
 # 注意那一次重启时 live-restore 还没生效，本机其他容器会跟着重启一次。
 apply_daemon_json() {
   local i
+  if [ -n "${DAEMON_DATA_ROOT:-}" ]; then
+    echo "改了 Docker 数据目录，必须重启 Docker 才生效（本机其他容器会随之重启一次）"
+    systemctl restart docker
+    return 0
+  fi
   if systemctl reload docker 2>/dev/null; then
+    if [ -z "${REGISTRY_MIRROR:-}" ]; then
+      echo "已让 Docker 重新加载 daemon.json（未重启，运行中的容器不受影响）"
+      return 0
+    fi
     for i in 1 2 3 4 5; do
       if docker_mirrors_active; then
         echo "已让 Docker 重新加载 daemon.json（未重启，运行中的容器不受影响）"
@@ -274,8 +344,6 @@ ensure_docker_running() {
     apply_daemon_json
   fi
 }
-
-# ======== 原样部分结束 ========
 
 # ---------------------------------------------------------------- 检查（只看不改）
 do_check() {
@@ -300,12 +368,16 @@ do_check() {
     note ""
     note "== 常用工具 =="
     have=""; miss=""
-    for t in ${TOOLS:-}; do
-      pkg=$(pkg_name "$t")
-      if pkg_has "$pkg"; then have="$have $t"; else miss="$miss $t"; fi
-    done
-    note "已装：${have:- 无}"
-    note "没装：${miss:- 无}"
+    if list=$(tools_all) && [ -n "$list" ]; then
+      for t in $list; do
+        pkg=$(pkg_name "$t")
+        if pkg_has "$pkg"; then have="$have $t"; else miss="$miss $t"; fi
+      done
+      note "已装：${have:- 无}"
+      note "没装：${miss:- 无}"
+    else
+      note "参数里没有选工具组、也没有填工具"
+    fi
   fi
 
   note ""
@@ -313,6 +385,14 @@ do_check() {
   if command -v docker >/dev/null 2>&1; then
     note "Docker：$(docker version --format '{{.Server.Version}}' 2>/dev/null || echo '装了，但服务没在运行')"
     note "Compose 插件：$(docker compose version --short 2>/dev/null || echo 没装)"
+    t=$(docker info --format '{{.DockerRootDir}}' 2>/dev/null || echo "")
+    if [ -n "$t" ]; then note "数据目录：${t}"; fi
+    if [ -s "$DAEMON_JSON" ]; then
+      note "/etc/docker/daemon.json："
+      sed 's/^/  /' "$DAEMON_JSON" | head -n 20
+    else
+      note "/etc/docker/daemon.json：没有（用的是 Docker 默认设置）"
+    fi
   else
     note "没装"
   fi
@@ -330,7 +410,14 @@ do_check() {
   note "== 防火墙 =="
   kind=$(fw_kind)
   case "$kind" in
-    firewalld) note "firewalld 在运行，已放行的端口：$(firewall-cmd --list-ports 2>/dev/null || echo 查不出来)　服务：$(firewall-cmd --list-services 2>/dev/null || echo 查不出来)" ;;
+    firewalld)
+      note "firewalld 在运行，已放行的端口：$(firewall-cmd --list-ports 2>/dev/null || echo 查不出来)　服务：$(firewall-cmd --list-services 2>/dev/null || echo 查不出来)"
+      from=$(firewall-cmd --permanent --list-rich-rules 2>/dev/null || echo "")
+      if [ -n "$from" ]; then
+        note "限来源的规则（$(printf '%s\n' "$from" | grep -c . ) 条）："
+        printf '%s\n' "$from" | sed 's/^/  /' | head -n 20
+      fi
+      ;;
     ufw) note "ufw 在运行"; ufw status 2>/dev/null | sed -n '4,40p' ;;
     none) note "没在运行（firewalld 和 ufw 都没开）" ;;
   esac
@@ -341,6 +428,33 @@ do_check() {
   if ports=$(sshd_ports); then note "SSH 端口：${ports}"; else note "!! 查不出 SSH 端口（sshd -T 执行不了）"; fi
   if [ -n "${QIMEN_NODE_SSH_PORT:-}" ]; then note "Qimen 是从端口 ${QIMEN_NODE_SSH_PORT} 连进来的"; fi
   note "密码登录：$(ssh_pwauth_of "$SSHD_CONFIG" | sed 's/^yes$/允许/;s/^no$/不允许（只能用私钥）/' | grep . || echo 查不出来)"
+
+  note ""
+  note "== 系统设置（Qimen 写过的那几项） =="
+  if swapon -s 2>/dev/null | grep -q . || { [ -r "$R/proc/swaps" ] && grep -q . "$R/proc/swaps"; }; then
+    note "swap：已启用"
+    swapon -s 2>/dev/null | sed -n '2,10p' | sed 's/^/  /' || true
+  else
+    note "swap：没有"
+  fi
+  if [ -f "$R/etc/security/limits.d/99-qimen.conf" ]; then
+    note "资源上限（/etc/security/limits.d/99-qimen.conf）："
+    grep -v '^#' "$R/etc/security/limits.d/99-qimen.conf" | grep . | sed 's/^/  /'
+  fi
+  if [ -f "$R/etc/sysctl.d/99-qimen-extra.conf" ]; then
+    note "自定义内核参数（/etc/sysctl.d/99-qimen-extra.conf）：$(grep -vc '^#\|^$' "$R/etc/sysctl.d/99-qimen-extra.conf" 2>/dev/null || echo 0) 条"
+  fi
+  if [ -f "$R/etc/ssh/sshd_config.d/10-qimen.conf" ]; then
+    note "SSH 选项（/etc/ssh/sshd_config.d/10-qimen.conf）："
+    grep -v '^#' "$R/etc/ssh/sshd_config.d/10-qimen.conf" | grep . | sed 's/^/  /'
+  fi
+  if [ -f "$R/etc/hosts" ] && grep -q '# >>> qimen hosts' "$R/etc/hosts"; then
+    note "自定义 hosts（/etc/hosts 里的 qimen 段）："
+    awk '/^# >>> qimen hosts/ { on = 1; next } /^# <<< qimen hosts/ { on = 0 } on' "$R/etc/hosts" | sed 's/^/  /'
+  fi
+  if [ -d "$R/etc/nginx/qimen-certs" ] && [ -n "$(ls -A "$R/etc/nginx/qimen-certs" 2>/dev/null)" ]; then
+    note "Nginx 站点证书：$(ls "$R/etc/nginx/qimen-certs" 2>/dev/null | tr '\n' ' ')"
+  fi
 
   note ""
   note "== 网络 =="
@@ -446,16 +560,42 @@ do_repo() {
 }
 
 # ---------------------------------------------------------------- 常用工具
+# 预设的工具组；可以和参数里自定义的 TOOLS 一起用（重复的只装一次）
+tools_preset_list() {
+  case "$1" in
+    basic) echo "curl wget vim tar unzip zip rsync" ;;
+    troubleshoot) echo "htop lsof tcpdump netcat telnet traceroute dnsutils" ;;
+    dev) echo "git gcc g++ make autoconf automake libtool pkg-config file patch" ;;
+    ops) echo "tmux screen jq ncdu iotop sysstat rsyslog" ;;
+    *) return 1 ;;
+  esac
+}
+# 预设 + 自定义，去重，每行一个工具名
+tools_all() {
+  local p t list=""
+  for p in ${TOOLS_PRESETS:-}; do
+    t=$(tools_preset_list "$p") || die "不认识的工具组「${p}」（可用：basic、troubleshoot、dev、ops）"
+    list="$list
+$t"
+  done
+  if [ -n "${TOOLS:-}" ]; then
+    list="$list
+$(printf '%s\n' $TOOLS)"
+  fi
+  # 不引号：让每行的空格也拆开，预设和自定义之间才比得出重复
+  printf '%s\n' $list | awk 'NF && !seen[$0]++'
+}
 do_tools() {
   need_family
-  local t pkg added="" had="" bad="" epel_tried=0
-  [ -n "${TOOLS:-}" ] || { note "参数里没有填要装的工具"; return 0; }
-  for t in $TOOLS; do
+  local t pkg added="" had="" bad="" epel_tried=0 list
+  list=$(tools_all)
+  if [ -z "$list" ]; then note "参数里没有选工具组、也没有填要装的工具"; return 0; fi
+  for t in $list; do
     case "$t" in [A-Za-z0-9]*) ;; *) die "工具名「${t}」不对" ;; esac
     case "$t" in *[!A-Za-z0-9+._-]*) die "工具名「${t}」不对" ;; esac
   done
   pkg_refresh || die "软件源用不了（刷新索引失败）。这台服务器能上网吗？国内的服务器可以先点「配置软件源」"
-  for t in $TOOLS; do
+  for t in $list; do
     pkg=$(pkg_name "$t")
     if pkg_has "$pkg"; then
       had="$had $t"
@@ -480,21 +620,70 @@ do_tools() {
 # ---------------------------------------------------------------- Docker
 do_docker() {
   need_family
+  local had=0 now compose_url=${COMPOSE_STANDALONE_URL:-} u
   DOCKER_REPO=${DOCKER_REPO:-https://mirrors.aliyun.com/docker-ce}
   REGISTRY_MIRROR=${REGISTRY_MIRROR:-}
   if command -v docker >/dev/null 2>&1; then
+    had=1
     note "Docker 已经装了，不重装"
   else
     note "安装 Docker（源：${DOCKER_REPO}）…"
     install_docker || die "Docker 没装上"
   fi
+  # 数据目录：已经装过 Docker 的机器上改它 = 现有镜像和容器「看不见」了（数据还在旧目录），只在新装的机器上设
+  DAEMON_DATA_ROOT=""
+  if [ -n "${DOCKER_DATA_ROOT:-}" ]; then
+    if [ "$had" = 1 ]; then
+      now=$(docker info --format '{{.DockerRootDir}}' 2>/dev/null || echo /var/lib/docker)
+      if [ "${now%/}" != "${DOCKER_DATA_ROOT%/}" ]; then
+        note "!! 这台服务器原来就装过 Docker，数据目录现在是 ${now}；没有改成 ${DOCKER_DATA_ROOT}（直接改的话现有镜像和容器会「消失」，数据还留在旧目录里）。要换目录请先停 Docker、把数据搬过去，再自己改 daemon.json"
+      else
+        DAEMON_DATA_ROOT=$DOCKER_DATA_ROOT
+      fi
+    else
+      DAEMON_DATA_ROOT=$DOCKER_DATA_ROOT
+    fi
+  fi
   write_daemon_json
   ensure_docker_running
-  note "Docker：$(docker version --format '{{.Server.Version}}')"
+  note "Docker：$(docker version --format '{{.Server.Version}}' 2>/dev/null || echo 装了，但服务没在运行)"
   if ! docker compose version >/dev/null 2>&1; then
     if pkg_install docker-compose-plugin >/dev/null 2>&1; then :; else note "!! Compose 插件没装上（Qimen 的集群部署要用它）"; fi
   fi
-  if docker compose version >/dev/null 2>&1; then note "Compose 插件：$(docker compose version --short 2>/dev/null)"; fi
+  if ! docker compose version >/dev/null 2>&1; then
+    # 装不上的时候（源里没有包）：把官方独立二进制放进 Docker 找插件的目录，`docker compose` 一样能用
+    if [ -z "$compose_url" ]; then
+      note "!! Compose 用不了。可以在参数里填「Compose 独立版下载地址」，或者自己装 docker-compose-plugin"
+    else
+      case "$compose_url" in
+        https://* | http://*) ;;
+        *) die "「Compose 独立版下载地址」要是 http(s) 开头的网址：${compose_url}" ;;
+      esac
+      u=$R/usr/local/lib/docker/cli-plugins
+      mkdir -p "$u"
+      note "下载 Compose 独立版（${compose_url}）…"
+      if curl -fsSL --connect-timeout 20 --max-time 300 -o "$u/docker-compose.qimen-new" "$compose_url"; then
+        chmod 755 "$u/docker-compose.qimen-new"
+        mv -f "$u/docker-compose.qimen-new" "$u/docker-compose"
+        note "已放到 $u/docker-compose（docker compose 就能用了）"
+      else
+        rm -f "$u/docker-compose.qimen-new"
+        note "!! Compose 独立版没下载下来（这台服务器上不了这个地址？）。可以离线下载后自己放到 $u/docker-compose"
+      fi
+    fi
+  fi
+  if docker compose version >/dev/null 2>&1; then note "Compose 插件：$(docker compose version --short 2>/dev/null || echo 可用)"; fi
+  if [ -n "${DOCKER_GROUP_USER:-}" ]; then
+    u=$DOCKER_GROUP_USER
+    case "$u" in '' | [!a-z_]* | *[!a-z0-9_-]*) die "「加入 docker 组的用户」写法不对：${u}" ;; esac
+    id "$u" >/dev/null 2>&1 || die "这台服务器上没有用户 ${u}，没有往 docker 组里加"
+    if id -nG "$u" 2>/dev/null | tr ' ' '\n' | grep -qx docker; then
+      note "用户 ${u} 已经在 docker 组里"
+    else
+      usermod -aG docker "$u" || die "把 ${u} 加进 docker 组失败"
+      note "已把 ${u} 加进 docker 组（重新登录后生效）"
+    fi
+  fi
 }
 
 # ---------------------------------------------------------------- Nginx
@@ -556,16 +745,22 @@ do_nginx() {
 
 # ---------------------------------------------------------------- 防火墙
 do_fw_open() {
-  local kind list
-  list=$(fw_ports "${FIREWALL_PORTS:-}")
-  [ -n "$list" ] || { note "参数里没有填要放行的端口"; return 0; }
+  local kind list from
+  list=$(fw_wanted)
+  [ -n "$list" ] || { note "参数里没有选要放行的服务、也没有填端口"; return 0; }
   kind=$(fw_kind)
   if [ "$kind" = none ]; then
     note "防火墙没在运行（firewalld 和 ufw 都没开），端口本来就是通的，没有动"
     return 0
   fi
-  fw_allow "$kind" "$list"
-  note "已在 ${kind} 里放行：$(echo "$list" | tr '\n' ' ')"
+  from=${FIREWALL_FROM:-}
+  if [ -n "$from" ]; then
+    for from in $from; do fw_allow_from "$kind" "$from" "$list"; done
+    note "已在 ${kind} 里放行（只让 ${FIREWALL_FROM} 访问）：$(echo "$list" | tr '\n' ' ')"
+  else
+    fw_allow "$kind" "$list"
+    note "已在 ${kind} 里放行（所有来源）：$(echo "$list" | tr '\n' ' ')"
+  fi
 }
 
 # 打开防火墙。保护：先把 SSH 现在用的端口放行，再打开；查不出 SSH 端口就不开。
@@ -1056,37 +1251,62 @@ user_home() {
   echo "$R$h"
 }
 do_ssh_key() {
-  local u=${TARGET_USER:-root} key=${SSH_PUBKEY:-} kind b64 rest home dir f
+  local u=${TARGET_USER:-root} keys=${SSH_PUBKEYS:-} home dir f line kind b64 rest n=0
   case "$u" in '' | [!a-z_]* | *[!a-z0-9_-]*) die "用户名「${u}」不对" ;; esac
   id "$u" >/dev/null 2>&1 || die "这台服务器上没有用户 ${u}。没有动"
-  case "$key" in *"
-"*) die "公钥只能是一行。没有动" ;; esac
-  read -r kind b64 rest <<EOF_KEY
-$key
+  [ -n "$keys" ] || [ -z "${SSH_PUBKEY:-}" ] || keys=$SSH_PUBKEY
+  [ -n "$keys" ] || die "没有填公钥。没有动"
+  # 先把每一行都校验一遍，有一把不对就一把都不加
+  while IFS= read -r line; do
+    line=$(printf '%s' "$line" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+    [ -n "$line" ] || continue
+    case "$line" in \#*) continue ;; esac
+    read -r kind b64 rest <<EOF_KEY
+$line
 EOF_KEY
-  case "$kind" in
-    ssh-ed25519 | ssh-rsa | ecdsa-sha2-nistp256 | ecdsa-sha2-nistp384 | ecdsa-sha2-nistp521) ;;
-    *) die "这不像一把 SSH 公钥（应该以 ssh-ed25519、ssh-rsa 或 ecdsa-sha2-… 开头）。注意要填的是公钥（.pub 文件的内容），不是私钥。没有动" ;;
-  esac
-  case "$b64" in '' | *[!A-Za-z0-9+/=]*) die "公钥的内容不对（第二段应该是一长串字母数字）。没有动" ;; esac
-  case "$b64" in AAAA*) ;; *) die "公钥的内容不对（第二段应该以 AAAA 开头）。没有动" ;; esac
+    case "$kind" in
+      ssh-ed25519 | ssh-rsa | ecdsa-sha2-nistp256 | ecdsa-sha2-nistp384 | ecdsa-sha2-nistp521) ;;
+      *) die "第 $((${n:-0} + 1)) 把公钥开头不认识（应该以 ssh-ed25519、ssh-rsa 或 ecdsa-sha2-… 开头）：${kind}。注意要填的是公钥（.pub 文件的内容），不是私钥。没有动" ;;
+    esac
+    case "$b64" in '' | *[!A-Za-z0-9+/=]*) die "公钥的内容不对（第二段应该是一长串字母数字）。没有动" ;; esac
+    case "$b64" in AAAA*) ;; *) die "公钥的内容不对（第二段应该以 AAAA 开头）。没有动" ;; esac
+    n=$((n + 1))
+  done <<EOF_KEYS
+$keys
+EOF_KEYS
   home=$(user_home "$u") || die "查不出用户 ${u} 的主目录。没有动"
   dir=$home/.ssh
   f=$dir/authorized_keys
-  if [ -f "$f" ] && grep -qF -- "$kind $b64" "$f"; then
-    note "用户 ${u} 已经有这把公钥了，没有动"
-    return 0
-  fi
   mkdir -p "$dir"
   chmod 700 "$dir"
-  # 文件末尾没有换行时先补一个，免得和上一把钥匙连成一行
-  if [ -s "$f" ] && [ -n "$(tail -c 1 "$f")" ]; then echo >>"$f"; fi
-  printf '%s\n' "$kind $b64${rest:+ $rest}" >>"$f"
-  chmod 600 "$f"
-  chown -R "$u" "$dir" 2>/dev/null || chown "$u" "$dir" "$f" || die "改不了 ${dir} 的属主"
-  if command -v restorecon >/dev/null 2>&1; then restorecon -R "$dir" >/dev/null 2>&1 || true; fi
-  note "已把公钥加给用户 ${u}（${f#"$R"}）"
-  note "接下来：在 Qimen 里把这台服务器的连接改成用对应的私钥登录，连一次看通不通"
+  n=0
+  while IFS= read -r line; do
+    line=$(printf '%s' "$line" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+    [ -n "$line" ] || continue
+    case "$line" in \#*) continue ;; esac
+    read -r kind b64 rest <<EOF_KEY
+$line
+EOF_KEY
+    if [ -f "$f" ] && grep -qF -- "$kind $b64" "$f"; then
+      note "用户 ${u} 已经有这把公钥了（⋯$(printf '%s' "$b64" | cut -c1-16)…），跳过"
+      continue
+    fi
+    # 文件末尾没有换行时先补一个，免得和上一把钥匙连成一行
+    if [ -s "$f" ] && [ -n "$(tail -c 1 "$f")" ]; then echo >>"$f"; fi
+    printf '%s\n' "$kind $b64${rest:+ $rest}" >>"$f"
+    n=$((n + 1))
+  done <<EOF_KEYS
+$keys
+EOF_KEYS
+  if [ "$n" -gt 0 ]; then
+    chmod 600 "$f"
+    chown -R "$u" "$dir" 2>/dev/null || chown "$u" "$dir" "$f" || die "改不了 ${dir} 的属主"
+    if command -v restorecon >/dev/null 2>&1; then restorecon -R "$dir" >/dev/null 2>&1 || true; fi
+    note "已把 ${n} 把公钥加给用户 ${u}（${f#"$R"}）"
+    note "接下来：在 Qimen 里把这台服务器的连接改成用对应的私钥登录，连一次看通不通"
+  else
+    note "这次没有新加的公钥（都已经有了）"
+  fi
 }
 
 # ---------------------------------------------------------------- 禁止密码登录
@@ -1132,6 +1352,450 @@ do_ssh_password_off() {
   note "已经连着的会话不受影响。这台服务器上别的靠密码登录的人，从现在起登不进来了"
 }
 
+# ---------------------------------------------------------------- 自定义脚本
+# 直接运行用户给的脚本（内容经环境变量送来、写到临时文件再执行，不出现在命令行上）。
+do_custom() {
+  local s=${CUSTOM_SCRIPT:-} tmp rc=0 lines
+  [ -n "$s" ] || die "没有填要执行的脚本。没有动"
+  lines=$(printf '%s\n' "$s" | grep -c . || true)
+  state_dir
+  tmp=$STATE/custom.sh
+  ( umask 077; printf '%s\n' "$s" >"$tmp" ) || die "写临时脚本失败"
+  note "开始执行自定义脚本：${lines} 行"
+  bash "$tmp" || rc=$?
+  rm -f "$tmp"
+  [ "$rc" = 0 ] || die "自定义脚本失败（退出码 ${rc}）。前面的改动都已经落在服务器上了"
+  note "自定义脚本执行完毕"
+}
+
+# ---------------------------------------------------------------- 自定义软件源文件
+# 用户给一个源文件，放到 sources.list.d / yum.repos.d 下并刷新索引；刷不动就改回去。
+do_repo_file() {
+  need_family
+  local f=${REPO_FILE:-} name=${REPO_FILE_NAME:-} src dst bk had=0
+  [ -n "$f" ] || { note "没有选自定义源文件，没有动"; return 0; }
+  src=$STATE/upload/$f
+  [ -s "$src" ] || die "找不到传上来的源文件 ${src}"
+  if [ -z "$name" ]; then
+    if [ "$OS_FAMILY" = debian ]; then name=qimen-custom.list; else name=qimen-custom.repo; fi
+  fi
+  case "$name" in '' | *[!A-Za-z0-9._-]*) die "源文件名「${name}」只能用字母、数字、点、横线和下划线" ;; esac
+  if [ "$OS_FAMILY" = debian ]; then
+    dst=$R/etc/apt/sources.list.d/$name
+    case "$name" in *.list | *.sources) ;; *) dst=$dst.list ;; esac
+  else
+    dst=$R/etc/yum.repos.d/$name
+    case "$name" in *.repo) ;; *) dst=$dst.repo ;; esac
+  fi
+  mkdir -p "$(dirname "$dst")"
+  if [ -f "$dst" ]; then
+    had=1
+    state_dir
+    bk=$STATE/repo-file-backup/$(stamp)/$(basename "$dst")
+    mkdir -p "$(dirname "$bk")"
+    cp -p "$dst" "$bk"
+  fi
+  cat "$src" >"$dst" || die "写源文件失败：${dst}"
+  if pkg_refresh; then
+    note "已放好自定义源 ${dst}，刷新索引成功"
+    if [ "$had" = 1 ]; then note "原来那份备份在 ${bk}"; fi
+    return 0
+  fi
+  if [ "$had" = 1 ]; then cat "$bk" >"$dst"; else rm -f "$dst"; fi
+  die "自定义源用不了（刷新索引失败），已经改回去了"
+}
+
+# ---------------------------------------------------------------- 防火墙：预设服务、限来源、列出、关闭
+fw_service_ports() { # 把 http / https / mysql 这样的名字换成「端口/协议」
+  local s
+  for s in $1; do
+    case "$s" in
+      http) echo 80/tcp ;;
+      https) echo 443/tcp ;;
+      ssh | sftp) echo 22/tcp ;;
+      mysql | mariadb) echo 3306/tcp ;;
+      postgres | postgresql) echo 5432/tcp ;;
+      redis) echo 6379/tcp ;;
+      mqtt) echo 1883/tcp ;;
+      mqtts) echo 8883/tcp ;;
+      kafka) echo 9092/tcp ;;
+      rabbitmq) echo 5672/tcp ;;
+      dns) echo 53/udp ;;
+      http-alt) echo 8080/tcp ;;
+      *) die "不认识的预设服务「${s}」（可用：http https ssh sftp mysql mariadb postgres redis mqtt mqtts kafka rabbitmq dns http-alt）" ;;
+    esac
+  done
+}
+# 收集这次要放行（或关闭）的端口：预设服务 + 自定义端口
+fw_wanted() {
+  local list="" p
+  if [ -n "${FIREWALL_SERVICES:-}" ]; then
+    list=$(fw_service_ports "$FIREWALL_SERVICES") || exit 1
+  fi
+  for p in ${FIREWALL_PORTS:-}; do list="$list $(fw_ports "$p")" || exit 1; done
+  printf '%s\n' $list | awk NF
+}
+# 带来源限制的放行：只让 FIREWALL_FROM 里的网段 / 地址访问这些端口
+fw_allow_from() {
+  local kind=$1 cidr=$2 list=$3 p
+  [ -n "$list" ] || return 0
+  case "$cidr" in '' | *[!0-9./:]*) die "限来源的写法不对（写 10.0.0.0/8 或 192.168.1.10 这样）：${cidr}" ;; esac
+  case "$kind" in
+    firewalld)
+      for p in $list; do
+        firewall-cmd -q --permanent --add-rich-rule="rule family=ipv4 source address=$cidr port port=${p%%/*} protocol=${p#*/} accept" || die "防火墙（firewalld）放行 ${p}（来源 ${cidr}）失败"
+      done
+      firewall-cmd -q --reload || die "防火墙（firewalld）重新加载失败"
+      ;;
+    ufw)
+      for p in $list; do
+        ufw allow from "$cidr" to any port "$(echo "${p%%/*}" | tr - :)" proto "${p#*/}" >/dev/null || die "防火墙（ufw）放行 ${p}（来源 ${cidr}）失败"
+      done
+      ;;
+  esac
+}
+
+do_fw_list() {
+  local kind
+  kind=$(fw_kind)
+  case "$kind" in
+    none) note "防火墙没在运行（firewalld 和 ufw 都没开）" ;;
+    firewalld)
+      note "firewalld 在运行"
+      note "放行的端口：$(firewall-cmd --list-ports 2>/dev/null || echo 查不出来)"
+      note "放行的服务：$(firewall-cmd --list-services 2>/dev/null || echo 查不出来)"
+      note "限来源的规则："
+      firewall-cmd --list-rich-rules 2>/dev/null | sed 's/^/  /' || note "  查不出来"
+      ;;
+    ufw)
+      note "ufw 在运行"
+      ufw status 2>/dev/null || note "查不出来"
+      ;;
+  esac
+}
+
+do_fw_close() {
+  local kind list p
+  list=$(fw_wanted)
+  [ -n "$list" ] || { note "参数里没有填要关闭的端口"; return 0; }
+  kind=$(fw_kind)
+  if [ "$kind" = none ]; then
+    note "防火墙没在运行，没有要关的"
+    return 0
+  fi
+  case "$kind" in
+    firewalld)
+      for p in $list; do firewall-cmd -q --permanent --remove-port="$p" 2>/dev/null || true; done
+      firewall-cmd -q --reload || die "防火墙（firewalld）重新加载失败"
+      ;;
+    ufw)
+      for p in $list; do ufw delete allow "$(echo "${p%%/*}" | tr - :)" >/dev/null 2>&1 || true; done
+      ;;
+  esac
+  note "已在 ${kind} 里移除：$(echo "$list" | tr '\n' ' ')"
+}
+
+# ---------------------------------------------------------------- SSH：常用选项（写 drop-in，不动主配置）
+# 所有选项集中在 /etc/ssh/sshd_config.d/10-qimen.conf 里；一项都不填再执行一次 = 删掉这个文件、恢复默认。
+do_sshd() {
+  local f=$R/etc/ssh/sshd_config.d/10-qimen.conf tmp bk="" n line
+  case "${SSH_PERMIT_ROOT_LOGIN:-default}" in
+    default | yes | prohibit-password | no) ;;
+    *) die "「root 登录」只能是 默认 / 允许 / 只允许密钥 / 禁止" ;;
+  esac
+  for n in SSH_MAX_AUTH_TRIES SSH_LOGIN_GRACE_TIME SSH_CLIENT_ALIVE_INTERVAL SSH_CLIENT_ALIVE_COUNT_MAX; do
+    case "${!n:-}" in '' | *[!0-9]*) [ -z "${!n:-}" ] || die "「${n}」要填数字（现在是「${!n}」）" ;; esac
+  done
+  case "${SSH_ALLOW_TCP_FORWARDING:-default}" in
+    default | yes | no) ;;
+    *) die "「允许端口转发」只能是 默认 / 允许 / 禁止" ;;
+  esac
+  if [ -n "${SSH_EXTRA:-}" ]; then
+    if printf '%s\n' "$SSH_EXTRA" | grep -Eiq '^[[:space:]]*port[[:space:]]'; then
+      die "自定义 SSH 选项里不要写 Port（端口用「SSH 加新端口 / 关掉旧 SSH 端口」来管）。没有动"
+    fi
+    if printf '%s\n' "$SSH_EXTRA" | grep -Eiq '^[[:space:]]*(match|include)[[:space:]]'; then
+      die "自定义 SSH 选项里不要写 Match / Include（会影响整份配置的结构）。没有动"
+    fi
+  fi
+  mkdir -p "$(dirname "$f")"
+  state_dir
+  if [ -f "$f" ]; then bk=$STATE/sshd-dropin.$(stamp); cp -p "$f" "$bk"; fi
+  tmp=$f.qimen-new
+  {
+    echo "# 由 Qimen 的「SSH 选项」写入；改参数后重新执行会整段替换"
+    case "${SSH_PERMIT_ROOT_LOGIN:-default}" in default) ;; *) echo "PermitRootLogin ${SSH_PERMIT_ROOT_LOGIN}" ;; esac
+    if [ -n "${SSH_MAX_AUTH_TRIES:-}" ]; then echo "MaxAuthTries ${SSH_MAX_AUTH_TRIES}"; fi
+    if [ -n "${SSH_LOGIN_GRACE_TIME:-}" ]; then echo "LoginGraceTime ${SSH_LOGIN_GRACE_TIME}"; fi
+    if [ -n "${SSH_CLIENT_ALIVE_INTERVAL:-}" ]; then echo "ClientAliveInterval ${SSH_CLIENT_ALIVE_INTERVAL}"; fi
+    if [ -n "${SSH_CLIENT_ALIVE_COUNT_MAX:-}" ]; then echo "ClientAliveCountMax ${SSH_CLIENT_ALIVE_COUNT_MAX}"; fi
+    case "${SSH_ALLOW_TCP_FORWARDING:-default}" in default) ;; *) echo "AllowTcpForwarding ${SSH_ALLOW_TCP_FORWARDING}" ;; esac
+    if [ -n "${SSH_EXTRA:-}" ]; then
+      printf '%s\n' "$SSH_EXTRA" | while IFS= read -r line; do
+        line=$(printf '%s' "$line" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+        if [ -n "$line" ]; then echo "$line"; fi
+      done
+    fi
+  } >"$tmp" || die "写 ${f} 失败"
+  if [ "$(grep -vc '^#\|^$' "$tmp" || true)" = 0 ]; then
+    rm -f "$tmp"
+    if [ -f "$f" ]; then
+      rm -f "$f"
+      ssh_reload || { [ -n "$bk" ] && cat "$bk" >"$f"; ssh_reload || true; die "SSH 服务重新加载失败，已经改回去了"; }
+      note "SSH 选项全部恢复默认（删掉了 ${f}）"
+    else
+      note "没有填 SSH 选项，没有动"
+    fi
+    return 0
+  fi
+  cat "$tmp" >"$f"
+  rm -f "$tmp"
+  if ! sshd -t -f "$SSHD_CONFIG" >/dev/null 2>&1; then
+    if [ -n "$bk" ]; then cat "$bk" >"$f"; else rm -f "$f"; fi
+    sshd -t -f "$SSHD_CONFIG" >/dev/null 2>&1 || true
+    die "这些 SSH 选项 sshd 不接受（检查拼写和取值），已经改回去了"
+  fi
+  if ! ssh_reload; then
+    if [ -n "$bk" ]; then cat "$bk" >"$f"; else rm -f "$f"; fi
+    ssh_reload || true
+    die "SSH 服务重新加载失败，已经改回去了"
+  fi
+  note "SSH 选项已生效（写在 ${f}）"
+  sed 's/^/  /' "$f"
+}
+
+# ---------------------------------------------------------------- Nginx：按参数生成站点
+nginx_pkg_install() {
+  pkg_refresh || die "软件源用不了（刷新索引失败）"
+  if ! pkg_install nginx >/dev/null 2>&1; then
+    if [ "$OS_FAMILY" = rhel ] && pkg_install epel-release >/dev/null 2>&1 && pkg_install nginx >/dev/null 2>&1; then :; else die "Nginx 没装上（软件源里没有，或者下载失败）"; fi
+  fi
+}
+nginx_test_restart() {
+  local out
+  out=$(nginx -t 2>&1) || { printf '%s\n' "$out" >&2; return 1; }
+  if systemctl is-active -q nginx 2>/dev/null; then
+    systemctl reload nginx || return 1
+    note "Nginx 已重新加载配置"
+  else
+    systemctl start nginx || return 1
+    note "Nginx 已启动"
+  fi
+}
+do_nginx_site() {
+  need_family
+  local name=${SITE_NAME:-} domain=${SITE_DOMAIN:-} type=${SITE_TYPE:-static} port=${SITE_PORT:-80} root=${SITE_ROOT:-/usr/share/nginx/html} backend=${SITE_BACKEND:-}
+  local tls=${SITE_TLS:-false} hsport=${SITE_HTTPS_PORT:-443} cert=${SITE_TLS_CERT:-} key=${SITE_TLS_KEY:-}
+  local d=$R/etc/nginx/conf.d f tmp bk="" cdir=$R/etc/nginx/qimen-certs
+  [ -n "$name" ] || die "站点名字不能为空"
+  case "$name" in *[!A-Za-z0-9_-]*) die "站点名字只能用字母、数字、横线和下划线" ;; esac
+  [ -n "$domain" ] || domain=_
+  case "$domain" in *[!A-Za-z0-9._*-]*) die "域名写法不对：${domain}" ;; esac
+  case "$type" in static | proxy) ;; *) die "站点类型只能是 static（静态文件）或 proxy（反向代理）" ;; esac
+  is_port "$port" || die "监听端口要填 1～65535 的数字"
+  if [ "$type" = proxy ]; then
+    [ -n "$backend" ] || die "反向代理要填后端地址（如 127.0.0.1:8080）"
+    case "$backend" in *[!A-Za-z0-9.:_-]*) die "后端地址写法不对：${backend}" ;; esac
+  else
+    case "$root" in /*) ;; *) die "网站目录要是绝对路径" ;; esac
+  fi
+  if ! command -v nginx >/dev/null 2>&1; then
+    note "Nginx 还没装，先装上"
+    nginx_pkg_install
+  fi
+  systemctl enable nginx >/dev/null 2>&1 || true
+  [ -d "$d" ] || die "这台服务器的 Nginx 没有 /etc/nginx/conf.d 目录"
+  if is_yes "$tls"; then
+    [ -n "$cert" ] && [ -n "$key" ] || die "开了 HTTPS 就要选证书和私钥"
+    [ "$cert" != "$key" ] || die "证书和私钥的文件名不能一样（传上去会互相覆盖），把其中一个改个名再选"
+    [ -s "$STATE/upload/$cert" ] && [ -s "$STATE/upload/$key" ] || die "找不到传上来的证书或私钥（$STATE/upload）"
+    mkdir -p "$cdir"
+    ( umask 077; cat "$STATE/upload/$cert" >"$cdir/$name.crt"; cat "$STATE/upload/$key" >"$cdir/$name.key" ) || die "放证书失败"
+    chmod 644 "$cdir/$name.crt"
+    is_port "$hsport" || die "HTTPS 端口要填 1～65535 的数字"
+  fi
+  f=$d/$name.conf
+  tmp=$f.qimen-new
+  {
+    if is_yes "$tls"; then
+      echo "# 由 Qimen 的「Nginx 站点」生成"
+      echo "server {"
+      echo "    listen $port;"
+      echo "    server_name $domain;"
+      echo "    return 301 https://\$host$([ "$hsport" = 443 ] || echo ":$hsport")\$request_uri;"
+      echo "}"
+      echo
+    fi
+    echo "# 由 Qimen 的「Nginx 站点」生成"
+    echo "server {"
+    if is_yes "$tls"; then echo "    listen $hsport ssl;"; echo "    http2 on;"; else echo "    listen $port;"; fi
+    echo "    server_name $domain;"
+    if is_yes "$tls"; then
+      echo "    ssl_certificate /etc/nginx/qimen-certs/$name.crt;"
+      echo "    ssl_certificate_key /etc/nginx/qimen-certs/$name.key;"
+      echo "    ssl_protocols TLSv1.2 TLSv1.3;"
+    fi
+    if [ "$type" = proxy ]; then
+      echo "    location / {"
+      echo "        proxy_pass http://$backend;"
+      echo "        proxy_set_header Host \$host;"
+      echo "        proxy_set_header X-Real-IP \$remote_addr;"
+      echo "        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;"
+      echo "        proxy_set_header X-Forwarded-Proto \$scheme;"
+      echo "    }"
+    else
+      echo "    root $root;"
+      echo "    index index.html index.htm;"
+      echo "    location / { try_files \$uri \$uri/ =404; }"
+    fi
+    echo "}"
+  } >"$tmp" || die "写站点配置失败"
+  if [ -f "$f" ] && cmp -s "$tmp" "$f"; then
+    rm -f "$tmp"
+    note "站点配置没有变化（${f}）"
+  else
+    state_dir
+    if [ -f "$f" ]; then bk=$STATE/nginx-site-backup/$(stamp)/$name.conf; mkdir -p "$(dirname "$bk")"; cp -p "$f" "$bk"; fi
+    cat "$tmp" >"$f"
+    rm -f "$tmp"
+    if ! nginx_test_restart; then
+      if [ -n "$bk" ]; then cat "$bk" >"$f"; else rm -f "$f"; fi
+      nginx_test_restart >/dev/null 2>&1 || true
+      die "这份站点配置 Nginx 检查不通过，已经改回去了"
+    fi
+    note "站点 ${name} 已生效：$([ "$type" = proxy ] && echo "反向代理到 $backend" || echo "网站目录 $root")$([ "$tls" = true ] && echo "，HTTPS 端口 $hsport")"
+  fi
+  if [ "$(fw_kind)" != none ]; then note "提示：防火墙开着，要让外面访问还得放行端口"; fi
+}
+
+# ---------------------------------------------------------------- 系统：swap / sysctl / limits / hosts
+do_swap() {
+  local size=${SWAP_SIZE:-} f=$R/swapfile_qimen want=0 n cur on=0
+  case "$size" in
+    '') note "没有填 swap 大小，没有动"; return 0 ;;
+    0 | off | no) ;;
+    *) case "$size" in *[!0-9MGmg]) die "swap 大小写成 4G / 512M，或者 0（关掉）；现在是「${size}」" ;; esac
+       n=${size%[GgMm]}
+       is_uint "$n" || die "swap 大小写法不对：${size}"
+       case "$size" in *[Gg]) want=$((n * 1024)) ;; *) want=$n ;; esac ;;
+  esac
+  if [ -e "$f" ] && swapon -s 2>/dev/null | awk '{print $1}' | grep -qF -- "$f"; then on=1; fi
+  case "$size" in 0 | off | no) want=0 ;; esac
+  if [ "$want" = 0 ]; then
+    if [ "$on" = 1 ]; then swapoff "$f" || die "关不掉 swap（${f}）"; note "swap 已关闭"; fi
+    if [ -f "$f" ]; then rm -f "$f"; note "swap 文件已删除（${f}）"; fi
+    if [ -f "$R/etc/fstab" ] && grep -q 'qimen-swap' "$R/etc/fstab"; then
+      grep -v 'qimen-swap' "$R/etc/fstab" >"$R/etc/fstab.qimen" 2>/dev/null || true
+      cat "$R/etc/fstab.qimen" >"$R/etc/fstab"
+      rm -f "$R/etc/fstab.qimen"
+      note "已从 /etc/fstab 里去掉"
+    fi
+    return 0
+  fi
+  [ "$want" -ge 64 ] || die "swap 至少 64M（现在是 ${size}）"
+  if [ -f "$f" ]; then
+    cur=$(du -m "$f" 2>/dev/null | awk '{print $1}')
+    if [ "$cur" = "$want" ]; then
+      note "swap 文件已经是 ${size}（${f}）"
+    else
+      if [ "$on" = 1 ]; then swapoff "$f" || die "改大小前停不掉旧的 swap"; on=0; fi
+      rm -f "$f"
+    fi
+  fi
+  if [ ! -f "$f" ]; then
+    if ! { command -v fallocate >/dev/null 2>&1 && fallocate -l "${want}M" "$f" 2>/dev/null; }; then
+      dd if=/dev/zero of="$f" bs=1M count="$want" status=none || { rm -f "$f"; die "建 swap 文件失败（磁盘空间不够？）"; }
+    fi
+    chmod 600 "$f"
+    mkswap "$f" >/dev/null || { rm -f "$f"; die "mkswap 失败，文件已删掉"; }
+  fi
+  if [ "$on" != 1 ]; then swapon "$f" || die "swapon 失败"; fi
+  if ! grep -q "qimen-swap" "$R/etc/fstab" 2>/dev/null; then
+    printf '%s none swap sw 0 0 # qimen-swap\n' "$f" >>"$R/etc/fstab"
+    note "已写进 /etc/fstab（开机自动挂上）"
+  fi
+  note "swap 已启用：${size}（${f}）"
+}
+
+do_sysctl_extra() {
+  local f=$R/etc/sysctl.d/99-qimen-extra.conf line k bad="" tmp=$R/etc/sysctl.d/99-qimen-extra.conf.qimen-new
+  mkdir -p "$(dirname "$f")"
+  if [ -z "${SYSCTL_EXTRA:-}" ]; then
+    if [ -f "$f" ]; then rm -f "$f"; note "自定义内核参数已清空（删掉了 ${f}）"; else note "没有自定义内核参数，没有动"; fi
+    return 0
+  fi
+  {
+    echo "# 由 Qimen 的「自定义内核参数」写入；改参数后重新执行会整段替换"
+    printf '%s\n' "$SYSCTL_EXTRA" | while IFS= read -r line; do
+      line=$(printf '%s' "$line" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+      if [ -n "$line" ]; then echo "$line"; fi
+    done
+  } >"$tmp" || die "写临时文件失败"
+  while IFS= read -r line; do
+    line=$(printf '%s' "$line" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+    [ -n "$line" ] || continue
+    case "$line" in \#*) continue ;; esac
+    case "$line" in *=*) ;; *) bad="$bad ${line}（缺等号）;" ; continue ;; esac
+    k=${line%%=*}
+    k=$(printf '%s' "$k" | sed 's/[[:space:]]*$//')
+    case "$k" in '' | *[!A-Za-z0-9._-]*) bad="$bad ${line}（键名不对）;" ;; esac
+  done <"$tmp"
+  if [ -n "$bad" ]; then
+    rm -f "$tmp"
+    die "自定义内核参数写法不对：${bad}没有动"
+  fi
+  local out
+  cat "$tmp" >"$f"
+  rm -f "$tmp"
+  if ! out=$(sysctl -q -e -p "$f" 2>&1); then
+    die "自定义内核参数没能全部生效（文件留在 ${f}）：$(printf '%s\n' "$out" | head -3)"
+  fi
+  note "自定义内核参数已生效（${f}）"
+}
+
+do_limits() {
+  local f=$R/etc/security/limits.d/99-qimen.conf nofile=${LIMITS_NOFILE:-} nproc=${LIMITS_NPROC:-} w=0
+  case "$nofile" in '') ;; *[!0-9]*) die "「文件句柄上限」要填数字" ;; *) w=1 ;; esac
+  case "$nproc" in '') ;; *[!0-9]*) die "「进程数上限」要填数字" ;; *) w=1 ;; esac
+  if [ "$w" = 0 ]; then
+    if [ -f "$f" ]; then rm -f "$f"; note "资源上限已恢复默认（删掉了 ${f}）"; else note "没有填资源上限，没有动"; fi
+    return 0
+  fi
+  mkdir -p "$(dirname "$f")"
+  {
+    echo "# 由 Qimen 的「资源上限（limits）」写入"
+    if [ -n "$nofile" ]; then echo "* soft nofile $nofile"; echo "* hard nofile $nofile"; fi
+    if [ -n "$nproc" ]; then echo "* soft nproc $nproc"; echo "* hard nproc $nproc"; fi
+  } >"$f" || die "写 ${f} 失败"
+  note "资源上限已写入 ${f}（重新登录后生效）"
+}
+
+do_hosts_extra() {
+  local f=$R/etc/hosts new=$R/etc/hosts.qimen-new bad=""
+  if [ -n "${HOSTS_EXTRA:-}" ]; then
+    printf '%s\n' "$HOSTS_EXTRA" | while IFS= read -r line; do
+      line=$(printf '%s' "$line" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+      if [ -n "$line" ]; then echo "$line"; fi
+    done >"$new" || die "写临时文件失败"
+    bad=$(awk '!/^#/ && NF < 2 { print; bad = 1 } END { exit bad ? 1 : 0 }' "$new" || true)
+    if [ -n "$bad" ]; then
+      rm -f "$new"
+      die "自定义 hosts 写法不对（每行「IP 名字…」）：$(printf '%s\n' "$bad" | head -3)"
+    fi
+  else
+    : >"$new"
+  fi
+  [ -f "$f" ] || touch "$f"
+  # 整段替换：去掉上次写的段，再按这次的写回去
+  awk 'BEGIN { skip = 0 } /^# >>> qimen hosts/ { skip = 1; next } /^# <<< qimen hosts/ { skip = 0; next } skip { next } { print }' "$f" >"$f.qimen-base"
+  if [ -s "$new" ]; then
+    { echo "# >>> qimen hosts"; cat "$new"; echo "# <<< qimen hosts"; } >>"$f.qimen-base"
+  fi
+  cat "$f.qimen-base" >"$f"
+  rm -f "$f.qimen-base" "$new"
+  if [ -n "${HOSTS_EXTRA:-}" ]; then note "自定义解析已写进 /etc/hosts"; else note "自定义 hosts 已清空"; fi
+}
+
 # ---------------------------------------------------------------- 入口
 case "$ACTION" in
   check) do_check ;;
@@ -1151,5 +1815,15 @@ case "$ACTION" in
   timesync) do_timesync ;;
   ssh-key) do_ssh_key ;;
   ssh-password-off) do_ssh_password_off ;;
+  custom) do_custom ;;
+  repo-file) do_repo_file ;;
+  fw-list) do_fw_list ;;
+  fw-close) do_fw_close ;;
+  sshd) do_sshd ;;
+  nginx-site) do_nginx_site ;;
+  swap) do_swap ;;
+  sysctl-extra) do_sysctl_extra ;;
+  limits) do_limits ;;
+  hosts-extra) do_hosts_extra ;;
   *) die "agent.sh：不认识的动作「${ACTION}」" ;;
 esac
