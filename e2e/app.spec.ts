@@ -95,3 +95,19 @@ test("⌘K 快速打开", async ({ page }) => {
   await page.keyboard.press("Meta+w");
   await expect(page.getByRole("tab")).toHaveCount(0);
 });
+
+test("连接树：同一个分组里名字有长有短，图标左边对齐", async ({ page }) => {
+  for (const name of ["短", "a-very-long-connection-name.example-industry.internal", "中等长度的名字-01"]) {
+    await page.getByTitle("新建连接").click();
+    const dlg = page.getByRole("dialog");
+    await dlg.getByPlaceholder("例如：生产-订单库").fill(name);
+    await dlg.getByPlaceholder("IP 或域名").fill("10.0.0.9");
+    if (name.startsWith("a-very")) await dlg.getByText("生产环境（危险操作需二次确认）").click();
+    await dlg.getByRole("button", { name: "保存" }).click();
+    await expect(dlg).toBeHidden();
+  }
+  // 每一行里类型图标（带 title 的那个小方块）的左边位置要一样；名字长的那行以前会被挤得偏左
+  const lefts = await page.getByRole("treeitem").evaluateAll((rows) => rows.map((r) => Math.round(r.querySelector("span[title='SSH']")!.getBoundingClientRect().left)));
+  expect(lefts).toHaveLength(3);
+  expect(new Set(lefts).size).toBe(1);
+});

@@ -200,7 +200,8 @@ export function ConnectionTree({ searchRef }: { searchRef: React.RefObject<HTMLI
           title={`${KINDS[c.kind].label}  ${c.username ? c.username + "@" : ""}${c.host}${c.port ? ":" + c.port : ""}`}
         >
           <span className={`absolute top-1 bottom-1 left-0 w-[3px] rounded-r ${ENV_CLASS[c.env]}`} />
-          <span className="w-3.5" />
+          {/* 占住文件夹那个小箭头的位置。必须 shrink-0：名字长的时候它会被挤窄，同一个文件夹里的图标就对不齐了 */}
+          <span className="w-3.5 shrink-0" />
           <KindIcon kind={c.kind} />
           <span className="truncate">{c.name}</span>
           {c.env === "prod" && (
