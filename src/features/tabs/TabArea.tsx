@@ -1,4 +1,6 @@
 import { Megaphone, X } from "lucide-react";
+import type { ReactNode } from "react";
+import * as ContextMenu from "@radix-ui/react-context-menu";
 
 import { ConfirmDialog, KindIcon } from "../../components/ui";
 import type { Connection, ConnectionKind } from "../../lib/ipc";
@@ -21,7 +23,7 @@ function milestone(): string {
 }
 
 export function TabArea() {
-  const { tabs, activeId, activate, requestClose, confirmCloseId, cancelClose, close } = useTabs();
+  const { tabs, activeId, activate, requestClose, confirmCloseId, cancelClose, close, confirmCloseMany, requestCloseMany, closeMany } = useTabs();
   const connections = useConnections((s) => s.connections);
   const byId = new Map(connections.map((c) => [c.id, c]));
 
@@ -56,9 +58,14 @@ export function TabArea() {
           const kind: ConnectionKind | undefined = c?.kind ?? (t.adhoc ? "ssh" : undefined);
           const isActive = t.id === activeId;
           const env = c?.env ?? "local";
+          const idx = tabs.indexOf(t);
+          const others = tabs.filter((x) => x.id !== t.id).map((x) => x.id);
+          const left = tabs.slice(0, idx).map((x) => x.id);
+          const right = tabs.slice(idx + 1).map((x) => x.id);
           return (
+            <ContextMenu.Root key={t.id}>
+            <ContextMenu.Trigger asChild>
             <div
-              key={t.id}
               role="tab"
               aria-selected={isActive}
               onMouseDown={(e) => e.button === 0 && activate(t.id)}
@@ -87,6 +94,31 @@ export function TabArea() {
                 <X size={12} />
               </button>
             </div>
+            </ContextMenu.Trigger>
+            <ContextMenu.Portal>
+              <ContextMenu.Content className={menuCls}>
+                <TabMenuItem onSelect={() => requestClose(t.id)}>关闭</TabMenuItem>
+                <TabMenuItem
+                  disabled={others.length === 0}
+                  onSelect={() => {
+                    // 留下的就是右键的这个：先切过去，关完别的正好停在它上面
+                    activate(t.id);
+                    requestCloseMany(others);
+                  }}
+                >
+                  关闭其他标签
+                </TabMenuItem>
+                <TabMenuItem disabled={left.length === 0} onSelect={() => requestCloseMany(left)}>
+                  关闭左侧标签
+                </TabMenuItem>
+                <TabMenuItem disabled={right.length === 0} onSelect={() => requestCloseMany(right)}>
+                  关闭右侧标签
+                </TabMenuItem>
+                <ContextMenu.Separator className="my-1 h-px bg-line" />
+                <TabMenuItem onSelect={() => requestCloseMany(tabs.map((x) => x.id))}>关闭全部标签</TabMenuItem>
+              </ContextMenu.Content>
+            </ContextMenu.Portal>
+            </ContextMenu.Root>
           );
         })}
       </div>
@@ -145,7 +177,36 @@ export function TabArea() {
           if (confirmCloseId) close(confirmCloseId);
         }}
       />
+      <ConfirmDialog
+        open={confirmCloseMany !== null}
+        title="关闭多个标签"
+        message={(() => {
+          const ids = new Set(confirmCloseMany ?? []);
+          const targets = tabs.filter((t) => ids.has(t.id));
+          const live = targets.filter((t) => tabStatus(t) === "connected").length;
+          return `要关闭 ${targets.length} 个标签，其中 ${live} 个的 SSH 会话还连着，关闭后会话将断开。确定关闭吗？`;
+        })()}
+        confirmText="全部关闭"
+        onClose={cancelClose}
+        onConfirm={async () => {
+          if (confirmCloseMany) closeMany(confirmCloseMany);
+        }}
+      />
     </div>
+  );
+}
+
+const menuCls = "z-50 min-w-[160px] rounded-md border border-line bg-bg p-1 text-[12px] shadow-lg";
+
+function TabMenuItem({ children, onSelect, disabled }: { children: ReactNode; onSelect: () => void; disabled?: boolean }) {
+  return (
+    <ContextMenu.Item
+      disabled={disabled}
+      className="flex cursor-default items-center rounded px-2 py-1 outline-none data-[disabled]:text-muted data-[disabled]:opacity-50 data-[highlighted]:bg-accent data-[highlighted]:text-white"
+      onSelect={onSelect}
+    >
+      {children}
+    </ContextMenu.Item>
   );
 }
 

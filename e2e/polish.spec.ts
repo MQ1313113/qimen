@@ -1391,3 +1391,84 @@ test("命令片段：新建 / 重名 / 编辑 / 删除；点一下填进输入�
   const names = await page.evaluate(() => (window as unknown as { __QIMEN_MOCK__: { snippets: { name: string; content: string }[] } }).__QIMEN_MOCK__.snippets.map((s) => [s.name, s.content]));
   expect(names.sort()).toEqual([["看负载", "uptime; w"], ["磁盘", "df -h"]].sort());
 });
+
+test("标签右键菜单：关闭 / 关闭其他 / 左侧 / 右侧 / 全部；关多个连着的会话只问一次", async ({ page }) => {
+  for (const h of ["a.local", "b.local", "c.local", "d.local"]) await quickConnect(page, h);
+  const tab = (h: string) => page.getByRole("tab", { name: new RegExp(h.replace(".", "\\.")) });
+  // 标签上的文字前面带着类型图标里的「>_」，只取主机名
+  const names = async () => (await page.getByRole("tab").allTextContents()).map((s) => s.match(/[a-z]\.local/)?.[0]);
+  const menu = async (h: string, item: string) => {
+    await tab(h).click({ button: "right" });
+    await page.getByRole("menuitem", { name: item, exact: true }).click();
+  };
+  expect(await names()).toEqual(["a.local", "b.local", "c.local", "d.local"]);
+
+  // 最左边的没有「左侧」可关，最右边的没有「右侧」可关
+  await tab("a.local").click({ button: "right" });
+  await expect(page.getByRole("menuitem", { name: "关闭左侧标签" })).toBeDisabled();
+  await expect(page.getByRole("menuitem", { name: "关闭右侧标签" })).toBeEnabled();
+  await page.screenshot({ path: "e2e/shots/tab-menu.png" });
+  await page.keyboard.press("Escape");
+
+  // 关闭右侧：两个连着的会话只问一次；取消 = 一个都不关
+  await menu("b.local", "关闭右侧标签");
+  const many = page.getByRole("dialog", { name: "关闭多个标签" });
+  await expect(many).toContainText("要关闭 2 个标签，其中 2 个的 SSH 会话还连着");
+  await many.getByRole("button", { name: "取消" }).click();
+  await expect(page.getByRole("tab")).toHaveCount(4);
+  await menu("b.local", "关闭右侧标签");
+  await many.getByRole("button", { name: "全部关闭" }).click();
+  expect(await names()).toEqual(["a.local", "b.local"]);
+  // 当前标签（d）被关掉了：切到剩下的里面离它最近的
+  await expect(tab("b.local")).toHaveAttribute("aria-selected", "true");
+
+  // 关闭左侧：只关一个时和点叉号一样，问的是「关闭会话」
+  await menu("b.local", "关闭左侧标签");
+  await page.getByRole("dialog", { name: "关闭会话" }).getByText("关闭", { exact: true }).click();
+  expect(await names()).toEqual(["b.local"]);
+
+  // 关闭其他：留下右键的那个，并停在它上面
+  for (const h of ["e.local", "f.local"]) await quickConnect(page, h);
+  await expect(tab("f.local")).toHaveAttribute("aria-selected", "true");
+  await menu("e.local", "关闭其他标签");
+  await many.getByRole("button", { name: "全部关闭" }).click();
+  expect(await names()).toEqual(["e.local"]);
+  await expect(tab("e.local")).toHaveAttribute("aria-selected", "true");
+  // 只剩一个时「关闭其他」点不了
+  await tab("e.local").click({ button: "right" });
+  await expect(page.getByRole("menuitem", { name: "关闭其他标签" })).toBeDisabled();
+  await page.keyboard.press("Escape");
+
+  // 右键菜单里的「关闭」= 关这一个
+  await quickConnect(page, "g.local");
+  await menu("e.local", "关闭");
+  await page.getByRole("dialog", { name: "关闭会话" }).getByText("关闭", { exact: true }).click();
+  expect(await names()).toEqual(["g.local"]);
+
+  // 关闭全部
+  await quickConnect(page, "h.local");
+  await menu("g.local", "关闭全部标签");
+  await expect(many).toContainText("要关闭 2 个标签");
+  await many.getByRole("button", { name: "全部关闭" }).click();
+  await expect(page.getByRole("tab")).toHaveCount(0);
+});
+
+test("标签右键菜单：没有连着的会话时关多个不用确认", async ({ page }) => {
+  // Redis 标签不算「连着的 SSH 会话」
+  for (const name of ["r1", "r2", "r3"]) {
+    await page.getByTitle("新建连接").click();
+    const dlg = page.getByRole("dialog");
+    await dlg.locator("select").first().selectOption("redis");
+    await dlg.getByPlaceholder("例如：生产-订单库").fill(name);
+    await dlg.getByPlaceholder("IP 或域名").fill("10.0.0.1");
+    await dlg.getByRole("button", { name: "保存" }).click();
+    await expect(dlg).toBeHidden();
+    await page.getByRole("treeitem", { name: new RegExp(name) }).dblclick();
+  }
+  await expect(page.getByRole("tab")).toHaveCount(3);
+  await page.getByRole("tab", { name: /r2/ }).click({ button: "right" });
+  await page.getByRole("menuitem", { name: "关闭其他标签" }).click();
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await expect(page.getByRole("tab")).toHaveCount(1);
+  await expect(page.getByRole("tab", { name: /r2/ })).toHaveAttribute("aria-selected", "true");
+});

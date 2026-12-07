@@ -73,6 +73,12 @@ interface TabsState {
   /** 请求关闭标签：有已连接窗格时先弹确认，否则直接关闭 */
   requestClose: (id: string) => void;
   cancelClose: () => void;
+  /** 等待用户确认的「一次关多个」（关闭其他 / 左侧 / 右侧 / 全部）：要关的标签 */
+  confirmCloseMany: string[] | null;
+  /** 一次关多个标签：其中有还连着的 SSH 会话时只问一次，否则直接关 */
+  requestCloseMany: (ids: string[]) => void;
+  /** 一次关多个（不再问）；当前标签也在其中时，切到原位置右边最近的、没有就左边最近的 */
+  closeMany: (ids: string[]) => void;
 
   /** 把窗格一分为二：row = 左右并排（新窗格在右），col = 上下（新窗格在下）；新窗格复用同一连接 */
   splitPane: (paneId: string, dir: "row" | "col") => void;
@@ -213,7 +219,33 @@ export const useTabs = create<TabsState>((set, get) => {
       if (t && tabStatus(t) === "connected" && useSettings.getState().terminal.confirmClose) set({ confirmCloseId: id });
       else get().close(id);
     },
-    cancelClose: () => set({ confirmCloseId: null }),
+    cancelClose: () => set({ confirmCloseId: null, confirmCloseMany: null }),
+
+    confirmCloseMany: null,
+    requestCloseMany: (ids) => {
+      const want = new Set(ids);
+      const targets = get().tabs.filter((t) => want.has(t.id));
+      if (targets.length === 0) return;
+      // 只有一个时和点叉号完全一样
+      if (targets.length === 1) return get().requestClose(targets[0].id);
+      const live = targets.some((t) => tabStatus(t) === "connected");
+      if (live && useSettings.getState().terminal.confirmClose) set({ confirmCloseMany: targets.map((t) => t.id), confirmCloseId: null });
+      else get().closeMany(ids);
+    },
+    closeMany: (ids) =>
+      set((s) => {
+        const gone = new Set(ids);
+        const tabs = s.tabs.filter((t) => !gone.has(t.id));
+        if (tabs.length === s.tabs.length) return { confirmCloseMany: null };
+        let activeId = s.activeId;
+        if (activeId === null || gone.has(activeId)) {
+          const idx = s.tabs.findIndex((t) => t.id === s.activeId);
+          const right = s.tabs.slice(idx + 1).find((t) => !gone.has(t.id));
+          const left = [...s.tabs.slice(0, Math.max(idx, 0))].reverse().find((t) => !gone.has(t.id));
+          activeId = (right ?? left)?.id ?? null;
+        }
+        return { tabs, activeId, confirmCloseMany: null, confirmCloseId: s.confirmCloseId && gone.has(s.confirmCloseId) ? null : s.confirmCloseId };
+      }),
 
     bindConnection: (paneId, connId) => {
       const t = findTab(paneId);
