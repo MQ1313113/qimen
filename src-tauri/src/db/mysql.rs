@@ -76,6 +76,44 @@ fn is_tls_failure(e: &AppError) -> bool {
     m.contains("TLS") || m.contains("tls") || m.contains("SSL") || m.contains("ssl") || m.contains("2026")
 }
 
+/// 带着 TLS 去连时，这个错误是不是「加密这一步没走通」（而不是地址不通、密码不对这类和加密无关的事）。
+///
+/// 不能只看报错里有没有 TLS 字样：握手是在一条普通的网络连接上做的，服务器（或中间的代理）回的不是 TLS 数据、
+/// 或者一收到加密请求就把连接掐掉时，驱动报出来的是一条普通的读写错误
+/// （`received corrupt message of type UnknownProtocolVersion` 就是这么来的），里面没有那些字样。
+fn tls_stage_failure(e: &mysql_async::Error) -> bool {
+    use mysql_async::Error as E;
+    use std::io::ErrorKind as K;
+    match e {
+        // 服务器明说了不支持
+        E::Driver(mysql_async::DriverError::NoClientSslFlagFromServer) => true,
+        E::Io(mysql_async::IoError::Io(io)) => matches!(
+            io.kind(),
+            // InvalidData：回来的不是 TLS 数据；其余几种：握手到一半连接被对方断开
+            K::InvalidData | K::UnexpectedEof | K::ConnectionReset | K::ConnectionAborted | K::BrokenPipe
+        ),
+        // 驱动自己归到 TLS 名下的（证书不对、协议版本谈不拢……）
+        E::Io(_) => true,
+        _ => false,
+    }
+}
+
+/// 加密没走通、又不能退回明文（「必须使用」「校验证书」）时给用户看的说明
+fn tls_stage_message(e: &mysql_async::Error, mode: &str) -> AppError {
+    use mysql_async::Error as E;
+    let advice = "如果这台服务器（或中间的代理）确实不支持加密，把连接设置里的 TLS 改成「优先使用」或「不使用」";
+    let what = match e {
+        E::Driver(mysql_async::DriverError::NoClientSslFlagFromServer) => "服务器不支持加密连接（它没有打开 TLS）".to_string(),
+        E::Io(mysql_async::IoError::Io(io)) if io.kind() == std::io::ErrorKind::InvalidData => {
+            format!("加密握手失败：服务器回的不是 TLS 数据（常见于中间有数据库代理、或服务器的加密功能不完整）。原始信息：{io}")
+        }
+        E::Io(mysql_async::IoError::Io(_)) => "加密握手失败：握手到一半连接被对方断开".to_string(),
+        other => format!("TLS 握手失败：{other}"),
+    };
+    let hint = if mode == "verify" { "。如果是证书校验不过，改成「必须使用」可以只加密、不校验证书；" } else { "。" };
+    AppError::Ssh(format!("{what}{hint}{advice}"))
+}
+
 impl MysqlDriver {
     pub async fn connect(spec: &DbSpec, host: &str, port: u16) -> AppResult<Self> {
         // 解析 TLS 策略：
@@ -89,17 +127,20 @@ impl MysqlDriver {
         let mut last: Option<AppError> = None;
         for (i, ssl) in attempts.iter().enumerate() {
             let opts = build_opts(spec, host, port, ssl.clone());
-            match Conn::new(opts.clone()).await.map_err(map_err) {
+            match Conn::new(opts.clone()).await {
                 Ok(mut conn) => {
                     let thread_id = conn.id();
                     let vc: Option<Option<String>> = conn.query_first("SELECT @@version_comment").await.map_err(map_err)?;
                     return Ok(Self { opts, conn: AsyncMutex::new(conn), thread_id, version_comment: vc.flatten().unwrap_or_default() });
                 }
-                Err(e) => {
-                    // prefer 模式下 TLS 失败回退明文；其他错误（认证、网络）直接报
+                Err(raw) => {
+                    // 「优先使用」：加密这一步没走通就退回不加密再连一次；和加密无关的错误（地址不通、密码不对）直接报。
+                    // 退回之后要是还连不上，报的是不加密那一次的原因——那才是真正的原因
+                    let stage = ssl.is_some() && tls_stage_failure(&raw);
                     let more = i + 1 < attempts.len();
-                    if more && is_tls_failure(&e) {
-                        tracing::info!("MySQL TLS 不可用，回退明文连接：{e}");
+                    let e = if stage && !more { tls_stage_message(&raw, spec.tls.as_str()) } else { map_err(raw) };
+                    if more && (stage || is_tls_failure(&e)) {
+                        tracing::info!("MySQL 加密连接没走通，退回不加密再连：{e}");
                         last = Some(e);
                         continue;
                     }
@@ -392,4 +433,179 @@ fn value_text(v: &Value) -> String {
 
 fn row_json(row: Row, cols: &[MyColumn]) -> Vec<J> {
     row.unwrap().iter().zip(cols.iter()).map(|(v, c)| value_json(v, c)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::ConnectionKind;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    /// 服务器收到加密请求之后怎么办
+    #[derive(Clone, Copy)]
+    enum OnSsl {
+        /// 回一段不是 TLS 的东西（用户遇到的 `UnknownProtocolVersion` 就是这样来的）
+        Garbage,
+        /// 直接把连接断掉
+        Hangup,
+    }
+
+    fn packet(seq: u8, payload: &[u8]) -> Vec<u8> {
+        let n = payload.len();
+        let mut out = vec![n as u8, (n >> 8) as u8, (n >> 16) as u8, seq];
+        out.extend_from_slice(payload);
+        out
+    }
+
+    /// 一台只会打招呼的假 MySQL：声称支持（或不支持）加密；真要加密时按 `on_ssl` 搞砸；
+    /// 不加密来登录的一律回「密码不对」。返回端口和两个计数：加密请求来了几次、不加密的登录来了几次。
+    async fn fake_server(advertise_ssl: bool, on_ssl: OnSsl) -> (u16, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (ssl_seen, plain_seen) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let (s, p) = (ssl_seen.clone(), plain_seen.clone());
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { return };
+                let (s, p) = (s.clone(), p.clone());
+                tokio::spawn(async move {
+                    // 握手包（协议 10）
+                    let mut caps: u32 = 0x0001 | 0x0008 | 0x0200 | 0x8000 | 0x0008_0000;
+                    if advertise_ssl {
+                        caps |= 0x0800;
+                    }
+                    let mut hs = vec![10u8];
+                    hs.extend_from_slice(b"8.0.36\0");
+                    hs.extend_from_slice(&7u32.to_le_bytes());
+                    hs.extend_from_slice(b"abcdefgh\0");
+                    hs.extend_from_slice(&(caps as u16).to_le_bytes());
+                    hs.push(45);
+                    hs.extend_from_slice(&2u16.to_le_bytes());
+                    hs.extend_from_slice(&((caps >> 16) as u16).to_le_bytes());
+                    hs.push(21);
+                    hs.extend_from_slice(&[0u8; 10]);
+                    hs.extend_from_slice(b"ijklmnopqrst\0");
+                    hs.extend_from_slice(b"mysql_native_password\0");
+                    if sock.write_all(&packet(0, &hs)).await.is_err() {
+                        return;
+                    }
+                    let mut head = [0u8; 4];
+                    if sock.read_exact(&mut head).await.is_err() {
+                        return;
+                    }
+                    let len = head[0] as usize | (head[1] as usize) << 8 | (head[2] as usize) << 16;
+                    let mut body = vec![0u8; len];
+                    if sock.read_exact(&mut body).await.is_err() {
+                        return;
+                    }
+                    if len == 32 {
+                        // 加密请求（固定 32 字节）
+                        s.fetch_add(1, Ordering::SeqCst);
+                        match on_ssl {
+                            // 长得像 TLS 记录、版本号却不对
+                            OnSsl::Garbage => {
+                                let _ = sock.write_all(&[0x16, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00]).await;
+                                let _ = sock.flush().await;
+                                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                            }
+                            OnSsl::Hangup => {}
+                        }
+                        return;
+                    }
+                    // 不加密的登录：回 1045
+                    p.fetch_add(1, Ordering::SeqCst);
+                    let mut err = vec![0xffu8];
+                    err.extend_from_slice(&1045u16.to_le_bytes());
+                    err.extend_from_slice(b"#28000Access denied for user");
+                    let _ = sock.write_all(&packet(2, &err)).await;
+                    let _ = sock.flush().await;
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                });
+            }
+        });
+        (port, ssl_seen, plain_seen)
+    }
+
+    fn spec(port: u16, tls: &str) -> DbSpec {
+        DbSpec {
+            kind: ConnectionKind::Mysql,
+            host: "127.0.0.1".into(),
+            port,
+            username: "root".into(),
+            password: Some(zeroize::Zeroizing::new("x".to_string())),
+            database: None,
+            tls: tls.into(),
+        }
+    }
+
+    async fn try_connect(port: u16, tls: &str) -> AppError {
+        match tokio::time::timeout(std::time::Duration::from_secs(20), MysqlDriver::connect(&spec(port, tls), "127.0.0.1", port)).await {
+            Ok(Ok(_)) => panic!("假服务器不该连得上"),
+            Ok(Err(e)) => e,
+            Err(_) => panic!("连接一直没有返回"),
+        }
+    }
+
+    #[tokio::test]
+    async fn prefer_falls_back_when_the_server_answers_tls_with_garbage() {
+        let (port, ssl, plain) = fake_server(true, OnSsl::Garbage).await;
+        let e = try_connect(port, "prefer").await;
+        // 退回不加密之后，假服务器回的是「密码不对」：看到它就说明真的退回去重连了
+        assert!(matches!(e, AppError::AuthFailed(_)), "应该退回不加密再连，实际报的是：{e}");
+        assert_eq!((ssl.load(Ordering::SeqCst), plain.load(Ordering::SeqCst)), (1, 1));
+    }
+
+    #[tokio::test]
+    async fn prefer_falls_back_when_the_server_hangs_up_on_tls() {
+        let (port, ssl, plain) = fake_server(true, OnSsl::Hangup).await;
+        let e = try_connect(port, "prefer").await;
+        assert!(matches!(e, AppError::AuthFailed(_)), "应该退回不加密再连，实际报的是：{e}");
+        assert_eq!((ssl.load(Ordering::SeqCst), plain.load(Ordering::SeqCst)), (1, 1));
+    }
+
+    #[tokio::test]
+    async fn prefer_falls_back_when_the_server_has_no_tls() {
+        let (port, ssl, plain) = fake_server(false, OnSsl::Hangup).await;
+        let e = try_connect(port, "prefer").await;
+        assert!(matches!(e, AppError::AuthFailed(_)), "应该退回不加密再连，实际报的是：{e}");
+        assert_eq!((ssl.load(Ordering::SeqCst), plain.load(Ordering::SeqCst)), (0, 1));
+    }
+
+    #[tokio::test]
+    async fn require_and_verify_never_fall_back_and_say_why() {
+        for mode in ["require", "verify"] {
+            let (port, ssl, plain) = fake_server(true, OnSsl::Garbage).await;
+            let msg = try_connect(port, mode).await.to_string();
+            assert!(msg.contains("服务器回的不是 TLS 数据"), "{mode}：{msg}");
+            assert!(msg.contains("优先使用"), "{mode}：要告诉用户怎么办：{msg}");
+            assert!(!msg.starts_with("网络错误"), "{mode}：{msg}");
+            assert_eq!((ssl.load(Ordering::SeqCst), plain.load(Ordering::SeqCst)), (1, 0), "{mode}：不许退回不加密");
+        }
+        let (port, _, plain) = fake_server(false, OnSsl::Hangup).await;
+        let msg = try_connect(port, "require").await.to_string();
+        assert!(msg.contains("服务器不支持加密连接"), "{msg}");
+        assert_eq!(plain.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn disable_never_asks_for_tls() {
+        let (port, ssl, plain) = fake_server(true, OnSsl::Garbage).await;
+        let e = try_connect(port, "disable").await;
+        assert!(matches!(e, AppError::AuthFailed(_)), "{e}");
+        assert_eq!((ssl.load(Ordering::SeqCst), plain.load(Ordering::SeqCst)), (0, 1));
+    }
+
+    #[tokio::test]
+    async fn errors_unrelated_to_tls_are_not_retried() {
+        // 端口上没人听：和加密无关，不该当成「加密没走通」
+        let port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let msg = try_connect(port, "prefer").await.to_string();
+        assert!(msg.contains("连接被拒绝"), "{msg}");
+    }
 }
