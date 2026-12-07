@@ -139,13 +139,18 @@ has_word() { case " $1 " in *" $2 "*) return 0 ;; *) return 1 ;; esac; }
 
 # 在运行的防火墙：firewalld / ufw / none
 fw_kind() {
+  local out=""
   if command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active -q firewalld 2>/dev/null; then
     echo firewalld
-  elif command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q '^Status: active'; then
-    echo ufw
-  else
-    echo none
+    return 0
   fi
+  # 先把输出整个收下来再看：写成「ufw status | grep -q」的话，grep 一找到就退出，
+  # ufw 后面几行写不出去、整条管道在 pipefail 下算失败，开着的防火墙会被当成没开
+  if command -v ufw >/dev/null 2>&1; then out=$(ufw status 2>/dev/null) || out=""; fi
+  case "$out" in
+    "Status: active"*) echo ufw ;;
+    *) echo none ;;
+  esac
 }
 # 把「80 443/tcp 53/udp 8000-8010」整理成每行一个「端口/协议」；写法不对就报错
 fw_ports() {
@@ -231,17 +236,27 @@ EOF
 # 内容 = 镜像加速 + live-restore，再加上参数里填的：数据目录、日志轮转、地址池、iptables 开关。
 DAEMON_JSON=$R/etc/docker/daemon.json
 # 把参数整理成 daemon.json 里的几项；写法不对当场报错
+dj_add() { parts="$parts${parts:+, }$1"; }
+# Docker Swarm 的节点不能开 live-restore（开了 dockerd 起不来）
+docker_in_swarm() {
+  command -v docker >/dev/null 2>&1 || return 1
+  [ "$(docker info --format '{{.Swarm.LocalNodeState}}' 2>/dev/null || true)" = active ]
+}
 daemon_json_parts() {
-  local parts="" pools="" p base rest mask size opts="" now
+  local parts="" pools="" p base rest mask size opts=""
   if [ -n "${REGISTRY_MIRROR:-}" ]; then
-    parts=$(printf '"registry-mirrors": [%s]' "$(printf '"%s", ' $REGISTRY_MIRROR | sed 's/, $//')")
+    dj_add "$(printf '"registry-mirrors": [%s]' "$(printf '"%s", ' $REGISTRY_MIRROR | sed 's/, $//')")"
   fi
-  parts="$parts${parts:+, }\"live-restore\": true"
+  if docker_in_swarm; then
+    echo "提示：这台服务器在 Docker Swarm 里，不写 live-restore（两者不能同时用）" >&2
+  else
+    dj_add '"live-restore": true'
+  fi
   case "${DAEMON_DATA_ROOT:-}" in
     '') ;;
     /?*)
       case "$DAEMON_DATA_ROOT" in *[!A-Za-z0-9._/-]*) die "「Docker 数据目录」写法不对：${DAEMON_DATA_ROOT}" ;; esac
-      parts="$parts, \"data-root\": \"$DAEMON_DATA_ROOT\""
+      dj_add "\"data-root\": \"$DAEMON_DATA_ROOT\""
       ;;
     *) die "「Docker 数据目录」要是绝对路径（如 /data/docker）：${DAEMON_DATA_ROOT}" ;;
   esac
@@ -257,7 +272,7 @@ daemon_json_parts() {
       *[!0-9]*) die "日志保留份数要填数字：${DOCKER_LOG_MAX_FILE}" ;;
       *) opts="$opts${opts:+, }\"max-file\": \"$DOCKER_LOG_MAX_FILE\"" ;;
     esac
-    parts="$parts, \"log-driver\": \"json-file\", \"log-opts\": {$opts}"
+    dj_add "\"log-driver\": \"json-file\", \"log-opts\": {$opts}"
   fi
   for p in ${DOCKER_ADDRESS_POOLS:-}; do
     case "$p" in */*/*) ;; *) die "地址池写成「网段/掩码/每网大小」，如 172.30.0.0/16/24：${p}" ;; esac
@@ -270,19 +285,26 @@ daemon_json_parts() {
     is_uint "$size" && [ "$size" -ge "$mask" ] && [ "$size" -le 30 ] || die "地址池的每网掩码不对（要不小于网段掩码、不大于 30）：${p}"
     pools="$pools${pools:+, }{\"base\": \"$base/$mask\", \"size\": $size}"
   done
-  if [ -n "$pools" ]; then parts="$parts, \"default-address-pools\": [$pools]"; fi
+  if [ -n "$pools" ]; then dj_add "\"default-address-pools\": [$pools]"; fi
   case "${DOCKER_IPTABLES:-keep}" in
     keep) ;;
-    true | false) parts="$parts, \"iptables\": $DOCKER_IPTABLES" ;;
+    true | false) dj_add "\"iptables\": $DOCKER_IPTABLES" ;;
     *) die "「管理 iptables」只能是 默认 / 开 / 关（现在是「${DOCKER_IPTABLES}」）" ;;
   esac
   printf '%s' "$parts"
 }
 
+# 参数里有没有填要重启 Docker 才生效的那几项（数据目录、日志轮转、地址池、iptables）
+daemon_needs_restart() {
+  [ -n "${DAEMON_DATA_ROOT:-}" ] || [ -n "${DOCKER_LOG_MAX_SIZE:-}" ] || [ -n "${DOCKER_LOG_MAX_FILE:-}" ] \
+    || [ -n "${DOCKER_ADDRESS_POOLS:-}" ] || [ "${DOCKER_IPTABLES:-keep}" != keep ]
+}
 write_daemon_json() {
   local parts
   daemon_json_changed=0
   parts=$(daemon_json_parts) || exit 1
+  # 参数里一项 Docker 选项都没填：不写（不平白给一台好好的机器添一份 daemon.json）
+  if [ -z "${REGISTRY_MIRROR:-}" ] && ! daemon_needs_restart; then return 0; fi
   if [ -s "$DAEMON_JSON" ]; then
     echo "提示: $DAEMON_JSON 已存在（可能是别的工具写的），没有改动；参数里的 Docker 选项这次没有写进去"
     return 0
@@ -307,22 +329,26 @@ docker_mirrors_active() {
 }
 
 # 让运行中的 Docker 用上刚写入的 daemon.json（不处理的话镜像加速要等下次重启 Docker 才生效，随后的拉镜像就会失败或很慢）。
-# 镜像加速、live-restore、日志轮转、地址池、iptables 这几项 Docker 都支持热加载（systemctl reload，即给 dockerd 发 SIGHUP），
+# 镜像加速和 live-restore Docker 支持热加载（systemctl reload，即给 dockerd 发 SIGHUP），
 # 所以先 reload：守护进程不重启，本机已有的容器（可能属于别的集群）不受影响。
-# 数据目录必须重启才生效；reload 之后核对了镜像加速还是没生效（Docker 太老、单元文件不支持 reload），也退回重启。
+# reload 之后核对了镜像加速还是没生效（Docker 太老、单元文件不支持 reload），退回重启。
+# 数据目录、日志轮转、地址池、iptables 这几项 **热加载不管用**，必须重启：
+# 没有容器在运行就直接重启；有容器在运行时不替用户重启（会带着它们一起重启），如实说「还没生效」。
 # 注意那一次重启时 live-restore 还没生效，本机其他容器会跟着重启一次。
 apply_daemon_json() {
-  local i
-  if [ -n "${DAEMON_DATA_ROOT:-}" ]; then
-    echo "改了 Docker 数据目录，必须重启 Docker 才生效（本机其他容器会随之重启一次）"
+  local i n
+  if daemon_needs_restart; then
+    n=$(docker ps -q 2>/dev/null | grep -c . || true)
+    if [ "${n:-0}" -gt 0 ]; then
+      systemctl reload docker 2>/dev/null || true
+      echo "!! 还没生效：数据目录 / 日志轮转 / 地址池 / iptables 要重启 Docker 才生效。这台服务器上有 ${n} 个容器在运行，没有替你重启（重启会让它们跟着重启一次）；找个合适的时候执行 systemctl restart docker"
+      return 0
+    fi
+    echo "数据目录 / 日志轮转 / 地址池 / iptables 要重启 Docker 才生效；现在没有容器在运行，直接重启"
     systemctl restart docker
     return 0
   fi
   if systemctl reload docker 2>/dev/null; then
-    if [ -z "${REGISTRY_MIRROR:-}" ]; then
-      echo "已让 Docker 重新加载 daemon.json（未重启，运行中的容器不受影响）"
-      return 0
-    fi
     for i in 1 2 3 4 5; do
       if docker_mirrors_active; then
         echo "已让 Docker 重新加载 daemon.json（未重启，运行中的容器不受影响）"
@@ -431,7 +457,8 @@ do_check() {
 
   note ""
   note "== 系统设置（Qimen 写过的那几项） =="
-  if swapon -s 2>/dev/null | grep -q . || { [ -r "$R/proc/swaps" ] && grep -q . "$R/proc/swaps"; }; then
+  # 两处都有一行表头：要看表头之外还有没有
+  if swapon -s 2>/dev/null | awk 'NR > 1' | grep -q . || { [ -r "$R/proc/swaps" ] && awk 'NR > 1' "$R/proc/swaps" | grep -q .; }; then
     note "swap：已启用"
     swapon -s 2>/dev/null | sed -n '2,10p' | sed 's/^/  /' || true
   else
@@ -745,21 +772,51 @@ do_nginx() {
 
 # ---------------------------------------------------------------- 防火墙
 do_fw_open() {
-  local kind list from
+  local kind list from p sp ssh hit closed="" kept=""
   list=$(fw_wanted)
   [ -n "$list" ] || { note "参数里没有选要放行的服务、也没有填端口"; return 0; }
+  # 来源先全部看一遍：有一个写错就一条规则都不加
+  for from in ${FIREWALL_FROM:-}; do fw_check_from "$from"; done
   kind=$(fw_kind)
   if [ "$kind" = none ]; then
     note "防火墙没在运行（firewalld 和 ufw 都没开），端口本来就是通的，没有动"
     return 0
   fi
-  from=${FIREWALL_FROM:-}
-  if [ -n "$from" ]; then
-    for from in $from; do fw_allow_from "$kind" "$from" "$list"; done
-    note "已在 ${kind} 里放行（只让 ${FIREWALL_FROM} 访问）：$(echo "$list" | tr '\n' ' ')"
-  else
+  if [ -z "${FIREWALL_FROM:-}" ]; then
     fw_allow "$kind" "$list"
     note "已在 ${kind} 里放行（所有来源）：$(echo "$list" | tr '\n' ' ')"
+    return 0
+  fi
+  for from in $FIREWALL_FROM; do fw_allow_from "$kind" "$from" "$list"; done
+  # 这些端口以前要是对所有来源放行过，得收回，否则「只让这些来源访问」是句空话。
+  # SSH 用着的端口不收（收了可能把自己关在外面），如实说明
+  ssh=$(fw_ssh_ports) || ssh=""
+  for p in $list; do
+    if ! fw_is_open "$kind" "$p"; then continue; fi
+    hit=0
+    if [ -z "$ssh" ]; then
+      case "$p" in */tcp) hit=1 ;; esac
+    else
+      for sp in $ssh; do
+        if fw_covers "$p" "$sp"; then hit=1; fi
+      done
+    fi
+    if [ "$hit" = 1 ]; then
+      kept="$kept $p"
+      continue
+    fi
+    fw_close_open "$kind" "$p" || die "收回 ${p} 原来「对所有来源放行」的规则失败。限来源的规则已经加上，但这个端口现在仍然对所有来源开放"
+    closed="$closed $p"
+  done
+  if [ "$kind" = firewalld ] && [ -n "$closed" ]; then firewall-cmd -q --reload || die "防火墙（firewalld）重新加载失败"; fi
+  note "已在 ${kind} 里放行（只让 ${FIREWALL_FROM} 访问）：$(echo "$list" | tr '\n' ' ')"
+  if [ -n "$closed" ]; then note "这些端口原来对所有来源开着，已经收回：${closed# }"; fi
+  if [ -n "$kept" ]; then
+    if [ -n "$ssh" ]; then
+      note "!! ${kept# } 是 SSH 在用的端口，原来「对所有来源放行」的规则没有收回（收了可能连不上）；它现在仍然对所有来源开放"
+    else
+      note "!! 查不出 SSH 用的端口，${kept# } 原来「对所有来源放行」的规则没有收回；它们现在仍然对所有来源开放"
+    fi
   fi
 }
 
@@ -1407,12 +1464,19 @@ do_repo_file() {
 
 # ---------------------------------------------------------------- 防火墙：预设服务、限来源、列出、关闭
 fw_service_ports() { # 把 http / https / mysql 这样的名字换成「端口/协议」
-  local s
+  local s p ports
   for s in $1; do
     case "$s" in
       http) echo 80/tcp ;;
       https) echo 443/tcp ;;
-      ssh | sftp) echo 22/tcp ;;
+      ssh | sftp)
+        # 以 sshd 现在实际用的端口为准（改过端口的服务器上不是 22）
+        if ports=$(sshd_ports); then
+          for p in $ports; do echo "$p/tcp"; done
+        else
+          echo 22/tcp
+        fi
+        ;;
       mysql | mariadb) echo 3306/tcp ;;
       postgres | postgresql) echo 5432/tcp ;;
       redis) echo 6379/tcp ;;
@@ -1436,10 +1500,62 @@ fw_wanted() {
   printf '%s\n' $list | awk NF
 }
 # 带来源限制的放行：只让 FIREWALL_FROM 里的网段 / 地址访问这些端口
+fw_check_from() {
+  case "$1" in '' | *[!0-9./:a-fA-F]*) die "限来源的写法不对（写 10.0.0.0/8 或 192.168.1.10 这样）：${1}。没有动" ;; esac
+}
+# SSH 现在用着的端口：sshd 配置的 + 这次连接进来的那个。一个都查不出来返回非 0
+fw_ssh_ports() {
+  local out="" p
+  out=$(sshd_ports) || out=""
+  p=${SSH_CONNECTION:-}
+  p=${p##* }
+  if is_port "$p"; then out="$out $p"; fi
+  if is_port "${QIMEN_NODE_SSH_PORT:-}"; then out="$out $QIMEN_NODE_SSH_PORT"; fi
+  out=$(echo $out)
+  [ -n "$out" ] || return 1
+  echo "$out"
+}
+# 「端口/协议」（可以是范围）包不包含某个 tcp 端口
+fw_covers() {
+  local port=${1%%/*}
+  [ "${1#*/}" = tcp ] || return 1
+  case "$port" in
+    *-*) [ "$2" -ge "${port%%-*}" ] && [ "$2" -le "${port#*-}" ] ;;
+    *) [ "$port" = "$2" ] ;;
+  esac
+}
+fw_ufw_spec() { echo "$1" | tr - :; } # ufw 的范围用冒号：8000-8010/tcp → 8000:8010/tcp
+# 这个端口现在是不是对所有来源开着
+fw_is_open() {
+  case "$1" in
+    firewalld) firewall-cmd -q --permanent --query-port="$2" 2>/dev/null ;;
+    ufw) ufw status 2>/dev/null | awk -v t="$(fw_ufw_spec "$2")" '$1 == t && $2 == "ALLOW" && $3 == "Anywhere" { f = 1 } END { exit f ? 0 : 1 }' ;;
+    *) return 1 ;;
+  esac
+}
+# firewalld 里这个端口的限来源规则（原样，一行一条）；给了来源就只要那个来源的。
+# firewalld 列出来的写法带引号（port="80"），我们加的时候不带，两种都认
+fw_rich_lines() {
+  firewall-cmd --permanent --list-rich-rules 2>/dev/null | awk -v port="${1%%/*}" -v proto="${1#*/}" -v src="${2:-}" '
+    {
+      line = $0; gsub(/"/, "", line); line = line " "
+      if (index(line, " port port=" port " ") == 0 || index(line, " protocol=" proto " ") == 0) next
+      if (src != "" && index(line, " source address=" src " ") == 0) next
+      print
+    }' || true
+}
+# ufw 里这个端口都对哪些来源开着（不含「所有来源」）
+fw_ufw_sources() {
+  ufw status 2>/dev/null | awk -v t="$(fw_ufw_spec "$1")" '$1 == t && $2 == "ALLOW" && $3 != "Anywhere" { print $3 }' || true
+}
+fw_ufw_has_source() { # 端口/协议 来源
+  ufw status 2>/dev/null | awk -v t="$(fw_ufw_spec "$1")" -v s="$2" '$1 == t && $2 == "ALLOW" && $3 == s { f = 1 } END { exit f ? 0 : 1 }'
+}
+# 带来源限制的放行：只让某个网段 / 地址访问这些端口
 fw_allow_from() {
   local kind=$1 cidr=$2 list=$3 p
   [ -n "$list" ] || return 0
-  case "$cidr" in '' | *[!0-9./:]*) die "限来源的写法不对（写 10.0.0.0/8 或 192.168.1.10 这样）：${cidr}" ;; esac
+  fw_check_from "$cidr"
   case "$kind" in
     firewalld)
       for p in $list; do
@@ -1449,9 +1565,16 @@ fw_allow_from() {
       ;;
     ufw)
       for p in $list; do
-        ufw allow from "$cidr" to any port "$(echo "${p%%/*}" | tr - :)" proto "${p#*/}" >/dev/null || die "防火墙（ufw）放行 ${p}（来源 ${cidr}）失败"
+        ufw allow from "$cidr" to any port "$(fw_ufw_spec "${p%%/*}")" proto "${p#*/}" >/dev/null || die "防火墙（ufw）放行 ${p}（来源 ${cidr}）失败"
       done
       ;;
+  esac
+}
+# 收回「对所有来源放行」
+fw_close_open() {
+  case "$1" in
+    firewalld) firewall-cmd -q --permanent --remove-port="$2" ;;
+    ufw) ufw delete allow "$(fw_ufw_spec "$2")" >/dev/null ;;
   esac
 }
 
@@ -1474,31 +1597,95 @@ do_fw_list() {
   esac
 }
 
+# 关闭端口。没填「只允许这些来源」= 把这个端口的放行全部去掉（所有来源的那条 + 限来源的那些）；
+# 填了 = 只去掉这几个来源的。SSH 在用的端口不让关。做完再查一遍，没去掉的如实报出来
 do_fw_close() {
-  local kind list p
+  local kind list p sp ssh from src line removed="" absent="" left="" did
   list=$(fw_wanted)
   [ -n "$list" ] || { note "参数里没有填要关闭的端口"; return 0; }
+  for from in ${FIREWALL_FROM:-}; do fw_check_from "$from"; done
   kind=$(fw_kind)
   if [ "$kind" = none ]; then
     note "防火墙没在运行，没有要关的"
     return 0
   fi
-  case "$kind" in
-    firewalld)
-      for p in $list; do firewall-cmd -q --permanent --remove-port="$p" 2>/dev/null || true; done
-      firewall-cmd -q --reload || die "防火墙（firewalld）重新加载失败"
-      ;;
-    ufw)
-      for p in $list; do ufw delete allow "$(echo "${p%%/*}" | tr - :)" >/dev/null 2>&1 || true; done
-      ;;
-  esac
-  note "已在 ${kind} 里移除：$(echo "$list" | tr '\n' ' ')"
+  ssh=$(fw_ssh_ports) || die "查不出 SSH 现在用的端口，不敢动防火墙里的端口（怕把自己关在外面）。没有动"
+  for p in $list; do
+    for sp in $ssh; do
+      if fw_covers "$p" "$sp"; then
+        die "${p} 包含 SSH 正在用的端口 ${sp}，关了它就连不上这台服务器了。没有动（要换 SSH 端口请用「SSH 加新端口 / 关掉旧 SSH 端口」）"
+      fi
+    done
+  done
+  for p in $list; do
+    did=0
+    case "$kind" in
+      firewalld)
+        if [ -z "${FIREWALL_FROM:-}" ]; then
+          if fw_is_open "$kind" "$p"; then
+            firewall-cmd -q --permanent --remove-port="$p" || true
+            did=1
+          fi
+        fi
+        # 没填来源 = 这个端口所有限来源的规则都去掉（用一个占位让循环走一遍）
+        for from in ${FIREWALL_FROM:-ALL}; do
+          if [ "$from" = ALL ]; then from=""; fi
+          while IFS= read -r line; do
+            [ -n "$line" ] || continue
+            firewall-cmd -q --permanent --remove-rich-rule="$line" || true
+            did=1
+          done <<EOF_RULES
+$(fw_rich_lines "$p" "$from")
+EOF_RULES
+        done
+        ;;
+      ufw)
+        if [ -z "${FIREWALL_FROM:-}" ]; then
+          if fw_is_open "$kind" "$p"; then
+            ufw delete allow "$(fw_ufw_spec "$p")" >/dev/null 2>&1 || true
+            did=1
+          fi
+          src=$(fw_ufw_sources "$p")
+        else
+          src=$FIREWALL_FROM
+        fi
+        for from in $src; do
+          if fw_ufw_has_source "$p" "$from"; then
+            ufw delete allow from "$from" to any port "$(fw_ufw_spec "${p%%/*}")" proto "${p#*/}" >/dev/null 2>&1 || true
+            did=1
+          fi
+        done
+        ;;
+    esac
+    if [ "$did" = 1 ]; then removed="$removed $p"; else absent="$absent $p"; fi
+  done
+  if [ "$kind" = firewalld ]; then firewall-cmd -q --reload || die "防火墙（firewalld）重新加载失败"; fi
+  # 再查一遍：说「已移除」之前要确认真的没有了
+  for p in $list; do
+    if [ -z "${FIREWALL_FROM:-}" ]; then
+      if fw_is_open "$kind" "$p"; then left="$left $p"; continue; fi
+      case "$kind" in
+        firewalld) if [ -n "$(fw_rich_lines "$p")" ]; then left="$left $p"; fi ;;
+        ufw) if [ -n "$(fw_ufw_sources "$p")" ]; then left="$left $p"; fi ;;
+      esac
+    else
+      for from in $FIREWALL_FROM; do
+        case "$kind" in
+          firewalld) if [ -n "$(fw_rich_lines "$p" "$from")" ]; then left="$left $p（来源${from}）"; fi ;;
+          ufw) if fw_ufw_has_source "$p" "$from"; then left="$left $p（来源${from}）"; fi ;;
+        esac
+      done
+    fi
+  done
+  if [ -n "$removed" ]; then note "已在 ${kind} 里移除：${removed# }${FIREWALL_FROM:+（只移除了来源 ${FIREWALL_FROM} 的规则）}"; fi
+  if [ -n "$absent" ]; then note "本来就没有放行：${absent# }"; fi
+  if [ -n "$left" ]; then die "没有移除干净，这些还开着：${left# }（用「列出防火墙规则」看一下现在的规则）"; fi
 }
 
 # ---------------------------------------------------------------- SSH：常用选项（写 drop-in，不动主配置）
 # 所有选项集中在 /etc/ssh/sshd_config.d/10-qimen.conf 里；一项都不填再执行一次 = 删掉这个文件、恢复默认。
 do_sshd() {
-  local f=$R/etc/ssh/sshd_config.d/10-qimen.conf tmp bk="" n line
+  local f=$R/etc/ssh/sshd_config.d/10-qimen.conf tmp bk="" n line all k want got miss=""
   case "${SSH_PERMIT_ROOT_LOGIN:-default}" in
     default | yes | prohibit-password | no) ;;
     *) die "「root 登录」只能是 默认 / 允许 / 只允许密钥 / 禁止" ;;
@@ -1511,10 +1698,18 @@ do_sshd() {
     *) die "「允许端口转发」只能是 默认 / 允许 / 禁止" ;;
   esac
   if [ -n "${SSH_EXTRA:-}" ]; then
-    if printf '%s\n' "$SSH_EXTRA" | grep -Eiq '^[[:space:]]*port[[:space:]]'; then
+    # sshd 的「选项 值」和「选项=值」两种写法都要拦
+    # 不用「printf | grep -q」：grep 一找到就退出，管道在 pipefail 下可能算失败，该拦的就漏过去了
+    if grep -Eiq '^[[:space:]]*port([[:space:]]|=|$)' <<EOF_EXTRA
+$SSH_EXTRA
+EOF_EXTRA
+    then
       die "自定义 SSH 选项里不要写 Port（端口用「SSH 加新端口 / 关掉旧 SSH 端口」来管）。没有动"
     fi
-    if printf '%s\n' "$SSH_EXTRA" | grep -Eiq '^[[:space:]]*(match|include)[[:space:]]'; then
+    if grep -Eiq '^[[:space:]]*(match|include)([[:space:]]|=|$)' <<EOF_EXTRA
+$SSH_EXTRA
+EOF_EXTRA
+    then
       die "自定义 SSH 选项里不要写 Match / Include（会影响整份配置的结构）。没有动"
     fi
   fi
@@ -1548,12 +1743,33 @@ do_sshd() {
     fi
     return 0
   fi
+  # 老系统（CentOS 7、Debian 10、Ubuntu 18.04）的主配置不读 sshd_config.d：写进去也白写，不能说「已生效」
+  if ! grep -Eiq '^[[:space:]]*include[[:space:]=].*sshd_config\.d' "$SSHD_CONFIG" 2>/dev/null; then
+    rm -f "$tmp"
+    die "这台服务器的 SSH 主配置（/etc/ssh/sshd_config）不读取 sshd_config.d 目录（CentOS 7、Debian 10、Ubuntu 18.04 这类老系统是这样），写进去也不会生效。这里不改主配置，所以没有动；要改请手工改主配置，或者用「运行自定义脚本」"
+  fi
   cat "$tmp" >"$f"
   rm -f "$tmp"
   if ! sshd -t -f "$SSHD_CONFIG" >/dev/null 2>&1; then
     if [ -n "$bk" ]; then cat "$bk" >"$f"; else rm -f "$f"; fi
     sshd -t -f "$SSHD_CONFIG" >/dev/null 2>&1 || true
     die "这些 SSH 选项 sshd 不接受（检查拼写和取值），已经改回去了"
+  fi
+  # 写进去不等于生效：sshd 以先出现的为准，主配置或别的文件里更靠前的设置会盖过它。拿 sshd 自己算出来的结果核对
+  all=$(sshd -T -f "$SSHD_CONFIG" 2>/dev/null) || all=""
+  for n in "permitrootlogin:${SSH_PERMIT_ROOT_LOGIN:-default}" "maxauthtries:${SSH_MAX_AUTH_TRIES:-}" "logingracetime:${SSH_LOGIN_GRACE_TIME:-}" \
+    "clientaliveinterval:${SSH_CLIENT_ALIVE_INTERVAL:-}" "clientalivecountmax:${SSH_CLIENT_ALIVE_COUNT_MAX:-}" "allowtcpforwarding:${SSH_ALLOW_TCP_FORWARDING:-default}"; do
+    k=${n%%:*}
+    want=${n#*:}
+    case "$want" in '' | default) continue ;; esac
+    got=$(printf '%s\n' "$all" | awk -v k="$k" 'tolower($1) == k { print $2; exit }')
+    # 老版本把 prohibit-password 叫 without-password
+    if [ "$k" = permitrootlogin ] && [ "$want" = prohibit-password ] && [ "$got" = without-password ]; then continue; fi
+    if [ "$got" != "$want" ]; then miss="$miss ${k}（想要 ${want}，实际 ${got:-查不出来}）;"; fi
+  done
+  if [ -n "$miss" ]; then
+    if [ -n "$bk" ]; then cat "$bk" >"$f"; else rm -f "$f"; fi
+    die "写进去了但没有生效（主配置或别的文件里更靠前的设置盖过了它）：${miss} 已经改回去了，SSH 没有受影响"
   fi
   if ! ssh_reload; then
     if [ -n "$bk" ]; then cat "$bk" >"$f"; else rm -f "$f"; fi
@@ -1582,11 +1798,32 @@ nginx_test_restart() {
     note "Nginx 已启动"
   fi
 }
+# HTTP/2 怎么写：1.25.1 起是单独一行 http2 on;，更早的写在 listen 后面；版本认不出来（不是原版 Nginx）就不开
+nginx_http2_style() {
+  local v a b c
+  v=$(nginx -v 2>&1 | sed -n 's#.*nginx/\([0-9][0-9.]*\).*#\1#p' | head -n 1) || v=""
+  a=""; b=""; c=""
+  IFS=. read -r a b c <<EOF_VER
+$v
+EOF_VER
+  c=${c%%.*}
+  if ! is_uint "$a" || ! is_uint "$b"; then echo none; return 0; fi
+  is_uint "$c" || c=0
+  if [ "$a" -gt 1 ] || { [ "$a" -eq 1 ] && [ "$b" -gt 25 ]; } || { [ "$a" -eq 1 ] && [ "$b" -eq 25 ] && [ "$c" -ge 1 ]; }; then echo new; else echo old; fi
+}
+# 换证书前留的那份：放回去 / 用不着了
+nginx_certs_restore() {
+  local x
+  for x in crt key; do
+    if [ -f "$1/$2.$x.qimen-prev" ]; then mv -f "$1/$2.$x.qimen-prev" "$1/$2.$x"; else rm -f "$1/$2.$x"; fi
+  done
+}
+nginx_certs_commit() { rm -f "$1/$2.crt.qimen-prev" "$1/$2.key.qimen-prev"; }
 do_nginx_site() {
   need_family
   local name=${SITE_NAME:-} domain=${SITE_DOMAIN:-} type=${SITE_TYPE:-static} port=${SITE_PORT:-80} root=${SITE_ROOT:-/usr/share/nginx/html} backend=${SITE_BACKEND:-}
   local tls=${SITE_TLS:-false} hsport=${SITE_HTTPS_PORT:-443} cert=${SITE_TLS_CERT:-} key=${SITE_TLS_KEY:-}
-  local d=$R/etc/nginx/conf.d f tmp bk="" cdir=$R/etc/nginx/qimen-certs
+  local d=$R/etc/nginx/conf.d f tmp bk="" cdir=$R/etc/nginx/qimen-certs h2=none cert_changed=0 conf_changed=0 x
   [ -n "$name" ] || die "站点名字不能为空"
   case "$name" in *[!A-Za-z0-9_-]*) die "站点名字只能用字母、数字、横线和下划线" ;; esac
   [ -n "$domain" ] || domain=_
@@ -1599,6 +1836,12 @@ do_nginx_site() {
   else
     case "$root" in /*) ;; *) die "网站目录要是绝对路径" ;; esac
   fi
+  if is_yes "$tls"; then
+    [ -n "$cert" ] && [ -n "$key" ] || die "开了 HTTPS 就要选证书和私钥"
+    [ "$cert" != "$key" ] || die "证书和私钥的文件名不能一样（传上去会互相覆盖），把其中一个改个名再选"
+    [ -s "$STATE/upload/$cert" ] && [ -s "$STATE/upload/$key" ] || die "找不到传上来的证书或私钥（$STATE/upload）"
+    is_port "$hsport" || die "HTTPS 端口要填 1～65535 的数字"
+  fi
   if ! command -v nginx >/dev/null 2>&1; then
     note "Nginx 还没装，先装上"
     nginx_pkg_install
@@ -1606,13 +1849,19 @@ do_nginx_site() {
   systemctl enable nginx >/dev/null 2>&1 || true
   [ -d "$d" ] || die "这台服务器的 Nginx 没有 /etc/nginx/conf.d 目录"
   if is_yes "$tls"; then
-    [ -n "$cert" ] && [ -n "$key" ] || die "开了 HTTPS 就要选证书和私钥"
-    [ "$cert" != "$key" ] || die "证书和私钥的文件名不能一样（传上去会互相覆盖），把其中一个改个名再选"
-    [ -s "$STATE/upload/$cert" ] && [ -s "$STATE/upload/$key" ] || die "找不到传上来的证书或私钥（$STATE/upload）"
+    h2=$(nginx_http2_style)
     mkdir -p "$cdir"
-    ( umask 077; cat "$STATE/upload/$cert" >"$cdir/$name.crt"; cat "$STATE/upload/$key" >"$cdir/$name.key" ) || die "放证书失败"
-    chmod 644 "$cdir/$name.crt"
-    is_port "$hsport" || die "HTTPS 端口要填 1～65535 的数字"
+    if ! cmp -s "$STATE/upload/$cert" "$cdir/$name.crt" || ! cmp -s "$STATE/upload/$key" "$cdir/$name.key"; then
+      cert_changed=1
+      ( umask 077
+        for x in crt key; do
+          if [ -f "$cdir/$name.$x" ]; then cat "$cdir/$name.$x" >"$cdir/$name.$x.qimen-prev"; fi
+        done
+        cat "$STATE/upload/$cert" >"$cdir/$name.crt"
+        cat "$STATE/upload/$key" >"$cdir/$name.key" ) || die "放证书失败"
+      chmod 644 "$cdir/$name.crt"
+      chmod 600 "$cdir/$name.key"
+    fi
   fi
   f=$d/$name.conf
   tmp=$f.qimen-new
@@ -1622,13 +1871,21 @@ do_nginx_site() {
       echo "server {"
       echo "    listen $port;"
       echo "    server_name $domain;"
-      echo "    return 301 https://\$host$([ "$hsport" = 443 ] || echo ":$hsport")\$request_uri;"
+      if [ "$hsport" = 443 ]; then echo "    return 301 https://\$host\$request_uri;"; else echo "    return 301 https://\$host:$hsport\$request_uri;"; fi
       echo "}"
       echo
     fi
     echo "# 由 Qimen 的「Nginx 站点」生成"
     echo "server {"
-    if is_yes "$tls"; then echo "    listen $hsport ssl;"; echo "    http2 on;"; else echo "    listen $port;"; fi
+    if is_yes "$tls"; then
+      case "$h2" in
+        new) echo "    listen $hsport ssl;"; echo "    http2 on;" ;;
+        old) echo "    listen $hsport ssl http2;" ;;
+        *) echo "    listen $hsport ssl;" ;;
+      esac
+    else
+      echo "    listen $port;"
+    fi
     echo "    server_name $domain;"
     if is_yes "$tls"; then
       echo "    ssl_certificate /etc/nginx/qimen-certs/$name.crt;"
@@ -1652,35 +1909,61 @@ do_nginx_site() {
   } >"$tmp" || die "写站点配置失败"
   if [ -f "$f" ] && cmp -s "$tmp" "$f"; then
     rm -f "$tmp"
-    note "站点配置没有变化（${f}）"
   else
+    conf_changed=1
     state_dir
     if [ -f "$f" ]; then bk=$STATE/nginx-site-backup/$(stamp)/$name.conf; mkdir -p "$(dirname "$bk")"; cp -p "$f" "$bk"; fi
     cat "$tmp" >"$f"
     rm -f "$tmp"
+  fi
+  if [ "$conf_changed" = 0 ] && [ "$cert_changed" = 0 ]; then
+    note "站点配置和证书都没有变化（${f}）"
+  else
+    # 只换了证书也要让 Nginx 重新加载：它用的是启动时读进内存的那份
     if ! nginx_test_restart; then
-      if [ -n "$bk" ]; then cat "$bk" >"$f"; else rm -f "$f"; fi
+      if [ "$conf_changed" = 1 ]; then
+        if [ -n "$bk" ]; then cat "$bk" >"$f"; else rm -f "$f"; fi
+      fi
+      if [ "$cert_changed" = 1 ]; then nginx_certs_restore "$cdir" "$name"; fi
       nginx_test_restart >/dev/null 2>&1 || true
-      die "这份站点配置 Nginx 检查不通过，已经改回去了"
+      die "这份站点配置（或证书）Nginx 检查不通过，已经改回去了"
     fi
-    note "站点 ${name} 已生效：$([ "$type" = proxy ] && echo "反向代理到 $backend" || echo "网站目录 $root")$([ "$tls" = true ] && echo "，HTTPS 端口 $hsport")"
+    nginx_certs_commit "$cdir" "$name"
+    if [ "$conf_changed" = 1 ]; then
+      if [ "$type" = proxy ]; then note "站点 ${name} 已生效：反向代理到 ${backend}"; else note "站点 ${name} 已生效：网站目录 ${root}"; fi
+    else
+      note "站点 ${name} 的配置没有变化"
+    fi
+    if is_yes "$tls"; then note "HTTPS 端口 ${hsport}"; fi
+    if [ "$cert_changed" = 1 ]; then note "证书已换上，Nginx 已重新加载"; fi
   fi
   if [ "$(fw_kind)" != none ]; then note "提示：防火墙开着，要让外面访问还得放行端口"; fi
 }
 
 # ---------------------------------------------------------------- 系统：swap / sysctl / limits / hosts
+# 建 swap 文件：fallocate 快（瞬间完成），dd 慢但到处都认
+swap_create() {
+  rm -f "$1"
+  if [ "$3" = fallocate ]; then
+    command -v fallocate >/dev/null 2>&1 || return 1
+    fallocate -l "${2}M" "$1" 2>/dev/null || { rm -f "$1"; return 1; }
+  else
+    dd if=/dev/zero of="$1" bs=1M count="$2" 2>/dev/null || { rm -f "$1"; return 1; }
+  fi
+  chmod 600 "$1"
+  mkswap "$1" >/dev/null 2>&1 || { rm -f "$1"; return 1; }
+}
 do_swap() {
   local size=${SWAP_SIZE:-} f=$R/swapfile_qimen want=0 n cur on=0
   case "$size" in
     '') note "没有填 swap 大小，没有动"; return 0 ;;
     0 | off | no) ;;
-    *) case "$size" in *[!0-9MGmg]) die "swap 大小写成 4G / 512M，或者 0（关掉）；现在是「${size}」" ;; esac
+    *) case "$size" in *[!0-9MGmg]*) die "swap 大小写法不对（写成 4G / 512M，或者 0 关掉）：现在是「${size}」" ;; esac
        n=${size%[GgMm]}
        is_uint "$n" || die "swap 大小写法不对：${size}"
        case "$size" in *[Gg]) want=$((n * 1024)) ;; *) want=$n ;; esac ;;
   esac
-  if [ -e "$f" ] && swapon -s 2>/dev/null | awk '{print $1}' | grep -qF -- "$f"; then on=1; fi
-  case "$size" in 0 | off | no) want=0 ;; esac
+  if [ -e "$f" ] && swapon -s 2>/dev/null | awk -v f="$f" '$1 == f { hit = 1 } END { exit hit ? 0 : 1 }'; then on=1; fi
   if [ "$want" = 0 ]; then
     if [ "$on" = 1 ]; then swapoff "$f" || die "关不掉 swap（${f}）"; note "swap 已关闭"; fi
     if [ -f "$f" ]; then rm -f "$f"; note "swap 文件已删除（${f}）"; fi
@@ -1696,22 +1979,26 @@ do_swap() {
   if [ -f "$f" ]; then
     cur=$(du -m "$f" 2>/dev/null | awk '{print $1}')
     if [ "$cur" = "$want" ]; then
-      note "swap 文件已经是 ${size}（${f}）"
+      if [ "$on" = 1 ]; then note "swap 文件已经是 ${size}（${f}）"; fi
     else
       if [ "$on" = 1 ]; then swapoff "$f" || die "改大小前停不掉旧的 swap"; on=0; fi
       rm -f "$f"
     fi
   fi
   if [ ! -f "$f" ]; then
-    if ! { command -v fallocate >/dev/null 2>&1 && fallocate -l "${want}M" "$f" 2>/dev/null; }; then
-      dd if=/dev/zero of="$f" bs=1M count="$want" status=none || { rm -f "$f"; die "建 swap 文件失败（磁盘空间不够？）"; }
-    fi
-    chmod 600 "$f"
-    mkswap "$f" >/dev/null || { rm -f "$f"; die "mkswap 失败，文件已删掉"; }
+    swap_create "$f" "$want" fallocate || swap_create "$f" "$want" dd || die "建 swap 文件失败（磁盘空间不够？）"
   fi
-  if [ "$on" != 1 ]; then swapon "$f" || die "swapon 失败"; fi
+  if [ "$on" != 1 ]; then
+    if ! swapon "$f" 2>/dev/null; then
+      # 老内核上的 XFS（CentOS 7 默认就是）不认 fallocate 出来的文件：老老实实用 dd 写一遍再试。
+      # 上次失败留下的文件也走这里，不会卡在「文件在、却挂不上」
+      note "这个 swap 文件挂不上（老内核的 XFS 不认快速分配出来的文件），改用 dd 重建，要等一会儿"
+      swap_create "$f" "$want" dd || die "重建 swap 文件失败（磁盘空间不够？）"
+      swapon "$f" || { rm -f "$f"; die "swapon 还是失败，swap 文件已经删掉"; }
+    fi
+  fi
   if ! grep -q "qimen-swap" "$R/etc/fstab" 2>/dev/null; then
-    printf '%s none swap sw 0 0 # qimen-swap\n' "$f" >>"$R/etc/fstab"
+    printf '%s none swap sw 0 0 # qimen-swap\n' "${f#"$R"}" >>"$R/etc/fstab"
     note "已写进 /etc/fstab（开机自动挂上）"
   fi
   note "swap 已启用：${size}（${f}）"

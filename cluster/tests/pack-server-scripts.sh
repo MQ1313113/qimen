@@ -52,6 +52,10 @@ if grep -qi '^Include' "$f"; then ports="$ports $(cat "$QIMEN_TEST_ROOT"/etc/ssh
 [ -n "$(echo $ports)" ] || ports=22
 for p in $ports; do echo "port $p"; done
 echo "passwordauthentication ${FAKE_PWAUTH:-yes}"
+# 其余选项：和真的 sshd 一样以先出现的为准，Include 在哪一行，sshd_config.d 的内容就从哪一行插进来
+while IFS= read -r l; do
+  case "$l" in [Ii]nclude*) cat "$QIMEN_TEST_ROOT"/etc/ssh/sshd_config.d/*.conf 2>/dev/null ;; *) printf '%s\n' "$l" ;; esac
+done <"$f" | awk '!/^[[:space:]]*#/ && NF >= 2 { k = tolower($1); if (k == "port" || k == "passwordauthentication" || k == "include" || k == "match") next; if (!(k in seen)) { seen[k] = 1; print k, $2 } }'
 EOF2
 # systemctl：$FAKE/active 里是在运行的单元；重新加载 sshd 时把「在听的端口」换成配置里的（FAKE_RELOAD_DEAF 时不换）
 mk systemctl <<'EOF2'
@@ -95,8 +99,11 @@ for a in "$@"; do
     --add-port=*) echo "${a#--add-port=}" >>"$FAKE/fw-ports" ;;
     --remove-port=*) grep -vxF -- "${a#--remove-port=}" "$FAKE/fw-ports" >"$FAKE/fw-ports.new" 2>/dev/null; mv -f "$FAKE/fw-ports.new" "$FAKE/fw-ports" ;;
     --add-rich-rule=*) echo "${a#--add-rich-rule=}" >>"$FAKE/fw-rich" ;;
+    --remove-rich-rule=*) r=$(printf '%s' "${a#--remove-rich-rule=}" | tr -d '"'); grep -vxF -- "$r" "$FAKE/fw-rich" >"$FAKE/fw-rich.new" 2>/dev/null; mv -f "$FAKE/fw-rich.new" "$FAKE/fw-rich" ;;
+    --query-port=*) grep -qxF -- "${a#--query-port=}" "$FAKE/fw-ports" 2>/dev/null; exit $? ;;
     --list-ports) tr '\n' ' ' <"$FAKE/fw-ports" 2>/dev/null; echo ;;
-    --list-rich-rules) cat "$FAKE/fw-rich" 2>/dev/null ;;
+    # 真的 firewalld 列出来时值带引号
+    --list-rich-rules) sed 's/=\([^ ]*\)/="\1"/g' "$FAKE/fw-rich" 2>/dev/null ;;
     --list-services) echo ssh ;;
   esac
 done
@@ -111,9 +118,27 @@ EOF2
 mk ufw <<'EOF2'
 #!/bin/bash
 echo "ufw $*" >>"$CALLS"
+# 规则记在 $FAKE/ufw-rules：每行「端口/协议 来源」（所有来源是 Anywhere），status 照真的格式列出来
+rules="$FAKE/ufw-rules"
+spec() { if [ "$1" = from ]; then echo "$6/$8 $2"; else echo "$1 Anywhere"; fi; }
 case "$1" in
-  status) if [ -e "$FAKE/ufw-on" ]; then echo "Status: active"; else echo "Status: inactive"; fi ;;
-  allow) echo "$2" >>"$FAKE/fw-ports" ;;
+  status)
+    if [ -e "$FAKE/ufw-on" ]; then
+      echo "Status: active"; echo
+      echo "To                         Action      From"
+      echo "--                         ------      ----"
+      if [ -f "$rules" ]; then while read -r t src; do echo "$t                     ALLOW       $src"; done <"$rules"; fi
+    else
+      echo "Status: inactive"
+    fi ;;
+  allow)
+    [ "$2" = from ] || echo "$2" >>"$FAKE/fw-ports"
+    shift; spec "$@" >>"$rules" ;;
+  delete)
+    # 和真的一样：规则要一模一样才删得掉（80 删不掉 80/tcp）
+    shift 2; r=$(spec "$@")
+    grep -vxF -- "$r" "$rules" >"$rules.new" 2>/dev/null; mv -f "$rules.new" "$rules"
+    [ "$1" = from ] || { grep -vxF -- "$1" "$FAKE/fw-ports" >"$FAKE/fw-ports.new" 2>/dev/null; mv -f "$FAKE/fw-ports.new" "$FAKE/fw-ports"; } ;;
   --force) touch "$FAKE/ufw-on" ;;
 esac
 exit 0
@@ -160,7 +185,7 @@ mk nginx <<'EOF2'
 #!/bin/bash
 echo "nginx $*" >>"$CALLS"
 case "$1" in
-  -v) echo "nginx version: nginx/1.24.0" >&2 ;;
+  -v) echo "nginx version: nginx/${FAKE_NGINX_VER-1.24.0}" >&2 ;;
   -t) if grep -rq BROKEN "$QIMEN_TEST_ROOT/etc/nginx/conf.d" 2>/dev/null; then echo "nginx: [emerg] unknown directive \"BROKEN\"" >&2; exit 1; fi; echo "syntax is ok" >&2 ;;
 esac
 exit 0
@@ -173,9 +198,11 @@ case "$1 ${2:-}" in
   "version --format") echo 27.3.1 ;;
   "compose version") [ -e "$FAKE/no-compose" ] && exit 1; echo 2.29.7 ;;
   "info --format")
-    case "$*" in *DockerRootDir*) echo "${FAKE_DOCKER_ROOT:-/var/lib/docker}" ;; esac ;;
-  "info "*)
-    case "$*" in *RegistryConfig.Mirrors*) echo "${FAKE_MIRRORS:-https://mirror.example/ }" ;; esac ;;
+    case "$*" in
+      *DockerRootDir*) echo "${FAKE_DOCKER_ROOT:-/var/lib/docker}" ;;
+      *Swarm*) echo "${FAKE_SWARM:-inactive}" ;;
+      *RegistryConfig.Mirrors*) echo "${FAKE_MIRRORS:-}" ;;
+    esac ;;
 esac
 exit 0
 EOF2
@@ -236,6 +263,15 @@ mk fallocate <<'EOF2'
 size=$2; f=$3; n=${size%[MmGg]}
 case "$size" in *[Gg]) n=$((n * 1024)) ;; esac
 head -c $((n * 1048576)) /dev/zero >"$f"
+echo fallocate >"$FAKE/made-by"
+EOF2
+mk dd <<'EOF2'
+#!/bin/bash
+echo "dd $*" >>"$CALLS"
+of=""; count=0
+for a in "$@"; do case "$a" in of=*) of=${a#of=} ;; count=*) count=${a#count=} ;; esac; done
+head -c $((count * 1048576)) /dev/zero >"$of"
+echo dd >"$FAKE/made-by"
 EOF2
 mk du <<'EOF2'
 #!/bin/bash
@@ -258,6 +294,8 @@ if [ "${1:-}" = -s ]; then
   cat "$FAKE/swaps" 2>/dev/null
   exit 0
 fi
+# FAKE_XFS：像老内核的 XFS 那样，不认 fallocate 出来的文件
+if [ -n "${FAKE_XFS:-}" ] && [ "$(cat "$FAKE/made-by" 2>/dev/null)" = fallocate ]; then echo "swapon: swapon failed: Invalid argument" >&2; exit 1; fi
 echo "$1" >>"$FAKE/swaps"
 EOF2
 mk swapoff <<'EOF2'
@@ -315,7 +353,7 @@ fresh() {
   unset TOOLS_PRESETS REPO_FILE REPO_FILE_NAME DOCKER_REPO REGISTRY_MIRROR DOCKER_DATA_ROOT DOCKER_LOG_MAX_SIZE DOCKER_LOG_MAX_FILE DOCKER_ADDRESS_POOLS DOCKER_IPTABLES DOCKER_GROUP_USER COMPOSE_STANDALONE_URL
   unset SITE_NAME SITE_DOMAIN SITE_TYPE SITE_ROOT SITE_BACKEND SITE_PORT SITE_TLS SITE_TLS_CERT SITE_TLS_KEY SITE_HTTPS_PORT FIREWALL_SERVICES FIREWALL_FROM
   unset SSH_PERMIT_ROOT_LOGIN SSH_MAX_AUTH_TRIES SSH_LOGIN_GRACE_TIME SSH_CLIENT_ALIVE_INTERVAL SSH_CLIENT_ALIVE_COUNT_MAX SSH_ALLOW_TCP_FORWARDING SSH_EXTRA SWAP_SIZE SYSCTL_EXTRA LIMITS_NOFILE LIMITS_NPROC HOSTS_EXTRA CUSTOM_SCRIPT SSH_PUBKEYS
-  unset FAKE_DOCKER_ROOT FAKE_MIRRORS FAKE_USERMOD_FAIL FAKE_SYSCTL_FAIL FAKE_MKSWAP_FAIL FAKE_CURL_FAIL
+  unset FAKE_DOCKER_ROOT FAKE_MIRRORS FAKE_USERMOD_FAIL FAKE_SYSCTL_FAIL FAKE_MKSWAP_FAIL FAKE_CURL_FAIL FAKE_SWARM FAKE_NGINX_VER FAKE_XFS
 }
 ST="$R/var/lib/qimen/server"
 
@@ -831,10 +869,11 @@ FIREWALL_PORTS="80/tcp 443/tcp" expect "关闭端口" 0 "已在 firewalld 里移
 check "两个都移掉了（参数里写的都是要关的）" /bin/bash -c '! grep -qx "80/tcp" "$1" && ! grep -qx "443/tcp" "$1"' _ "$FAKE/fw-ports"
 fresh rocky; echo firewalld >>"$FAKE/active"; echo 80/tcp >"$FAKE/fw-ports"; echo "rule family=ipv4 source address=10.0.0.0/8 port port=80 protocol=tcp accept" >"$FAKE/fw-rich"
 expect "列出防火墙规则" 0 "限来源的规则：" fw-list
-check "端口和 rich rule 都列出来了" /bin/bash -c 'printf "%s" "$1" | grep -q "80/tcp" && printf "%s" "$1" | grep -q "source address=10.0.0.0/8"' _ "$OUT"
+check "端口和 rich rule 都列出来了" /bin/bash -c 'printf "%s" "$1" | grep -q "80/tcp" && printf "%s" "$1" | grep -q "source address=\"10.0.0.0/8\""' _ "$OUT"
 
 echo "== SSH 选项（drop-in） =="
 fresh rocky; mkdir -p "$R/etc/ssh/sshd_config.d"
+printf 'Include /etc/ssh/sshd_config.d/*.conf\nPermitRootLogin yes\n' >"$R/etc/ssh/sshd_config"
 export SSH_PERMIT_ROOT_LOGIN=prohibit-password SSH_MAX_AUTH_TRIES=3 SSH_CLIENT_ALIVE_INTERVAL=60 SSH_EXTRA=$'AllowUsers deploy\nX11Forwarding no'
 D="$R/etc/ssh/sshd_config.d/10-qimen.conf"
 expect "写 SSH 选项并生效" 0 "SSH 选项已生效" sshd
@@ -935,6 +974,138 @@ check "列出 daemon.json 的内容" /bin/bash -c 'printf "%s" "$1" | grep -q "l
 fresh rocky
 expect "没有 daemon.json 时说明用的是默认设置" 0 "daemon.json：没有" check
 
+
+echo "== 复查出来的十处（回归） =="
+# 1. ufw 上关闭端口：规则要对得上才删得掉；限来源的规则也要去掉；说「已移除」之前查过
+fresh ubuntu; touch "$FAKE/ufw-on"
+FIREWALL_PORTS=80 expect "ufw：先放行 80" 0 "已在 ufw 里放行" fw-open
+FIREWALL_PORTS=80 expect "ufw：关闭 80" 0 "已在 ufw 里移除：80/tcp" fw-close
+check "ufw 里真的没有 80/tcp 了" /bin/bash -c '! grep -q "^80/tcp " "$1"' _ "$FAKE/ufw-rules"
+FIREWALL_PORTS=80 expect "ufw：再关一次：本来就没有" 0 "本来就没有放行：80/tcp" fw-close
+FIREWALL_PORTS=3306 FIREWALL_FROM=10.0.0.0/8 expect "ufw：限来源放行 3306" 0 "只让 10.0.0.0/8 访问" fw-open
+FIREWALL_PORTS=3306 expect "ufw：关闭 3306 时连限来源的规则一起去掉" 0 "已在 ufw 里移除：3306/tcp" fw-close
+check "ufw 里没有 3306 的任何规则了" /bin/bash -c '! grep -q "^3306/tcp " "$1"' _ "$FAKE/ufw-rules"
+fresh rocky; echo firewalld >>"$FAKE/active"
+FIREWALL_PORTS=3306 FIREWALL_FROM="10.0.0.0/8 192.168.1.10" expect "firewalld：限来源放行两个来源" 0 "只让" fw-open
+FIREWALL_PORTS=3306 FIREWALL_FROM=192.168.1.10 expect "firewalld：只去掉一个来源" 0 "只移除了来源 192.168.1.10 的规则" fw-close
+check "另一个来源的规则还在" /bin/bash -c '[ "$(wc -l <"$1" | tr -d " ")" = 1 ] && grep -q "source address=10.0.0.0/8" "$1"' _ "$FAKE/fw-rich"
+FIREWALL_PORTS=3306 expect "firewalld：不填来源 = 这个端口的限来源规则全去掉" 0 "已在 firewalld 里移除：3306/tcp" fw-close
+check "限来源的规则一条不剩" /bin/bash -c '! grep -q . "$1"' _ "$FAKE/fw-rich"
+
+# 2. 限来源放行：原来对所有来源开着的要收回；SSH 的端口不收；来源先全部校验
+fresh rocky; echo firewalld >>"$FAKE/active"
+FIREWALL_PORTS=3306 expect "先对所有来源放行 3306" 0 "所有来源" fw-open
+FIREWALL_PORTS=3306 FIREWALL_FROM=10.0.0.0/8 expect "再限来源：收回原来的" 0 "已经收回：3306/tcp" fw-open
+check "3306 不再对所有来源开着" /bin/bash -c '! grep -qx "3306/tcp" "$1"' _ "$FAKE/fw-ports"
+check "限来源的规则加上了" has "$FAKE/fw-rich" "source address=10.0.0.0/8 port port=3306 protocol=tcp"
+echo 22/tcp >>"$FAKE/fw-ports"
+FIREWALL_SERVICES=ssh FIREWALL_FROM=10.0.0.0/8 expect "SSH 的端口：不收回，如实说明" 0 "仍然对所有来源开放" fw-open
+check "22 还对所有来源开着" /bin/bash -c 'grep -qx "22/tcp" "$1"' _ "$FAKE/fw-ports"
+fresh rocky; echo firewalld >>"$FAKE/active"
+FIREWALL_PORTS=3306 FIREWALL_FROM="10.0.0.0/8 bad;addr" expect "第二个来源写错：一条都不加" 1 "限来源的写法不对" fw-open
+check "没有加任何规则" /bin/bash -c '! grep -qs . "$1"' _ "$FAKE/fw-rich"
+fresh ubuntu; touch "$FAKE/ufw-on"
+FIREWALL_PORTS=6379 expect "ufw：先对所有来源放行 6379" 0 "所有来源" fw-open
+FIREWALL_PORTS=6379 FIREWALL_FROM=10.0.0.0/8 expect "ufw：再限来源也收回" 0 "已经收回：6379/tcp" fw-open
+check "ufw 里只剩限来源的那条" /bin/bash -c '[ "$(grep -c "^6379/tcp " "$1")" = 1 ] && grep -qx "6379/tcp 10.0.0.0/8" "$1"' _ "$FAKE/ufw-rules"
+
+# 8. 关闭端口不能把 SSH 关在外面
+fresh rocky; echo firewalld >>"$FAKE/active"; printf '22/tcp\n80/tcp\n' >"$FAKE/fw-ports"; cp "$FAKE/fw-ports" "$TMP/fw.orig"
+FIREWALL_PORTS=22 expect "关 SSH 的端口：拒绝" 1 "SSH 正在用的端口 22" fw-close
+FIREWALL_PORTS="80 20-30" expect "范围里包着 SSH 的端口：拒绝" 1 "SSH 正在用的端口 22" fw-close
+FIREWALL_SERVICES=ssh expect "按服务名关 ssh：拒绝" 1 "SSH 正在用的端口" fw-close
+echo 2222/tcp >>"$FAKE/fw-ports"; cp "$FAKE/fw-ports" "$TMP/fw.orig"
+QIMEN_NODE_SSH_PORT=2222 FIREWALL_PORTS=2222 expect "Qimen 连进来的端口：拒绝" 1 "SSH 正在用的端口 2222" fw-close
+SSH_CONNECTION="1.2.3.4 5555 10.0.0.50 2222" FIREWALL_PORTS=2222 expect "服务器看到的连接端口：拒绝" 1 "SSH 正在用的端口 2222" fw-close
+FAKE_SSHD_FAIL=1 FIREWALL_PORTS=80 expect "查不出 SSH 端口：不动" 1 "查不出 SSH 现在用的端口" fw-close
+check "这几次防火墙都没动" cmp -s "$FAKE/fw-ports" "$TMP/fw.orig"
+FIREWALL_PORTS=2222 expect "没人在用的 2222：可以关" 0 "已在 firewalld 里移除：2222/tcp" fw-close
+fresh rocky; echo firewalld >>"$FAKE/active"; printf 'Port 2222\n' >"$R/etc/ssh/sshd_config"
+FIREWALL_SERVICES=ssh expect "改过 SSH 端口：服务名 ssh 指的是实际的端口" 0 "2222/tcp" fw-open
+check "放行的是 2222 不是 22" /bin/bash -c 'grep -qx "2222/tcp" "$1" && ! grep -qx "22/tcp" "$1"' _ "$FAKE/fw-ports"
+
+# 3. SSH 选项：主配置不读 sshd_config.d 的老系统、被更靠前的设置盖住、Port=2222 这种写法
+fresh rocky; mkdir -p "$R/etc/ssh/sshd_config.d"; cp "$R/etc/ssh/sshd_config" "$TMP/sshd.orig"
+SSH_PERMIT_ROOT_LOGIN=no expect "主配置不读 sshd_config.d：拒绝并说明" 1 "不读取 sshd_config.d" sshd
+check "什么都没写、主配置没动、没有重新加载" /bin/bash -c '[ ! -f "$1/etc/ssh/sshd_config.d/10-qimen.conf" ] && cmp -s "$1/etc/ssh/sshd_config" "$2" && ! grep -q reload "$3"' _ "$R" "$TMP/sshd.orig" "$CALLS"
+printf 'PermitRootLogin yes\nInclude /etc/ssh/sshd_config.d/*.conf\n' >"$R/etc/ssh/sshd_config"
+SSH_PERMIT_ROOT_LOGIN=no expect "主配置里更靠前的设置盖住了：改回去并说明" 1 "没有生效" sshd
+check "没留下文件、没有重新加载" /bin/bash -c '[ ! -f "$1/etc/ssh/sshd_config.d/10-qimen.conf" ] && ! grep -q reload "$2"' _ "$R" "$CALLS"
+printf 'Include /etc/ssh/sshd_config.d/*.conf\nPermitRootLogin yes\n' >"$R/etc/ssh/sshd_config"
+SSH_PERMIT_ROOT_LOGIN=no SSH_MAX_AUTH_TRIES=3 expect "Include 在前面：生效" 0 "SSH 选项已生效" sshd
+SSH_EXTRA="Port=2222" expect "Port=2222 的写法：也拦" 1 "不要写 Port" sshd
+SSH_EXTRA="  port	2222" expect "Port 后面是制表符：也拦" 1 "不要写 Port" sshd
+SSH_EXTRA="Match=User x" expect "Match= 的写法：也拦" 1 "Match / Include" sshd
+SSH_EXTRA=$(printf 'Port 2222\n'; i=0; while [ $i -lt 3000 ]; do echo "# 凑数的一行 $i"; i=$((i + 1)); done) expect "Port 在很长的一段的第一行：照样拦" 1 "不要写 Port" sshd
+SSH_EXTRA="PortForwardX yes" expect "只是以 Port 开头的别的选项：不误拦" 0 "SSH 选项已生效" sshd
+
+# 4 / 9. Docker：要重启才生效的几项；什么都没填不写 daemon.json；Swarm
+fresh ubuntu; echo docker >>"$FAKE/active"; printf 'c1\nc2\n' >"$FAKE/containers"
+DOCKER_LOG_MAX_SIZE=100m expect "有容器在运行：不替用户重启，如实说还没生效" 0 "还没生效" docker
+check "写了 daemon.json、没有重启 Docker" /bin/bash -c 'grep -q max-size "$1" && ! grep -q "systemctl restart docker" "$2"' _ "$R/etc/docker/daemon.json" "$CALLS"
+check "没有说成「已重新加载」" /bin/bash -c '! printf "%s" "$1" | grep -q "已让 Docker 重新加载"' _ "$OUT"
+fresh ubuntu; echo docker >>"$FAKE/active"
+DOCKER_ADDRESS_POOLS=172.30.0.0/16/24 expect "没有容器在运行：直接重启让它生效" 0 "直接重启" docker
+check "重启了 Docker" has "$CALLS" "systemctl restart docker"
+fresh ubuntu; echo docker >>"$FAKE/active"
+expect "一项 Docker 选项都没填：不写 daemon.json" 0 "Docker 已经装了" docker
+check "没有 daemon.json、没有 reload / restart" /bin/bash -c '[ ! -e "$1/etc/docker/daemon.json" ] && ! grep -Eq "systemctl (reload|restart) docker" "$2"' _ "$R" "$CALLS"
+fresh ubuntu
+FAKE_SWARM=active REGISTRY_MIRROR=https://m.example expect "Swarm 节点：不写 live-restore" 0 "不写 live-restore" docker
+check "daemon.json 合法、有镜像加速、没有 live-restore" /bin/bash -c 'python3 -c "import json,sys; json.load(open(sys.argv[1]))" "$1" && grep -q registry-mirrors "$1" && ! grep -q live-restore "$1"' _ "$R/etc/docker/daemon.json"
+fresh ubuntu
+REGISTRY_MIRROR=https://m.example expect "不是 Swarm：照旧带 live-restore" 0 "已写入" docker
+check "有 live-restore" has "$R/etc/docker/daemon.json" '"live-restore": true'
+
+# 6. HTTPS 站点的 HTTP/2 写法跟着 Nginx 版本走
+site_tls() { printf -- '-----BEGIN CERTIFICATE-----\n%s\n-----END CERTIFICATE-----\n' "${1:-x}" >"$ST/upload/web.crt"; printf -- '-----BEGIN PRIVATE KEY-----\n%s\n-----END PRIVATE KEY-----\n' "${1:-x}" >"$ST/upload/web.key"; }
+fresh ubuntu; site_tls; export SITE_NAME=web SITE_TLS=true SITE_TLS_CERT=web.crt SITE_TLS_KEY=web.key
+F="$R/etc/nginx/conf.d/web.conf"
+expect "Nginx 1.24：HTTP/2 写在 listen 后面" 0 "站点 web 已生效" nginx-site
+check "没有 1.25 才认的 http2 on" /bin/bash -c 'grep -q "listen 443 ssl http2;" "$1" && ! grep -q "http2 on" "$1"' _ "$F"
+fresh ubuntu; site_tls; export SITE_NAME=web SITE_TLS=true SITE_TLS_CERT=web.crt SITE_TLS_KEY=web.key
+FAKE_NGINX_VER=1.26.2 expect "Nginx 1.26：单独一行 http2 on" 0 "站点 web 已生效" nginx-site
+check "listen 后面不带 http2" /bin/bash -c 'grep -q "listen 443 ssl;" "$1" && grep -q "http2 on;" "$1"' _ "$F"
+fresh ubuntu; site_tls; export SITE_NAME=web SITE_TLS=true SITE_TLS_CERT=web.crt SITE_TLS_KEY=web.key
+FAKE_NGINX_VER=1.25.0 expect "Nginx 1.25.0：还是老写法" 0 "站点 web 已生效" nginx-site
+check "1.25.0 用老写法" has "$F" "listen 443 ssl http2;"
+fresh ubuntu; site_tls; export SITE_NAME=web SITE_TLS=true SITE_TLS_CERT=web.crt SITE_TLS_KEY=web.key
+FAKE_NGINX_VER="" expect "版本认不出来：不开 HTTP/2" 0 "站点 web 已生效" nginx-site
+check "两种写法都没有" /bin/bash -c 'grep -q "listen 443 ssl;" "$1" && ! grep -q http2 "$1"' _ "$F"
+
+# 5. 只换证书也要让 Nginx 重新加载；不通过时证书放回去
+fresh ubuntu; site_tls old; export SITE_NAME=web SITE_TLS=true SITE_TLS_CERT=web.crt SITE_TLS_KEY=web.key
+C="$R/etc/nginx/qimen-certs"
+expect "先建好 HTTPS 站点" 0 "证书已换上" nginx-site
+echo nginx >>"$FAKE/active"; : >"$CALLS"
+expect "什么都没变：不动" 0 "都没有变化" nginx-site
+check "没有重新加载" hasnt "$CALLS" "systemctl reload nginx"
+site_tls new; : >"$CALLS"
+expect "只换了证书：重新加载" 0 "证书已换上，Nginx 已重新加载" nginx-site
+check "先检查、再重新加载" before "nginx -t" "systemctl reload nginx"
+check "新证书和私钥到位，没有留下临时的那份" /bin/bash -c 'cmp -s "$1/web.crt" "$2/upload/web.crt" && cmp -s "$1/web.key" "$2/upload/web.key" && [ ! -e "$1/web.crt.qimen-prev" ] && [ ! -e "$1/web.key.qimen-prev" ]' _ "$C" "$ST"
+cp "$C/web.crt" "$TMP/crt.good"; cp "$C/web.key" "$TMP/key.good"
+site_tls broken; echo BROKEN >"$R/etc/nginx/conf.d/other.conf"
+expect "换证书后 Nginx 检查不过：放回原来的" 1 "已经改回去了" nginx-site
+check "证书和私钥还是原来那对" /bin/bash -c 'cmp -s "$1/web.crt" "$2" && cmp -s "$1/web.key" "$3" && [ ! -e "$1/web.crt.qimen-prev" ]' _ "$C" "$TMP/crt.good" "$TMP/key.good"
+unset SITE_NAME SITE_TLS SITE_TLS_CERT SITE_TLS_KEY
+
+# 7. 老内核的 XFS 不认 fallocate 出来的 swap 文件
+fresh ubuntu; export SWAP_SIZE=64M
+FAKE_XFS=1 expect "XFS：改用 dd 重建后挂上" 0 "swap 已启用：64M" swap
+check "说明了原因、最后是 dd 建的、挂上了" /bin/bash -c 'printf "%s" "$1" | grep -q "改用 dd" && [ "$(cat "$2/made-by")" = dd ] && grep -q swapfile_qimen "$2/swaps"' _ "$OUT" "$FAKE"
+fresh ubuntu; export SWAP_SIZE=64M
+head -c 67108864 /dev/zero >"$R/swapfile_qimen"; echo fallocate >"$FAKE/made-by"
+FAKE_XFS=1 expect "上次失败留下的文件：不会卡住" 0 "swap 已启用：64M" swap
+check "重建后挂上了" /bin/bash -c '[ "$(cat "$1/made-by")" = dd ] && grep -q swapfile_qimen "$1/swaps"' _ "$FAKE"
+check "fstab 里写的是服务器上的真实路径" /bin/bash -c 'grep -q "^/swapfile_qimen none swap" "$1"' _ "$R/etc/fstab"
+unset SWAP_SIZE
+
+# 10. 检查环境：没有 swap 就说没有（swapon -s 和 /proc/swaps 都只有表头）
+fresh rocky; mkdir -p "$R/proc"; echo "Filename Type Size Used Priority" >"$R/proc/swaps"
+expect "没有 swap：显示没有" 0 "swap：没有" check
+echo "/swapfile file 1048576 0 -2" >>"$R/proc/swaps"
+expect "有 swap：显示已启用" 0 "swap：已启用" check
 
 echo
 if [ "$failn" -eq 0 ]; then
