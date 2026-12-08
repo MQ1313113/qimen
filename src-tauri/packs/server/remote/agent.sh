@@ -21,8 +21,12 @@
 #   ssh-key          给一个用户加一把 SSH 公钥
 #   ssh-password-off 禁止密码登录（只有 Qimen 这次不是靠密码进来的才肯做）
 #   root-login       开启 / 关闭 root 登录（密钥方式、密码方式、关闭）
+#   offline-repo     配置离线软件源（挂上系统安装光盘 ISO 当软件源）
+#   offline-pkgs     安装离线软件包（一个装着 rpm / deb 的压缩包）
 #   disk-list        查看磁盘、分区、挂载情况（只读）
 #   disk-mount       挂载数据盘（临时 / 永久；空盘可以先格式化）
+#   disk-choices     列出现在能挂载的设备（只读，给界面的下拉框用）
+#   disk-mounted     列出现在挂着的数据盘（只读，给界面的下拉框用）
 #   disk-umount      卸载数据盘（临时 / 永久）
 #   custom           运行自定义脚本
 #   repo-file        放一个自定义的软件源文件
@@ -80,18 +84,51 @@ pkg_mgr() {
     echo yum
   fi
 }
+# ---- 这台服务器不能上网（参数 OFFLINE）----
+# 勾上之后，装软件只用 Qimen 配的离线软件源（系统安装光盘，见 do_offline_repo），别的源一律不碰：
+# 连不上的在线源会让 yum / dnf / apt 卡半天再整个报错。
+is_offline() { case "${OFFLINE:-false}" in yes | y | true | 1) return 0 ;; esac; return 1; }
+ISO_MOUNT=/mnt/qimen-iso
+ISO_REPO_RPM=$R/etc/yum.repos.d/qimen-iso.repo
+ISO_REPO_APT=$R/etc/apt/sources.list.d/qimen-iso.list
+iso_repo_ready() {
+  if [ "$OS_FAMILY" = debian ]; then [ -s "$ISO_REPO_APT" ]; else [ -s "$ISO_REPO_RPM" ]; fi
+}
 pkg_install() {
   if [ "$OS_FAMILY" = debian ]; then
-    DEBIAN_FRONTEND=noninteractive apt-get install -y -q "$@"
+    if is_offline; then
+      DEBIAN_FRONTEND=noninteractive apt-get install -y -q -o "Dir::Etc::sourcelist=$ISO_REPO_APT" -o Dir::Etc::sourceparts=- "$@"
+    else
+      DEBIAN_FRONTEND=noninteractive apt-get install -y -q "$@"
+    fi
+  elif is_offline; then "$(pkg_mgr)" install -y -q "--disablerepo=*" "--enablerepo=qimen-iso*" "$@"
   elif command -v dnf >/dev/null; then dnf install -y -q "$@"
   else yum install -y -q "$@"; fi
+}
+# 刷新索引失败时给用户看的话：在线和离线该怎么办不一样
+pkg_why() {
+  if ! is_offline; then
+    echo "软件源用不了（刷新索引失败）。这台服务器能上网吗？国内的服务器可以先点「配置软件源」；不能上网的话，在参数里勾上「这台服务器不能上网」，再点「配置离线软件源」"
+  elif iso_repo_ready; then
+    echo "离线软件源用不了（刷新索引失败）。系统光盘还挂着吗？重新点一次「配置离线软件源」"
+  else
+    echo "参数里勾了「这台服务器不能上网」，但还没有离线软件源。先点「配置离线软件源」（用系统安装光盘的 ISO）；或者把要装的软件包打成一个包，点「安装离线软件包」"
+  fi
 }
 pkg_has() {
   if [ "$OS_FAMILY" = debian ]; then dpkg -s "$1" >/dev/null 2>&1; else rpm -q "$1" >/dev/null 2>&1; fi
 }
 # 刷新软件源的索引；也用来验证「软件源能不能用」
 pkg_refresh() {
-  if [ "$OS_FAMILY" = debian ]; then
+  if is_offline; then
+    iso_repo_ready || return 1
+    if [ "$OS_FAMILY" = debian ]; then
+      apt-get update -q -o "Dir::Etc::sourcelist=$ISO_REPO_APT" -o Dir::Etc::sourceparts=-
+    else
+      "$(pkg_mgr)" clean all >/dev/null 2>&1 || true
+      "$(pkg_mgr)" makecache -q "--disablerepo=*" "--enablerepo=qimen-iso*"
+    fi
+  elif [ "$OS_FAMILY" = debian ]; then
     apt-get update -q
   else
     "$(pkg_mgr)" clean all >/dev/null 2>&1 || true
@@ -411,6 +448,21 @@ do_check() {
   fi
 
   note ""
+  note "== 能不能上网 =="
+  if is_offline; then
+    note "参数里勾了「这台服务器不能上网」：装软件只用离线软件源"
+    if iso_repo_ready && [ -n "$(disk_source_of "$ISO_MOUNT")" ]; then
+      note "离线软件源：已配好（$(disk_source_of "$ISO_MOUNT") 挂在 ${ISO_MOUNT}）"
+    elif iso_repo_ready; then
+      note "!! 离线软件源配过，但光盘现在没有挂着：重新点一次「配置离线软件源」"
+    else
+      note "!! 还没有离线软件源：点「配置离线软件源」（用系统安装光盘的 ISO）"
+    fi
+  else
+    note "按能上网来装软件（不能上网的话，在参数里勾上「这台服务器不能上网」）"
+  fi
+
+  note ""
   note "== Docker =="
   if command -v docker >/dev/null 2>&1; then
     note "Docker：$(docker version --format '{{.Server.Version}}' 2>/dev/null || echo '装了，但服务没在运行')"
@@ -509,6 +561,10 @@ MIRROR_HOSTS='mirrors\.aliyun\.com|mirrors\.cloud\.aliyuncs\.com|mirrors\.tuna\.
 do_repo() {
   need_family
   local m=${REPO_MIRROR:-keep} host files="" f exprs path bk changed="" tmp major
+  if is_offline && [ "$m" != keep ]; then
+    note "参数里勾了「这台服务器不能上网」：国内镜像也连不上，软件源没有改（离线请用「配置离线软件源」）"
+    return 0
+  fi
   case "$m" in
     keep) note "软件源：参数里选的是 keep（不改），没有动"; return 0 ;;
     aliyun) host=mirrors.aliyun.com ;;
@@ -629,7 +685,17 @@ do_tools() {
     case "$t" in [A-Za-z0-9]*) ;; *) die "工具名「${t}」不对" ;; esac
     case "$t" in *[!A-Za-z0-9+._-]*) die "工具名「${t}」不对" ;; esac
   done
-  pkg_refresh || die "软件源用不了（刷新索引失败）。这台服务器能上网吗？国内的服务器可以先点「配置软件源」"
+  # 要的都已经有了：不用去碰软件源（不能上网的服务器上，软件可能是用离线包装好的）
+  local miss=0
+  for t in $list; do
+    if ! pkg_has "$(pkg_name "$t")"; then miss=1; fi
+  done
+  if [ "$miss" = 0 ]; then
+    note "本来就有： $(echo $list)"
+    note "这次装上： 无"
+    return 0
+  fi
+  pkg_refresh || die "$(pkg_why)"
   for t in $list; do
     pkg=$(pkg_name "$t")
     if pkg_has "$pkg"; then
@@ -661,6 +727,10 @@ do_docker() {
   if command -v docker >/dev/null 2>&1; then
     had=1
     note "Docker 已经装了，不重装"
+  elif [ -n "${DOCKER_PKG:-}" ]; then
+    install_docker_static "$STATE/upload/$DOCKER_PKG"
+  elif is_offline; then
+    die "这台服务器不能上网，装 Docker 要用离线安装包：有网的时候把官方的静态包（docker-<版本>.tgz）下载好，在参数「Docker 离线安装包」里选上它，再点一次。没有动"
   else
     note "安装 Docker（源：${DOCKER_REPO}）…"
     install_docker || die "Docker 没装上"
@@ -683,11 +753,19 @@ do_docker() {
   ensure_docker_running
   note "Docker：$(docker version --format '{{.Server.Version}}' 2>/dev/null || echo 装了，但服务没在运行)"
   if ! docker compose version >/dev/null 2>&1; then
-    if pkg_install docker-compose-plugin >/dev/null 2>&1; then :; else note "!! Compose 插件没装上（Qimen 的集群部署要用它）"; fi
+    if [ -n "${COMPOSE_BIN:-}" ]; then
+      install_compose_file "$STATE/upload/$COMPOSE_BIN"
+    elif is_offline; then
+      :
+    elif pkg_install docker-compose-plugin >/dev/null 2>&1; then :; else note "!! Compose 插件没装上（Qimen 的集群部署要用它）"; fi
   fi
   if ! docker compose version >/dev/null 2>&1; then
     # 装不上的时候（源里没有包）：把官方独立二进制放进 Docker 找插件的目录，`docker compose` 一样能用
-    if [ -z "$compose_url" ]; then
+    if [ -n "${COMPOSE_BIN:-}" ]; then
+      note "!! Compose 的文件放好了，但 docker compose 还是用不了（文件不对，或者架构和这台服务器不一样？）"
+    elif is_offline; then
+      note "!! Compose 用不了（Qimen 的集群部署要用它）。这台服务器不能上网：有网的时候下载 docker-compose-linux-<架构> 这个文件，在参数「Compose 离线文件」里选上它，再点一次"
+    elif [ -z "$compose_url" ]; then
       note "!! Compose 用不了。可以在参数里填「Compose 独立版下载地址」，或者自己装 docker-compose-plugin"
     else
       case "$compose_url" in
@@ -728,7 +806,7 @@ do_nginx() {
   if command -v nginx >/dev/null 2>&1; then
     note "Nginx 已经装了：$(nginx -v 2>&1 | head -n 1)"
   else
-    pkg_refresh || die "软件源用不了（刷新索引失败）"
+    pkg_refresh || die "$(pkg_why)"
     if ! pkg_install nginx >/dev/null 2>&1; then
       # CentOS 7 的 nginx 在 EPEL 里
       if [ "$OS_FAMILY" = rhel ] && pkg_install epel-release >/dev/null 2>&1 && pkg_install nginx >/dev/null 2>&1; then :; else die "Nginx 没装上（软件源里没有，或者下载失败）"; fi
@@ -1259,7 +1337,7 @@ do_timesync() {
   done
   if [ "$OS_FAMILY" = debian ]; then conf=$R/etc/chrony/chrony.conf; svc=chrony; else conf=$R/etc/chrony.conf; svc=chronyd; fi
   if ! command -v chronyd >/dev/null 2>&1; then
-    pkg_refresh || die "软件源用不了（刷新索引失败）"
+    pkg_refresh || die "$(pkg_why)"
     pkg_install chrony >/dev/null 2>&1 || die "chrony 没装上"
     note "已安装 chrony"
   fi
@@ -1935,7 +2013,7 @@ EOF_EXTRA
 
 # ---------------------------------------------------------------- Nginx：按参数生成站点
 nginx_pkg_install() {
-  pkg_refresh || die "软件源用不了（刷新索引失败）"
+  pkg_refresh || die "$(pkg_why)"
   if ! pkg_install nginx >/dev/null 2>&1; then
     if [ "$OS_FAMILY" = rhel ] && pkg_install epel-release >/dev/null 2>&1 && pkg_install nginx >/dev/null 2>&1; then :; else die "Nginx 没装上（软件源里没有，或者下载失败）"; fi
   fi
@@ -2236,6 +2314,206 @@ do_hosts_extra() {
   if [ -n "${HOSTS_EXTRA:-}" ]; then note "自定义解析已写进 /etc/hosts"; else note "自定义 hosts 已清空"; fi
 }
 
+# ---------------------------------------------------------------- 离线：Docker 静态包、系统光盘当软件源、离线软件包
+# Docker 官方的静态包（docker-<版本>.tgz）：一个压缩包，里面是 dockerd / containerd / runc / docker 这些可执行文件，
+# 所有发行版通用，不依赖软件源。解开放进 /usr/bin，配一个 systemd 单元。
+install_docker_static() {
+  local tgz=$1 tmp=$STATE/docker-static x n=0
+  [ -s "$tgz" ] || die "找不到传上来的 Docker 离线安装包 ${tgz}。没有动"
+  state_dir
+  rm -rf "$tmp"
+  mkdir -p "$tmp"
+  tar -xzf "$tgz" -C "$tmp" 2>/dev/null || { rm -rf "$tmp"; die "解不开这个 Docker 离线安装包（要的是官方的静态包 docker-<版本>.tgz）。没有动"; }
+  if [ ! -f "$tmp/docker/dockerd" ] || [ ! -f "$tmp/docker/docker" ]; then
+    rm -rf "$tmp"
+    die "这个包里没有 dockerd / docker（要的是官方的静态包 docker-<版本>.tgz，不是 rpm / deb，也不是镜像包）。没有动"
+  fi
+  chmod 755 "$tmp"/docker/*
+  # 架构不对的话可执行文件根本跑不起来：装之前先试一下
+  if ! "$tmp/docker/docker" --version >/dev/null 2>&1; then
+    rm -rf "$tmp"
+    die "这个包里的程序在这台服务器上跑不起来（这台是 $(uname -m)，包多半是给别的架构的：x86_64 和 aarch64 要分别下载）。没有动"
+  fi
+  note "安装 Docker（离线安装包 $(basename "$tgz")）…"
+  mkdir -p "$R/usr/bin" "$R/etc/systemd/system"
+  for x in "$tmp"/docker/*; do
+    install -m 0755 "$x" "$R/usr/bin/$(basename "$x")" || die "把 $(basename "$x") 放进 /usr/bin 失败"
+    n=$((n + 1))
+  done
+  rm -rf "$tmp"
+  getent group docker >/dev/null 2>&1 || groupadd docker 2>/dev/null || true
+  # dockerd 自己带着 containerd 起（没有单独的 containerd 服务）
+  cat >"$R/etc/systemd/system/docker.service" <<'EOF_UNIT'
+# 由 Qimen 的「安装 Docker」（离线安装包）写入
+[Unit]
+Description=Docker Application Container Engine
+Documentation=https://docs.docker.com
+After=network-online.target firewalld.service
+Wants=network-online.target
+
+[Service]
+Type=notify
+ExecStart=/usr/bin/dockerd
+ExecReload=/bin/kill -s HUP $MAINPID
+LimitNOFILE=infinity
+LimitNPROC=infinity
+LimitCORE=infinity
+TimeoutStartSec=0
+Delegate=yes
+KillMode=process
+Restart=on-failure
+StartLimitBurst=3
+StartLimitInterval=60s
+
+[Install]
+WantedBy=multi-user.target
+EOF_UNIT
+  systemctl daemon-reload >/dev/null 2>&1 || true
+  note "已把 ${n} 个程序放进 /usr/bin，并配好了 docker 服务"
+}
+# Compose 的单个可执行文件（docker-compose-linux-<架构>）：放进 Docker 找插件的目录，docker compose 就能用
+install_compose_file() {
+  local src=$1 dir=$R/usr/local/lib/docker/cli-plugins
+  [ -s "$src" ] || die "找不到传上来的 Compose 文件 ${src}"
+  mkdir -p "$dir"
+  install -m 0755 "$src" "$dir/docker-compose" || die "把 Compose 放进 ${dir} 失败"
+  note "已把 Compose 放到 /usr/local/lib/docker/cli-plugins/docker-compose"
+}
+
+# 把系统安装光盘（ISO 文件，或者光驱 / U 盘这样的设备）挂上当软件源。之后勾了「不能上网」的安装都从它这里装。
+# 光盘里的包是装系统时那个版本的，和系统自己配套；只读挂载，不改光盘。
+do_offline_repo() {
+  need_family
+  local iso=${OFFLINE_ISO:-} path=${OFFLINE_ISO_PATH:-} src real opts m=$R$ISO_MOUNT codename comps="" c repos
+  if [ -n "$iso" ]; then
+    real=/var/lib/qimen/server/offline/$iso
+  elif [ -n "$path" ]; then
+    case "$path" in /?*) case "$path" in *[!A-Za-z0-9/_.+@-]* | *..*) die "「服务器上的光盘路径」写法不对：${path}" ;; esac ;; *) die "「服务器上的光盘路径」要是绝对路径（如 /root/CentOS-8.iso 或 /dev/sr0）：${path}" ;; esac
+    real=$path
+  elif iso_repo_ready && [ -n "$(disk_source_of "$ISO_MOUNT")" ]; then
+    note "离线软件源已经配好了（挂的是 $(disk_source_of "$ISO_MOUNT")），没有动"
+    return 0
+  else
+    note "没有选系统安装光盘（参数里的「系统安装光盘 ISO」或「服务器上的光盘路径」），没有动"
+    return 0
+  fi
+  src=$R$real
+  [ -e "$src" ] || die "服务器上找不到 ${real}。没有动"
+  # 换一张光盘：先把原来挂着的卸掉
+  if [ -n "$(disk_source_of "$ISO_MOUNT")" ]; then
+    umount "$ISO_MOUNT" 2>/dev/null || die "原来挂在 ${ISO_MOUNT} 上的光盘卸不下来（有程序正在用它）。没有动"
+  fi
+  mkdir -p "$m"
+  if [ -b "$src" ]; then opts=ro; else opts=loop,ro; fi
+  mount -o "$opts" "$src" "$ISO_MOUNT" || die "挂不上 ${real}（上面是 mount 的原话）。它是一张完整的系统安装光盘吗？"
+  if [ "$OS_FAMILY" = debian ]; then
+    codename=""
+    for c in "$m"/dists/*; do
+      # 光盘里 stable / unstable 这些是指向真正那个目录的链接
+      if [ -d "$c" ] && [ ! -L "$c" ]; then codename=$(basename "$c"); break; fi
+    done
+    for c in main restricted contrib; do
+      if [ -n "$codename" ] && [ -d "$m/dists/$codename/$c" ]; then comps="$comps $c"; fi
+    done
+    if [ -z "$comps" ]; then
+      umount "$ISO_MOUNT" 2>/dev/null || true
+      die "这张光盘里没有软件仓库（没有 dists/…/main）。要的是 Debian / Ubuntu 的安装光盘 ISO。没有配置"
+    fi
+    mkdir -p "$(dirname "$ISO_REPO_APT")"
+    {
+      echo "# 由 Qimen 的「配置离线软件源」写入：系统安装光盘。参数里勾了「这台服务器不能上网」时，装软件只用这一个源"
+      echo "deb [trusted=yes] file://$ISO_MOUNT $codename${comps}"
+    } >"$ISO_REPO_APT"
+    repos="${codename}：${comps# }"
+  else
+    repos=""
+    if [ -d "$m/BaseOS/repodata" ]; then
+      repos="BaseOS"
+      if [ -d "$m/AppStream/repodata" ]; then repos="$repos AppStream"; fi
+    elif [ -d "$m/repodata" ]; then
+      repos="."
+    else
+      umount "$ISO_MOUNT" 2>/dev/null || true
+      die "这张光盘里没有软件仓库（没有 repodata）。要的是完整的安装光盘（DVD ISO），不是 boot / netinstall 那种只有几百 MB 的。没有配置"
+    fi
+    mkdir -p "$(dirname "$ISO_REPO_RPM")"
+    {
+      echo "# 由 Qimen 的「配置离线软件源」写入：系统安装光盘。"
+      echo "# enabled=0：平时不参与；参数里勾了「这台服务器不能上网」时，Qimen 装软件只用它（--disablerepo=* --enablerepo=qimen-iso*）"
+      for c in $repos; do
+        if [ "$c" = . ]; then echo "[qimen-iso]"; echo "name=Qimen offline (install media)"; echo "baseurl=file://$ISO_MOUNT"
+        else echo "[qimen-iso-$(echo "$c" | tr 'A-Z' 'a-z')]"; echo "name=Qimen offline (install media $c)"; echo "baseurl=file://$ISO_MOUNT/$c"; fi
+        echo "enabled=0"
+        # 光盘是本机上的文件，不是从网上下载的；各发行版放密钥的位置又不一样，这里不校验签名
+        echo "gpgcheck=0"
+        echo
+      done
+    } >"$ISO_REPO_RPM"
+    repos=$(echo "$repos" | sed 's/^\.$/整张光盘/')
+  fi
+  # 当场用它刷新一遍索引：用不了就撤掉，不留一个坏的源
+  if ! OFFLINE=true pkg_refresh; then
+    rm -f "$ISO_REPO_RPM" "$ISO_REPO_APT"
+    umount "$ISO_MOUNT" 2>/dev/null || true
+    die "光盘挂上了，但当软件源用不了（刷新索引失败），已经撤掉。光盘和这台服务器的系统版本对得上吗？"
+  fi
+  # 开机自动挂上：行尾带标记，重新配置时整行替换；nofail = 光盘文件没了也不耽误开机
+  [ -f "$FSTAB" ] || : >"$FSTAB"
+  grep -v '# qimen-iso$' "$FSTAB" >"$FSTAB.qimen-new" 2>/dev/null || true
+  if [ -s "$FSTAB.qimen-new" ] && [ -n "$(tail -c 1 "$FSTAB.qimen-new")" ]; then echo >>"$FSTAB.qimen-new"; fi
+  echo "$real $ISO_MOUNT iso9660 $opts,nofail 0 0 # qimen-iso" >>"$FSTAB.qimen-new"
+  cat "$FSTAB.qimen-new" >"$FSTAB"
+  rm -f "$FSTAB.qimen-new"
+  note "离线软件源已配好：${real} 挂在 ${ISO_MOUNT}（只读，开机自动挂上），可用的仓库：${repos}"
+  if is_offline; then
+    note "接下来「安装常用工具」「安装 Nginx」「对时」这些都会从它这里装"
+  else
+    note "!! 还要在参数里勾上「这台服务器不能上网」：勾上之后，装软件才只用这个离线源（不勾的话还是去连网上的源）"
+  fi
+  note "提示：光盘里没有的软件（比如 htop 在 EPEL 里）装不上，要用「安装离线软件包」"
+}
+
+# 一个装着 rpm / deb 的压缩包（或者单个 rpm / deb）：传上来，全部装上，不碰任何软件源。
+# 包里要带齐依赖——这里不联网，缺的补不了。
+do_offline_pkgs() {
+  need_family
+  local f=${OFFLINE_PKGS:-} src dir=$STATE/offline-pkgs ext list n
+  [ -n "$f" ] || { note "没有选离线软件包，没有动"; return 0; }
+  src=$STATE/offline/$f
+  [ -s "$src" ] || die "找不到传上来的离线软件包 ${src}"
+  if [ "$OS_FAMILY" = debian ]; then ext=deb; else ext=rpm; fi
+  state_dir
+  rm -rf "$dir"
+  mkdir -p "$dir"
+  case "$f" in
+    *.rpm | *.deb) cp "$src" "$dir/" ;;
+    *.tar | *.tar.gz | *.tgz) tar -xf "$src" -C "$dir" 2>/dev/null || { rm -rf "$dir"; die "解不开 ${f}（要的是 tar 或 tar.gz）。没有动"; } ;;
+    *) rm -rf "$dir"; die "离线软件包要是 .tar / .tar.gz / .tgz（里面放着 .${ext} 文件），或者单个 .${ext}。现在是「${f}」" ;;
+  esac
+  list=$(find "$dir" -type f -name "*.$ext" | sort)
+  n=$(printf '%s\n' "$list" | grep -c . || true)
+  if [ "$n" = 0 ]; then
+    rm -rf "$dir"
+    die "这个包里没有 .${ext} 文件（这台服务器是 ${OS_SHOWN}，要的是 .${ext}）。没有动"
+  fi
+  note "包里有 ${n} 个 .${ext}，开始安装（不联网）…"
+  if [ "$OS_FAMILY" = debian ]; then
+    # shellcheck disable=SC2086
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -o Dir::Etc::sourcelist=/dev/null -o Dir::Etc::sourceparts=- $list || {
+      rm -rf "$dir"
+      die "没装上（上面是 apt 的原话）。常见原因：包里缺依赖（要把依赖一起放进来），或者包是给别的系统版本的"
+    }
+  else
+    # shellcheck disable=SC2086
+    "$(pkg_mgr)" install -y "--disablerepo=*" $list || {
+      rm -rf "$dir"
+      die "没装上（上面是 $(pkg_mgr) 的原话）。常见原因：包里缺依赖（要把依赖一起放进来），或者包是给别的系统版本的"
+    }
+  fi
+  rm -rf "$dir"
+  note "已安装离线软件包里的 ${n} 个包"
+}
+
 # ---------------------------------------------------------------- 数据盘：查看 / 挂载 / 卸载
 # 几条底线：
 #   - 系统盘（上面挂着 / 、/boot，或者有 swap 的那块，连同它的分区）一律不碰；
@@ -2283,6 +2561,42 @@ do_disk_list() {
   fi
   note ""
   note "带 # qimen-disk 的是 Qimen 加的。要挂哪块盘，就把「磁盘和分区」里它的名字前面加上 /dev/ 填进「设备」（如 /dev/sdb1）"
+}
+
+# 给界面的下拉框用（只读）：现在能拿来挂载的设备，每行「设备<TAB>说明」。
+# 系统盘、已经挂着的、下面还有分区的整块盘、swap / LVM 成员这些不列——列出来的都是点了就能挂的
+do_disk_choices() {
+  local out name type size fs n
+  out=$(lsblk -rnpo NAME,TYPE 2>/dev/null) || die "列不出磁盘（这台服务器上没有 lsblk）"
+  while read -r name type; do
+    if [ -z "$name" ] || ! disk_dev_ok "$name"; then continue; fi
+    case "$type" in disk | part | lvm | raid* | crypt | mpath) ;; *) continue ;; esac
+    if disk_is_system "$name"; then continue; fi
+    n=$(lsblk -nro NAME "$name" 2>/dev/null | grep -c . || true)
+    if [ "${n:-1}" -gt 1 ]; then continue; fi
+    if [ -n "$(disk_mounted_at "$name")" ]; then continue; fi
+    fs=$(blkid -s TYPE -o value "$name" 2>/dev/null) || fs=""
+    case "$fs" in swap | LVM2_member | linux_raid_member | crypto_LUKS) continue ;; esac
+    size=$(lsblk -dno SIZE "$name" 2>/dev/null) || size=""
+    size=$(echo $size)
+    if [ -n "$fs" ]; then
+      printf '%s\t%s　%s　%s（已有文件系统，直接挂，不会格式化）\n' "$name" "$name" "${size:-大小未知}" "$fs"
+    else
+      printf '%s\t%s　%s　空盘（要在下面选「空盘格式化成」）\n' "$name" "$name" "${size:-大小未知}"
+    fi
+  done <<EOF_DISKS
+$out
+EOF_DISKS
+}
+# 给界面的下拉框用（只读）：现在挂着的数据盘，每行「挂载点<TAB>说明」。系统目录不列
+do_disk_mounted() {
+  [ -r "$MOUNTS" ] || die "读不到挂载情况（/proc/mounts）"
+  awk '$1 ~ /^\/dev\// {
+    m = $2
+    if (m == "/" || m == "/boot" || m ~ /^\/boot\// || m == "/usr" || m ~ /^\/usr\// || m == "/var" || m == "/etc" || m ~ /^\/(dev|proc|sys|run)(\/|$)/) next
+    if (seen[m]++) next
+    printf "%s\t%s　← %s（%s）\n", m, m, $1, $3
+  }' "$MOUNTS"
 }
 
 do_disk_mount() {
@@ -2433,8 +2747,12 @@ case "$ACTION" in
   ssh-key) do_ssh_key ;;
   ssh-password-off) do_ssh_password_off ;;
   root-login) do_root_login ;;
+  offline-repo) do_offline_repo ;;
+  offline-pkgs) do_offline_pkgs ;;
   disk-list) do_disk_list ;;
   disk-mount) do_disk_mount ;;
+  disk-choices) do_disk_choices ;;
+  disk-mounted) do_disk_mounted ;;
   disk-umount) do_disk_umount ;;
   custom) do_custom ;;
   repo-file) do_repo_file ;;

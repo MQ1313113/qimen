@@ -155,11 +155,12 @@ case "$*" in "port -l") echo "ssh_port_t                     tcp      22" ;; esa
 exit 0
 EOF2
 # 包管理：$FAKE/pkgs 里是已经装了的包；$FAKE/repo 里是软件源里有的包（装 epel-release 后多出 $FAKE/repo-epel 里的）
+pkg_fakes() {
 for m in apt-get yum dnf; do
   mk $m <<'EOF2'
 #!/bin/bash
 echo "$(basename "$0") $*" >>"$CALLS"
-args=""; for a in "$@"; do case "$a" in -*) ;; *) args="$args $a" ;; esac; done
+args=""; skip=0; for a in "$@"; do if [ "$skip" = 1 ]; then skip=0; continue; fi; case "$a" in -o) skip=1 ;; -*) ;; *) args="$args $a" ;; esac; done
 set -- $args
 case "$1" in
   update | makecache) [ -z "${FAKE_REFRESH_FAIL:-}" ] || exit 1; exit 0 ;;
@@ -167,6 +168,7 @@ case "$1" in
   install)
     shift
     for p in "$@"; do
+      case "$p" in *.rpm | *.deb) [ -z "${FAKE_LOCAL_FAIL:-}" ] || { echo "Error: nothing provides libfoo needed by $(basename "$p")" >&2; exit 1; }; basename "$p" >>"$FAKE/pkgs"; continue ;; esac
       if grep -qxF -- "$p" "$FAKE/repo" 2>/dev/null || { grep -qxF epel-release "$FAKE/pkgs" 2>/dev/null && grep -qxF -- "$p" "$FAKE/repo-epel" 2>/dev/null; }; then echo "$p" >>"$FAKE/pkgs"; else exit 1; fi
     done
     exit 0 ;;
@@ -174,6 +176,8 @@ esac
 exit 0
 EOF2
 done
+}
+pkg_fakes
 for m in dpkg rpm; do
   mk $m <<'EOF2'
 #!/bin/bash
@@ -353,6 +357,7 @@ fresh() {
   unset TOOLS_PRESETS REPO_FILE REPO_FILE_NAME DOCKER_REPO REGISTRY_MIRROR DOCKER_DATA_ROOT DOCKER_LOG_MAX_SIZE DOCKER_LOG_MAX_FILE DOCKER_ADDRESS_POOLS DOCKER_IPTABLES DOCKER_GROUP_USER COMPOSE_STANDALONE_URL
   unset SITE_NAME SITE_DOMAIN SITE_TYPE SITE_ROOT SITE_BACKEND SITE_PORT SITE_TLS SITE_TLS_CERT SITE_TLS_KEY SITE_HTTPS_PORT FIREWALL_SERVICES FIREWALL_FROM
   unset SSH_PERMIT_ROOT_LOGIN SSH_MAX_AUTH_TRIES SSH_LOGIN_GRACE_TIME SSH_CLIENT_ALIVE_INTERVAL SSH_CLIENT_ALIVE_COUNT_MAX SSH_ALLOW_TCP_FORWARDING SSH_EXTRA SWAP_SIZE SYSCTL_EXTRA LIMITS_NOFILE LIMITS_NPROC HOSTS_EXTRA CUSTOM_SCRIPT SSH_PUBKEYS
+  unset OFFLINE OFFLINE_ISO OFFLINE_ISO_PATH OFFLINE_PKGS DOCKER_PKG COMPOSE_BIN FAKE_LOCAL_FAIL
   unset FAKE_DOCKER_ROOT FAKE_MIRRORS FAKE_USERMOD_FAIL FAKE_SYSCTL_FAIL FAKE_MKSWAP_FAIL FAKE_CURL_FAIL FAKE_SWARM FAKE_NGINX_VER FAKE_XFS
 }
 ST="$R/var/lib/qimen/server"
@@ -362,7 +367,7 @@ check "安装 Docker 的函数和 Redis 包里的一字不差" /bin/bash -c '
   want=$(awk "/^install_docker\\(\\) \\{/{on=1} /^if ! command -v docker/{on=0} on" "$1/../redis/remote/prepare.sh")
   got=$(awk "/^install_docker\\(\\) \\{/{on=1} /^# ======== 原样部分结束/{on=0} on" "$2")
   [ -n "$want" ] && [ "$want" = "$got" ]' _ "$ROOT/src-tauri/packs/server" "$AGENT"
-for a in check repo tools docker nginx fw-open fw-enable ssh-port-add ssh-port-drop passwd ip-static ip-confirm hostname timezone timesync ssh-key ssh-password-off root-login disk-list disk-mount disk-umount custom repo-file fw-list fw-close sshd nginx-site swap sysctl-extra limits hosts-extra; do
+for a in check repo tools docker nginx fw-open fw-enable ssh-port-add ssh-port-drop passwd ip-static ip-confirm hostname timezone timesync ssh-key ssh-password-off root-login disk-list disk-mount disk-umount disk-choices disk-mounted offline-repo offline-pkgs custom repo-file fw-list fw-close sshd nginx-site swap sysctl-extra limits hosts-extra; do
   grep -q "^args = \\[\"$a\"\\]\$" "$PACK/pack.toml" && grep -q "^  $a) " "$AGENT" || bad "动作 ${a} 在清单和脚本里对不上"
 done
 ok "清单里的每个动作脚本都认"
@@ -445,7 +450,7 @@ mk apt-get <<'EOF2'
 #!/bin/bash
 echo "apt-get $*" >>"$CALLS"
 case " $* " in *" install "*" nginx "*) [ -e "$(dirname "$0")/nginx.off" ] && mv "$(dirname "$0")/nginx.off" "$(dirname "$0")/nginx" ;; esac
-args=""; for a in "$@"; do case "$a" in -*) ;; *) args="$args $a" ;; esac; done
+args=""; skip=0; for a in "$@"; do if [ "$skip" = 1 ]; then skip=0; continue; fi; case "$a" in -o) skip=1 ;; -*) ;; *) args="$args $a" ;; esac; done
 set -- $args
 case "$1" in
   update | makecache) [ -z "${FAKE_REFRESH_FAIL:-}" ] || exit 1; exit 0 ;;
@@ -453,6 +458,7 @@ case "$1" in
   install)
     shift
     for p in "$@"; do
+      case "$p" in *.rpm | *.deb) [ -z "${FAKE_LOCAL_FAIL:-}" ] || { echo "Error: nothing provides libfoo needed by $(basename "$p")" >&2; exit 1; }; basename "$p" >>"$FAKE/pkgs"; continue ;; esac
       if grep -qxF -- "$p" "$FAKE/repo" 2>/dev/null || { grep -qxF epel-release "$FAKE/pkgs" 2>/dev/null && grep -qxF -- "$p" "$FAKE/repo-epel" 2>/dev/null; }; then echo "$p" >>"$FAKE/pkgs"; else exit 1; fi
     done
     exit 0 ;;
@@ -687,6 +693,10 @@ echo "passwd $*" >>"$CALLS"
 [ "$1" = -S ] && echo "$2 ${FAKE_ROOT_ST:-P} 2026-01-01 0 99999 7 -1"
 exit 0
 EOF2
+mk groupadd <<'EOF2'
+#!/bin/bash
+echo "groupadd $*" >>"$CALLS"
+EOF2
 mk getent <<'EOF2'
 #!/bin/bash
 [ "$1" = passwd ] && grep "^$2:" "$FAKE/passwd"
@@ -819,7 +829,7 @@ echo "== 工具组 =="
 fresh ubuntu
 printf 'curl\nwget\nvim\ntar\nunzip\nzip\nrsync\nextra\n' >"$FAKE/repo"
 TOOLS_PRESETS="basic" TOOLS="curl extra" expect "预设 basic + 自定义：合起来装，重复的只装一次" 0 "这次装上： curl wget vim tar unzip zip rsync extra" tools
-check "curl 只查了一次、只装了一次（去重了）" /bin/bash -c '[ "$(grep -c "dpkg -s ln:.*curl" "$1")" = 1 ] || [ "$(grep -c "^dpkg -s curl" "$1")" = 1 ]' _ "$CALLS"
+check "curl 只装了一次（去重了）" /bin/bash -c '[ "$(grep -c "^apt-get install .* curl$" "$1")" = 1 ]' _ "$CALLS"
 TOOLS_PRESETS=weird expect "不认识的工具组：拒绝" 1 "不认识的工具组" tools
 fresh ubuntu
 expect "没有工具组也没有自定义：不动" 0 "没有选工具组" tools
@@ -1227,6 +1237,10 @@ while [ $# -gt 0 ]; do
   shift
 done
 T="$FAKE/disks"; M="$QIMEN_TEST_ROOT/proc/mounts"
+if [ -z "$dev" ] && [ "$cols" = NAME,TYPE ]; then
+  awk '{ print $1, $2 }' "$T"
+  exit 0
+fi
 if [ -z "$dev" ]; then
   echo "NAME SIZE TYPE FSTYPE MOUNTPOINT UUID"
   while read -r d t f u; do echo "${d#/dev/} 100G $t $([ "$f" = - ] || echo "$f") $(awk -v d="$d" '$1 == d { print $2 }' "$M" 2>/dev/null | head -1) $([ "$u" = - ] || echo "$u")"; done <"$T"
@@ -1238,6 +1252,7 @@ rows() { awk -v d="$dev" '$1 == d || index($1, d) == 1' "$T"; }
 case "$flags" in *d*) rows() { awk -v d="$dev" '$1 == d' "$T"; } ;; esac
 case "$cols" in
   TYPE) rows | awk '{ print $2 }' ;;
+  SIZE) rows | awk '{ print "100G" }' ;;
   NAME) rows | awk '{ sub("/dev/", "", $1); print $1 }' ;;
   MOUNTPOINT) rows | while read -r d t f u; do if [ "$f" = swap ]; then echo "[SWAP]"; else awk -v d="$d" '$1 == d { print $2 }' "$M" 2>/dev/null; fi; done ;;
 esac
@@ -1321,6 +1336,15 @@ expect "查看磁盘：列出磁盘、挂载、fstab" 0 "== 开机自动挂载�
 check "看得到数据盘、不改任何东西" /bin/bash -c 'printf "%s" "$1" | grep -q "sdb1 100G part ext4" && printf "%s" "$1" | grep -q "UUID=uuid-root / xfs"' _ "$OUT"
 check "查看是只读的" untouched
 
+# 给界面下拉框用的两个列表
+TAB=$(printf '\t')
+expect "能挂的盘：只列点了就能挂的" 0 "/dev/sdb1${TAB}/dev/sdb1　100G　ext4（已有文件系统" disk-choices
+check "空盘标出来要格式化；整块已格式化的盘也列" /bin/bash -c 'printf "%s\n" "$1" | grep -q "^/dev/sdc	.*空盘" && printf "%s\n" "$1" | grep -q "^/dev/sdd	.*xfs" && printf "%s\n" "$1" | grep -q "^/dev/sdf	"' _ "$OUT"
+check "系统盘、swap、有分区的整块盘、LVM 成员都不列；每行都是「设备<TAB>说明」" /bin/bash -c '! printf "%s\n" "$1" | grep -Eq "^/dev/(sda|sda1|sda2|sda3|sdb|sde)	" && [ "$(printf "%s\n" "$1" | grep -c .)" = 4 ] && [ "$(printf "%s\n" "$1" | grep -c "^/dev/[a-z0-9]*	")" = 4 ]' _ "$OUT"
+check "列选项是只读的" untouched
+expect "挂着的数据盘：现在一块都没有" 0 "" disk-mounted
+check "系统目录不列" /bin/bash -c '[ -z "$1" ]' _ "$OUT"
+
 # 永久挂载
 export DISK_DEVICE=/dev/sdb1 DISK_MOUNT_POINT=/data
 expect "永久挂载：挂上并写进 fstab" 0 "已把 /dev/sdb1（ext4）挂到 /data" disk-mount
@@ -1330,6 +1354,10 @@ check "fstab 改之前有备份、挂载点建好了、是照 fstab 挂的（等
 : >"$CALLS"; cp "$FSTAB" "$TMP/fstab.one"
 expect "再挂一遍：本来就挂着，不重复写" 0 "本来就挂在 /data 上" disk-mount
 check "fstab 没变、没有再 mount" /bin/bash -c 'cmp -s "$1" "$2" && ! grep -q "^mount" "$3"' _ "$FSTAB" "$TMP/fstab.one" "$CALLS"
+expect "挂着的数据盘：列出 /data" 0 "/data${TAB}/data　← /dev/sdb1（ext4）" disk-mounted
+check "只有这一行" /bin/bash -c '[ "$(printf "%s\n" "$1" | grep -c .)" = 1 ]' _ "$OUT"
+expect "已经挂上的盘不再出现在「能挂的盘」里" 0 "/dev/sdc" disk-choices
+check "sdb1 不在了" /bin/bash -c '! printf "%s\n" "$1" | grep -q "^/dev/sdb1	"' _ "$OUT"
 DISK_OPTIONS=defaults,noatime expect "改挂载选项再执行：fstab 里那一行换掉，不多出一行" 0 "已写进 /etc/fstab" disk-mount
 check "只有一行、是新选项" /bin/bash -c '[ "$(grep -c "qimen-disk" "$1")" = 1 ] && grep -q "defaults,noatime,nofail" "$1"' _ "$FSTAB"
 
@@ -1412,6 +1440,139 @@ DISK_MOUNT_POINT=/ expect "卸载根目录：拒绝" 1 "规整的绝对路径" d
 DISK_MOUNT_POINT=/var expect "卸载 /var：拒绝" 1 "系统在用的目录" disk-umount
 check "这几次都没动" /bin/bash -c 'cmp -s "$1" "$2" && cmp -s "$3" "$4"' _ "$MOUNTS" "$TMP/mounts.one" "$FSTAB" "$TMP/fstab.one"
 unset DISK_DEVICE DISK_MOUNT_POINT
+
+echo "== 不能上网：离线软件源、离线软件包、Docker 离线安装包 =="
+# 前面有几个用例把 apt-get / yum / dnf 的替身换成了简化版（怎么调都算成功）：这里换回通用的那一套；对时程序也当作还没装
+pkg_fakes; rm -f "$BIN/chronyd"
+# 这台电脑上可能真的装着 docker：要测「还没装 Docker」时，PATH 里只留替身和系统目录
+NODOCKER="$BIN:/usr/bin:/bin:/usr/sbin:/sbin"
+ISO="$R/mnt/qimen-iso"
+off_fresh() { # 一台不能上网的服务器：有 /proc/mounts、/etc/fstab，参数里勾了「不能上网」
+  fresh "$1"; mkdir -p "$R/proc" "$R/root" "$ST/offline"
+  printf '/dev/sda2 / xfs rw 0 0\n' >"$MOUNTS"; printf 'UUID=uuid-root / xfs defaults 0 0\n' >"$FSTAB"
+  : >"$FAKE/disks"; : >"$R/root/dvd.iso"
+  export OFFLINE=true
+}
+# 还没有离线软件源
+off_fresh rocky; export TOOLS="nano htop"; printf 'nano\nhtop\n' >"$FAKE/pkgs"
+expect "要的工具都已经有了：不去碰软件源" 0 "本来就有： nano htop" tools
+check "没有刷新索引、没有安装" /bin/bash -c '! grep -Eq "makecache|update|install" "$1"' _ "$CALLS"
+echo nano >"$FAKE/pkgs"
+expect "缺工具、又没有离线软件源：告诉用户该怎么办" 1 "还没有离线软件源。先点「配置离线软件源」" tools
+check "没有去连网上的源" /bin/bash -c '! grep -Eq "makecache|install" "$1"' _ "$CALLS"
+expect "对时要装 chrony：同样的提示" 1 "还没有离线软件源" timesync
+REPO_MIRROR=aliyun expect "不能上网时不去换国内镜像" 0 "国内镜像也连不上，软件源没有改" repo
+expect "检查环境：说明现在是离线、还缺离线软件源" 0 "还没有离线软件源：点「配置离线软件源」" check
+expect "没有选光盘：不动" 0 "没有选系统安装光盘" offline-repo
+
+# 配置离线软件源：CentOS 8 / Rocky 这类（BaseOS + AppStream）
+mkdir -p "$ISO/BaseOS/repodata" "$ISO/AppStream/repodata"
+export OFFLINE_ISO_PATH=/root/dvd.iso
+expect "用服务器上的 ISO 配置离线软件源" 0 "离线软件源已配好：/root/dvd.iso 挂在 /mnt/qimen-iso" offline-repo
+check "只读、按回环设备挂上" grep -qx "mount -o loop,ro $R/root/dvd.iso /mnt/qimen-iso" "$CALLS"
+check "两个仓库都写进去了，平时不参与（enabled=0）" /bin/bash -c 'grep -qx "\[qimen-iso-baseos\]" "$1" && grep -qx "baseurl=file:///mnt/qimen-iso/BaseOS" "$1" && grep -qx "\[qimen-iso-appstream\]" "$1" && grep -qx "baseurl=file:///mnt/qimen-iso/AppStream" "$1" && [ "$(grep -c "^enabled=0$" "$1")" = 2 ] && ! grep -q "^enabled=1" "$1"' _ "$R/etc/yum.repos.d/qimen-iso.repo"
+check "当场验证：只用这个源刷新了索引" grep -q -- "dnf makecache -q --disablerepo=\* --enablerepo=qimen-iso\*" "$CALLS"
+check "开机自动挂上：只读、nofail、带标记；原来的行没动" /bin/bash -c 'grep -qx "/root/dvd.iso /mnt/qimen-iso iso9660 loop,ro,nofail 0 0 # qimen-iso" "$1" && grep -qx "UUID=uuid-root / xfs defaults 0 0" "$1"' _ "$FSTAB"
+# 之后装软件只走离线源
+printf 'htop\n' >"$FAKE/repo"; : >"$CALLS"
+expect "有了离线软件源：缺的工具从它这里装" 0 "这次装上： htop" tools
+check "装的时候别的源一律不碰" /bin/bash -c 'grep -q -- "dnf install -y -q --disablerepo=\* --enablerepo=qimen-iso\* htop" "$1" && ! grep "^dnf " "$1" | grep -v "clean" | grep -vq -- "--disablerepo=\*"' _ "$CALLS"
+expect "检查环境：离线软件源已配好" 0 "离线软件源：已配好（$R/root/dvd.iso 挂在 /mnt/qimen-iso）" check
+unset OFFLINE_ISO_PATH
+expect "已经配好、这次没选光盘：不动" 0 "离线软件源已经配好了" offline-repo
+# 换一张光盘：先卸掉原来的；fstab 里那一行是替换不是多写
+: >"$R/root/other.iso"; : >"$CALLS"
+OFFLINE_ISO_PATH=/root/other.iso expect "换一张光盘" 0 "/root/other.iso 挂在" offline-repo
+check "先卸后挂、fstab 里只有一行" /bin/bash -c 'before() { a=$(grep -n -- "$1" "$3" | head -1 | cut -d: -f1); b=$(grep -n -- "$2" "$3" | head -1 | cut -d: -f1); [ -n "$a" ] && [ -n "$b" ] && [ "$a" -lt "$b" ]; }; before "^umount /mnt/qimen-iso" "^mount -o loop,ro" "$1" && [ "$(grep -c "qimen-iso$" "$2")" = 1 ] && grep -q "^/root/other.iso " "$2"' _ "$CALLS" "$FSTAB"
+# 没勾「不能上网」时提醒要勾
+OFFLINE=false OFFLINE_ISO_PATH=/root/dvd.iso expect "配好了但没勾「不能上网」：提醒" 0 "还要在参数里勾上「这台服务器不能上网」" offline-repo
+
+# 不是完整光盘 / 用不了 / 写错
+off_fresh rocky; mkdir -p "$ISO"; export OFFLINE_ISO_PATH=/root/dvd.iso
+expect "光盘里没有软件仓库：撤掉并说明" 1 "这张光盘里没有软件仓库" offline-repo
+check "没留下源文件、光盘卸掉了、fstab 没动" /bin/bash -c '[ ! -e "$1/etc/yum.repos.d/qimen-iso.repo" ] && ! grep -q qimen-iso "$2" && ! grep -q qimen-iso "$3"' _ "$R" "$MOUNTS" "$FSTAB"
+mkdir -p "$ISO/repodata"
+FAKE_REFRESH_FAIL=1 expect "挂上了但当软件源用不了：撤掉" 1 "当软件源用不了（刷新索引失败），已经撤掉" offline-repo
+check "撤干净了" /bin/bash -c '[ ! -e "$1/etc/yum.repos.d/qimen-iso.repo" ] && ! grep -q qimen-iso "$2" && ! grep -q qimen-iso "$3"' _ "$R" "$MOUNTS" "$FSTAB"
+FAKE_MOUNT_FAIL=1 expect "挂不上：说明" 1 "挂不上 /root/dvd.iso" offline-repo
+expect "老式光盘（CentOS 7：仓库在根目录）" 0 "可用的仓库：整张光盘" offline-repo
+check "一个仓库，指到光盘根目录" /bin/bash -c 'grep -qx "\[qimen-iso\]" "$1" && grep -qx "baseurl=file:///mnt/qimen-iso" "$1"' _ "$R/etc/yum.repos.d/qimen-iso.repo"
+OFFLINE_ISO_PATH=/root/nope.iso expect "服务器上没有这个文件" 1 "服务器上找不到 /root/nope.iso" offline-repo
+OFFLINE_ISO_PATH=root/dvd.iso expect "不是绝对路径" 1 "要是绝对路径" offline-repo
+OFFLINE_ISO_PATH='/root/a;b.iso' expect "路径里有怪字符" 1 "写法不对" offline-repo
+# 传上来的 ISO（参数里选的文件）优先
+off_fresh rocky; mkdir -p "$ISO/BaseOS/repodata"; : >"$ST/offline/CentOS-8.5.2111-x86_64-dvd1.iso"
+OFFLINE_ISO=CentOS-8.5.2111-x86_64-dvd1.iso OFFLINE_ISO_PATH=/root/dvd.iso expect "选了文件就用传上来的那个" 0 "/var/lib/qimen/server/offline/CentOS-8.5.2111-x86_64-dvd1.iso 挂在" offline-repo
+
+# Ubuntu / Debian 的光盘
+off_fresh ubuntu; mkdir -p "$ISO/dists/jammy/main" "$ISO/dists/jammy/restricted"; ln -s jammy "$ISO/dists/stable"; export OFFLINE_ISO_PATH=/root/dvd.iso
+expect "Ubuntu 光盘" 0 "可用的仓库：jammy：main restricted" offline-repo
+check "源文件：本机路径、代号是真的那个（不是 stable 这个链接）" grep -qx "deb \[trusted=yes\] file:///mnt/qimen-iso jammy main restricted" "$R/etc/apt/sources.list.d/qimen-iso.list"
+check "刷新时只用这一个源" grep -q -- "apt-get update -q -o Dir::Etc::sourcelist=$R/etc/apt/sources.list.d/qimen-iso.list -o Dir::Etc::sourceparts=-" "$CALLS"
+export TOOLS=nano; echo nano >"$FAKE/repo"; : >"$CALLS"
+expect "Ubuntu：从离线源装" 0 "这次装上： nano" tools
+check "apt 装的时候也只用这一个源" grep -q -- "apt-get install -y -q -o Dir::Etc::sourcelist=$R/etc/apt/sources.list.d/qimen-iso.list -o Dir::Etc::sourceparts=- nano" "$CALLS"
+off_fresh debian; mkdir -p "$ISO/dists"; export OFFLINE_ISO_PATH=/root/dvd.iso
+expect "不是 Debian / Ubuntu 的安装光盘" 1 "没有 dists/…/main" offline-repo
+
+# 离线软件包
+off_fresh rocky; mkdir -p "$TMP/bundle/sub"; : >"$TMP/bundle/htop-3.rpm"; : >"$TMP/bundle/sub/libx-1.rpm"; : >"$TMP/bundle/readme.txt"
+tar -czf "$ST/offline/tools.tar.gz" -C "$TMP/bundle" .
+expect "没选离线软件包：不动" 0 "没有选离线软件包" offline-pkgs
+export OFFLINE_PKGS=tools.tar.gz
+expect "离线软件包：里面的 rpm 全部装上" 0 "已安装离线软件包里的 2 个包" offline-pkgs
+check "不碰任何软件源；两个都装了；解开的临时目录清掉了" /bin/bash -c 'grep -q -- "dnf install -y --disablerepo=\* .*htop-3.rpm" "$1" && grep -qx "htop-3.rpm" "$2" && grep -qx "libx-1.rpm" "$2" && [ ! -e "$3/offline-pkgs" ]' _ "$CALLS" "$FAKE/pkgs" "$ST"
+FAKE_LOCAL_FAIL=1 expect "缺依赖装不上：把原话带出来、说常见原因" 1 "常见原因：包里缺依赖" offline-pkgs
+check "原话在输出里" /bin/bash -c 'printf "%s" "$1" | grep -q "nothing provides libfoo"' _ "$OUT"
+echo rpm >"$ST/offline/one.rpm"
+OFFLINE_PKGS=one.rpm expect "单个 rpm 也可以" 0 "已安装离线软件包里的 1 个包" offline-pkgs
+mkdir -p "$TMP/empty"; echo deb >"$TMP/empty/a.deb"; tar -cf "$ST/offline/debs.tar" -C "$TMP/empty" .
+OFFLINE_PKGS=debs.tar expect "包里是 deb、服务器是 rpm 系：说明" 1 "这个包里没有 .rpm 文件" offline-pkgs
+echo 不是压缩包 >"$ST/offline/bad.tar.gz"
+OFFLINE_PKGS=bad.tar.gz expect "解不开：说明" 1 "解不开 bad.tar.gz" offline-pkgs
+echo zip >"$ST/offline/x.zip"
+OFFLINE_PKGS=x.zip expect "不认识的格式：说明" 1 "离线软件包要是 .tar / .tar.gz / .tgz" offline-pkgs
+OFFLINE_PKGS=nope.tar expect "文件没传上来" 1 "找不到传上来的离线软件包" offline-pkgs
+off_fresh ubuntu; cp "$TMP/empty/a.deb" "$ST/offline/a.deb"
+OFFLINE_PKGS=a.deb expect "Ubuntu：装 deb，同样不碰软件源" 0 "已安装离线软件包里的 1 个包" offline-pkgs
+check "apt 没有用任何源" grep -q -- "apt-get install -y -o Dir::Etc::sourcelist=/dev/null -o Dir::Etc::sourceparts=- .*a.deb" "$CALLS"
+
+# Docker 离线安装包
+mkstatic() { # 做一个「官方静态包」的替身：$1 = 包名，$2 = docker 这个程序的内容
+  rm -rf "$TMP/static"; mkdir -p "$TMP/static/docker"
+  for x in dockerd containerd runc docker-proxy; do printf '#!/bin/sh\nexit 0\n' >"$TMP/static/docker/$x"; done
+  printf '%s\n' "${2:-#!/bin/sh
+echo 'Docker version 27.3.1'}" >"$TMP/static/docker/docker"
+  tar -czf "$ST/upload/$1" -C "$TMP/static" docker
+}
+off_fresh rocky; mv "$BIN/docker" "$BIN/docker.off"
+PATH="$NODOCKER" expect "不能上网、没选离线安装包：说明要什么" 1 "装 Docker 要用离线安装包" docker
+check "没有去连 Docker 的安装源" /bin/bash -c '! grep -Eq "dnf|yum|curl" "$1"' _ "$CALLS"
+mkstatic docker-27.3.1.tgz; export DOCKER_PKG=docker-27.3.1.tgz
+PATH="$NODOCKER" expect "用离线安装包装 Docker" 0 "已把 5 个程序放进 /usr/bin，并配好了 docker 服务" docker
+check "程序到位、可执行" /bin/bash -c 'for x in docker dockerd containerd runc docker-proxy; do [ -x "$1/usr/bin/$x" ] || exit 1; done' _ "$R"
+check "写了 systemd 单元、重新加载并启动了服务、建了 docker 组" /bin/bash -c 'grep -qx "ExecStart=/usr/bin/dockerd" "$1/etc/systemd/system/docker.service" && grep -q "systemctl daemon-reload" "$2" && grep -q "systemctl start docker" "$2" && grep -q "groupadd docker" "$2"' _ "$R" "$CALLS"
+check "没有走软件源、临时目录清掉了" /bin/bash -c '! grep -Eq "^(dnf|yum|curl) " "$1" && [ ! -e "$2/docker-static" ]' _ "$CALLS" "$ST"
+check "提醒 Compose 还缺、怎么补" /bin/bash -c 'printf "%s" "$1" | grep -q "docker-compose-linux-<架构>"' _ "$OUT"
+printf '#!/bin/sh\nexit 0\n' >"$ST/upload/docker-compose-linux-x86_64"
+PATH="$NODOCKER" COMPOSE_BIN=docker-compose-linux-x86_64 expect "带上 Compose 离线文件" 0 "已把 Compose 放到 /usr/local/lib/docker/cli-plugins/docker-compose" docker
+check "Compose 到位、可执行" test -x "$R/usr/local/lib/docker/cli-plugins/docker-compose"
+off_fresh rocky
+mkstatic arm.tgz '#!/bin/sh
+echo "cannot execute binary file: Exec format error" >&2; exit 126'
+PATH="$NODOCKER" DOCKER_PKG=arm.tgz expect "架构不对：装之前就拦下" 1 "包多半是给别的架构的" docker
+echo 不是压缩包 >"$ST/upload/bad.tgz"
+PATH="$NODOCKER" DOCKER_PKG=bad.tgz expect "不是压缩包：说明" 1 "解不开这个 Docker 离线安装包" docker
+mkdir -p "$TMP/wrong/docker"; : >"$TMP/wrong/docker/readme"; tar -czf "$ST/upload/wrong.tgz" -C "$TMP/wrong" docker
+PATH="$NODOCKER" DOCKER_PKG=wrong.tgz expect "包里没有 dockerd：说明" 1 "这个包里没有 dockerd / docker" docker
+PATH="$NODOCKER" DOCKER_PKG=nope.tgz expect "文件没传上来" 1 "找不到传上来的 Docker 离线安装包" docker
+check "这几次都没有往 /usr/bin 里放东西、没有写服务" /bin/bash -c '[ ! -e "$1/usr/bin/dockerd" ] && [ ! -e "$1/etc/systemd/system/docker.service" ]' _ "$R"
+mv "$BIN/docker.off" "$BIN/docker"
+# 能上网的服务器也可以用离线安装包（选了就用它）；已经装了 Docker 的不重装
+fresh rocky; mkstatic docker-27.3.1.tgz
+DOCKER_PKG=docker-27.3.1.tgz expect "已经装了 Docker：选了离线安装包也不重装" 0 "Docker 已经装了，不重装" docker
+check "没有动 /usr/bin" test ! -e "$R/usr/bin/dockerd"
+unset OFFLINE
 
 echo
 if [ "$failn" -eq 0 ]; then
