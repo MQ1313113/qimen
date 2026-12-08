@@ -54,6 +54,13 @@ pub enum Prompt {
         instructions: String,
         prompts: Vec<KiPrompt>,
     },
+    /// 部署：登录的账号不是 root，它的 sudo 要输密码（回答 Text = 密码；remember = 这次运行期间记住，不落盘）
+    Sudo {
+        host: String,
+        username: String,
+        /// 上一次输入的密码不对
+        retry: bool,
+    },
     /// 远端执行了 sz：询问保存目录（回答 Text = 目录路径）
     ZmodemReceive {
         file_name: String,

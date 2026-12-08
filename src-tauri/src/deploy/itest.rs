@@ -35,7 +35,7 @@ async fn run(link: &Link, body: &str, args: &[&str], envs: &[(&str, &str)], time
     let l = lines.clone();
     let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
     let envs: Vec<(String, String)> = envs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
-    let req = Script { body, args: &args, env: &envs, sudo: false, timeout: Duration::from_secs(timeout) };
+    let req = Script { body, args: &args, env: &envs, sudo: transport::Sudo::No, timeout: Duration::from_secs(timeout) };
     let r = transport::run_script(link, &req, cancel, &mut move |s, t| l.lock().unwrap().push((s, t.to_string()))).await;
     let got = lines.lock().unwrap().clone();
     (r, got)
@@ -162,7 +162,7 @@ async fn pushes_files_without_touching_the_others() {
         FileEntry { path: "big.bin".into(), data: (0..300_000u32).map(|i| (i % 253) as u8).collect(), mode: 0o644 },
     ];
     let never = CancellationToken::new();
-    transport::push_files(&link, &files, dest.to_str().unwrap(), false, Duration::from_secs(30), &never).await.unwrap();
+    transport::push_files(&link, &files, dest.to_str().unwrap(), &transport::Sudo::No, Duration::from_secs(30), &never).await.unwrap();
 
     assert_eq!(std::fs::read_to_string(dest.join("a.conf")).unwrap(), "新内容\n");
     assert_eq!(std::fs::read_to_string(dest.join("keep.txt")).unwrap(), "别人的文件");
@@ -174,10 +174,10 @@ async fn pushes_files_without_touching_the_others() {
         assert_eq!(std::fs::metadata(dest.join("a.conf")).unwrap().permissions().mode() & 0o777, 0o600);
     }
     // 推不进去（目标是个文件）要报错并带上原因
-    let e = transport::push_files(&link, &files, dest.join("keep.txt").to_str().unwrap(), false, Duration::from_secs(30), &never).await.unwrap_err();
+    let e = transport::push_files(&link, &files, dest.join("keep.txt").to_str().unwrap(), &transport::Sudo::No, Duration::from_secs(30), &never).await.unwrap_err();
     assert!(e.to_string().contains("推送文件到"), "{e}");
     // 相对路径直接拒绝
-    assert!(transport::push_files(&link, &files, "relative", false, Duration::from_secs(30), &never).await.is_err());
+    assert!(transport::push_files(&link, &files, "relative", &transport::Sudo::No, Duration::from_secs(30), &never).await.is_err());
 }
 
 // ---------------- 整条命令 ----------------
@@ -205,7 +205,7 @@ async fn uploads_a_big_file_verified_and_never_leaves_half_a_file() {
     std::fs::write(&src, &data).unwrap();
     let seen: Arc<Mutex<Vec<u64>>> = Default::default();
     let s = seen.clone();
-    let r = transport::upload_file(&link, &src, dest_s, "redis-7.4.tar", false, t, &never, Box::new(move |p| s.lock().unwrap().push(p))).await.unwrap();
+    let r = transport::upload_file(&link, &src, dest_s, "redis-7.4.tar", &transport::Sudo::No, t, &never, Box::new(move |p| s.lock().unwrap().push(p))).await.unwrap();
     assert_eq!(r, transport::Uploaded::Sent);
     assert_eq!(std::fs::read(dest.join("redis-7.4.tar")).unwrap(), data);
     assert_eq!(mode_of(&dest.join("redis-7.4.tar")), 0o600);
@@ -216,19 +216,19 @@ async fn uploads_a_big_file_verified_and_never_leaves_half_a_file() {
     assert!(pcts.len() > 3 && pcts.windows(2).all(|w| w[0] < w[1]) && pcts.last() == Some(&100), "{pcts:?}");
 
     // 再传一次：节点上已有内容相同的，不重复传（进度回调一次都不会被调用）
-    let r = transport::upload_file(&link, &src, dest_s, "redis-7.4.tar", false, t, &never, Box::new(|_| panic!("不该再读文件"))).await.unwrap();
+    let r = transport::upload_file(&link, &src, dest_s, "redis-7.4.tar", &transport::Sudo::No, t, &never, Box::new(|_| panic!("不该再读文件"))).await.unwrap();
     assert_eq!(r, transport::Uploaded::AlreadyThere);
 
     // 本机文件换了内容（同名）：重新传，节点上换成新的
     std::fs::write(&src, b"new content").unwrap();
-    let r = transport::upload_file(&link, &src, dest_s, "redis-7.4.tar", false, t, &never, Box::new(|_| {})).await.unwrap();
+    let r = transport::upload_file(&link, &src, dest_s, "redis-7.4.tar", &transport::Sudo::No, t, &never, Box::new(|_| {})).await.unwrap();
     assert_eq!(r, transport::Uploaded::Sent);
     assert_eq!(std::fs::read(dest.join("redis-7.4.tar")).unwrap(), b"new content");
 
     // 空文件也能传
     let empty = local.path().join("empty.bin");
     std::fs::write(&empty, b"").unwrap();
-    assert_eq!(transport::upload_file(&link, &empty, dest_s, "empty.bin", false, t, &never, Box::new(|_| {})).await.unwrap(), transport::Uploaded::Sent);
+    assert_eq!(transport::upload_file(&link, &empty, dest_s, "empty.bin", &transport::Sudo::No, t, &never, Box::new(|_| {})).await.unwrap(), transport::Uploaded::Sent);
     assert_eq!(std::fs::read(dest.join("empty.bin")).unwrap(), b"");
 
     // 传到一半取消：节点上既没有这个文件，也没有留下临时文件；原来已有的文件不受影响
@@ -245,7 +245,7 @@ async fn uploads_a_big_file_verified_and_never_leaves_half_a_file() {
     let cancel = CancellationToken::new();
     let c = cancel.clone();
     let started = Instant::now();
-    let r = transport::upload_file(&link, &big, dest_s, &big_name, false, t, &cancel, Box::new(move |p| {
+    let r = transport::upload_file(&link, &big, dest_s, &big_name, &transport::Sudo::No, t, &cancel, Box::new(move |p| {
         if p >= 5 {
             c.cancel();
         }
@@ -261,17 +261,17 @@ async fn uploads_a_big_file_verified_and_never_leaves_half_a_file() {
 
     // 节点上收到的内容和本机算的校验值对不上（比如传的过程中本机文件被改了）：不生效，原来的文件还在，不留临时文件
     let wrong = "0".repeat(64);
-    let e = transport::send_verified(&link, Box::new(std::io::Cursor::new(b"tampered".to_vec())), &wrong, dest_s, "redis-7.4.tar", false, t, &never).await.unwrap_err();
+    let e = transport::send_verified(&link, Box::new(std::io::Cursor::new(b"tampered".to_vec())), &wrong, dest_s, "redis-7.4.tar", &transport::Sudo::No, t, &never).await.unwrap_err();
     assert!(e.to_string().contains("校验不对"), "{e}");
     assert_eq!(std::fs::read(dest.join("redis-7.4.tar")).unwrap(), b"new content");
     assert!(!dest.join(".redis-7.4.tar.qimen-part").exists());
 
     // 本机文件不存在、目标不是绝对路径、文件名带目录：直接拒绝
-    assert!(transport::upload_file(&link, &local.path().join("nope"), dest_s, "nope", false, t, &never, Box::new(|_| {})).await.is_err());
-    assert!(transport::upload_file(&link, &src, "relative", "x", false, t, &never, Box::new(|_| {})).await.is_err());
-    assert!(transport::upload_file(&link, &src, dest_s, "../x", false, t, &never, Box::new(|_| {})).await.is_err());
+    assert!(transport::upload_file(&link, &local.path().join("nope"), dest_s, "nope", &transport::Sudo::No, t, &never, Box::new(|_| {})).await.is_err());
+    assert!(transport::upload_file(&link, &src, "relative", "x", &transport::Sudo::No, t, &never, Box::new(|_| {})).await.is_err());
+    assert!(transport::upload_file(&link, &src, dest_s, "../x", &transport::Sudo::No, t, &never, Box::new(|_| {})).await.is_err());
     // 目标目录建不出来（上一级是个文件）：报错并带原因
-    let e = transport::upload_file(&link, &src, dest.join("redis-7.4.tar/sub").to_str().unwrap(), "x", false, t, &never, Box::new(|_| {})).await.unwrap_err();
+    let e = transport::upload_file(&link, &src, dest.join("redis-7.4.tar/sub").to_str().unwrap(), "x", &transport::Sudo::No, t, &never, Box::new(|_| {})).await.unwrap_err();
     assert!(e.to_string().contains("上传 x 到"), "{e}");
 }
 
@@ -347,6 +347,7 @@ async fn an_upload_step_sends_the_chosen_file_and_scripts_only_see_its_name() {
             cancel: CancellationToken::new(),
             emit: Arc::new(move |e| ev.lock().unwrap().push(e)),
             collected: Default::default(),
+            sudos: Default::default(),
         };
         (run, events)
     };
@@ -712,6 +713,7 @@ impl Bench {
             cancel,
             emit: Arc::new(move |e| events.lock().unwrap().push(e)),
             collected: Default::default(),
+            sudos: Default::default(),
         }
     }
 
@@ -1001,6 +1003,7 @@ async fn builtin_packs_reconfigure_through_the_engine() {
             cancel: CancellationToken::new(),
             emit: Arc::new(move |e| ev.lock().unwrap().push(e)),
             collected: Default::default(),
+            sudos: Default::default(),
         };
         let result = run.run_command("reconfigure").await;
         let lines: Vec<String> = events.lock().unwrap().iter().filter_map(|e| if let Event::Line { step, text, .. } = e { Some(format!("[{step}] {text}")) } else { None }).collect();
@@ -1312,7 +1315,10 @@ fn ssh_conn(state: &AppState, name: &str, port: u16) -> String {
 }
 
 fn stack() -> Stack {
-    let server = sshd("", "ed25519");
+    stack_on(sshd("", "ed25519"))
+}
+
+fn stack_on(server: Sshd) -> Stack {
     let dirs = tempfile::tempdir().unwrap();
     // 用户包目录里放测试包（密码改成自动生成）
     let pack_dir = dirs.path().join("packs/itest");
@@ -1656,14 +1662,250 @@ async fn an_unreachable_node_stops_everything_before_any_change() {
     let log = super::history::read(s.mgr.history_dir().unwrap(), &d.id, "run-1").unwrap();
     assert_eq!(log.events, s.events());
 
-    // 非 root 账号要走 sudo：这台机器的 sudo 要密码时，报错要说清楚该怎么办
-    let needs_password = !std::process::Command::new("sudo").args(["-n", "true"]).stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success());
-    if needs_password {
-        let d = super::save(&s.state, &s.mgr, None, s.input("要 sudo"), &Map::new()).unwrap();
-        s.events.lock().unwrap().clear();
-        let e = super::run(&s.state, &s.mgr, s.ssh_env.kh.clone(), s.asker.clone(), s.request(&d.id, "run-2", "start", false), s.emit()).await.unwrap_err().to_string();
-        assert!(e.contains("免密 sudo"), "{e}");
+}
+
+// ---------------- sudo 要密码 ----------------
+
+/// 一个假的 sudo：行为由 `<dir>/mode`（nopasswd / password / notsudoer / tty）和 `<dir>/password` 决定，
+/// 每次调用的参数记在 `<dir>/calls`，输错密码记在 `<dir>/failures`。
+/// 和真的一样：`-n` 时要密码就拒绝；`-S` 时**一个字节一个字节地**从标准输入读一行当密码，剩下的留给后面的命令；
+/// 没带 `-k` 就当成「用上了之前的免密时间窗」——不读密码直接执行（真 sudo 这时也不读）
+struct FakeSudo {
+    dir: tempfile::TempDir,
+}
+
+impl FakeSudo {
+    fn new(mode: &str, password: &str) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path().canonicalize().unwrap();
+        let script = format!(
+            r#"#!/bin/bash
+D='{d}'
+printf '%s\n' "$*" >>"$D/calls"
+mode=$(cat "$D/mode")
+n=0; k=0; S=0
+while [ $# -gt 0 ]; do
+  case "$1" in -n) n=1 ;; -k) k=1 ;; -S) S=1 ;; -p) shift ;; *) break ;; esac
+  shift
+done
+export QIMEN_FAKE_ROOT=1
+case "$mode" in
+  nopasswd) exec "$@" ;;
+  tty) echo "sudo: sorry, you must have a tty to run sudo" >&2; exit 1 ;;
+esac
+if [ "$n" = 1 ]; then echo "sudo: a password is required" >&2; exit 1; fi
+if [ "$S" != 1 ]; then echo "sudo: a terminal is required to read the password" >&2; exit 1; fi
+if [ "$k" != 1 ]; then exec "$@"; fi
+want=$(cat "$D/password")
+tries=0
+while :; do
+  if ! IFS= read -r pw; then echo "sudo: no password was provided" >&2; exit 1; fi
+  if [ "$pw" = "$want" ]; then break; fi
+  echo fail >>"$D/failures"
+  tries=$((tries + 1))
+  echo "Sorry, try again." >&2
+  if [ "$tries" -ge 3 ]; then echo "sudo: 3 incorrect password attempts" >&2; exit 1; fi
+done
+if [ "$mode" = notsudoer ]; then echo "$(id -un) is not in the sudoers file." >&2; exit 1; fi
+exec "$@"
+"#,
+            d = d.display()
+        );
+        let bin = d.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("sudo"), script).unwrap();
+        std::fs::set_permissions(bin.join("sudo"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let me = Self { dir };
+        me.set("mode", mode);
+        me.set("password", password);
+        me
     }
+
+    fn path(&self) -> std::path::PathBuf {
+        self.dir.path().canonicalize().unwrap()
+    }
+
+    fn set(&self, name: &str, value: &str) {
+        std::fs::write(self.path().join(name), value).unwrap();
+    }
+
+    fn read(&self, name: &str) -> String {
+        std::fs::read_to_string(self.path().join(name)).unwrap_or_default()
+    }
+
+    fn failures(&self) -> usize {
+        self.read("failures").lines().count()
+    }
+
+    /// 起一个 sshd，登录进去之后 PATH 里排在最前面的是这个假 sudo
+    fn sshd(&self) -> Sshd {
+        sshd(&format!("SetEnv PATH={}:/usr/bin:/bin:/usr/sbin:/sbin", self.path().join("bin").display()), "ed25519")
+    }
+}
+
+fn pw(s: &str) -> Arc<zeroize::Zeroizing<String>> {
+    Arc::new(zeroize::Zeroizing::new(s.to_string()))
+}
+
+async fn run_sudo(link: &Link, body: &str, sudo: transport::Sudo, cancel: &CancellationToken) -> (Result<transport::Exit, AppError>, Vec<(Stream, String)>) {
+    let lines: Lines = Default::default();
+    let l = lines.clone();
+    let req = Script { body, args: &["arg-1".to_string()], env: &[("GREETING".to_string(), "你好".to_string())], sudo, timeout: Duration::from_secs(60) };
+    let r = transport::run_script(link, &req, cancel, &mut move |s, t| l.lock().unwrap().push((s, t.to_string()))).await;
+    let got = lines.lock().unwrap().clone();
+    (r, got)
+}
+
+#[tokio::test]
+#[ignore = "需要 /usr/sbin/sshd"]
+async fn sudo_with_a_password_feeds_it_on_stdin_and_nowhere_else() {
+    let secret = "S3cret pw'\"$x";
+    let fake = FakeSudo::new("password", secret);
+    let server = fake.sshd();
+    let link = link_to(&server).await;
+    let never = CancellationToken::new();
+
+    // 先问清楚：要密码；错的认得出是错的（只算一次失败），对的通过
+    assert_eq!(transport::sudo_probe(&link, &never).await.unwrap(), transport::SudoProbe::NeedsPassword, "PATH 里排在最前面的应该是假 sudo");
+    assert_eq!(transport::sudo_check(&link, &pw("nope"), &never).await.unwrap(), transport::SudoCheck::WrongPassword);
+    assert_eq!(fake.failures(), 1, "试一个错的密码只应该算一次失败");
+    assert_eq!(transport::sudo_check(&link, &pw(""), &never).await.unwrap(), transport::SudoCheck::WrongPassword);
+    assert_eq!(transport::sudo_check(&link, &pw("a\nb"), &never).await.unwrap(), transport::SudoCheck::WrongPassword);
+    assert_eq!(fake.failures(), 1, "空的、带换行的密码不用送到服务器上去试");
+    assert_eq!(transport::sudo_check(&link, &pw(secret), &never).await.unwrap(), transport::SudoCheck::Ok);
+
+    // 跑脚本：经过了 sudo；参数、变量照常；脚本里读标准输入的命令读不到密码，也读不到脚本的后半段
+    let body = "echo \"root=$QIMEN_FAKE_ROOT arg=$1 env=$GREETING\"\necho \"stdin=[$(cat)]\"\necho tail";
+    let (r, lines) = run_sudo(&link, body, transport::Sudo::Password(pw(secret)), &never).await;
+    assert!(r.unwrap().ok(), "{lines:?}");
+    assert_eq!(out_of(&lines), ["root=1 arg=arg-1 env=你好", "stdin=[]", "tail"]);
+    assert!(lines.iter().all(|(_, t)| !t.contains(secret)), "密码出现在了输出里：{lines:?}");
+
+    // 推文件、传大文件：密码那一行不能混进文件内容里
+    let work = tempfile::tempdir().unwrap();
+    let dest = work.path().canonicalize().unwrap().join("pushed");
+    let files = vec![transport::FileEntry { path: "a/b.txt".into(), data: b"hello\n".to_vec(), mode: 0o644 }];
+    let sudo = transport::Sudo::Password(pw(secret));
+    transport::push_files(&link, &files, dest.to_str().unwrap(), &sudo, Duration::from_secs(30), &never).await.unwrap();
+    assert_eq!(std::fs::read(dest.join("a/b.txt")).unwrap(), b"hello\n");
+    let src = work.path().join("blob.bin");
+    let blob: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+    std::fs::write(&src, &blob).unwrap();
+    let up = work.path().canonicalize().unwrap().join("up");
+    let r = transport::upload_file(&link, &src, up.to_str().unwrap(), "blob.bin", &sudo, Duration::from_secs(60), &never, Box::new(|_| {})).await.unwrap();
+    assert_eq!(r, transport::Uploaded::Sent);
+    assert_eq!(std::fs::read(up.join("blob.bin")).unwrap(), blob);
+
+    // 取消：结束远程进程的那条命令也要过 sudo
+    let marker = format!("8{}7", std::process::id());
+    let cancel = CancellationToken::new();
+    let (c, m) = (cancel.clone(), marker.clone());
+    tokio::spawn(async move {
+        wait_for("远程进程起来", || procs_with(&format!("sleep {m}")) >= 1).await;
+        c.cancel();
+    });
+    let (r, _) = run_sudo(&link, &format!("sleep {marker}"), transport::Sudo::Password(pw(secret)), &cancel).await;
+    assert!(matches!(r, Err(AppError::Cancelled)), "{r:?}");
+    wait_for("取消后远程进程结束", || procs_with(&format!("sleep {marker}")) == 0).await;
+
+    // 整个过程里：密码从没出现在任何一条 sudo 的命令行上；带密码的那些全都带了 -k（每次都问，不吃免密时间窗）
+    let calls = fake.read("calls");
+    assert!(!calls.contains(secret) && !calls.contains("S3cret"), "密码进了命令行：{calls}");
+    for line in calls.lines().filter(|l| l.contains("-S")) {
+        assert!(line.starts_with("-k -S -p "), "带密码的 sudo 要有 -k：{line}");
+    }
+    assert_eq!(fake.failures(), 1, "对的密码不该再产生失败记录");
+
+    // 别的几种情况都认得出来，说得清楚
+    fake.set("mode", "nopasswd");
+    assert_eq!(transport::sudo_probe(&link, &never).await.unwrap(), transport::SudoProbe::NoPassword);
+    let (r, lines) = run_sudo(&link, "echo \"root=$QIMEN_FAKE_ROOT\"", transport::Sudo::NoPassword, &never).await;
+    assert!(r.unwrap().ok());
+    assert_eq!(out_of(&lines), ["root=1"]);
+    fake.set("mode", "tty");
+    assert!(matches!(transport::sudo_probe(&link, &never).await.unwrap(), transport::SudoProbe::Unavailable(m) if m.contains("requiretty")));
+    fake.set("mode", "notsudoer");
+    assert!(matches!(transport::sudo_check(&link, &pw(secret), &never).await.unwrap(), transport::SudoCheck::Refused(m) if m.contains("没有 sudo 权限")));
+}
+
+#[tokio::test]
+#[ignore = "需要 /usr/sbin/sshd"]
+async fn a_non_root_account_whose_sudo_needs_a_password_can_run_commands() {
+    let secret = "Sud0-Passw0rd!";
+    let fake = FakeSudo::new("password", secret);
+    let s = stack_on(fake.sshd());
+    let text = |v: &str, remember: bool| crate::ssh::prompt::Answer::Text { value: zeroize::Zeroizing::new(v.to_string()), remember };
+    let sudo_prompts = |s: &Stack| -> Vec<bool> { s.asker.asked.lock().unwrap().iter().filter_map(|p| if let crate::ssh::prompt::Prompt::Sudo { retry, .. } = p { Some(*retry) } else { None }).collect() };
+    let run = |run_id: &'static str, d: &str| super::run(&s.state, &s.mgr, s.ssh_env.kh.clone(), s.asker.clone(), s.request(d, run_id, "install", false), s.emit());
+    let mut one = s.input("普通账号");
+    one.nodes.truncate(1);
+    let d = super::save(&s.state, &s.mgr, None, one, &Map::new()).unwrap();
+
+    // 没勾「记住」：这一次能做完，但密码不留着，下次还要问
+    s.asker.answers.lock().unwrap().extend([text(secret, false)]);
+    run("run-0", &d.id).await.unwrap();
+    assert_eq!(sudo_prompts(&s), [false]);
+    assert!(s.mgr.sudo_cached(&s.conns[0]).is_none(), "没勾记住就不能留着密码");
+
+    // 这一次：先输错一次，再输对并勾「记住」。命令照常做完，东西是经 sudo 做的
+    s.asker.answers.lock().unwrap().extend([text("wrong-one", false), text(secret, true)]);
+    s.events.lock().unwrap().clear();
+    run("run-1", &d.id).await.unwrap();
+    assert_eq!(sudo_prompts(&s), [false, false, true], "输错之后再问，要告诉用户上一次不对");
+    assert_eq!(fake.failures(), 1);
+    assert!(s.work.path().join("n1").is_dir(), "安装应该在节点上留下东西");
+    assert!(fake.read("calls").lines().any(|l| l.starts_with("-k -S -p  bash -s --")), "脚本应该是带着密码经 sudo 跑的：{}", fake.read("calls"));
+    // 界面收到的、落盘的记录里都没有密码
+    let shown = format!("{:?}", s.events());
+    assert!(!shown.contains(secret), "sudo 密码出现在了送给界面的事件里");
+    let log = super::history::read(s.mgr.history_dir().unwrap(), &d.id, "run-1").unwrap();
+    assert!(!format!("{:?}", log.events).contains(secret));
+    for f in std::fs::read_dir(s.mgr.history_dir().unwrap().join(&d.id)).unwrap() {
+        assert!(!std::fs::read_to_string(f.unwrap().path()).unwrap().contains(secret), "sudo 密码被写进了执行记录文件");
+    }
+
+    // 第二次：记住了，不再问
+    s.events.lock().unwrap().clear();
+    run("run-2", &d.id).await.unwrap();
+    assert_eq!(sudo_prompts(&s).len(), 3, "勾了记住之后不该再问");
+    assert!(s.mgr.sudo_cached(&s.conns[0]).is_some());
+    assert_eq!(fake.failures(), 1);
+
+    // 服务器上把密码改了：记住的那个不对了 → 忘掉它、重新问；用户取消 = 什么都不做
+    fake.set("password", "changed-pw");
+    let before = fake.read("calls").lines().filter(|l| l.contains("bash -s")).count();
+    s.events.lock().unwrap().clear();
+    let e = run("run-3", &d.id).await.unwrap_err();
+    assert!(matches!(e, AppError::Cancelled), "{e}");
+    assert_eq!(sudo_prompts(&s), [false, false, true, false]);
+    assert!(s.mgr.sudo_cached(&s.conns[0]).is_none(), "不对的密码不能还记着");
+    assert_eq!(fake.read("calls").lines().filter(|l| l.contains("bash -s")).count(), before, "没拿到 root 权限时不应该跑任何脚本");
+    assert_eq!(s.step_ends(), [("connect".to_string(), false)]);
+
+    // 连错三次：停下并说明，不再往下试
+    let fails = fake.failures();
+    s.asker.answers.lock().unwrap().extend([text("x1", false), text("x2", false), text("x3", false), text("changed-pw", false)]);
+    s.events.lock().unwrap().clear();
+    let e = run("run-4", &d.id).await.unwrap_err().to_string();
+    assert!(e.contains("普通账号") || e.contains("node-1"), "{e}");
+    assert!(e.contains("拿不到 root 权限") && e.contains("试了 3 次都不对") && e.ends_with("还没有在任何节点上执行操作"), "{e}");
+    assert_eq!(fake.failures(), fails + 3, "最多只试 3 次");
+    s.asker.answers.lock().unwrap().clear();
+
+    // 这个账号压根没有 sudo 权限：说清楚
+    fake.set("mode", "notsudoer");
+    s.asker.answers.lock().unwrap().extend([text("changed-pw", false)]);
+    let e = run("run-5", &d.id).await.unwrap_err().to_string();
+    assert!(e.contains("没有 sudo 权限"), "{e}");
+
+    // 免密 sudo：和以前一样，一句都不问
+    fake.set("mode", "nopasswd");
+    let asked = s.asker.asked.lock().unwrap().len();
+    s.events.lock().unwrap().clear();
+    run("run-6", &d.id).await.unwrap();
+    assert_eq!(s.asker.asked.lock().unwrap().len(), asked);
+    assert!(fake.read("calls").lines().any(|l| l.starts_with("-n bash -s --")));
 }
 
 #[tokio::test]

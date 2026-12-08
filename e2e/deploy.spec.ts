@@ -730,3 +730,45 @@ test("部署：和同一台服务器上别的部署撞了——详情里提醒�
   await createDeployment(page, "丙集群", one("other-1"));
   await expect(page.locator('[data-deployment="丙集群"]').locator("[data-deploy-conflicts]")).toHaveCount(0);
 });
+
+test("部署：登录的不是 root、sudo 要密码——问密码（说明原因），输错重问，记住后不再问，取消就什么都不做", async ({ page }) => {
+  await newSshConn(page, "ws-1", "sudo.local");
+  // 这条连接用普通账号登录；服务器上对的 sudo 密码是 right-pw
+  await page.evaluate(() => {
+    const db = (window as unknown as { __QIMEN_MOCK__: { connections: { username: string }[]; sudoPassword: string } }).__QIMEN_MOCK__;
+    db.connections[0].username = "ops";
+    db.sudoPassword = "right-pw";
+  });
+  await openDeploy(page);
+  await createDeployment(page, "工作站", [{ conn: "ws-1", roles: ["数据节点", "协调节点"], fields: { 分片号: "1", 副本号: "1", "Keeper 编号": "1" } }]);
+  const d = page.locator('[data-deployment="工作站"]');
+
+  // 取消：停在「连接节点」，没有开始任何步骤
+  await d.getByRole("button", { name: "状态" }).click();
+  const ask = page.getByRole("dialog", { name: "需要 sudo 密码" });
+  await expect(ask).toContainText("ops@sudo.local 不是 root 账号");
+  await expect(ask).toContainText("通常就是这个账号的登录密码");
+  await expectOnTop(ask);
+  await ask.getByRole("button", { name: "取消" }).click();
+  await expect(runPanel(page)).toHaveAttribute("data-deploy-run", "cancelled");
+  await expect(page.locator("[data-step]")).toHaveCount(1);
+
+  // 输错一次 → 再问（标题说明不对）→ 输对并勾记住 → 命令做完
+  await d.getByRole("button", { name: "状态" }).click();
+  await ask.getByRole("textbox").fill("wrong-pw");
+  await ask.getByRole("button", { name: "确定" }).click();
+  const again = page.getByRole("dialog", { name: "sudo 密码不对，请重新输入" });
+  await again.getByRole("textbox").fill("right-pw");
+  await again.getByRole("checkbox", { name: "Qimen 退出之前记住（只放在内存里，不保存）" }).check();
+  await again.getByRole("button", { name: "确定" }).click();
+  await expect(runPanel(page)).toHaveAttribute("data-deploy-run", "ok");
+  await expect(step(page, "connect")).toHaveAttribute("data-step-ok", "true");
+
+  // 记住了：再点不问
+  await d.getByRole("button", { name: "状态" }).click();
+  await expect(runPanel(page)).toHaveAttribute("data-deploy-run", "ok");
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+
+  // 密码只进不出：页面上、输出里都没有它
+  await expect(page.locator("body")).not.toContainText("right-pw");
+});

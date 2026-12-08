@@ -154,6 +154,7 @@ export type Prompt =
     }
   | { type: "password"; host: string; username: string; retry: boolean }
   | { type: "passphrase"; keyPath: string; retry: boolean }
+  | { type: "sudo"; host: string; username: string; retry: boolean }
   | {
       type: "keyboardInteractive";
       host: string;

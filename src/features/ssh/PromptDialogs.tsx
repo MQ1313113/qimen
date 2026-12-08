@@ -44,6 +44,20 @@ function PromptDialog({ event, onAnswer }: { event: PromptEvent; onAnswer: (a: A
           onSubmit={(value, remember) => onAnswer({ type: "text", value, remember })}
         />
       );
+    case "sudo":
+      // 部署：登录的账号不是 root，它的 sudo 要密码。密码只在这次运行期间留在内存里，不保存
+      return (
+        <SecretDialog
+          title={p.retry ? "sudo 密码不对，请重新输入" : "需要 sudo 密码"}
+          subtitle={`${p.username}@${p.host} 不是 root 账号，在这台服务器上做改动要经过 sudo，而它的 sudo 需要密码（通常就是这个账号的登录密码）。`}
+          label="sudo 密码"
+          rememberLabel="Qimen 退出之前记住（只放在内存里，不保存）"
+          submitText="确定"
+          error={p.retry}
+          onCancel={cancel}
+          onSubmit={(value, remember) => onAnswer({ type: "text", value, remember })}
+        />
+      );
     case "keyboardInteractive":
       return <InteractiveDialog prompt={p} onAnswer={onAnswer} />;
     case "zmodemReceive":
@@ -182,6 +196,8 @@ function SecretDialog(props: {
   subtitle: string;
   label: string;
   rememberLabel: string;
+  /** 提交按钮上的字（默认「登录」） */
+  submitText?: string;
   error: boolean;
   onCancel: () => void;
   onSubmit: (value: string, remember: boolean) => void;
@@ -198,7 +214,7 @@ function SecretDialog(props: {
         <>
           <Button onClick={props.onCancel}>取消</Button>
           <Button variant="primary" type="submit" form="secret-form">
-            登录
+            {props.submitText ?? "登录"}
           </Button>
         </>
       }

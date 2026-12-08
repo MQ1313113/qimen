@@ -1181,6 +1181,29 @@
             send({ type: "stepEnd", step: "connect", ok: false, message });
             return fail("ssh", message);
           }
+          // 登录的不是 root、sudo 又要密码的服务器（主机名里带 sudo）：问密码，对的是 db.sudoPassword；最多试 3 次。
+          // 勾了「记住」的放在 db.sudoRemembered 里，下次不再问
+          if (conn(node).host.includes("sudo") && conn(node).username !== "root") {
+            const giveUp = (code, why) => {
+              send({ type: "node", step: "connect", node: node.connId, state: "failed", message: why });
+              for (const rest of runNodes.slice(i + 1)) send({ type: "node", step: "connect", node: rest.connId, state: "skipped", message: null });
+              const message = `${conn(node).name} 上拿不到 root 权限：${why}。还没有在任何节点上执行操作`;
+              send({ type: "stepEnd", step: "connect", ok: false, message });
+              return fail(code, message);
+            };
+            db.sudoRemembered ??= {};
+            let ok = db.sudoRemembered[conn(node).id] === db.sudoPassword;
+            for (let tries = 0, retry = false; !ok; retry = true) {
+              const a = await ask(`deploy-${req.runId}`, { type: "sudo", host: conn(node).host, username: conn(node).username, retry });
+              db.answers.push(a);
+              if (a.type !== "text") return giveUp("cancelled", "已取消");
+              tries += 1;
+              if (a.value === db.sudoPassword) {
+                ok = true;
+                if (a.remember) db.sudoRemembered[conn(node).id] = a.value;
+              } else if (tries >= 3) return giveUp("auth_failed", "认证失败：sudo 密码试了 3 次都不对，先停下（再试下去服务器可能把这个账号锁住）");
+            }
+          }
           send({ type: "node", step: "connect", node: node.connId, state: "ok", message: null });
         }
         send({ type: "stepEnd", step: "connect", ok: true, message: null });

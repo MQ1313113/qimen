@@ -6,13 +6,16 @@
 //!   拿到的是文件结尾，不会把后半段脚本吃掉。
 //! - 取消 / 超时会**真的结束节点上的进程**（连同子进程），不是只断开通道：不带终端的 exec 断开后，
 //!   远程进程往往还在跑。
-//! - 非 root 账号走 `sudo -n`（免密 sudo）；需要输密码时直接报错说明，不会卡住等输入。
+//! - 非 root 账号走 sudo（见 [`Sudo`]）：免密的用 `sudo -n`；要密码的用 `sudo -k -S`，
+//!   **密码是标准输入的第一行**（sudo 读走这一行，剩下的才是给 bash 的脚本），不进命令行、不落盘。
 
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use russh::ChannelMsg;
 use tokio_util::sync::CancellationToken;
+use zeroize::Zeroizing;
 
 use crate::error::{AppError, AppResult};
 use crate::ssh::client::Link;
@@ -31,6 +34,56 @@ pub enum Stream {
     Err,
 }
 
+/// 节点上的命令要不要经 sudo、怎么过 sudo
+#[derive(Clone, Default)]
+pub enum Sudo {
+    /// 登录的就是 root，不用 sudo
+    #[default]
+    No,
+    /// 免密 sudo：`sudo -n`
+    NoPassword,
+    /// sudo 要密码：`sudo -k -S -p ''`，密码作为标准输入的第一行送过去。
+    ///
+    /// `-k` 不能省：它让 sudo **每次都问密码**。不带的话，sudo 一旦用上了之前留下的免密时间窗，
+    /// 就不会去读那一行，密码会被后面的 bash 当成脚本的第一行执行（然后出现在报错里）。
+    Password(Arc<Zeroizing<String>>),
+}
+
+impl std::fmt::Debug for Sudo {
+    // 不打印密码
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Sudo::No => "No",
+            Sudo::NoPassword => "NoPassword",
+            Sudo::Password(_) => "Password(..)",
+        })
+    }
+}
+
+impl Sudo {
+    /// 拼在命令最前面的那一段（带末尾空格）
+    pub fn prefix(&self) -> &'static str {
+        match self {
+            Sudo::No => "",
+            Sudo::NoPassword => "sudo -n ",
+            Sudo::Password(_) => "sudo -k -S -p '' ",
+        }
+    }
+
+    /// 要放在标准输入最前面的内容：密码那一行（别的情况是空的）
+    fn stdin_head(&self) -> Zeroizing<Vec<u8>> {
+        match self {
+            Sudo::Password(pw) => {
+                let mut v = Zeroizing::new(Vec::with_capacity(pw.len() + 1));
+                v.extend_from_slice(pw.as_bytes());
+                v.push(b'\n');
+                v
+            }
+            _ => Zeroizing::new(Vec::new()),
+        }
+    }
+}
+
 /// 一次脚本执行的请求
 pub struct Script<'a> {
     pub body: &'a str,
@@ -38,7 +91,7 @@ pub struct Script<'a> {
     pub args: &'a [String],
     /// 环境变量：和脚本一起经标准输入送过去，不进命令行
     pub env: &'a [(String, String)],
-    pub sudo: bool,
+    pub sudo: Sudo,
     pub timeout: Duration,
 }
 
@@ -86,8 +139,8 @@ fn stdin_payload(s: &Script<'_>) -> AppResult<Vec<u8>> {
     Ok(out.into_bytes())
 }
 
-fn command_line(sudo: bool, args: &[String]) -> String {
-    let mut cmd = String::from(if sudo { "sudo -n bash -s --" } else { "bash -s --" });
+fn command_line(sudo: &Sudo, args: &[String]) -> String {
+    let mut cmd = format!("{}bash -s --", sudo.prefix());
     for a in args {
         cmd.push(' ');
         cmd.push_str(&sh_quote(a));
@@ -142,12 +195,18 @@ impl LineBuf {
 }
 
 /// 结束节点上的进程和它的所有子进程（先子后父）。另开一个通道执行，尽力而为
-async fn kill_remote(link: &Link, pid: u32, sudo: bool) {
+async fn kill_remote(link: &Link, pid: u32, sudo: &Sudo) {
     let script = format!("kt() {{ for c in $(pgrep -P \"$1\" 2>/dev/null); do kt \"$c\"; done; kill -TERM \"$1\" 2>/dev/null; }}; kt {pid}");
-    let cmd = if sudo { format!("sudo -n sh -c {}", sh_quote(&script)) } else { format!("sh -c {}", sh_quote(&script)) };
+    let cmd = format!("{}sh -c {}", sudo.prefix(), sh_quote(&script));
+    let head = sudo.stdin_head();
     let run = async {
         let mut ch = link.target().channel_open_session().await?;
         ch.exec(true, cmd).await?;
+        // sudo 要密码时，密码照样从标准输入给
+        if !head.is_empty() {
+            let _ = ch.data(&head[..]).await;
+        }
+        let _ = ch.eof().await;
         while let Some(m) = ch.wait().await {
             if matches!(m, ChannelMsg::Close) {
                 break;
@@ -160,16 +219,20 @@ async fn kill_remote(link: &Link, pid: u32, sudo: bool) {
     }
 }
 
-/// 发命令 + 标准输入，读完输出，返回退出状态。`on_data` 收到的是原始字节
+/// 发命令 + 标准输入，读完输出，返回退出状态。`on_data` 收到的是原始字节。
+/// `cmd` 要自己带上 `sudo.prefix()`；sudo 要密码时，这里负责把密码那一行放到标准输入最前面
 async fn exec(
     link: &Link,
     cmd: String,
-    mut stdin: Box<dyn tokio::io::AsyncRead + Send + Unpin>,
-    sudo: bool,
+    stdin: Box<dyn tokio::io::AsyncRead + Send + Unpin>,
+    sudo: &Sudo,
     timeout: Duration,
     cancel: &CancellationToken,
     on_line: &mut (dyn FnMut(Stream, &str) + Send),
 ) -> AppResult<Exit> {
+    let head = sudo.stdin_head();
+    let mut stdin: Box<dyn tokio::io::AsyncRead + Send + Unpin> =
+        if head.is_empty() { stdin } else { Box::new(tokio::io::AsyncReadExt::chain(std::io::Cursor::new(head), stdin)) };
     let ch = link.target().channel_open_session().await?;
     ch.exec(true, cmd).await?;
     let (mut rd, wr) = ch.split();
@@ -204,7 +267,8 @@ async fn exec(
                     _ => on_line(Stream::Out, l),
                 }),
                 Some(ChannelMsg::ExtendedData { data, ext: 1 }) => err.push(&data, |l| {
-                    if sudo && l.starts_with("sudo:") && (l.contains("password is required") || l.contains("a terminal is required")) {
+                    // 正常情况下走不到这里：连上之后已经先问过 sudo 要不要密码（`sudo_probe`）。留着兜底
+                    if matches!(sudo, Sudo::NoPassword) && l.starts_with("sudo") && (l.contains("password is required") || l.contains("a terminal is required") || l.contains("需要密码")) {
                         sudo_needs_password = true;
                     }
                     on_line(Stream::Err, l)
@@ -237,7 +301,7 @@ async fn exec(
         return Err(e);
     }
     if sudo_needs_password {
-        return Err(AppError::Ssh("这个账号执行 sudo 需要输入密码。部署需要 root 权限：请给它配置免密 sudo，或改用 root 账号连接".into()));
+        return Err(AppError::Ssh("这个账号执行 sudo 需要输入密码，而这一步是按免密 sudo 执行的（服务器上的 sudo 设置可能刚变过）。请重新执行一次".into()));
     }
     if exit.code.is_none() && exit.signal.is_none() {
         return Err(AppError::Ssh("连接中断，不知道脚本有没有执行完".into()));
@@ -247,7 +311,98 @@ async fn exec(
 
 /// 在节点上执行一段脚本，输出按行交给 `on_line`
 pub async fn run_script(link: &Link, s: &Script<'_>, cancel: &CancellationToken, on_line: &mut (dyn FnMut(Stream, &str) + Send)) -> AppResult<Exit> {
-    exec(link, command_line(s.sudo, s.args), Box::new(std::io::Cursor::new(stdin_payload(s)?)), s.sudo, s.timeout, cancel, on_line).await
+    exec(link, command_line(&s.sudo, s.args), Box::new(std::io::Cursor::new(stdin_payload(s)?)), &s.sudo, s.timeout, cancel, on_line).await
+}
+
+// ---------------- sudo：要不要密码、密码对不对 ----------------
+
+/// 这个账号的 sudo 是什么情况
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SudoProbe {
+    /// 免密
+    NoPassword,
+    /// 要输密码
+    NeedsPassword,
+    /// 用不了（没装 sudo、必须有终端……），附给用户看的说明
+    Unavailable(String),
+}
+
+/// 一个密码试下来的结果
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SudoCheck {
+    Ok,
+    WrongPassword,
+    /// 密码之外的原因（这个账号没有 sudo 权限……），附说明
+    Refused(String),
+}
+
+const NO_TTY: &str = "这台服务器的 sudo 要求必须在终端里执行（sudoers 里设了 requiretty），部署做不了。请去掉这个设置，或改用 root 账号连接";
+
+/// 按 `env LC_ALL=C sudo -n true` 的结果判断。输出强制成英文再认（服务器是中文环境时原文是「sudo: 需要密码」）
+fn classify_probe(exit: &Exit, stderr: &str) -> SudoProbe {
+    if exit.ok() {
+        return SudoProbe::NoPassword;
+    }
+    let e = stderr.to_lowercase();
+    if e.contains("must have a tty") {
+        SudoProbe::Unavailable(NO_TTY.into())
+    } else if e.contains("password is required") || e.contains("terminal is required") || e.contains("no tty present") || e.contains("需要密码") {
+        SudoProbe::NeedsPassword
+    } else if exit.code == Some(127) || e.contains("not found") || e.contains("no such file") {
+        SudoProbe::Unavailable("这台服务器上没有 sudo 这个命令，而登录的又不是 root，部署需要的 root 权限拿不到。请装上 sudo 并给这个账号授权，或改用 root 账号连接".into())
+    } else {
+        let detail = stderr.trim();
+        SudoProbe::Unavailable(format!("这个账号的 sudo 用不了{}", if detail.is_empty() { "（没有给出原因）".to_string() } else { format!("：{detail}") }))
+    }
+}
+
+/// 按 `env LC_ALL=C sudo -k -S -p '' true`（密码走标准输入）的结果判断
+fn classify_check(exit: &Exit, stderr: &str) -> SudoCheck {
+    if exit.ok() {
+        return SudoCheck::Ok;
+    }
+    let e = stderr.to_lowercase();
+    if e.contains("not in the sudoers") || e.contains("not allowed to") || e.contains("may not run sudo") {
+        SudoCheck::Refused("这个账号没有 sudo 权限（不在服务器的 sudoers 里），部署需要的 root 权限拿不到。请让管理员给它授权，或改用 root 账号连接".into())
+    } else if e.contains("must have a tty") {
+        SudoCheck::Refused(NO_TTY.into())
+    } else if e.contains("incorrect password") || e.contains("try again") || e.contains("no password was provided") || e.contains("authentication failure") {
+        SudoCheck::WrongPassword
+    } else {
+        let detail = stderr.trim();
+        SudoCheck::Refused(format!("sudo 没有通过{}", if detail.is_empty() { "（没有给出原因）".to_string() } else { format!("：{detail}") }))
+    }
+}
+
+/// 问一下这个账号的 sudo 要不要密码。只执行 `true`，不改任何东西
+pub async fn sudo_probe(link: &Link, cancel: &CancellationToken) -> AppResult<SudoProbe> {
+    let mut err = String::new();
+    // 用 env 设语言而不是「变量=值 命令」的写法：登录 shell 是 csh / fish 时后一种不认
+    let exit = exec(link, "env LC_ALL=C sudo -n true".into(), Box::new(tokio::io::empty()), &Sudo::No, Duration::from_secs(30), cancel, &mut |s, l| {
+        if s == Stream::Err {
+            err.push_str(l);
+            err.push('\n');
+        }
+    })
+    .await?;
+    Ok(classify_probe(&exit, &err))
+}
+
+/// 试一个 sudo 密码对不对。只执行 `true`。密码不对时 sudo 会再要一次、读到输入结束就放弃，所以只算一次失败
+pub async fn sudo_check(link: &Link, password: &Arc<Zeroizing<String>>, cancel: &CancellationToken) -> AppResult<SudoCheck> {
+    if password.is_empty() || password.contains('\n') || password.contains('\r') {
+        return Ok(SudoCheck::WrongPassword);
+    }
+    let mut err = String::new();
+    let sudo = Sudo::Password(password.clone());
+    let exit = exec(link, format!("env LC_ALL=C {}true", sudo.prefix()), Box::new(tokio::io::empty()), &sudo, Duration::from_secs(30), cancel, &mut |s, l| {
+        if s == Stream::Err {
+            err.push_str(l);
+            err.push('\n');
+        }
+    })
+    .await?;
+    Ok(classify_check(&exit, &err))
 }
 
 // ---------------- 推送文件 ----------------
@@ -349,14 +504,14 @@ pub fn tar_bytes(files: &[FileEntry]) -> AppResult<Vec<u8>> {
 }
 
 /// 把一组文件推到节点的 `dest` 目录下（已有的同名文件被覆盖，别的文件不动）
-pub async fn push_files(link: &Link, files: &[FileEntry], dest: &str, sudo: bool, timeout: Duration, cancel: &CancellationToken) -> AppResult<()> {
+pub async fn push_files(link: &Link, files: &[FileEntry], dest: &str, sudo: &Sudo, timeout: Duration, cancel: &CancellationToken) -> AppResult<()> {
     if !dest.starts_with('/') || dest.contains('\0') || dest.contains('\n') {
         return Err(AppError::Invalid(format!("目标目录必须是绝对路径：{dest}")));
     }
     let tar = tar_bytes(files)?;
     // 目录名作为参数传给 sh（$1），不拼进脚本文本
     let inner = "mkdir -p \"$1\" && tar -C \"$1\" -xf - --no-same-owner";
-    let cmd = format!("{}sh -c {} sh {}", if sudo { "sudo -n " } else { "" }, sh_quote(inner), sh_quote(dest));
+    let cmd = format!("{}sh -c {} sh {}", sudo.prefix(), sh_quote(inner), sh_quote(dest));
     let mut errors = Vec::new();
     let exit = exec(link, cmd, Box::new(std::io::Cursor::new(tar)), sudo, timeout, cancel, &mut |s, l| {
         if s == Stream::Err && !l.trim().is_empty() && errors.len() < 20 {
@@ -436,7 +591,7 @@ pub enum Uploaded {
 ///   传到一半断了、被取消、校验不对，都不会留下一个「看起来可用」的文件。
 /// - 边读边传，不把整个文件读进内存。`on_pct` 收到的是已读出的百分比。
 #[allow(clippy::too_many_arguments)]
-pub async fn upload_file(link: &Link, local: &Path, dest_dir: &str, name: &str, sudo: bool, timeout: Duration, cancel: &CancellationToken, on_pct: Box<dyn FnMut(u64) + Send>) -> AppResult<Uploaded> {
+pub async fn upload_file(link: &Link, local: &Path, dest_dir: &str, name: &str, sudo: &Sudo, timeout: Duration, cancel: &CancellationToken, on_pct: Box<dyn FnMut(u64) + Send>) -> AppResult<Uploaded> {
     if !dest_dir.starts_with('/') || dest_dir.contains('\0') || dest_dir.contains('\n') {
         return Err(AppError::Invalid(format!("目标目录必须是绝对路径：{dest_dir}")));
     }
@@ -445,7 +600,7 @@ pub async fn upload_file(link: &Link, local: &Path, dest_dir: &str, name: &str, 
     }
     let path = local.to_path_buf();
     let (size, sha) = tokio::task::spawn_blocking(move || local_digest(&path)).await.map_err(|e| AppError::Internal(e.to_string()))??;
-    let prefix = if sudo { "sudo -n " } else { "" };
+    let prefix = sudo.prefix();
 
     // 1) 节点上是不是已经有了
     let probe = format!("{SHA_FN}; if [ -f \"$1/$2\" ]; then h <\"$1/$2\"; fi");
@@ -470,8 +625,8 @@ pub async fn upload_file(link: &Link, local: &Path, dest_dir: &str, name: &str, 
 
 /// 把一段数据写到节点的 `dest_dir/name`：先写临时文件，在节点上算出的 SHA-256 和 `sha` 一致才改名换上去
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn send_verified(link: &Link, data: Box<dyn tokio::io::AsyncRead + Send + Unpin>, sha: &str, dest_dir: &str, name: &str, sudo: bool, timeout: Duration, cancel: &CancellationToken) -> AppResult<()> {
-    let prefix = if sudo { "sudo -n " } else { "" };
+pub(crate) async fn send_verified(link: &Link, data: Box<dyn tokio::io::AsyncRead + Send + Unpin>, sha: &str, dest_dir: &str, name: &str, sudo: &Sudo, timeout: Duration, cancel: &CancellationToken) -> AppResult<()> {
+    let prefix = sudo.prefix();
     let inner = format!(
         "printf '\\001QIMEN-PID %s\\n' \"$$\"; {SHA_FN}; umask 077; mkdir -p \"$1\" || exit 1; t=\"$1/.$2.qimen-part\"; \
          trap 'rm -f \"$t\"' EXIT; trap 'rm -f \"$t\"; exit 1' TERM HUP INT; cat >\"$t\" || exit 1; \
@@ -528,9 +683,16 @@ mod tests {
     fn payload_keeps_secrets_out_of_the_command_line() {
         let args = vec!["up".to_string(), "it's".to_string()];
         let env = vec![("DB_PASSWORD".to_string(), "p@ss'w0rd $x".to_string())];
-        let s = Script { body: "echo hi\r\necho bye", args: &args, env: &env, sudo: true, timeout: Duration::from_secs(1) };
-        let cmd = command_line(s.sudo, s.args);
+        let s = Script { body: "echo hi\r\necho bye", args: &args, env: &env, sudo: Sudo::NoPassword, timeout: Duration::from_secs(1) };
+        let cmd = command_line(&s.sudo, s.args);
         assert_eq!(cmd, "sudo -n bash -s -- 'up' 'it'\\''s'");
+        // sudo 要密码：命令行上没有密码，-k 让它每次都问，-p '' 不往输出里写提示
+        let pw = Sudo::Password(Arc::new(Zeroizing::new("s3cret pw".to_string())));
+        assert_eq!(command_line(&pw, s.args), "sudo -k -S -p '' bash -s -- 'up' 'it'\\''s'");
+        assert_eq!(&pw.stdin_head()[..], b"s3cret pw\n");
+        assert!(Sudo::NoPassword.stdin_head().is_empty() && Sudo::No.stdin_head().is_empty());
+        assert_eq!(command_line(&Sudo::No, &[]), "bash -s --");
+        assert_eq!(format!("{pw:?}"), "Password(..)");
         assert!(!cmd.contains("p@ss"));
         let payload = String::from_utf8(stdin_payload(&s).unwrap()).unwrap();
         assert!(payload.contains("export DB_PASSWORD='p@ss'\\''w0rd $x'\n"));
@@ -609,5 +771,34 @@ mod tests {
         let got: Vec<String> = read_tree(dir.path()).unwrap().into_iter().map(|f| f.path).collect();
         assert_eq!(got, ["sub/x"]);
         assert!(read_tree(&dir.path().join("nope")).is_err());
+    }
+
+    #[test]
+    fn sudo_answers_are_classified_from_what_it_prints() {
+        let exit = |code: u32| Exit { code: Some(code), signal: None };
+        // 要不要密码
+        assert_eq!(classify_probe(&exit(0), ""), SudoProbe::NoPassword);
+        assert_eq!(classify_probe(&exit(1), "sudo: a password is required\n"), SudoProbe::NeedsPassword);
+        assert_eq!(classify_probe(&exit(1), "sudo: a terminal is required to read the password; either use the -S option to read from standard input or configure an askpass helper\n"), SudoProbe::NeedsPassword);
+        // 服务器是中文环境、env 又没起作用时的原文（用户遇到的就是这一句）
+        assert_eq!(classify_probe(&exit(1), "sudo: 需要密码\n"), SudoProbe::NeedsPassword);
+        assert!(matches!(classify_probe(&exit(1), "sudo: sorry, you must have a tty to run sudo\n"), SudoProbe::Unavailable(m) if m.contains("requiretty")));
+        assert!(matches!(classify_probe(&exit(127), "bash: sudo: command not found\n"), SudoProbe::Unavailable(m) if m.contains("没有 sudo 这个命令")));
+        assert!(matches!(classify_probe(&exit(127), "env: sudo: No such file or directory\n"), SudoProbe::Unavailable(m) if m.contains("没有 sudo 这个命令")));
+        // 认不出来的：原话带给用户，不瞎猜
+        assert!(matches!(classify_probe(&exit(1), "sudo: unable to resolve host box\n"), SudoProbe::Unavailable(m) if m.contains("unable to resolve host box")));
+        assert!(matches!(classify_probe(&exit(1), ""), SudoProbe::Unavailable(m) if m.contains("没有给出原因")));
+
+        // 密码对不对
+        assert_eq!(classify_check(&exit(0), ""), SudoCheck::Ok);
+        // 对的密码之前先输错过一次：以最后成功为准
+        assert_eq!(classify_check(&exit(0), "Sorry, try again.\n"), SudoCheck::Ok);
+        assert_eq!(classify_check(&exit(1), "Sorry, try again.\nsudo: no password was provided\nsudo: 1 incorrect password attempt\n"), SudoCheck::WrongPassword);
+        assert_eq!(classify_check(&exit(1), "sudo: 3 incorrect password attempts\n"), SudoCheck::WrongPassword);
+        // 密码对、但这个账号没有 sudo 权限：不能当成「密码不对」让用户反复输
+        assert!(matches!(classify_check(&exit(1), "deploy is not in the sudoers file.  This incident will be reported.\n"), SudoCheck::Refused(m) if m.contains("没有 sudo 权限")));
+        assert!(matches!(classify_check(&exit(1), "Sorry, user deploy is not allowed to execute '/usr/bin/true' as root on box.\n"), SudoCheck::Refused(m) if m.contains("没有 sudo 权限")));
+        assert!(matches!(classify_check(&exit(1), "sudo: sorry, you must have a tty to run sudo\n"), SudoCheck::Refused(m) if m.contains("requiretty")));
+        assert!(matches!(classify_check(&exit(1), "sudo: PAM account management error\n"), SudoCheck::Refused(m) if m.contains("PAM account management error")));
     }
 }

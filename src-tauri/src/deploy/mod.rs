@@ -27,14 +27,15 @@ use tokio_util::sync::CancellationToken;
 
 use self::pack::{Layout, NodeSpec, Pack, Param, ParamKind, substitute};
 use self::runner::{Connector, Emit, Event, Node, NodeState, Run, conn_of};
+use self::transport::{Sudo, SudoCheck, SudoProbe};
 use crate::commands::AppState;
 use crate::error::{AppError, AppResult};
 use crate::model::ConnectionKind;
 use crate::ssh::SshManager;
-use crate::ssh::client::{ConnectCtx, HopSpec, Link, connect_chain};
+use crate::ssh::client::{AuthSpec, ConnectCtx, HopSpec, Link, connect_chain};
 use crate::ssh::known_hosts::KnownHosts;
 use crate::ssh::manager::resolve_chain;
-use crate::ssh::prompt::Asker;
+use crate::ssh::prompt::{Answer, Asker, Prompt};
 use crate::store::{Deployment, DeploymentInput};
 
 include!(concat!(env!("OUT_DIR"), "/builtin_packs.rs"));
@@ -80,6 +81,8 @@ pub struct DeployManager {
     runs: Arc<Mutex<HashMap<String, ActiveRun>>>,
     /// 执行记录放在哪（`<数据目录>/deploy-runs`）；没配就不记录
     history_dir: Option<PathBuf>,
+    /// 用户勾了「这次运行期间记住」的 sudo 密码（连接 ID → 密码）。**只在内存里**，不落盘、不进备份，Qimen 退出就没了
+    sudo_cache: Arc<Mutex<HashMap<String, Arc<zeroize::Zeroizing<String>>>>>,
 }
 
 /// 占着「这个部署正在执行」的位置；丢弃时让出
@@ -98,7 +101,23 @@ impl Drop for RunGuard {
 
 impl DeployManager {
     pub fn new(builtin_dir: PathBuf, user_dir: PathBuf) -> Self {
-        Self { builtin_dir, user_dir, runs: Default::default(), history_dir: None }
+        Self { builtin_dir, user_dir, runs: Default::default(), history_dir: None, sudo_cache: Default::default() }
+    }
+
+    fn sudo_cached(&self, conn_id: &str) -> Option<Arc<zeroize::Zeroizing<String>>> {
+        self.sudo_cache.lock().ok()?.get(conn_id).cloned()
+    }
+
+    fn sudo_remember(&self, conn_id: &str, password: Arc<zeroize::Zeroizing<String>>) {
+        if let Ok(mut c) = self.sudo_cache.lock() {
+            c.insert(conn_id.to_string(), password);
+        }
+    }
+
+    fn sudo_forget(&self, conn_id: &str) {
+        if let Ok(mut c) = self.sudo_cache.lock() {
+            c.remove(conn_id);
+        }
     }
 
     /// 把每次执行的过程记到这个目录下（见 `history`）
@@ -604,18 +623,76 @@ pub async fn run(state: &AppState, mgr: &DeployManager, known_hosts: Arc<KnownHo
     execute(mgr, known_hosts, asker, prepared, &req, emit).await
 }
 
+/// sudo 密码最多试几次（记住的、保存的登录密码、用户现输的都算）：再多，服务器可能把这个账号锁住
+const SUDO_TRIES: usize = 3;
+
+/// 登录的账号不是 root：问清它的 sudo 怎么过。
+///
+/// 免密的直接用。要密码的按顺序试：这次运行期间记住的 → 连接里保存的登录密码（sudo 密码通常就是它）→ 问用户。
+/// 每个密码先用一条只执行 `true` 的命令验过才用——带着错的密码去跑脚本，sudo 会把脚本的头几行当成重输的密码吃掉。
+/// 密码只在内存里，经标准输入交给 sudo
+async fn resolve_sudo(mgr: &DeployManager, link: &Link, hop: &HopSpec, conn_id: &str, asker: &Arc<dyn Asker>, session: &str, cancel: &CancellationToken) -> AppResult<Sudo> {
+    match transport::sudo_probe(link, cancel).await? {
+        SudoProbe::NoPassword => return Ok(Sudo::NoPassword),
+        SudoProbe::Unavailable(why) => return Err(AppError::Ssh(why)),
+        SudoProbe::NeedsPassword => {}
+    }
+    // 现成的候选，后面的先试（pop）
+    let mut ready: Vec<Arc<zeroize::Zeroizing<String>>> = Vec::new();
+    let saved = match &hop.auth {
+        AuthSpec::Password { saved } => saved.clone(),
+        AuthSpec::Interactive { saved_password } => saved_password.clone(),
+        _ => None,
+    };
+    if let Some(p) = saved.filter(|p| !p.is_empty()) {
+        ready.push(Arc::new(p));
+    }
+    if let Some(p) = mgr.sudo_cached(conn_id) {
+        ready.retain(|r| r.as_str() != p.as_str());
+        ready.push(p);
+    }
+    let (mut tries, mut retry) = (0usize, false);
+    loop {
+        let (password, remember, typed) = match ready.pop() {
+            Some(p) => (p, false, false),
+            None => match asker.ask(session, Prompt::Sudo { host: hop.host.clone(), username: hop.username.clone(), retry }).await? {
+                Answer::Text { value, remember } => (Arc::new(value), remember, true),
+                _ => return Err(AppError::Cancelled),
+            },
+        };
+        tries += 1;
+        match transport::sudo_check(link, &password, cancel).await? {
+            SudoCheck::Ok => {
+                if remember {
+                    mgr.sudo_remember(conn_id, password.clone());
+                }
+                return Ok(Sudo::Password(password));
+            }
+            SudoCheck::WrongPassword => {
+                mgr.sudo_forget(conn_id);
+                if tries >= SUDO_TRIES {
+                    return Err(AppError::AuthFailed(format!("sudo 密码试了 {SUDO_TRIES} 次都不对，先停下（再试下去服务器可能把这个账号锁住）")));
+                }
+                retry = typed;
+            }
+            SudoCheck::Refused(why) => return Err(AppError::Ssh(why)),
+        }
+    }
+}
+
 /// 连接节点并执行（参数、节点都已经校验过，危险命令也已经确认过）
 pub async fn execute(mgr: &DeployManager, known_hosts: Arc<KnownHosts>, asker: Arc<dyn Asker>, prepared: Prepared, req: &RunRequest, emit: Emit) -> AppResult<()> {
     let cancel = CancellationToken::new();
     let _guard = mgr.begin(&req.deploy_id, &req.run_id, cancel.clone())?;
 
     // 执行记录：送给界面的每个事件同时记到本机文件里。先统一打码，文件和界面拿到的是同一份
-    let secrets: Vec<String> = {
+    // 这张表执行中还会加东西：连上节点后问到的 sudo 密码也要打码
+    let secrets: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new({
         let keys = prepared.pack.secret_keys();
         let mut v: Vec<String> = prepared.params.iter().filter(|(k, v)| keys.contains(k.as_str()) && !v.is_empty()).map(|(_, v)| v.clone()).collect();
         v.sort_by_key(|s| std::cmp::Reverse(s.len()));
         v
-    };
+    }));
     let recorder = Arc::new(history::Recorder::start(
         mgr.history_dir(),
         &history::Meta {
@@ -634,7 +711,7 @@ pub async fn execute(mgr: &DeployManager, known_hosts: Arc<KnownHosts>, asker: A
     let emit: Emit = {
         let (inner, rec, secrets) = (emit, recorder.clone(), secrets.clone());
         Arc::new(move |e| {
-            let e = history::sanitize(e, &secrets);
+            let e = history::sanitize(e, &secrets.lock().map(|s| s.clone()).unwrap_or_default());
             rec.event(&e);
             inner(e)
         })
@@ -645,6 +722,8 @@ pub async fn execute(mgr: &DeployManager, known_hosts: Arc<KnownHosts>, asker: A
     // 有一台连不上就什么都不做（不会出现「前几台改了、后几台没改」）
     let mut links: HashMap<String, Arc<Link>> = HashMap::new();
     let outcome = async {
+        // 每台服务器的 sudo 怎么过（登录账号是 root 的不在表里）
+        let mut sudos: HashMap<String, Sudo> = HashMap::new();
         emit(Event::StepStart { step: CONNECT_STEP.into(), label: "连接节点".into(), nodes: prepared.nodes.iter().map(|n| n.id.clone()).collect() });
         for (i, node) in prepared.nodes.iter().enumerate() {
             let report = |state, message| emit(Event::Node { step: CONNECT_STEP.into(), node: node.id.clone(), state, message });
@@ -666,24 +745,41 @@ pub async fn execute(mgr: &DeployManager, known_hosts: Arc<KnownHosts>, asker: A
                     r = connect_chain(&prepared.hops[conn_of(&node.id)], &ctx) => r.map(Arc::new),
                 },
             };
-            match connected {
-                Ok(link) => {
-                    links.insert(node.id.clone(), link);
-                    report(NodeState::Ok, None);
+            // 这一台没过：后面的都不做了。`what` 是报错的开头（连不上 / 连上了但 sudo 过不去）
+            let give_up = |e: AppError, what: String| {
+                report(NodeState::Failed, Some(e.to_string()));
+                for rest in &prepared.nodes[i + 1..] {
+                    emit(Event::Node { step: CONNECT_STEP.into(), node: rest.id.clone(), state: NodeState::Skipped, message: None });
                 }
-                Err(e) => {
-                    report(NodeState::Failed, Some(e.to_string()));
-                    for rest in &prepared.nodes[i + 1..] {
-                        emit(Event::Node { step: CONNECT_STEP.into(), node: rest.id.clone(), state: NodeState::Skipped, message: None });
+                let err = match e {
+                    AppError::Cancelled => AppError::Cancelled,
+                    e => AppError::Ssh(format!("{what}：{e}。还没有在任何节点上执行操作")),
+                };
+                emit(Event::StepEnd { step: CONNECT_STEP.into(), ok: false, message: Some(err.to_string()) });
+                err
+            };
+            let link = match connected {
+                Ok(link) => link,
+                Err(e) => return Err(give_up(e, format!("连不上 {}", node.name))),
+            };
+            // 先登记：后面不管成不成，结束时都要断开它
+            links.insert(node.id.clone(), link.clone());
+            // 登录的不是 root：现在就问清 sudo 要不要密码、密码对不对，别等脚本跑到一半才发现
+            let conn_id = conn_of(&node.id);
+            if node.sudo && !sudos.contains_key(conn_id) {
+                let Some(hop) = prepared.hops[conn_id].last() else { return Err(give_up(AppError::Internal("节点没有连接信息".into()), node.name.clone())) };
+                match resolve_sudo(mgr, &link, hop, conn_id, &asker, &format!("deploy-{}", req.run_id), &cancel).await {
+                    Ok(sudo) => {
+                        if let (Sudo::Password(p), Ok(mut all)) = (&sudo, secrets.lock()) {
+                            all.push(p.as_str().to_string());
+                            all.sort_by_key(|s| std::cmp::Reverse(s.len()));
+                        }
+                        sudos.insert(conn_id.to_string(), sudo);
                     }
-                    let err = match e {
-                        AppError::Cancelled => AppError::Cancelled,
-                        e => AppError::Ssh(format!("连不上 {}：{e}。还没有在任何节点上执行操作", node.name)),
-                    };
-                    emit(Event::StepEnd { step: CONNECT_STEP.into(), ok: false, message: Some(err.to_string()) });
-                    return Err(err);
+                    Err(e) => return Err(give_up(e, format!("{} 上拿不到 root 权限", node.name))),
                 }
             }
+            report(NodeState::Ok, None);
         }
         emit(Event::StepEnd { step: CONNECT_STEP.into(), ok: true, message: None });
 
@@ -692,7 +788,7 @@ pub async fn execute(mgr: &DeployManager, known_hosts: Arc<KnownHosts>, asker: A
             let table = table.clone();
             async move { table.get(&node.id).cloned().ok_or_else(|| AppError::Internal(format!("节点 {} 没有连接", node.name))) }.boxed()
         });
-        Run { pack: prepared.pack.clone(), nodes: prepared.nodes.clone(), params: prepared.params.clone(), force: req.force, connector, cancel: cancel.clone(), emit: emit.clone(), collected: Default::default() }.run_command(&req.command).await
+        Run { pack: prepared.pack.clone(), nodes: prepared.nodes.clone(), params: prepared.params.clone(), force: req.force, connector, sudos: Arc::new(sudos), cancel: cancel.clone(), emit: emit.clone(), collected: Default::default() }.run_command(&req.command).await
     }
     .await;
 
@@ -706,6 +802,7 @@ pub async fn execute(mgr: &DeployManager, known_hosts: Arc<KnownHosts>, asker: A
     for link in unique {
         link.disconnect().await;
     }
+    let secrets: Vec<String> = secrets.lock().map(|s| s.clone()).unwrap_or_default();
     match &outcome {
         Ok(()) => tracing::info!(deployment = %prepared.deployment.name, command = %req.command, "部署命令执行完成"),
         Err(e) => tracing::warn!(deployment = %prepared.deployment.name, command = %req.command, error = %runner::redact(&e.to_string(), &secrets), "部署命令没有完成"),

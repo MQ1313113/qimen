@@ -31,7 +31,7 @@ pub struct Node {
     /// 节点之间互相访问用的地址
     pub host: String,
     pub ssh_port: u16,
-    /// 登录账号不是 root：命令经 `sudo -n` 执行
+    /// 登录账号不是 root：命令要经 sudo 执行（免密还是要密码，见 `Run::sudos`）
     pub sudo: bool,
     pub roles: Vec<String>,
     pub fields: BTreeMap<String, String>,
@@ -99,6 +99,8 @@ pub struct Run {
     /// 跳过滚动步骤开始前的整体检查
     pub force: bool,
     pub connector: Connector,
+    /// 每台服务器（连接 ID）的 sudo 怎么过：连上之后问出来的。表里没有的按免密 sudo
+    pub sudos: Arc<std::collections::HashMap<String, transport::Sudo>>,
     pub cancel: CancellationToken,
     pub emit: Emit,
     /// `collect` 步骤记下来的东西：名字 → 节点 ID → 那一行输出。只在这一次执行里有效
@@ -137,6 +139,14 @@ pub fn redact(line: &str, secrets: &[String]) -> String {
 }
 
 impl Run {
+    /// 这个节点上的命令怎么过 sudo
+    fn sudo_of(&self, node: &Node) -> transport::Sudo {
+        if !node.sudo {
+            return transport::Sudo::No;
+        }
+        self.sudos.get(conn_of(&node.id)).cloned().unwrap_or(transport::Sudo::NoPassword)
+    }
+
     fn secrets(&self) -> Vec<String> {
         let keys = self.pack.secret_keys();
         let mut v: Vec<String> = self.params.iter().filter(|(k, v)| keys.contains(k.as_str()) && !v.is_empty()).map(|(_, v)| v.clone()).collect();
@@ -236,7 +246,7 @@ impl Run {
                 first = Some(text.trim().to_string());
             }
         };
-        let req = Script { body: &script, args: &[], env: &env, sudo: node.sudo, timeout: Duration::from_secs(probe.timeout) };
+        let req = Script { body: &script, args: &[], env: &env, sudo: self.sudo_of(node), timeout: Duration::from_secs(probe.timeout) };
         match transport::run_script(&link, &req, &self.cancel, &mut on_line).await {
             Ok(e) if e.code == Some(0) => first,
             _ => None,
@@ -288,7 +298,7 @@ impl Run {
             }
             emit(Event::Line { step: step_id.clone(), node: node_id.clone(), stream, text: redact(text, &secrets) })
         };
-        let req = Script { body: script, args, env: &env, sudo: node.sudo, timeout };
+        let req = Script { body: script, args, env: &env, sudo: self.sudo_of(node), timeout };
         let exit = transport::run_script(&link, &req, &self.cancel, &mut on_line).await?;
         let code = exit.code.ok_or_else(|| AppError::Ssh(format!("脚本被信号结束（{}）", exit.signal.unwrap_or_default())))?;
         if code == 0
@@ -319,7 +329,7 @@ impl Run {
                 buf.push(redact(text.trim(), &secrets));
             }
         };
-        let req = Script { body: &script, args: &[], env: &env, sudo: node.sudo, timeout: Duration::from_secs(probe.timeout) };
+        let req = Script { body: &script, args: &[], env: &env, sudo: self.sudo_of(node), timeout: Duration::from_secs(probe.timeout) };
         let exit = transport::run_script(&link, &req, &self.cancel, &mut on_line).await;
         let said = |lines: &[String]| lines.join("；");
         Ok(match exit {
@@ -404,7 +414,7 @@ impl Run {
                 let files = transport::read_tree(&self.pack.dir.join(step.src.as_deref().unwrap_or_default()))?;
                 let dest = substitute(step.dest.as_deref().unwrap_or_default(), &self.params_for(node))?;
                 let link = (self.connector)(node.clone()).await?;
-                transport::push_files(&link, &files, &dest, node.sudo, Duration::from_secs(step.timeout), &self.cancel).await
+                transport::push_files(&link, &files, &dest, &self.sudo_of(node), Duration::from_secs(step.timeout), &self.cancel).await
             }
             Action::Upload => {
                 let key = step.file.as_deref().unwrap_or_default();
@@ -426,7 +436,7 @@ impl Run {
                     }
                     last = pct;
                 });
-                match transport::upload_file(&link, std::path::Path::new(local), &dest, &name, node.sudo, Duration::from_secs(step.timeout), &self.cancel, on_pct).await? {
+                match transport::upload_file(&link, std::path::Path::new(local), &dest, &name, &self.sudo_of(node), Duration::from_secs(step.timeout), &self.cancel, on_pct).await? {
                     transport::Uploaded::Sent => say(format!("{name} 已传到 {dest}，校验一致")),
                     transport::Uploaded::AlreadyThere => say(format!("{dest} 下已有内容相同的 {name}，不用再传")),
                 }
@@ -559,6 +569,7 @@ mod tests {
             params: pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
             force: false,
             connector: Arc::new(|_node: Node| -> BoxFuture<'static, AppResult<Arc<Link>>> { Box::pin(async { unreachable!() }) }),
+            sudos: Default::default(),
             cancel: CancellationToken::new(),
             emit: Arc::new(|_| {}),
             collected: Default::default(),
