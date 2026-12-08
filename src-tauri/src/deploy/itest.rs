@@ -1664,6 +1664,158 @@ async fn an_unreachable_node_stops_everything_before_any_change() {
 
 }
 
+// ---------------- 打开部署页面不碰系统钥匙串 ----------------
+
+/// 用户反馈：每次点进「部署」都弹系统钥匙串的授权框。原因是「这个部署能不能执行」的检查顺手把保存的密码解了密。
+/// 这里用一把一读就报错的钥匙串来守着：检查、保存没有密码的部署，都不许去读它
+#[test]
+fn checking_a_deployment_never_touches_the_keychain() {
+    use crate::secret::KeySource;
+    struct Locked;
+    impl KeySource for Locked {
+        fn load(&self) -> crate::error::AppResult<Option<zeroize::Zeroizing<Vec<u8>>>> {
+            Err(AppError::Keyring("测试：这里不该去读系统钥匙串".into()))
+        }
+        fn save(&self, _: &[u8]) -> crate::error::AppResult<()> {
+            Err(AppError::Keyring("测试：这里不该去写系统钥匙串".into()))
+        }
+    }
+    let dirs = tempfile::tempdir().unwrap();
+    let pack_dir = dirs.path().join("packs/itest");
+    std::fs::create_dir_all(&pack_dir).unwrap();
+    std::fs::write(pack_dir.join("pack.toml"), PACK.replacen("type = \"password\"\nrequired = true", "type = \"password\"\ngenerate = \"password:20\"", 1)).unwrap();
+    for (rel, body) in FILES {
+        let p = pack_dir.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, body).unwrap();
+    }
+    // 内置包用仓库里真的那些（「服务器准备」没有任何密码类的全局参数）
+    let mgr = DeployManager::new(std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("packs"), dirs.path().join("packs"));
+    let db = dirs.path().join("config.db");
+    let conn = |state: &AppState, name: &str| {
+        let input = ConnectionInput {
+            group_id: None,
+            kind: ConnectionKind::Ssh,
+            name: name.into(),
+            host: "10.0.0.9".into(),
+            port: Some(22),
+            username: "lenovo".into(),
+            env: ConnEnv::Local,
+            driver_mode: DriverMode::Native,
+            tunnel_id: None,
+            options: serde_json::json!({ "auth": "password" }),
+        };
+        state.store().unwrap().create_connection(&input).unwrap().id
+    };
+    let none = Map::new();
+
+    // 第一次打开 Qimen：钥匙串可用。连接保存了登录密码；建两套部署
+    let (server_id, cluster_id, conns) = {
+        let state = AppState::new(Store::open(&db).unwrap(), Box::new(MemorySource::default()));
+        let conns: Vec<String> = ["a", "b", "c"].iter().map(|n| conn(&state, n)).collect();
+        let vault = state.vault().unwrap();
+        for c in &conns {
+            state.store().unwrap().set_secret(&vault, c, crate::model::SecretField::Password, "login-pw").unwrap();
+        }
+        let server = DeploymentInput { name: "工作站".into(), pack_id: "server".into(), params: Map::new(), nodes: vec![DeployNode { conn_id: conns[0].clone(), address: None, roles: vec![], fields: Map::new() }], prod: false, layout: "single".into() };
+        let nodes = conns
+            .iter()
+            .enumerate()
+            .map(|(i, c)| DeployNode { conn_id: c.clone(), address: Some(format!("n{}", i + 1)), roles: if i == 1 { vec!["data".into(), "proxy".into()] } else { vec!["data".into()] }, fields: [("shard".to_string(), "1".to_string())].into() })
+            .collect();
+        let cluster = DeploymentInput { name: "带密码的集群".into(), pack_id: "itest".into(), params: [("WORK".to_string(), "/tmp/x".to_string())].into(), nodes, prod: false, layout: "cluster".into() };
+        let a = super::save(&state, &mgr, None, server, &none).unwrap();
+        let b = super::save(&state, &mgr, None, cluster, &none).unwrap();
+        assert!(a.secret_keys.is_empty() && !b.secret_keys.is_empty(), "一套没有密码、一套有（自动生成的）");
+        (a.id, b.id, conns)
+    };
+
+    // 重新打开 Qimen：钥匙串还没授权（一读就报错）
+    let state = AppState::new(Store::open(&db).unwrap(), Box::new(Locked));
+    // 打开部署页面时做的三件事都不碰它
+    super::check(&state, &mgr, &server_id).unwrap();
+    super::check(&state, &mgr, &cluster_id).unwrap();
+    assert!(super::conflicts(&state, &mgr, &server_id).is_ok());
+    assert!(!state.store().unwrap().list_deployments().unwrap().is_empty());
+    // 检查照样查得出问题（不是什么都放过）
+    let broken = state.store().unwrap().get_deployment(&cluster_id).unwrap();
+    let input = DeploymentInput { name: broken.name.clone(), pack_id: broken.pack_id.clone(), params: broken.params.clone(), nodes: vec![], prod: false, layout: "cluster".into() };
+    super::save(&state, &mgr, Some(&cluster_id), input, &none).unwrap();
+    assert!(matches!(super::check(&state, &mgr, &cluster_id), Err(AppError::Invalid(_))));
+    // 保存没有密码的部署：也不碰
+    let again = DeploymentInput { name: "工作站".into(), pack_id: "server".into(), params: [("TZ_NAME".to_string(), "Asia/Tokyo".to_string())].into(), nodes: vec![DeployNode { conn_id: conns[0].clone(), address: None, roles: vec![], fields: Map::new() }], prod: false, layout: "single".into() };
+    super::save(&state, &mgr, Some(&server_id), again, &none).unwrap();
+    // 对照：真要执行时才需要钥匙串（连接保存的登录密码要解出来）——这时候弹授权框是应该的
+    let e = super::prepare(&state, &mgr, &server_id, Some("check"), &none).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(e.contains("这里不该去读系统钥匙串"), "真要执行时应该去读钥匙串（这把假的会报错）：{e}");
+    // 对照：往部署里存一个新密码，也需要
+    let with_pw = DeploymentInput { name: "又一套".into(), pack_id: "itest".into(), params: [("WORK".to_string(), "/tmp/y".to_string())].into(), nodes: vec![], prod: false, layout: "cluster".into() };
+    assert!(matches!(super::save(&state, &mgr, None, with_pw, &none), Err(AppError::Keyring(_))));
+}
+
+// ---------------- 选项到服务器上去问 ----------------
+
+#[tokio::test]
+#[ignore = "需要 /usr/sbin/sshd"]
+async fn a_params_choices_are_read_from_the_server() {
+    let s = stack();
+    // 给测试包加一个「列选项」的步骤和一条用它的命令
+    let dir = s._dirs.path().join("packs/itest");
+    let mut toml = std::fs::read_to_string(dir.join("pack.toml")).unwrap();
+    toml.push_str(
+        r#"
+[[step]]
+id = "opts"
+label = "列出可选的"
+on = ["proxy"]
+action = "run"
+script = "remote/opts.sh"
+args = ["${WORK}"]
+
+[[command]]
+id = "pick"
+label = "挑一个"
+steps = ["start"]
+[[command.param]]
+key = "WHICH"
+label = "哪一个"
+type = "string"
+required = true
+optionsFrom = "opts"
+"#,
+    );
+    std::fs::write(dir.join("pack.toml"), toml).unwrap();
+    let script = "[ ! -f \"$1/opts-broken\" ] || { echo '磁盘列不出来' >&2; exit 4; }\necho '提示：这一行在标准错误里' >&2\nprintf '/dev/x\\t盘 x（在 %s 上，密码 %s）\\n' \"$QIMEN_NODE_HOST\" \"$ADMIN_PASSWORD\"\necho\necho plain\ntouch \"$1/opts-ran\"\n";
+    std::fs::write(dir.join("remote/opts.sh"), script).unwrap();
+    let d = super::save(&s.state, &s.mgr, None, s.input("挑选"), &Map::new()).unwrap();
+    let ask = || async {
+        let mut prepared = super::prepare(&s.state, &s.mgr, &d.id, None, &Map::new()).unwrap();
+        for n in &mut prepared.nodes {
+            n.sudo = false;
+        }
+        super::param_options_on(&s.mgr, s.ssh_env.kh.clone(), s.asker.clone(), prepared, "pick", "WHICH", "deploy-opts-1").await
+    };
+    // 在第一台担任这个角色的服务器上问（n2 是 proxy），输出按「值<TAB>说明」拆开；参数照常给到脚本
+    let got: Vec<(String, String)> = ask().await.unwrap().into_iter().map(|o| (o.value, o.label)).collect();
+    assert_eq!(got.len(), 2, "{got:?}");
+    assert_eq!(got[0].0, "/dev/x");
+    // 选项会显示在界面上：脚本就算把密码打了出来，也要打码
+    assert_eq!(got[0].1, "盘 x（在 n2 上，密码 ******）");
+    assert_eq!(got[1], ("plain".to_string(), "plain".to_string()));
+    assert!(s.work.path().join("opts-ran").exists(), "脚本应该真的在节点上跑过");
+    // 这不算一次执行：没有执行记录，也没有占着部署
+    assert!(super::history::list(s.mgr.history_dir().unwrap(), &d.id, None).unwrap().is_empty());
+    assert!(!s.mgr.is_running(&d.id));
+    // 脚本失败：把它说的原因带回来，并说明是哪台
+    std::fs::write(s.work.path().join("opts-broken"), "").unwrap();
+    let e = ask().await.unwrap_err().to_string();
+    assert!(e.contains("node-2") && e.contains("磁盘列不出来"), "{e}");
+    // 问的不是「选项来自服务器」的参数
+    let mut prepared = super::prepare(&s.state, &s.mgr, &d.id, None, &Map::new()).unwrap();
+    prepared.nodes.iter_mut().for_each(|n| n.sudo = false);
+    assert!(super::param_options_on(&s.mgr, s.ssh_env.kh.clone(), s.asker.clone(), prepared, "pick", "NOPE", "x").await.is_err());
+}
+
 // ---------------- sudo 要密码 ----------------
 
 /// 一个假的 sudo：行为由 `<dir>/mode`（nopasswd / password / notsudoer / tty）和 `<dir>/password` 决定，

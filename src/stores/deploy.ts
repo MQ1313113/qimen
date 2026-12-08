@@ -84,6 +84,23 @@ export function runFromLog(deployId: string, log: DeployRunLog): DeployRun {
 /** 日志最多留这么多行（再多界面会卡；完整输出在节点上） */
 const KEEP_LINES = 5000;
 
+/** 「按顺序做一遍」里的一条 */
+export interface PlanItem {
+  id: string;
+  label: string;
+  /** waiting 还没轮到 / skipped 没做（前面取消了，后面的就不做了） */
+  state: "waiting" | "running" | "ok" | "failed" | "cancelled" | "skipped";
+  error: string | null;
+  /** 这一条那次执行的 ID（做完后可以点开看它的输出） */
+  runId: string | null;
+}
+
+export interface PlanRun {
+  label: string;
+  items: PlanItem[];
+  running: boolean;
+}
+
 interface DeployState {
   packs: DeployPackEntry[];
   deployments: Deployment[];
@@ -91,6 +108,8 @@ interface DeployState {
   error: string | null;
   /** 每个部署最近一次执行（部署 ID → 执行） */
   runs: Record<string, DeployRun>;
+  /** 每个部署最近一次「按顺序做一遍」（部署 ID → 进度） */
+  plans: Record<string, PlanRun>;
 
   load: () => Promise<void>;
   save: (id: string | null, input: DeploymentInput, secrets: Record<string, string>) => Promise<Deployment>;
@@ -101,6 +120,12 @@ interface DeployState {
    */
   start: (deployId: string, command: string, label: string, params: Record<string, string>, opts: { force: boolean; confirmed: boolean }) => Promise<string | null>;
   cancel: (deployId: string) => Promise<void>;
+  /**
+   * 按顺序把几条命令各执行一遍：一条做完（不管成没成）再做下一条，失败的记下来、不耽误后面的；
+   * 用户取消了正在做的那一条，后面的就都不做了。调用方已经让用户确认过，所以每一条都按「已确认」执行
+   */
+  runPlan: (deployId: string, label: string, commands: { id: string; label: string }[]) => Promise<void>;
+  dismissPlan: (deployId: string) => void;
   /** 把以前的一次执行显示出来（正在执行时不换）。`runId` 不给 = 最近一次；没有记录时什么都不做 */
   showHistory: (deployId: string, runId?: string) => Promise<void>;
 }
@@ -164,6 +189,7 @@ export const useDeploy = create<DeployState>((set, get) => ({
   loaded: false,
   error: null,
   runs: {},
+  plans: {},
 
   load: async () => {
     ensureListener();
@@ -186,7 +212,9 @@ export const useDeploy = create<DeployState>((set, get) => ({
     set((s) => {
       const runs = { ...s.runs };
       delete runs[id];
-      return { runs };
+      const plans = { ...s.plans };
+      delete plans[id];
+      return { runs, plans };
     });
     await get().load();
   },
@@ -235,6 +263,41 @@ export const useDeploy = create<DeployState>((set, get) => ({
       return { runs: { ...s.runs, [deployId]: runFromLog(deployId, log) } };
     });
   },
+
+  runPlan: async (deployId, label, commands) => {
+    if (commands.length === 0 || get().plans[deployId]?.running || get().runs[deployId]?.status === "running") return;
+    const items: PlanItem[] = commands.map((c) => ({ id: c.id, label: c.label, state: "waiting", error: null, runId: null }));
+    const patch = (i: number, p: Partial<PlanItem>) =>
+      set((s) => {
+        const plan = s.plans[deployId];
+        if (!plan) return s;
+        return { plans: { ...s.plans, [deployId]: { ...plan, items: plan.items.map((it, k) => (k === i ? { ...it, ...p } : it)) } } };
+      });
+    set((s) => ({ plans: { ...s.plans, [deployId]: { label, items, running: true } } }));
+    for (let i = 0; i < commands.length; i++) {
+      const c = commands[i];
+      patch(i, { state: "running" });
+      const refused = await get().start(deployId, c.id, c.label, {}, { force: false, confirmed: true });
+      const run = get().runs[deployId];
+      if (refused) patch(i, { state: "failed", error: refused });
+      else if (!run || run.command !== c.id || run.status === "running") patch(i, { state: "failed", error: "没有执行（有别的命令正在运行）" });
+      else patch(i, { state: run.status === "ok" ? "ok" : run.status === "cancelled" ? "cancelled" : "failed", error: run.error, runId: run.runId });
+      // 用户取消了：后面的不再做（取消的意思是「停下来」，不是「跳过这一条」）
+      if (!refused && run?.command === c.id && run.status === "cancelled") {
+        for (let k = i + 1; k < commands.length; k++) patch(k, { state: "skipped" });
+        break;
+      }
+    }
+    set((s) => (s.plans[deployId] ? { plans: { ...s.plans, [deployId]: { ...s.plans[deployId], running: false } } } : s));
+  },
+
+  dismissPlan: (deployId) =>
+    set((s) => {
+      if (!s.plans[deployId] || s.plans[deployId].running) return s;
+      const plans = { ...s.plans };
+      delete plans[deployId];
+      return { plans };
+    }),
 
   cancel: async (deployId) => {
     const run = get().runs[deployId];

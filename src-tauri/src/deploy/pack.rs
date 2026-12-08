@@ -29,6 +29,9 @@ pub struct Pack {
     /// 部署方式（单节点 / 单机集群 / 多机集群）。一个都没写 = 只有「多机集群」
     #[serde(default, rename(deserialize = "layout"))]
     pub layouts: Vec<Layout>,
+    /// 「按顺序做一遍」：几条命令排好先后，用户勾选要做哪些，一条一条执行；某一条失败不耽误后面的
+    #[serde(default, rename(deserialize = "plan"))]
+    pub plans: Vec<Plan>,
     /// 这个包在服务器上占什么（端口、目录、内部网段、独占的东西）：用来查同一台服务器上几套部署会不会撞
     #[serde(default, rename(deserialize = "claim"))]
     pub claims: Vec<Claim>,
@@ -179,6 +182,10 @@ pub struct Param {
     /// 只在这些部署方式下用得着（表单里别的方式不显示）；空 = 都用
     #[serde(default)]
     pub layouts: Vec<String>,
+    /// 可选的值到服务器上去问：写一个步骤的 id（`action = "run"`），界面打开这条命令的参数框时
+    /// 在第一台目标服务器上执行它，标准输出每行「值<TAB>给人看的说明」就是一个选项。只能用在命令自己的 string 参数上
+    #[serde(default)]
+    pub options_from: Option<String>,
     /// 留空时自动生成一次：`password:24` / `hex:32` / `alnum:8`（冒号后是长度）；
     /// `b64url:16` 是 16 个随机字节的 base64url（不带填充，22 个字符；Kafka 的 KRaft 集群 ID 就是这种）
     #[serde(default)]
@@ -329,9 +336,26 @@ pub struct Step {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct Plan {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub hint: Option<String>,
+    /// 按先后顺序列出的命令 id。只能放「不用另外填参数」的命令
+    pub commands: Vec<String>,
+    /// 默认勾上的那几条（不写 = 一条都不勾，让用户自己挑）
+    #[serde(default)]
+    pub default: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct Command {
     pub id: String,
     pub label: String,
+    /// 界面上归到哪一组（只是把按钮分组摆放；不写就不分组）
+    #[serde(default)]
+    pub group: Option<String>,
     pub steps: Vec<String>,
     #[serde(default)]
     pub hint: Option<String>,
@@ -921,6 +945,62 @@ impl Pack {
             // 命令自己的参数不能和全局参数重名；不同命令之间可以重名
             let mut k = global_keys.clone();
             check_params(&c.params, &mut k, &format!("{at} 的"), &mut errs);
+            // 选项到服务器上去问的参数
+            for p in c.params.iter().filter(|p| p.options_from.is_some()) {
+                let sid = p.options_from.as_deref().unwrap_or_default();
+                let pat = format!("{at} 的参数 {}", p.key);
+                if p.kind != ParamKind::String {
+                    errs.push(format!("{pat}：optionsFrom 只能用在 string 类型上"));
+                }
+                match self.step(sid) {
+                    None => errs.push(format!("{pat}：optionsFrom 指的步骤 {sid} 没有定义")),
+                    Some(s) if s.action != Action::Run => errs.push(format!("{pat}：optionsFrom 指的步骤 {sid} 必须是 action = \"run\"")),
+                    Some(s) => {
+                        // 这一步是在用户填参数之前执行的：不能用到命令自己的参数
+                        for name in s.args.iter().flat_map(|t| placeholders(t)) {
+                            if !global_keys.contains(&name) {
+                                errs.push(format!("{pat}：optionsFrom 指的步骤 {sid} 用到了 {name}，它是在填参数之前执行的，只能用全局参数"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for p in self.params.iter().filter(|p| p.options_from.is_some()) {
+            errs.push(format!("参数 {}：optionsFrom 只能用在命令自己的参数上", p.key));
+        }
+        let mut seen_plans = HashSet::new();
+        for p in &self.plans {
+            let at = format!("顺序 {}", p.id);
+            if !is_id(&p.id) {
+                errs.push(format!("{at}：id 只能用小写字母、数字、连字符，且以字母开头"));
+            }
+            if !seen_plans.insert(&p.id) {
+                errs.push(format!("{at}：id 重复"));
+            }
+            if p.label.trim().is_empty() {
+                errs.push(format!("{at}：缺少 label"));
+            }
+            if p.commands.is_empty() {
+                errs.push(format!("{at}：commands 不能为空"));
+            }
+            let mut listed = HashSet::new();
+            for cid in &p.commands {
+                if !listed.insert(cid.as_str()) {
+                    errs.push(format!("{at}：命令 {cid} 列了两次"));
+                }
+                match self.command(cid) {
+                    None => errs.push(format!("{at}：命令 {cid} 没有定义")),
+                    // 一条一条自动往下做，中间没有机会弹参数框
+                    Some(c) if !c.params.is_empty() => errs.push(format!("{at}：命令 {cid} 有自己的参数，不能放进顺序里（顺序里的命令是自动一条接一条做的）")),
+                    Some(_) => {}
+                }
+            }
+            for cid in &p.default {
+                if !listed.contains(cid.as_str()) {
+                    errs.push(format!("{at}：default 里的 {cid} 不在 commands 里"));
+                }
+            }
         }
         if self.commands.is_empty() {
             errs.push("至少要定义一条命令（[[command]]）".into());
@@ -999,11 +1079,21 @@ impl Pack {
 
     /// 把用户填的值整理成最终的参数表（补默认值、逐个校验）。`command` 给出时连同它自己的参数一起。
     /// 出错时返回全部问题。标了 `generate` 又没填的参数**不在这里生成**（生成一次后要存起来，由上层负责）
+    #[cfg(test)]
     pub fn resolve_params(&self, command: Option<&str>, input: &BTreeMap<String, String>) -> Result<Vec<(String, String)>, Vec<String>> {
+        self.resolve_params_without(command, input, &HashSet::new())
+    }
+
+    /// 同 `resolve_params`，但 `held` 里的参数当作「有值、不用查」：它们的值没拿出来
+    /// （只想知道部署能不能执行时，不去解密保存的密码），结果里也不带它们
+    pub fn resolve_params_without(&self, command: Option<&str>, input: &BTreeMap<String, String>, held: &HashSet<String>) -> Result<Vec<(String, String)>, Vec<String>> {
         let own = command.and_then(|c| self.command(c)).map(|c| c.params.as_slice()).unwrap_or_default();
         let mut errs = Vec::new();
         let mut out = Vec::new();
         for p in self.params.iter().chain(own) {
+            if held.contains(&p.key) {
+                continue;
+            }
             let given = input.get(&p.key).filter(|v| !v.is_empty());
             let v = match (given, &p.default) {
                 (Some(v), _) => v.clone(),
@@ -1397,6 +1487,98 @@ steps = ["up"]
     }
 
     #[test]
+    fn plans_groups_and_remote_options_are_checked() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("remote")).unwrap();
+        std::fs::write(dir.path().join("remote/a.sh"), "true\n").unwrap();
+        let base = r#"
+[pack]
+id = "t"
+name = "t"
+version = "1"
+description = "d"
+
+[[param]]
+key = "G"
+label = "全局"
+type = "string"
+
+[[role]]
+id = "host"
+label = "服务器"
+min = 1
+
+[[step]]
+id = "list"
+label = "列出"
+action = "run"
+script = "remote/a.sh"
+args = ["${G}"]
+
+[[step]]
+id = "do"
+label = "做"
+action = "run"
+script = "remote/a.sh"
+args = ["${WHICH}"]
+
+[[command]]
+id = "plain"
+label = "不用填参数的"
+group = "第一组"
+steps = ["list"]
+
+[[command]]
+id = "pick"
+label = "要挑一个的"
+steps = ["do"]
+[[command.param]]
+key = "WHICH"
+label = "哪一个"
+type = "string"
+optionsFrom = "list"
+
+[[plan]]
+id = "all"
+label = "按顺序"
+commands = ["plain"]
+default = ["plain"]
+"#;
+        let load = |toml: &str| {
+            std::fs::write(dir.path().join("pack.toml"), toml).unwrap();
+            Pack::load(dir.path())
+        };
+        let pack = load(base).unwrap();
+        assert_eq!(pack.command("plain").unwrap().group.as_deref(), Some("第一组"));
+        assert_eq!(pack.command("pick").unwrap().params[0].options_from.as_deref(), Some("list"));
+        assert_eq!((pack.plans[0].commands.clone(), pack.plans[0].default.clone()), (vec!["plain".to_string()], vec!["plain".to_string()]));
+        // 界面拿到的字段名
+        let json = serde_json::to_value(&pack).unwrap();
+        assert_eq!(json["plans"][0]["commands"][0], "plain");
+        assert_eq!(json["commands"][1]["params"][0]["optionsFrom"], "list");
+        assert_eq!(json["commands"][0]["group"], "第一组");
+
+        for (from, to, want) in [
+            ("optionsFrom = \"list\"", "optionsFrom = \"nope\"", "optionsFrom 指的步骤 nope 没有定义"),
+            // 列选项的那一步是在填参数之前执行的：不能用到命令自己的参数
+            ("optionsFrom = \"list\"", "optionsFrom = \"do\"", "只能用全局参数"),
+            ("type = \"string\"\noptionsFrom", "type = \"int\"\noptionsFrom", "optionsFrom 只能用在 string 类型上"),
+            ("label = \"全局\"\ntype = \"string\"", "label = \"全局\"\ntype = \"string\"\noptionsFrom = \"list\"", "optionsFrom 只能用在命令自己的参数上"),
+            ("commands = [\"plain\"]", "commands = [\"plain\", \"pick\"]", "有自己的参数，不能放进顺序里"),
+            ("commands = [\"plain\"]", "commands = [\"plain\", \"ghost\"]", "命令 ghost 没有定义"),
+            ("commands = [\"plain\"]", "commands = [\"plain\", \"plain\"]", "列了两次"),
+            ("commands = [\"plain\"]", "commands = []", "commands 不能为空"),
+            ("default = [\"plain\"]", "default = [\"pick\"]", "default 里的 pick 不在 commands 里"),
+            ("id = \"all\"", "id = \"All\"", "id 只能用小写字母"),
+        ] {
+            let bad = base.replacen(from, to, 1);
+            assert_ne!(bad, base, "{from}");
+            let e = load(&bad).unwrap_err().to_string();
+            assert!(e.contains(want), "把「{from}」改成「{to}」应该报「{want}」，实际：{e}");
+        }
+    }
+
+    #[test]
     fn layouts_are_checked() {
         let base = r#"
 [pack]
@@ -1551,6 +1733,7 @@ label = "多机集群"
                     let sample = match p.key.as_str() {
                         "TARGET" => "10.0.0.11:3306",
                         "DISK_DEVICE" => "/dev/sdb1",
+                        "DISK_MOUNT_POINT" => "/data",
                         "SSH_PUBKEY" => "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIexample me@laptop",
                         _ => "emqx/emqx:5.8.9",
                     };

@@ -766,6 +766,24 @@ export interface DeployParam {
   generate: string | null;
   /** 只在这些部署方式下用得着（别的方式下表单里不显示）；空 = 都用 */
   layouts: string[];
+  /** 可选的值到服务器上去问（只有命令自己的参数会有）：界面用 `deployApi.paramOptions` 取 */
+  optionsFrom?: string | null;
+}
+
+/** 服务器上问来的一个可选值 */
+export interface DeployParamOption {
+  value: string;
+  label: string;
+}
+
+/** 「按顺序做一遍」：几条命令排好先后，用户勾选要做哪些 */
+export interface DeployPlan {
+  id: string;
+  label: string;
+  hint: string | null;
+  commands: string[];
+  /** 默认勾上的 */
+  default: string[];
 }
 
 export interface DeployRoleField {
@@ -796,6 +814,8 @@ export interface DeployStep {
 export interface DeployCommand {
   id: string;
   label: string;
+  /** 界面上归到哪一组（只是把按钮分组摆放） */
+  group?: string | null;
   steps: string[];
   hint: string | null;
   danger: boolean;
@@ -822,6 +842,7 @@ export interface DeployPack {
   commands: DeployCommand[];
   /** 这个包支持的部署方式；空 = 只有多机集群 */
   layouts: DeployLayout[];
+  plans?: DeployPlan[];
 }
 
 /** 部署包列表里的一项；清单有问题的包 `pack` 为 null、`error` 是原因 */
@@ -931,6 +952,8 @@ export const deployApi = {
   /** 执行一条命令，跑完才返回；过程经事件 `deploy://run` 送来。危险命令没确认时以 needs_confirm 拒绝 */
   run: (request: DeployRunRequest) => invoke<void>("deploy_run", { request }),
   cancel: (runId: string) => invoke<boolean>("deploy_cancel", { runId }),
+  /** 某条命令的某个参数有哪些值可选：到（第一台）服务器上去问。连接过程的提问用 `sessionId` 这个会话 */
+  paramOptions: (id: string, command: string, key: string, sessionId: string) => invoke<DeployParamOption[]>("deploy_param_options", { id, command, key, sessionId }),
   /** 这个部署以前的执行记录，从新到旧（正在执行的那一次不算）。记录在本机文件里，重启后还在 */
   runs: (id: string) => invoke<DeployRunSummary[]>("deploy_runs", { id }),
   runLog: (id: string, runId: string) => invoke<DeployRunLog>("deploy_run_log", { id, runId }),

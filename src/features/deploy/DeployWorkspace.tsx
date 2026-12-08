@@ -1,11 +1,11 @@
 // 部署工作区：左边是部署列表，右边是选中的部署（命令按钮、密码、执行进度和日志）。
-import { AlertTriangle, Check, CircleSlash, Copy, FolderOpen, History, Loader2, Pencil, Plus, Rocket, Trash2, X } from "lucide-react";
+import { AlertTriangle, Check, CircleSlash, Copy, FolderOpen, History, ListChecks, Loader2, Minus, Pencil, Plus, RefreshCw, Rocket, Trash2, X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 
-import { Button, Checkbox, ConfirmDialog, Field, Modal, Select } from "../../components/ui";
-import { deployApi, errorMessage, type DeployCommand, type DeployPackEntry, type DeployRunStatus, type DeployRunSummary, type Deployment } from "../../lib/ipc";
+import { Button, Checkbox, ConfirmDialog, Field, Modal, Select, TextInput } from "../../components/ui";
+import { deployApi, errorMessage, type DeployCommand, type DeployPackEntry, type DeployParam, type DeployParamOption, type DeployPlan, type DeployRunStatus, type DeployRunSummary, type Deployment } from "../../lib/ipc";
 import { useConnections } from "../../stores/connections";
-import { useDeploy, type DeployRun, type RunNode, type RunStep } from "../../stores/deploy";
+import { useDeploy, type DeployRun, type PlanItem, type PlanRun, type RunNode, type RunStep } from "../../stores/deploy";
 import { PromptHost } from "../ssh/PromptDialogs";
 import { DeployEditor, ParamInput } from "./DeployEditor";
 
@@ -112,8 +112,12 @@ function DeploymentDetail({ deployment: d, entry, onEdit }: { deployment: Deploy
   const start = useDeploy((s) => s.start);
   const remove = useDeploy((s) => s.remove);
   const showHistory = useDeploy((s) => s.showHistory);
-  const running = run?.status === "running";
+  const plan = useDeploy((s) => s.plans[d.id]);
+  const runPlan = useDeploy((s) => s.runPlan);
+  // 正在执行一条命令，或者「按顺序做」正做到两条之间：都不能再点别的
+  const running = run?.status === "running" || !!plan?.running;
   const [history, setHistory] = useState(false);
+  const [planning, setPlanning] = useState<DeployPlan | null>(null);
 
   // 刚打开 Qimen 时这里是空的：把最近一次执行的记录找出来放上（没有记录、读不了都不算事）
   const hasRun = !!run;
@@ -229,13 +233,34 @@ function DeploymentDetail({ deployment: d, entry, onEdit }: { deployment: Deploy
           </div>
         )}
         {pack && (
-          <div className="flex flex-wrap items-center gap-2" data-deploy-commands>
-            {pack.commands.map((c) => (
-              <span key={c.id} title={c.hint ?? c.confirm ?? undefined}>
-                <Button variant={c.danger ? "danger" : c.id === pack.commands[0].id ? "primary" : "default"} disabled={running || !problems || problems.length > 0} onClick={() => click(c)}>
-                  {c.label}
-                </Button>
-              </span>
+          <div className="flex flex-col gap-1.5" data-deploy-commands>
+            {(pack.plans ?? []).length > 0 && (
+              <div className="flex flex-wrap items-center gap-2">
+                {(pack.plans ?? []).map((p) => (
+                  <span key={p.id} title={p.hint ?? undefined}>
+                    <Button variant="primary" disabled={running || !problems || problems.length > 0} onClick={() => setPlanning(p)}>
+                      <ListChecks size={13} /> {p.label}…
+                    </Button>
+                  </span>
+                ))}
+                <span className="text-[11px] text-muted">排好了先后，勾上要做的一口气做完；下面的按钮是单独做某一件</span>
+              </div>
+            )}
+            {commandGroups(pack.commands).map((g) => (
+              <div key={g.group ?? ""} className="flex flex-wrap items-center gap-2" data-command-group={g.group ?? undefined}>
+                {g.group && <span className="w-[76px] shrink-0 text-[11px] text-muted">{g.group}</span>}
+                {g.items.map((c) => (
+                  <span key={c.id} title={c.hint ?? c.confirm ?? undefined}>
+                    <Button
+                      variant={c.danger ? "danger" : c.id === pack.commands[0].id && (pack.plans ?? []).length === 0 ? "primary" : "default"}
+                      disabled={running || !problems || problems.length > 0}
+                      onClick={() => click(c)}
+                    >
+                      {c.label}
+                    </Button>
+                  </span>
+                ))}
+              </div>
             ))}
           </div>
         )}
@@ -262,10 +287,30 @@ function DeploymentDetail({ deployment: d, entry, onEdit }: { deployment: Deploy
         )}
       </div>
 
+      {plan && <PlanStrip plan={plan} deployId={d.id} />}
       <div className="min-h-0 flex-1">{run ? <RunPanel run={run} deployment={d} /> : <div className="flex h-full items-center justify-center text-muted">点上面的命令开始。执行过程和每台服务器的输出会显示在这里</div>}</div>
 
+      {planning && pack && (
+        <PlanDialog
+          plan={planning}
+          commands={pack.commands}
+          prod={d.prod}
+          servers={d.nodes.length}
+          onClose={() => setPlanning(null)}
+          onRun={(ids) => {
+            const p = planning;
+            setPlanning(null);
+            void runPlan(
+              d.id,
+              p.label,
+              ids.map((id) => ({ id, label: pack.commands.find((c) => c.id === id)?.label ?? id })),
+            );
+          }}
+        />
+      )}
       {asking && (
         <CommandDialog
+          deployId={d.id}
           command={asking}
           onClose={() => setAsking(null)}
           onRun={(params) => {
@@ -377,8 +422,186 @@ function HistoryDialog({ deployment: d, running, onClose }: { deployment: Deploy
   );
 }
 
+/** 命令按「组」排好：组按第一次出现的先后；一条都没写组的包就是一整排 */
+function commandGroups(commands: DeployCommand[]): { group: string | null; items: DeployCommand[] }[] {
+  const out: { group: string | null; items: DeployCommand[] }[] = [];
+  for (const c of commands) {
+    const g = c.group ?? null;
+    const slot = out.find((x) => x.group === g);
+    if (slot) slot.items.push(c);
+    else out.push({ group: g, items: [c] });
+  }
+  return out;
+}
+
+const PLAN_STATE: Record<PlanItem["state"], string> = { waiting: "还没轮到", running: "正在做", ok: "完成", failed: "失败", cancelled: "已取消", skipped: "没有做" };
+
+/** 「按顺序做一遍」的进度：每一条做得怎么样；做完的可以点开看它的输出 */
+function PlanStrip({ plan, deployId }: { plan: PlanRun; deployId: string }) {
+  const showHistory = useDeploy((s) => s.showHistory);
+  const dismiss = useDeploy((s) => s.dismissPlan);
+  const count = (st: PlanItem["state"]) => plan.items.filter((i) => i.state === st).length;
+  const done = plan.items.filter((i) => i.state !== "waiting" && i.state !== "running").length;
+  const failed = plan.items.filter((i) => i.state === "failed");
+  const summary = plan.running
+    ? `第 ${Math.min(done + 1, plan.items.length)} / ${plan.items.length} 条`
+    : `做完了：${count("ok")} 条成功${count("failed") ? `，${count("failed")} 条失败` : ""}${count("cancelled") ? `，${count("cancelled")} 条取消` : ""}${count("skipped") ? `，${count("skipped")} 条没有做` : ""}`;
+  return (
+    <div className="shrink-0 border-b border-line px-3 py-1.5" data-deploy-plan={plan.running ? "running" : "done"}>
+      <div className="flex items-center gap-2">
+        <ListChecks size={13} className="shrink-0 text-muted" />
+        <span className="font-medium">{plan.label}</span>
+        <span className="text-muted" role="status">
+          {summary}
+        </span>
+        {!plan.running && (
+          <button className="ml-auto rounded p-0.5 text-muted hover:bg-hover" title="收起这次的结果" aria-label="收起这次的结果" onClick={() => dismiss(deployId)}>
+            <X size={12} />
+          </button>
+        )}
+      </div>
+      <ol className="mt-1 flex flex-wrap gap-x-3 gap-y-0.5">
+        {plan.items.map((it, i) => (
+          <li key={it.id} data-plan-item={it.id} data-plan-state={it.state}>
+            <button
+              className={`flex items-center gap-1 rounded px-0.5 ${it.runId && !plan.running ? "hover:bg-hover" : "cursor-default"} ${it.state === "failed" ? "text-danger" : it.state === "waiting" || it.state === "skipped" ? "text-muted" : ""}`}
+              title={it.runId && !plan.running ? `${PLAN_STATE[it.state]}。点一下看这一条的输出` : PLAN_STATE[it.state]}
+              disabled={!it.runId || plan.running}
+              onClick={() => it.runId && void showHistory(deployId, it.runId).catch(() => {})}
+            >
+              {it.state === "running" ? (
+                <Loader2 size={12} className="shrink-0 animate-spin text-accent" />
+              ) : it.state === "ok" ? (
+                <Check size={12} className="shrink-0 text-green-600" />
+              ) : it.state === "failed" ? (
+                <X size={12} className="shrink-0" />
+              ) : it.state === "cancelled" ? (
+                <CircleSlash size={12} className="shrink-0 text-muted" />
+              ) : (
+                <Minus size={12} className="shrink-0" />
+              )}
+              {i + 1}. {it.label}
+            </button>
+          </li>
+        ))}
+      </ol>
+      {failed.map((it) => (
+        <div key={it.id} className="mt-0.5 text-danger" data-plan-error={it.id}>
+          · {it.label}：{it.error ?? "失败"}
+        </div>
+      ))}
+    </div>
+  );
+}
+
+/** 「按顺序做一遍」：从上到下列出来，勾上要做的。危险的那几条把后果写在下面，点「开始」就算确认过了 */
+function PlanDialog(props: { plan: DeployPlan; commands: DeployCommand[]; prod: boolean; servers: number; onClose: () => void; onRun: (ids: string[]) => void }) {
+  const { plan, commands } = props;
+  const items = plan.commands.map((id) => commands.find((c) => c.id === id)).filter((c): c is DeployCommand => !!c);
+  const [picked, setPicked] = useState<Set<string>>(() => new Set(plan.default));
+  const toggle = (id: string, on: boolean) =>
+    setPicked((s) => {
+      const next = new Set(s);
+      if (on) next.add(id);
+      else next.delete(id);
+      return next;
+    });
+  const chosen = items.filter((c) => picked.has(c.id));
+  return (
+    <Modal
+      open
+      onOpenChange={(o) => !o && props.onClose()}
+      title={plan.label}
+      width={560}
+      footer={
+        <>
+          <Button onClick={() => setPicked(new Set(items.map((c) => c.id)))}>全选</Button>
+          <Button onClick={() => setPicked(new Set())}>全不选</Button>
+          <span className="flex-1" />
+          <Button onClick={props.onClose}>取消</Button>
+          <Button variant="primary" disabled={chosen.length === 0} onClick={() => props.onRun(chosen.map((c) => c.id))}>
+            开始（{chosen.length} 条）
+          </Button>
+        </>
+      }
+    >
+      <div className="text-[12px]">
+        {plan.hint && <div className="mb-2 text-muted">{plan.hint}</div>}
+        {props.prod && <div className="mb-2 rounded bg-env-prod/10 px-2 py-1 text-danger">【生产环境】会在 {props.servers} 台服务器上执行，请确认勾选的每一条都是你要做的。</div>}
+        <ol className="max-h-[52vh] overflow-auto" data-plan-list>
+          {items.map((c, i) => (
+            <li key={c.id} className="border-b border-line/60 py-0.5 last:border-b-0" data-plan-option={c.id}>
+              <div className="flex items-center gap-1.5">
+                <span className="w-5 shrink-0 text-right text-muted">{i + 1}.</span>
+                <Checkbox label={c.label} checked={picked.has(c.id)} onChange={(v) => toggle(c.id, v)} />
+                {c.danger && <span className="rounded border border-danger/50 px-1 text-[10px] text-danger">会改系统设置</span>}
+              </div>
+              {(picked.has(c.id) && c.danger && c.confirm ? c.confirm : c.hint) && (
+                <div className={`mb-1 ml-[26px] text-[11px] ${picked.has(c.id) && c.danger ? "text-amber-700" : "text-muted"}`}>{picked.has(c.id) && c.danger && c.confirm ? c.confirm.replace(/确认继续？$/, "").trim() : c.hint}</div>
+              )}
+            </li>
+          ))}
+        </ol>
+        <div className="mt-2 text-muted">一条做完再做下一条。某一条失败了会记下来，接着做后面的；中途点「取消」就停在那里，后面的不做。</div>
+      </div>
+    </Modal>
+  );
+}
+
+/** 一个参数的输入框：可选的值要到服务器上去问的，先去问、给一个下拉框；问不出来就让用户自己填 */
+function RemoteParamInput({ deployId, command, param, value, onChange }: { deployId: string; command: string; param: DeployParam; value: string; onChange: (v: string) => void }) {
+  const [attempt, setAttempt] = useState(0);
+  const [session] = useState(() => `deploy-opts-${crypto.randomUUID()}`);
+  // 结果带着「是第几次问的」：重新读取时旧结果自然作废，显示成「正在读取」
+  const [result, setResult] = useState<{ attempt: number; options?: DeployParamOption[]; error?: string } | null>(null);
+  const [manual, setManual] = useState(false);
+  useEffect(() => {
+    let gone = false;
+    deployApi
+      .paramOptions(deployId, command, param.key, session)
+      .then((options) => !gone && setResult({ attempt, options }))
+      .catch((e) => !gone && setResult({ attempt, error: errorMessage(e) }));
+    return () => {
+      gone = true;
+    };
+  }, [deployId, command, param.key, session, attempt]);
+  const current = result?.attempt === attempt ? result : null;
+  const options = current?.options ?? [];
+  const reload = (
+    <button type="button" className="shrink-0 rounded p-1 text-muted hover:bg-hover disabled:opacity-40" title="重新读取" aria-label={`重新读取${param.label}`} disabled={!current} onClick={() => setAttempt((n) => n + 1)}>
+      <RefreshCw size={13} />
+    </button>
+  );
+  return (
+    <span className="flex flex-col gap-1" data-remote-param={param.key}>
+      <span className="flex items-center gap-1">
+        {!current ? (
+          <span className="flex h-7 flex-1 items-center gap-1.5 text-muted" role="status">
+            <Loader2 size={13} className="animate-spin" /> 正在从服务器上读取…
+          </span>
+        ) : manual || options.length === 0 ? (
+          <TextInput aria-label={param.label} value={value} onChange={(e) => onChange(e.target.value)} />
+        ) : (
+          <span className="flex-1" aria-label={param.label}>
+            <Select value={value} onChange={onChange} options={[{ value: "", label: "请选择…" }, ...options.map((o) => ({ value: o.value, label: o.label }))]} />
+          </span>
+        )}
+        {reload}
+      </span>
+      {current?.error && <span className="text-[11px] text-danger">没能从服务器上读出来：{current.error}。可以点右边重新读取，或者直接手填</span>}
+      {current && !current.error && options.length === 0 && <span className="text-[11px] text-amber-700">服务器上没有找到可以选的。确认之后可以手填</span>}
+      {current && options.length > 0 && (
+        <button type="button" className="self-start text-[11px] text-accent hover:underline" onClick={() => setManual((m) => !m)}>
+          {manual ? "从列表里选" : "列表里没有？手动填写"}
+        </button>
+      )}
+      <PromptHost sessionPrefix={session} visible />
+    </span>
+  );
+}
+
 /** 命令自己的参数（如升级的镜像） */
-function CommandDialog({ command, onClose, onRun }: { command: DeployCommand; onClose: () => void; onRun: (params: Record<string, string>) => void }) {
+function CommandDialog({ deployId, command, onClose, onRun }: { deployId: string; command: DeployCommand; onClose: () => void; onRun: (params: Record<string, string>) => void }) {
   const [values, setValues] = useState<Record<string, string>>(() => Object.fromEntries(command.params.map((p) => [p.key, p.default ?? (p.type === "bool" ? "false" : "")])));
   const missing = command.params.some((p) => p.required && !values[p.key]?.trim());
   return (
@@ -407,7 +630,11 @@ function CommandDialog({ command, onClose, onRun }: { command: DeployCommand; on
         {command.hint && <div className="mb-3 text-muted">{command.hint}</div>}
         {command.params.map((p) => (
           <Field key={p.key} label={p.label} hint={p.type === "bool" ? undefined : (p.hint ?? undefined)}>
-            <ParamInput param={p} value={values[p.key] ?? ""} onChange={(v) => setValues((s) => ({ ...s, [p.key]: v }))} />
+            {p.optionsFrom ? (
+              <RemoteParamInput deployId={deployId} command={command.id} param={p} value={values[p.key] ?? ""} onChange={(v) => setValues((s) => ({ ...s, [p.key]: v }))} />
+            ) : (
+              <ParamInput param={p} value={values[p.key] ?? ""} onChange={(v) => setValues((s) => ({ ...s, [p.key]: v }))} />
+            )}
           </Field>
         ))}
       </form>

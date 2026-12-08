@@ -312,6 +312,31 @@ impl Run {
         Ok(code)
     }
 
+    /// 在一台节点上执行一个 run 步骤，把标准输出按行收回来（不经过事件、不进执行记录）。
+    /// 给「选项到服务器上去问」用：只该拿来跑只读的脚本
+    pub async fn capture(&self, step: &Step, node: &Node) -> AppResult<Vec<String>> {
+        let rel = step.script.as_deref().unwrap_or_default();
+        let script = self.read_script(rel)?;
+        let args = step.args.iter().map(|a| substitute(a, &self.params_for(node))).collect::<AppResult<Vec<_>>>()?;
+        let link = (self.connector)(node.clone()).await?;
+        let env = self.env_for(node);
+        let secrets = self.secrets();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let mut on_line = |stream: Stream, text: &str| match stream {
+            // 这些会送到界面上：密码照样要打码
+            Stream::Out => out.push(redact(text, &secrets)),
+            Stream::Err => err.push(redact(text.trim(), &secrets)),
+        };
+        let req = Script { body: &script, args: &args, env: &env, sudo: self.sudo_of(node), timeout: Duration::from_secs(step.timeout) };
+        let exit = transport::run_script(&link, &req, &self.cancel, &mut on_line).await?;
+        if !exit.ok() {
+            err.retain(|l| !l.is_empty());
+            let why = if err.is_empty() { format!("退出码 {}", exit.code.map_or("?".to_string(), |c| c.to_string())) } else { err.join("；") };
+            return Err(AppError::Ssh(format!("在 {} 上没查出来：{why}", node.name)));
+        }
+        Ok(out)
+    }
+
     /// 探测一次。任何「没能得到明确答案」的情况都是 Unknown
     async fn probe_once(&self, probe: &Probe, node: &Node) -> AppResult<Health> {
         let script = self.read_script(&probe.script)?;
@@ -562,7 +587,7 @@ mod tests {
 
     #[test]
     fn when_skips_steps_with_empty_or_false_params() {
-        let pack = Arc::new(Pack { meta: super::super::pack::Meta { id: "t".into(), name: "t".into(), version: "0".into(), description: String::new(), verified: vec![] }, params: vec![], roles: vec![], probes: vec![], steps: vec![], commands: vec![], layouts: vec![], claims: vec![], dir: Default::default() });
+        let pack = Arc::new(Pack { meta: super::super::pack::Meta { id: "t".into(), name: "t".into(), version: "0".into(), description: String::new(), verified: vec![] }, params: vec![], roles: vec![], probes: vec![], steps: vec![], commands: vec![], layouts: vec![], plans: vec![], claims: vec![], dir: Default::default() });
         let run = |pairs: &[(&str, &str)]| Run {
             pack: pack.clone(),
             nodes: vec![],

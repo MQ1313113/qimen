@@ -44,7 +44,7 @@
   let n = 0;
   const id = () => `id-${++n}`;
   // ---- 部署编排：一个演示用的包（参数类型、角色、命令都覆盖到）和一个清单写坏的包 ----
-  const dp = (key, label, type, extra = {}) => ({ key, label, type, default: null, required: false, pattern: null, min: null, max: null, options: [], group: null, hint: null, generate: null, layouts: [], ...extra });
+  const dp = (key, label, type, extra = {}) => ({ key, label, type, default: null, required: false, pattern: null, min: null, max: null, options: [], group: null, hint: null, generate: null, layouts: [], optionsFrom: null, ...extra });
   const ds = (sid, label, on, extra = {}) => ({ id: sid, label, on, mode: "parallel", precheck: null, ...extra });
   const deployPacks = [
     {
@@ -88,7 +88,11 @@
           { id: "restart", label: "滚动重启", steps: ["restart-keeper", "restart-ch"], hint: null, danger: true, confirm: "会逐台重启 Keeper 和 ClickHouse，每台恢复后才动下一台。确认继续？", params: [] },
           { id: "smoke", label: "冒烟测试", steps: ["smoke"], hint: "建表、写 10 万行、核对各副本一致", danger: false, confirm: null, params: [dp("SMOKE_KEEP", "保留测试库", "bool", { default: "false", hint: "测试完不清理" })] },
           { id: "upgrade-ch", label: "滚动升级 ClickHouse", steps: ["set-image-ch", "restart-ch"], hint: "输入新镜像", danger: true, confirm: "会按新镜像逐台重建 ClickHouse 容器。", params: [dp("IMAGE", "新镜像", "string", { required: true })] },
+          // 参数的可选值要到服务器上去问的命令（真实的包里是「挂载数据盘」）
+          { id: "mount", label: "挂载数据盘", group: "数据盘", steps: ["status"], hint: null, danger: false, confirm: null, params: [dp("DISK_DEVICE", "设备", "string", { required: true, optionsFrom: "status", hint: "列出来的是这台服务器上现在能挂的盘" }), dp("DISK_MOUNT_POINT", "挂载点", "string", { default: "/data", required: true })] },
         ],
+        // 「按顺序做一遍」：只能放不用另外填参数的命令
+        plans: [{ id: "routine", label: "按顺序做一遍", hint: "从上到下一条一条做，失败了不耽误后面的", commands: ["install", "restart", "status"], default: ["install", "status"] }],
         layouts: [
           { id: "single", label: "单节点", hint: "一台服务器：一个 ClickHouse + 一个 Keeper。没有副本；适合开发、测试", params: { VIP: "" }, nodes: [{ roles: ["ch", "keeper"], fields: { shard: "1", replica: "1", "keeper-id": "1" }, address: null, params: {} }] },
           {
@@ -1133,6 +1137,22 @@
     },
     deploy_runs: ({ id: did }) => (db.deployHistory?.[did] ?? []).filter((r) => r.summary.runId !== db.deployRunning?.[did]?.runId).map((r) => r.summary),
     deploy_run_log: ({ id: did, runId }) => (db.deployHistory?.[did] ?? []).find((r) => r.summary.runId === runId) ?? err("not_found", "未找到：这次执行的记录（可能已经被更新的记录挤掉了）"),
+    // 某个参数有哪些值可选：到第一台服务器上去问。连不上（主机名里带 down）时报错；
+    // 测试可以往 db.paramOptions 里放想要的结果，每次调用记在 db.paramOptionCalls 里
+    deploy_param_options: async ({ id: did, command, key, sessionId }) => {
+      (db.paramOptionCalls ??= []).push({ command, key, sessionId });
+      const d = (db.deployments ?? []).find((x) => x.id === did);
+      const c = d && db.connections.find((x) => x.id === d.nodes[0]?.connId);
+      if (!c) return err("invalid", "参数无效：这个部署里还没有服务器");
+      await new Promise((r) => setTimeout(r, 30));
+      if (c.host.includes("down")) return err("ssh", `连不上 ${c.name}：连接被拒绝（端口未开放或被防火墙拦截）`);
+      return (
+        db.paramOptions ?? [
+          { value: "/dev/sdb1", label: "/dev/sdb1　100G　ext4（已有文件系统，直接挂，不会格式化）" },
+          { value: "/dev/sdc", label: "/dev/sdc　500G　空盘（要在下面选「空盘格式化成」）" },
+        ]
+      );
+    },
     deploy_cancel: ({ runId }) => {
       const r = Object.values(db.deployRunning ?? {}).find((x) => x.runId === runId);
       if (r) r.cancelled = true;

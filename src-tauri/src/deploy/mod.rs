@@ -34,7 +34,7 @@ use crate::model::ConnectionKind;
 use crate::ssh::SshManager;
 use crate::ssh::client::{AuthSpec, ConnectCtx, HopSpec, Link, connect_chain};
 use crate::ssh::known_hosts::KnownHosts;
-use crate::ssh::manager::resolve_chain;
+use crate::ssh::manager::{check_chain, resolve_chain};
 use crate::ssh::prompt::{Answer, Asker, Prompt};
 use crate::store::{Deployment, DeploymentInput};
 
@@ -326,20 +326,25 @@ pub fn save(state: &AppState, mgr: &DeployManager, id: Option<&str>, mut input: 
     }
 
     let saved = state.store()?.save_deployment(id, &input)?;
-    let vault = state.vault()?;
-    let store = state.store()?;
-    for (k, v) in secrets.iter().filter(|(_, v)| !v.is_empty()) {
-        store.set_deploy_secret(&vault, &saved.id, k, v)?;
-    }
+    // 这次要写进去的密码：用户填的 + 该自动生成而还没有的。一个都没有就不去碰系统凭据库
+    // （没有密码类参数的包——比如「服务器准备」——保存时不该弹钥匙串）
+    let mut to_set: Vec<(String, String)> = secrets.iter().filter(|(_, v)| !v.is_empty()).map(|(k, v)| (k.clone(), v.clone())).collect();
     for p in pack.params.iter().filter(|p| p.kind == ParamKind::Password) {
         if let Some(spec) = &p.generate
             && !saved.secret_keys.contains(&p.key)
             && secrets.get(&p.key).is_none_or(|v| v.is_empty())
         {
-            store.set_deploy_secret(&vault, &saved.id, &p.key, &generate_secret(spec)?)?;
+            to_set.push((p.key.clone(), generate_secret(spec)?));
         }
     }
-    store.get_deployment(&saved.id)
+    if !to_set.is_empty() {
+        let vault = state.vault()?;
+        let store = state.store()?;
+        for (k, v) in &to_set {
+            store.set_deploy_secret(&vault, &saved.id, k, v)?;
+        }
+    }
+    state.store()?.get_deployment(&saved.id)
 }
 
 // ---------------- 准备执行 ----------------
@@ -360,6 +365,17 @@ pub struct Prepared {
 const NODE_AUTH: &str = "QIMEN_NODE_AUTH";
 
 pub fn prepare(state: &AppState, mgr: &DeployManager, deploy_id: &str, command: Option<&str>, command_params: &BTreeMap<String, String>) -> AppResult<Prepared> {
+    prepare_how(state, mgr, deploy_id, command, command_params, true)
+}
+
+/// 这个部署现在能不能执行命令（问题一次列全）。**不读任何保存的密码**：打开部署页面就会调它，
+/// 不能因此弹出系统钥匙串的授权框。保存的密码当作「有值」，它们的格式在保存时已经查过
+pub fn check(state: &AppState, mgr: &DeployManager, deploy_id: &str) -> AppResult<()> {
+    prepare_how(state, mgr, deploy_id, None, &BTreeMap::new(), false).map(|_| ())
+}
+
+/// `secrets = false`：只做检查，不解密部署的密码、不读连接保存的密码（返回的东西不能拿去执行）
+fn prepare_how(state: &AppState, mgr: &DeployManager, deploy_id: &str, command: Option<&str>, command_params: &BTreeMap<String, String>, secrets: bool) -> AppResult<Prepared> {
     let deployment = state.store()?.get_deployment(deploy_id)?;
     let pack = mgr.pack(&deployment.pack_id)?;
     let cmd = match command {
@@ -370,7 +386,8 @@ pub fn prepare(state: &AppState, mgr: &DeployManager, deploy_id: &str, command: 
 
     // 参数：保存的 + 解密的密码 + 这条命令自己的
     let mut input = deployment.params.clone();
-    {
+    // 没有保存过密码的部署不用碰系统凭据库
+    if secrets && !deployment.secret_keys.is_empty() {
         let vault = state.vault()?;
         let store = state.store()?;
         for k in &deployment.secret_keys {
@@ -379,6 +396,8 @@ pub fn prepare(state: &AppState, mgr: &DeployManager, deploy_id: &str, command: 
             }
         }
     }
+    // 只做检查时：保存的密码不拿出来，当作有值
+    let held: HashSet<String> = if secrets { HashSet::new() } else { deployment.secret_keys.iter().cloned().collect() };
     // 包升级后去掉的参数不算错，直接忽略
     input.retain(|k, _| global_param(&pack, k).is_some());
     for (k, v) in command_params {
@@ -399,7 +418,7 @@ pub fn prepare(state: &AppState, mgr: &DeployManager, deploy_id: &str, command: 
             input.insert(k.clone(), v.clone());
         }
     }
-    let mut params = match pack.resolve_params(command, &input) {
+    let mut params = match pack.resolve_params_without(command, &input, &held) {
         Ok(p) => p,
         Err(e) => {
             errs.extend(e);
@@ -442,7 +461,8 @@ pub fn prepare(state: &AppState, mgr: &DeployManager, deploy_id: &str, command: 
             errs.push(format!("「{}」的地址不能为空，也不能含空白", conn.name));
             continue;
         }
-        match resolve_chain(state, &n.conn_id) {
+        let chain = if secrets { resolve_chain(state, &n.conn_id) } else { check_chain(state, &n.conn_id).map(|()| Vec::new()) };
+        match chain {
             Ok(chain) => {
                 hops.insert(n.conn_id.clone(), chain);
             }
@@ -680,6 +700,77 @@ async fn resolve_sudo(mgr: &DeployManager, link: &Link, hop: &HopSpec, conn_id: 
     }
 }
 
+/// 一个可选的值
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ParamOption {
+    pub value: String,
+    pub label: String,
+}
+
+/// 把「值<TAB>说明」的输出整理成选项。没有 TAB 的行整行当值；空行不要；最多 200 项
+pub fn parse_options(lines: &[String]) -> Vec<ParamOption> {
+    let mut out: Vec<ParamOption> = Vec::new();
+    for line in lines {
+        let line = line.trim_end_matches('\r');
+        let (value, label) = match line.split_once('\t') {
+            Some((v, l)) => (v.trim(), l.trim()),
+            None => (line.trim(), line.trim()),
+        };
+        if value.is_empty() || out.iter().any(|o| o.value == value) {
+            continue;
+        }
+        out.push(ParamOption { value: value.to_string(), label: if label.is_empty() { value.to_string() } else { label.to_string() } });
+        if out.len() >= 200 {
+            break;
+        }
+    }
+    out
+}
+
+/// 某条命令的某个参数有哪些值可选：到第一台目标服务器上执行清单里指定的那个（只读的）步骤去问。
+/// 不算一次「执行」：不进执行记录、不占着部署。多台服务器时问的是第一台
+pub async fn param_options_on(mgr: &DeployManager, known_hosts: Arc<KnownHosts>, asker: Arc<dyn Asker>, prepared: Prepared, command: &str, key: &str, session: &str) -> AppResult<Vec<ParamOption>> {
+    let pack = prepared.pack.clone();
+    let cmd = pack.command(command).ok_or_else(|| AppError::NotFound(format!("命令「{command}」")))?;
+    let param = cmd.params.iter().find(|p| p.key == key).ok_or_else(|| AppError::NotFound(format!("参数「{key}」")))?;
+    let step = param.options_from.as_deref().and_then(|sid| pack.step(sid)).ok_or_else(|| AppError::Invalid(format!("「{}」的选项不是从服务器上取的", param.label)))?;
+    let node = prepared
+        .nodes
+        .iter()
+        .find(|n| step.on.is_empty() || n.roles.iter().any(|r| step.on.contains(r)))
+        .cloned()
+        .ok_or_else(|| AppError::Invalid("这个部署里还没有服务器".into()))?;
+    let cancel = CancellationToken::new();
+    let conn_id = conn_of(&node.id).to_string();
+    let hops = prepared.hops.get(&conn_id).ok_or_else(|| AppError::Internal("节点没有连接信息".into()))?;
+    let ctx = ConnectCtx { session_id: session.to_string(), forwarded: None, known_hosts, asker: asker.clone(), save_secret: None, progress: Arc::new(|_: String| {}) };
+    let link = Arc::new(connect_chain(hops, &ctx).await.map_err(|e| match e {
+        AppError::Cancelled => AppError::Cancelled,
+        e => AppError::Ssh(format!("连不上 {}：{e}", node.name)),
+    })?);
+    let outcome = async {
+        let mut sudos = HashMap::new();
+        if node.sudo {
+            let hop = hops.last().ok_or_else(|| AppError::Internal("节点没有连接信息".into()))?;
+            let sudo = resolve_sudo(mgr, &link, hop, &conn_id, &asker, session, &cancel).await.map_err(|e| match e {
+                AppError::Cancelled => AppError::Cancelled,
+                e => AppError::Ssh(format!("{} 上拿不到 root 权限：{e}", node.name)),
+            })?;
+            sudos.insert(conn_id.clone(), sudo);
+        }
+        let l = link.clone();
+        let connector: Connector = Arc::new(move |_: Node| {
+            let l = l.clone();
+            async move { Ok(l) }.boxed()
+        });
+        let run = Run { pack: pack.clone(), nodes: prepared.nodes.clone(), params: prepared.params.clone(), force: false, connector, sudos: Arc::new(sudos), cancel: cancel.clone(), emit: Arc::new(|_| {}), collected: Default::default() };
+        run.capture(step, &node).await
+    }
+    .await;
+    link.disconnect().await;
+    Ok(parse_options(&outcome?))
+}
+
 /// 连接节点并执行（参数、节点都已经校验过，危险命令也已经确认过）
 pub async fn execute(mgr: &DeployManager, known_hosts: Arc<KnownHosts>, asker: Arc<dyn Asker>, prepared: Prepared, req: &RunRequest, emit: Emit) -> AppResult<()> {
     let cancel = CancellationToken::new();
@@ -871,8 +962,8 @@ pub async fn deploy_run_log(mgr: State<'_, DeployManager>, id: String, run_id: S
 /// 这个部署现在能不能执行命令；返回全部问题（空 = 可以）
 #[tauri::command]
 pub async fn deploy_check(state: State<'_, AppState>, mgr: State<'_, DeployManager>, id: String) -> AppResult<Vec<String>> {
-    Ok(match prepare(&state, &mgr, &id, None, &BTreeMap::new()) {
-        Ok(_) => Vec::new(),
+    Ok(match check(&state, &mgr, &id) {
+        Ok(()) => Vec::new(),
         Err(AppError::Invalid(m)) => m.lines().map(str::to_string).collect(),
         Err(e) => vec![e.to_string()],
     })
@@ -920,6 +1011,12 @@ pub async fn deploy_run(app: AppHandle, state: State<'_, AppState>, mgr: State<'
 }
 
 #[tauri::command]
+pub async fn deploy_param_options(state: State<'_, AppState>, mgr: State<'_, DeployManager>, ssh: State<'_, SshManager>, id: String, command: String, key: String, session_id: String) -> AppResult<Vec<ParamOption>> {
+    let prepared = prepare(&state, &mgr, &id, None, &BTreeMap::new())?;
+    param_options_on(&mgr, ssh.known_hosts.clone(), ssh.asker.clone(), prepared, &command, &key, &session_id).await
+}
+
+#[tauri::command]
 pub async fn deploy_cancel(mgr: State<'_, DeployManager>, run_id: String) -> AppResult<bool> {
     Ok(mgr.cancel(&run_id))
 }
@@ -927,6 +1024,16 @@ pub async fn deploy_cancel(mgr: State<'_, DeployManager>, run_id: String) -> App
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn option_lines_become_choices() {
+        let lines: Vec<String> = ["/dev/sdb1\t/dev/sdb1　100G　ext4", "", "  ", "/data", "/dev/sdb1\t重复的不要", "/dev/sdc\t", "\t没有值的不要", "a\tb\tc\r"].iter().map(|s| s.to_string()).collect();
+        let got: Vec<(String, String)> = parse_options(&lines).into_iter().map(|o| (o.value, o.label)).collect();
+        let want = [("/dev/sdb1", "/dev/sdb1　100G　ext4"), ("/data", "/data"), ("/dev/sdc", "/dev/sdc"), ("a", "b\tc")];
+        assert_eq!(got, want.iter().map(|(v, l)| (v.to_string(), l.to_string())).collect::<Vec<_>>());
+        let many: Vec<String> = (0..500).map(|i| format!("v{i}")).collect();
+        assert_eq!(parse_options(&many).len(), 200);
+    }
 
     #[test]
     fn generated_secrets_follow_the_spec() {

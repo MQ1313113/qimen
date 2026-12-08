@@ -772,3 +772,145 @@ test("部署：登录的不是 root、sudo 要密码——问密码（说明原�
   // 密码只进不出：页面上、输出里都没有它
   await expect(page.locator("body")).not.toContainText("right-pw");
 });
+
+test("部署：参数的可选值到服务器上去读——打开就列出来、选中执行；读不出来能重试、能手填", async ({ page }) => {
+  await newSshConn(page, "disk-1", "10.0.0.1");
+  await newSshConn(page, "down-1", "down.local");
+  await openDeploy(page);
+  const one = (conn: string): NodePlan[] => [{ conn, roles: ["数据节点", "协调节点"], fields: { 分片号: "1", 副本号: "1", "Keeper 编号": "1" } }];
+  await createDeployment(page, "有盘的", one("disk-1"));
+  await createDeployment(page, "连不上的", one("down-1"));
+
+  // 打开命令的参数框：不用先去「查看磁盘」，自己读出来放进下拉框
+  await page.getByRole("option", { name: /有盘的/ }).click();
+  await page.locator('[data-deployment="有盘的"]').getByRole("button", { name: "挂载数据盘" }).click();
+  const dlg = page.getByRole("dialog", { name: "挂载数据盘" });
+  const field = dlg.locator('[data-remote-param="DISK_DEVICE"]');
+  await expect(field.getByRole("status")).toContainText("正在从服务器上读取");
+  const select = field.locator("select");
+  await expect(select.locator("option")).toHaveText(["请选择…", /\/dev\/sdb1.*ext4（已有文件系统/, /\/dev\/sdc.*空盘/]);
+  // 没选之前不能执行（这个参数是必填的）
+  await expect(dlg.getByRole("button", { name: "执行" })).toBeDisabled();
+  await select.selectOption("/dev/sdc");
+  await expect(dlg.getByRole("button", { name: "执行" })).toBeEnabled();
+  // 别的参数照常是普通输入框
+  await expect(dlg.getByLabel("挂载点")).toHaveValue("/data");
+  await dlg.getByRole("button", { name: "执行" }).click();
+  await expect(runPanel(page)).toHaveAttribute("data-deploy-run", "ok");
+  const sent = (await mock(page)).deployRuns!.at(-1)!;
+  expect(sent).toMatchObject({ command: "mount", params: { DISK_DEVICE: "/dev/sdc", DISK_MOUNT_POINT: "/data" } });
+
+  // 重新读取：服务器上的情况变了，列表跟着变；列表里没有的可以手填
+  await page.locator('[data-deployment="有盘的"]').getByRole("button", { name: "挂载数据盘" }).click();
+  await expect(select.locator("option")).toHaveCount(3);
+  await page.evaluate(() => {
+    (window as unknown as { __QIMEN_MOCK__: { paramOptions: { value: string; label: string }[] } }).__QIMEN_MOCK__.paramOptions = [{ value: "/dev/vdb", label: "/dev/vdb　1T　xfs" }];
+  });
+  await dlg.getByRole("button", { name: "重新读取设备" }).click();
+  await expect(select.locator("option")).toHaveText(["请选择…", /\/dev\/vdb/]);
+  await dlg.getByRole("button", { name: "列表里没有？手动填写" }).click();
+  await dlg.getByRole("textbox", { name: "设备" }).fill("/dev/mapper/vg-data");
+  await dlg.getByRole("button", { name: "从列表里选" }).click();
+  await expect(select).toBeVisible();
+  // 服务器上一个可选的都没有：说明白，并给手填的框
+  await page.evaluate(() => {
+    (window as unknown as { __QIMEN_MOCK__: { paramOptions: unknown[] } }).__QIMEN_MOCK__.paramOptions = [];
+  });
+  await dlg.getByRole("button", { name: "重新读取设备" }).click();
+  await expect(field).toContainText("服务器上没有找到可以选的");
+  await expect(dlg.getByRole("textbox", { name: "设备" })).toBeVisible();
+  await dlg.getByRole("button", { name: "取消" }).click();
+
+  // 读不出来（连不上）：说出原因，可以手填，也可以重试
+  await page.getByRole("option", { name: /连不上的/ }).click();
+  await page.locator('[data-deployment="连不上的"]').getByRole("button", { name: "挂载数据盘" }).click();
+  await expect(field).toContainText("没能从服务器上读出来：连不上 down-1：连接被拒绝");
+  await dlg.getByRole("textbox", { name: "设备" }).fill("/dev/sdz1");
+  await expect(dlg.getByRole("button", { name: "执行" })).toBeEnabled();
+  await dlg.getByRole("button", { name: "取消" }).click();
+});
+
+test("部署：按顺序做一遍——勾选要做的，一条一条执行；失败的不耽误后面的，取消就停下", async ({ page }) => {
+  await newSshConn(page, "ok-1", "10.0.0.1");
+  await newSshConn(page, "sick-1", "sick.local");
+  await newSshConn(page, "slow-1", "slow.local");
+  await openDeploy(page);
+  const one = (conn: string): NodePlan[] => [{ conn, roles: ["数据节点", "协调节点"], fields: { 分片号: "1", 副本号: "1", "Keeper 编号": "1" } }];
+  await createDeployment(page, "好的", one("ok-1"));
+  await createDeployment(page, "有病的", one("sick-1"));
+  await createDeployment(page, "慢的", one("slow-1"));
+  const plan = page.locator("[data-deploy-plan]");
+  const item = (id: string) => plan.locator(`[data-plan-item="${id}"]`);
+  const commands = async () => (await mock(page)).deployRuns!.map((r) => r.command);
+
+  // 命令按组摆放：没写组的一排，「数据盘」单独一排
+  await page.getByRole("option", { name: /好的/ }).click();
+  const good = page.locator('[data-deployment="好的"]');
+  await expect(good.locator('[data-command-group="数据盘"]').getByRole("button")).toHaveText(["挂载数据盘"]);
+
+  // 打开：按顺序列出来，默认勾上的是清单里写的那几条；要填参数的命令不在里面
+  await good.getByRole("button", { name: "按顺序做一遍…" }).click();
+  const dlg = page.getByRole("dialog", { name: "按顺序做一遍" });
+  await expectOnTop(dlg);
+  await expect(dlg.locator("[data-plan-option]")).toHaveCount(3);
+  await expect(dlg.locator("[data-plan-option]").nth(0)).toContainText("1.");
+  await expect(dlg.getByLabel("安装", { exact: true })).toBeChecked();
+  await expect(dlg.getByLabel("滚动重启", { exact: true })).not.toBeChecked();
+  await expect(dlg.getByLabel("状态", { exact: true })).toBeChecked();
+  await expect(dlg.getByRole("button", { name: "开始（2 条）" })).toBeEnabled();
+  // 勾上有风险的那一条：把后果写出来（点「开始」就算确认过）
+  await dlg.getByLabel("滚动重启", { exact: true }).check();
+  await expect(dlg.locator('[data-plan-option="restart"]')).toContainText("会逐台重启 Keeper 和 ClickHouse");
+  await dlg.getByRole("button", { name: "全不选" }).click();
+  await expect(dlg.getByRole("button", { name: "开始（0 条）" })).toBeDisabled();
+  await dlg.getByRole("button", { name: "全选" }).click();
+  await dlg.getByLabel("滚动重启", { exact: true }).uncheck();
+  await dlg.getByRole("button", { name: "开始（2 条）" }).click();
+  // 只做勾上的，按清单里的先后；都按「已确认」执行，中间不再弹确认框
+  await expect(plan).toHaveAttribute("data-deploy-plan", "done");
+  await expect(plan.getByRole("status")).toHaveText("做完了：2 条成功");
+  expect(await commands()).toEqual(["install", "status"]);
+  expect((await mock(page)).deployRuns!.every((r) => r.confirmed)).toBe(true);
+  await expect(item("install")).toHaveAttribute("data-plan-state", "ok");
+  await expect(item("status")).toHaveAttribute("data-plan-state", "ok");
+  // 做完之后点某一条，看它那一次的输出
+  await item("install").getByRole("button").click();
+  await expect(step(page, "up-keeper")).toBeVisible();
+  await item("status").getByRole("button").click();
+  await expect(step(page, "up-keeper")).toHaveCount(0);
+  await plan.getByRole("button", { name: "收起这次的结果" }).click();
+  await expect(plan).toHaveCount(0);
+
+  // 中间一条失败：记下来，接着做后面的
+  await page.getByRole("option", { name: /有病的/ }).click();
+  const sick = page.locator('[data-deployment="有病的"]');
+  await sick.getByRole("button", { name: "按顺序做一遍…" }).click();
+  await dlg.getByRole("button", { name: "全选" }).click();
+  await dlg.getByRole("button", { name: "开始（3 条）" }).click();
+  await expect(plan).toHaveAttribute("data-deploy-plan", "done");
+  await expect(plan.getByRole("status")).toHaveText("做完了：2 条成功，1 条失败");
+  await expect(item("install")).toHaveAttribute("data-plan-state", "ok");
+  await expect(item("restart")).toHaveAttribute("data-plan-state", "failed");
+  await expect(item("status")).toHaveAttribute("data-plan-state", "ok");
+  await expect(plan.locator('[data-plan-error="restart"]')).toContainText("滚动重启：");
+  await expect(plan.locator('[data-plan-error="restart"]')).toContainText("开始前的检查没有全部通过");
+  expect((await commands()).slice(-3)).toEqual(["install", "restart", "status"]);
+
+  // 取消：停在那里，后面的不做；做的过程中别的命令点不了
+  await page.getByRole("option", { name: /慢的/ }).click();
+  const slow = page.locator('[data-deployment="慢的"]');
+  const before = (await commands()).length;
+  await slow.getByRole("button", { name: "按顺序做一遍…" }).click();
+  await dlg.getByRole("button", { name: "开始（2 条）" }).click();
+  await expect(plan).toHaveAttribute("data-deploy-plan", "running");
+  await expect(plan.getByRole("status")).toHaveText("第 1 / 2 条");
+  await expect(item("install")).toHaveAttribute("data-plan-state", "running");
+  await expect(slow.getByRole("button", { name: "状态", exact: true })).toBeDisabled();
+  await expect(slow.getByRole("button", { name: "按顺序做一遍…" })).toBeDisabled();
+  await runPanel(page).getByRole("button", { name: "取消" }).click();
+  await expect(plan).toHaveAttribute("data-deploy-plan", "done");
+  await expect(plan.getByRole("status")).toHaveText("做完了：0 条成功，1 条取消，1 条没有做");
+  await expect(item("status")).toHaveAttribute("data-plan-state", "skipped");
+  expect((await commands()).length).toBe(before + 1);
+  await expect(slow.getByRole("button", { name: "状态", exact: true })).toBeEnabled();
+});

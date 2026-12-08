@@ -154,6 +154,7 @@ pub fn run() {
             deploy::deploy_secret_copy,
             deploy::deploy_run,
             deploy::deploy_cancel,
+            deploy::deploy_param_options,
             deploy::deploy_runs,
             deploy::deploy_run_log,
         ])

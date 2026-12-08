@@ -158,6 +158,29 @@ pub fn hop_from_parts(c: &Connection, password: Option<Zeroizing<String>>, passp
     }
 }
 
+/// 只查跳板链本身有没有问题（成环、太长、中间有不是 SSH 的连接），**不读任何保存的密码**。
+/// 给「只想知道能不能执行」的检查用：那种时候不该去碰系统凭据库
+pub fn check_chain(state: &AppState, conn_id: &str) -> AppResult<()> {
+    let mut seen = HashSet::new();
+    let mut next = Some(conn_id.to_string());
+    let mut hops = 0;
+    while let Some(id) = next {
+        if !seen.insert(id.clone()) {
+            return Err(AppError::Invalid("跳板机设置成环（A 经由 B、B 又经由 A），请检查连接设置".into()));
+        }
+        if hops >= MAX_HOPS {
+            return Err(AppError::Invalid(format!("跳板层数超过 {MAX_HOPS} 层")));
+        }
+        let c = state.store()?.get_connection(&id)?;
+        if c.kind != ConnectionKind::Ssh {
+            return Err(AppError::Invalid(format!("「{}」不是 SSH 连接", c.name)));
+        }
+        next = c.tunnel_id.clone();
+        hops += 1;
+    }
+    Ok(())
+}
+
 /// 沿 tunnel_id 向上解析出完整跳板链（第一跳在前，目标在最后）
 pub fn resolve_chain(state: &AppState, conn_id: &str) -> AppResult<Vec<HopSpec>> {
     let mut chain = Vec::new();
