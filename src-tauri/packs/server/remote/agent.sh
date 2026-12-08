@@ -20,6 +20,10 @@
 #   timesync         装 chrony 对时
 #   ssh-key          给一个用户加一把 SSH 公钥
 #   ssh-password-off 禁止密码登录（只有 Qimen 这次不是靠密码进来的才肯做）
+#   root-login       开启 / 关闭 root 登录（密钥方式、密码方式、关闭）
+#   disk-list        查看磁盘、分区、挂载情况（只读）
+#   disk-mount       挂载数据盘（临时 / 永久；空盘可以先格式化）
+#   disk-umount      卸载数据盘（临时 / 永久）
 #   custom           运行自定义脚本
 #   repo-file        放一个自定义的软件源文件
 #   fw-list          列出防火墙规则（只读）
@@ -474,6 +478,10 @@ do_check() {
   if [ -f "$R/etc/ssh/sshd_config.d/10-qimen.conf" ]; then
     note "SSH 选项（/etc/ssh/sshd_config.d/10-qimen.conf）："
     grep -v '^#' "$R/etc/ssh/sshd_config.d/10-qimen.conf" | grep . | sed 's/^/  /'
+  fi
+  if grep -q '^# >>> qimen ssh' "$SSHD_CONFIG" 2>/dev/null; then
+    note "SSH 选项（主配置 /etc/ssh/sshd_config 里 Qimen 写的那一段）："
+    awk '/^# >>> qimen ssh/ { on = 1; next } /^# <<< qimen ssh/ { on = 0 } on && !/^#/ { print "  " $0 }' "$SSHD_CONFIG"
   fi
   if [ -f "$R/etc/hosts" ] && grep -q '# >>> qimen hosts' "$R/etc/hosts"; then
     note "自定义 hosts（/etc/hosts 里的 qimen 段）："
@@ -1409,6 +1417,116 @@ do_ssh_password_off() {
   note "已经连着的会话不受影响。这台服务器上别的靠密码登录的人，从现在起登不进来了"
 }
 
+# ---------------------------------------------------------------- 开启 / 关闭 root 登录
+# 很多系统（Ubuntu 装好之后就是）不让 root 直接登录：只能用普通账号进来再 sudo。这里按用户的选择打开它：
+#   key      只允许 root 用密钥登录（PermitRootLogin prohibit-password），把公钥放进 /root/.ssh/authorized_keys
+#   password 允许 root 用密码登录（PermitRootLogin yes），并给 root 设密码（root 的密码原来是锁着的话顺带解锁）
+#   off      不让 root 登录（PermitRootLogin no）。Qimen 这次就是用 root 进来的话不做——关了自己就进不来了
+# sshd 那一行写在主配置最前面（先出现的为准），改之前备份，改完用 sshd -T 核对，重新加载失败就改回去
+sshd_opt_of() { # 配置文件 选项名（小写）→ sshd 算出来的值；查不出来输出为空
+  local out
+  out=$(sshd -T -f "$1" 2>/dev/null) || return 0
+  printf '%s\n' "$out" | awk -v k="$2" 'tolower($1) == k { print $2; exit }'
+}
+# 老版本把 prohibit-password 叫 without-password
+root_login_is() {
+  case "$2" in
+    prohibit-password) [ "$1" = prohibit-password ] || [ "$1" = without-password ] ;;
+    *) [ "$1" = "$2" ] ;;
+  esac
+}
+# 把 PermitRootLogin 改成给定的值；已经是了就不动。成功后 ROOT_LOGIN_BAK 是备份的路径（没改就是空的）
+root_login_set() {
+  local want=$1 cur now tmp
+  ROOT_LOGIN_BAK=""
+  cur=$(sshd_opt_of "$SSHD_CONFIG" permitrootlogin)
+  [ -n "$cur" ] || die "查不出 SSH 现在让不让 root 登录（sshd -T 执行不了）。SSH 的配置没有动"
+  if root_login_is "$cur" "$want"; then return 0; fi
+  state_dir
+  tmp=$STATE/sshd_config.new
+  { echo "PermitRootLogin $want"; cat "$SSHD_CONFIG"; } >"$tmp"
+  chmod 600 "$tmp"
+  now=$(sshd_opt_of "$tmp" permitrootlogin)
+  if ! root_login_is "$now" "$want" || ! sshd -t -f "$tmp" >/dev/null 2>&1; then
+    rm -f "$tmp"
+    die "改出来的 SSH 配置没有达到预期（root 登录应该是 ${want}，实际是 ${now:-查不出来}）。SSH 的配置没有动"
+  fi
+  ROOT_LOGIN_BAK=$STATE/sshd_config.$(stamp)
+  cp -p "$SSHD_CONFIG" "$ROOT_LOGIN_BAK"
+  install_sshd_config "$tmp"
+  rm -f "$tmp"
+  if ! ssh_reload; then
+    install_sshd_config "$ROOT_LOGIN_BAK"
+    ssh_reload || true
+    die "SSH 服务重新加载失败，SSH 的配置已经改回去"
+  fi
+}
+# sshd 里要是用 AllowUsers 限了能登录的人、里面又没有 root，上面那些都白做：提醒一句
+root_login_allowusers() {
+  local out users
+  out=$(sshd -T -f "$SSHD_CONFIG" 2>/dev/null) || return 0
+  users=$(printf '%s\n' "$out" | awk 'tolower($1) == "allowusers" { $1 = ""; print }' | tr '\n' ' ')
+  users=$(echo $users)
+  [ -n "$users" ] || return 0
+  if ! has_word "$users" root; then
+    note "!! 这台服务器的 SSH 用 AllowUsers 限定了能登录的账号（${users}），里面没有 root：root 还是登不进来。要在「设置 SSH 选项」的自定义选项里把 root 加进 AllowUsers"
+  fi
+}
+do_root_login() {
+  local mode=${ROOT_LOGIN_MODE:-key} keys=${ROOT_PUBKEYS:-} pw=${ROOT_PASSWORD:-} me=${SUDO_USER:-} home st pam
+  id root >/dev/null 2>&1 || die "这台服务器上没有 root 这个账号。没有动"
+  case "$mode" in
+    key)
+      if [ -z "$keys" ]; then
+        # 没填公钥：把 Qimen 现在登录用的那个账号的公钥给 root 也放一份——同一把私钥，换个用户名就能登
+        [ -n "$me" ] && [ "$me" != root ] || die "没有填公钥，也认不出 Qimen 现在是用哪个账号登录的。请在「公钥」里填上要给 root 用的公钥。没有动"
+        home=$(user_home "$me") || die "查不出账号 ${me} 的主目录，没法把它的公钥给 root 用。请在「公钥」里直接填。没有动"
+        if [ -s "$home/.ssh/authorized_keys" ]; then keys=$(grep -v '^[[:space:]]*#' "$home/.ssh/authorized_keys" | grep . || true); fi
+        [ -n "$keys" ] || die "没有填公钥，账号 ${me} 自己也没有公钥（它是用密码登录的）。请在「公钥」里填上要给 root 用的公钥，或者改用「密码」方式。没有动"
+        note "没有填公钥：把账号 ${me} 的公钥给 root 也放一份（同一把私钥就能登 root）"
+      fi
+      # root 的密码是锁着的、SSH 又没开 PAM 时，密钥也登不进来（sshd 把锁着的账号整个拒掉）
+      st=$(passwd -S root 2>/dev/null | awk '{ print $2 }') || st=""
+      pam=$(sshd_opt_of "$SSHD_CONFIG" usepam)
+      case "$st" in
+        L | LK) if [ "$pam" = no ]; then die "root 这个账号是锁着的，而这台服务器的 SSH 没有开 PAM：这种情况下放了公钥 root 也登不进来。请改用「密码」方式（会给 root 设密码，账号随之解锁）。没有动"; fi ;;
+      esac
+      # 公钥有一把不对就一把都不加（do_ssh_key 自己先整体检查）
+      TARGET_USER=root SSH_PUBKEYS=$keys SSH_PUBKEY="" do_ssh_key >/dev/null
+      note "公钥已经放进 root 的 authorized_keys"
+      # 现在要是连密码都允许（yes），就不动它：改成「只许密钥」会让正在靠密码登 root 的人进不来，那不是这条命令该做的事
+      if [ "$(sshd_opt_of "$SSHD_CONFIG" permitrootlogin)" = yes ]; then
+        ROOT_LOGIN_BAK=""
+      else
+        root_login_set prohibit-password
+      fi
+      if [ -n "$ROOT_LOGIN_BAK" ]; then note "SSH 已经允许 root 用密钥登录（密码仍然不行；原来的配置备份在 ${ROOT_LOGIN_BAK}）"; else note "SSH 本来就允许 root 登录，配置没有动"; fi
+      root_login_allowusers
+      note "接下来：在 Qimen 里把这台服务器的连接的用户名改成 root（登录方式用私钥），连一次看通不通"
+      ;;
+    password)
+      [ "${#pw}" -ge 8 ] || die "root 的密码至少 8 位。没有动"
+      if [ "$(ssh_pwauth_of "$SSHD_CONFIG")" = no ]; then
+        die "这台服务器的 SSH 不允许密码登录（只能用私钥），给 root 设了密码也登不进来。请改用「密钥」方式。没有动"
+      fi
+      printf 'root:%s\n' "$pw" | chpasswd || die "给 root 设密码失败（密码太简单被系统拒绝了？）。SSH 的配置没有动"
+      note "root 的密码已经设好（原来是锁着的话，现在解开了）"
+      root_login_set yes
+      if [ -n "$ROOT_LOGIN_BAK" ]; then note "SSH 已经允许 root 用密码登录（原来的配置备份在 ${ROOT_LOGIN_BAK}）"; else note "SSH 本来就允许 root 用密码登录，配置没有动"; fi
+      root_login_allowusers
+      note "!! root 能用密码从网络上登录之后，会有人不停地来猜密码：密码要够长够乱；能用密钥就尽量用「密钥」方式"
+      note "接下来：在 Qimen 里把这台服务器的连接的用户名改成 root、密码填刚设的，连一次看通不通"
+      ;;
+    off)
+      [ -n "$me" ] && [ "$me" != root ] || die "Qimen 这次就是用 root 登录这台服务器的：关掉 root 登录，Qimen 自己就再也进不来了。先把连接改成用普通账号登录（要有 sudo 权限）、确认连得上，再来关。没有动"
+      root_login_set no
+      if [ -n "$ROOT_LOGIN_BAK" ]; then note "SSH 已经不让 root 登录（原来的配置备份在 ${ROOT_LOGIN_BAK}）"; else note "SSH 本来就不让 root 登录，没有动"; fi
+      note "root 的公钥和密码都没有动（只是 SSH 不让它进来）。已经连着的 root 会话不受影响"
+      ;;
+    *) die "「方式」只能是 key（密钥）/ password（密码）/ off（关闭），现在是「${mode}」" ;;
+  esac
+}
+
 # ---------------------------------------------------------------- 自定义脚本
 # 直接运行用户给的脚本（内容经环境变量送来、写到临时文件再执行，不出现在命令行上）。
 do_custom() {
@@ -1684,8 +1802,12 @@ EOF_RULES
 
 # ---------------------------------------------------------------- SSH：常用选项（写 drop-in，不动主配置）
 # 所有选项集中在 /etc/ssh/sshd_config.d/10-qimen.conf 里；一项都不填再执行一次 = 删掉这个文件、恢复默认。
+# 把「设置 SSH 选项」动过的那个文件放回去：有备份就用备份，没有（原来就没这个文件）就删掉
+sshd_options_restore() {
+  if [ -n "$2" ]; then cat "$2" >"$1"; else rm -f "$1"; fi
+}
 do_sshd() {
-  local f=$R/etc/ssh/sshd_config.d/10-qimen.conf tmp bk="" n line all k want got miss=""
+  local f=$R/etc/ssh/sshd_config.d/10-qimen.conf tmp bk="" n line all k want got miss="" body where target empty
   case "${SSH_PERMIT_ROOT_LOGIN:-default}" in
     default | yes | prohibit-password | no) ;;
     *) die "「root 登录」只能是 默认 / 允许 / 只允许密钥 / 禁止" ;;
@@ -1713,12 +1835,9 @@ EOF_EXTRA
       die "自定义 SSH 选项里不要写 Match / Include（会影响整份配置的结构）。没有动"
     fi
   fi
-  mkdir -p "$(dirname "$f")"
   state_dir
-  if [ -f "$f" ]; then bk=$STATE/sshd-dropin.$(stamp); cp -p "$f" "$bk"; fi
-  tmp=$f.qimen-new
+  body=$STATE/sshd-options.body
   {
-    echo "# 由 Qimen 的「SSH 选项」写入；改参数后重新执行会整段替换"
     case "${SSH_PERMIT_ROOT_LOGIN:-default}" in default) ;; *) echo "PermitRootLogin ${SSH_PERMIT_ROOT_LOGIN}" ;; esac
     if [ -n "${SSH_MAX_AUTH_TRIES:-}" ]; then echo "MaxAuthTries ${SSH_MAX_AUTH_TRIES}"; fi
     if [ -n "${SSH_LOGIN_GRACE_TIME:-}" ]; then echo "LoginGraceTime ${SSH_LOGIN_GRACE_TIME}"; fi
@@ -1728,31 +1847,56 @@ EOF_EXTRA
     if [ -n "${SSH_EXTRA:-}" ]; then
       printf '%s\n' "$SSH_EXTRA" | while IFS= read -r line; do
         line=$(printf '%s' "$line" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
-        if [ -n "$line" ]; then echo "$line"; fi
+        case "$line" in '' | \#*) ;; *) echo "$line" ;; esac
       done
     fi
-  } >"$tmp" || die "写 ${f} 失败"
-  if [ "$(grep -vc '^#\|^$' "$tmp" || true)" = 0 ]; then
+  } >"$body" || die "写临时文件失败"
+  # 写到哪：主配置读 sshd_config.d 的（新系统）单独放一个文件，不碰主配置；
+  # 不读的（CentOS 7 / 8、Debian 10、Ubuntu 18.04——CentOS 8 的 OpenSSH 8.0 连 Include 这个写法都没有）
+  # 写进主配置最前面 Qimen 自己的一段里（夹在两行标记之间，重新执行整段替换，不碰别的行）
+  if grep -Eiq '^[[:space:]]*include[[:space:]=].*sshd_config\.d' "$SSHD_CONFIG" 2>/dev/null; then
+    where=dropin
+    target=$f
+    mkdir -p "$(dirname "$f")"
+  else
+    where=main
+    target=$SSHD_CONFIG
+    [ -f "$target" ] || { rm -f "$body"; die "找不到 SSH 的主配置 /etc/ssh/sshd_config。没有动"; }
+  fi
+  tmp=$STATE/sshd-options.new
+  if [ "$where" = dropin ]; then
+    if [ -s "$body" ]; then { echo "# 由 Qimen 的「SSH 选项」写入；改参数后重新执行会整段替换"; cat "$body"; } >"$tmp"; else : >"$tmp"; fi
+  else
+    {
+      if [ -s "$body" ]; then
+        echo "# >>> qimen ssh"
+        echo "# 由 Qimen 的「设置 SSH 选项」写入；改参数后重新执行会整段替换。放在最前面：sshd 对同一项以先出现的为准"
+        cat "$body"
+        echo "# <<< qimen ssh"
+      fi
+      awk '/^# >>> qimen ssh/ { skip = 1; next } /^# <<< qimen ssh/ { skip = 0; next } !skip { print }' "$target"
+    } >"$tmp"
+  fi
+  chmod 600 "$tmp"
+  empty=0
+  if [ ! -s "$body" ]; then empty=1; fi
+  rm -f "$body"
+  # 和现在的一样就不动
+  if [ -f "$target" ] && cmp -s "$tmp" "$target"; then
     rm -f "$tmp"
-    if [ -f "$f" ]; then
-      rm -f "$f"
-      ssh_reload || { [ -n "$bk" ] && cat "$bk" >"$f"; ssh_reload || true; die "SSH 服务重新加载失败，已经改回去了"; }
-      note "SSH 选项全部恢复默认（删掉了 ${f}）"
-    else
-      note "没有填 SSH 选项，没有动"
-    fi
+    if [ "$empty" = 1 ]; then note "没有填 SSH 选项，没有动"; else note "SSH 选项和现在的一样，没有动"; fi
     return 0
   fi
-  # 老系统（CentOS 7、Debian 10、Ubuntu 18.04）的主配置不读 sshd_config.d：写进去也白写，不能说「已生效」
-  if ! grep -Eiq '^[[:space:]]*include[[:space:]=].*sshd_config\.d' "$SSHD_CONFIG" 2>/dev/null; then
+  if [ "$empty" = 1 ] && [ "$where" = dropin ] && [ ! -f "$target" ]; then
     rm -f "$tmp"
-    die "这台服务器的 SSH 主配置（/etc/ssh/sshd_config）不读取 sshd_config.d 目录（CentOS 7、Debian 10、Ubuntu 18.04 这类老系统是这样），写进去也不会生效。这里不改主配置，所以没有动；要改请手工改主配置，或者用「运行自定义脚本」"
+    note "没有填 SSH 选项，没有动"
+    return 0
   fi
-  cat "$tmp" >"$f"
+  if [ -f "$target" ]; then bk=$STATE/sshd-options.$(stamp); cp -p "$target" "$bk"; fi
+  if [ "$empty" = 1 ] && [ "$where" = dropin ]; then rm -f "$target"; else cat "$tmp" >"$target"; fi
   rm -f "$tmp"
   if ! sshd -t -f "$SSHD_CONFIG" >/dev/null 2>&1; then
-    if [ -n "$bk" ]; then cat "$bk" >"$f"; else rm -f "$f"; fi
-    sshd -t -f "$SSHD_CONFIG" >/dev/null 2>&1 || true
+    sshd_options_restore "$target" "$bk"
     die "这些 SSH 选项 sshd 不接受（检查拼写和取值），已经改回去了"
   fi
   # 写进去不等于生效：sshd 以先出现的为准，主配置或别的文件里更靠前的设置会盖过它。拿 sshd 自己算出来的结果核对
@@ -1768,16 +1912,25 @@ EOF_EXTRA
     if [ "$got" != "$want" ]; then miss="$miss ${k}（想要 ${want}，实际 ${got:-查不出来}）;"; fi
   done
   if [ -n "$miss" ]; then
-    if [ -n "$bk" ]; then cat "$bk" >"$f"; else rm -f "$f"; fi
+    sshd_options_restore "$target" "$bk"
     die "写进去了但没有生效（主配置或别的文件里更靠前的设置盖过了它）：${miss} 已经改回去了，SSH 没有受影响"
   fi
   if ! ssh_reload; then
-    if [ -n "$bk" ]; then cat "$bk" >"$f"; else rm -f "$f"; fi
+    sshd_options_restore "$target" "$bk"
     ssh_reload || true
     die "SSH 服务重新加载失败，已经改回去了"
   fi
-  note "SSH 选项已生效（写在 ${f}）"
-  sed 's/^/  /' "$f"
+  if [ "$empty" = 1 ]; then
+    if [ "$where" = dropin ]; then note "SSH 选项全部恢复默认（删掉了 ${f}）"; else note "SSH 选项全部恢复默认（去掉了主配置里 Qimen 写的那一段；原来的备份在 ${bk}）"; fi
+    return 0
+  fi
+  if [ "$where" = dropin ]; then
+    note "SSH 选项已生效（写在 ${f}）"
+    sed 's/^/  /' "$f"
+  else
+    note "SSH 选项已生效。这台服务器的 SSH 不读 sshd_config.d 目录，所以写在主配置 /etc/ssh/sshd_config 最前面 Qimen 自己的那一段里（别的行没有动；原来的备份在 ${bk}）"
+    awk '/^# >>> qimen ssh/ { on = 1; next } /^# <<< qimen ssh/ { on = 0 } on && !/^#/ { print "  " $0 }' "$target"
+  fi
 }
 
 # ---------------------------------------------------------------- Nginx：按参数生成站点
@@ -2083,6 +2236,183 @@ do_hosts_extra() {
   if [ -n "${HOSTS_EXTRA:-}" ]; then note "自定义解析已写进 /etc/hosts"; else note "自定义 hosts 已清空"; fi
 }
 
+# ---------------------------------------------------------------- 数据盘：查看 / 挂载 / 卸载
+# 几条底线：
+#   - 系统盘（上面挂着 / 、/boot，或者有 swap 的那块，连同它的分区）一律不碰；
+#   - **只格式化空盘**：设备上已经有文件系统（或者有分区）就不格式化，不管参数怎么填；
+#   - 挂载点里已经有东西就不挂（挂上去会把原来的东西盖住，看起来像丢了）；
+#   - 永久挂载写 /etc/fstab：用 UUID（盘符会变）、带 nofail（盘坏了 / 拔了也不耽误开机），行尾标 # qimen-disk；
+#     改之前备份，写完当场用它挂一次，挂不上就改回去。
+FSTAB=$R/etc/fstab
+MOUNTS=$R/proc/mounts
+disk_dev_ok() { case "$1" in /dev/?*) case "$1" in *[!A-Za-z0-9/_.-]* | *..*) return 1 ;; *) return 0 ;; esac ;; *) return 1 ;; esac; }
+# 挂载点：规整的绝对路径
+disk_mp_ok() { case "$1" in /?*) case "$1" in *[!A-Za-z0-9/_.-]* | *//* | */ | *..* | */./* | */.) return 1 ;; *) return 0 ;; esac ;; *) return 1 ;; esac; }
+# 设备现在挂在哪（一行一个）；挂载点上现在是谁
+disk_mounted_at() { awk -v d="$1" '$1 == d { print $2 }' "$MOUNTS" 2>/dev/null || true; }
+disk_source_of() { awk -v m="$1" '$2 == m { s = $1 } END { if (s != "") print s }' "$MOUNTS" 2>/dev/null || true; }
+# 这块设备（连同它下面的分区 / 逻辑卷）是不是系统在用的：上面挂着 / 、/boot、/boot/efi，或者是 swap
+disk_is_system() {
+  local out
+  out=$(lsblk -nro MOUNTPOINT "$1" 2>/dev/null) || return 1
+  printf '%s\n' "$out" | awk '$0 == "/" || $0 == "/boot" || $0 == "/boot/efi" || $0 == "[SWAP]" { f = 1 } END { exit f ? 0 : 1 }'
+}
+disk_backup_fstab() {
+  state_dir
+  FSTAB_BAK=$STATE/fstab.$(stamp)
+  [ -f "$FSTAB" ] || : >"$FSTAB"
+  cp -p "$FSTAB" "$FSTAB_BAK"
+}
+# fstab 里挂到这个挂载点的那几行（不含注释）
+disk_fstab_lines() { awk -v m="$1" '!/^[[:space:]]*#/ && $2 == m' "$FSTAB" 2>/dev/null || true; }
+
+do_disk_list() {
+  local out
+  note "== 磁盘和分区 =="
+  if out=$(lsblk -o NAME,SIZE,TYPE,FSTYPE,MOUNTPOINT,UUID 2>/dev/null); then printf '%s\n' "$out"; else note "!! 列不出来（这台服务器上没有 lsblk）"; fi
+  note ""
+  note "== 已经挂载的（不含 tmpfs 这类）=="
+  if out=$(df -hT -x tmpfs -x devtmpfs -x overlay -x squashfs 2>/dev/null); then printf '%s\n' "$out"; else note "查不出来"; fi
+  note ""
+  note "== 开机自动挂载（/etc/fstab）=="
+  if [ -f "$FSTAB" ]; then
+    out=$(grep -v '^[[:space:]]*#' "$FSTAB" | grep . || true)
+    if [ -n "$out" ]; then printf '%s\n' "$out"; else note "没有"; fi
+  else
+    note "没有 /etc/fstab"
+  fi
+  note ""
+  note "带 # qimen-disk 的是 Qimen 加的。要挂哪块盘，就把「磁盘和分区」里它的名字前面加上 /dev/ 填进「设备」（如 /dev/sdb1）"
+}
+
+do_disk_mount() {
+  local dev=${DISK_DEVICE:-} mp=${DISK_MOUNT_POINT:-} fmt=${DISK_FORMAT:-none} opts=${DISK_OPTIONS:-defaults} persist=${DISK_PERSIST:-true}
+  local type n at src fstype uuid line already=0 mine
+  disk_dev_ok "$dev" || die "「设备」要写成 /dev/sdb1 这样（现在是「${dev}」）。先点「查看磁盘」看有哪些。没有动"
+  disk_mp_ok "$mp" || die "「挂载点」要是规整的绝对路径，如 /data（现在是「${mp}」）。没有动"
+  case "$mp" in
+    /boot | /boot/* | /etc | /etc/* | /usr | /usr/* | /bin | /sbin | /lib | /lib64 | /dev | /dev/* | /proc | /proc/* | /sys | /sys/* | /run | /run/*)
+      die "不能挂到系统目录 ${mp} 上。数据盘请挂到 /data 这样的目录。没有动" ;;
+  esac
+  case "$fmt" in none | ext4 | xfs) ;; *) die "「格式化成」只能是 none（不格式化）/ ext4 / xfs，现在是「${fmt}」" ;; esac
+  case "$opts" in '' | *[!A-Za-z0-9=,._-]*) die "挂载选项写法不对：${opts}（如 defaults 或 defaults,noatime）" ;; esac
+  type=$(lsblk -dno TYPE "$dev" 2>/dev/null) || die "这台服务器上没有 ${dev} 这块设备。先点「查看磁盘」看有哪些。没有动"
+  type=$(echo $type)
+  case "$type" in
+    disk | part | lvm | raid* | crypt | mpath) ;;
+    *) die "${dev} 不是能挂载的磁盘或分区（它是 ${type:-认不出来的东西}）。没有动" ;;
+  esac
+  if disk_is_system "$dev"; then die "${dev} 是系统在用的盘（上面有 / 、/boot 或 swap），不能当数据盘动它。没有动"; fi
+  n=$(lsblk -nro NAME "$dev" 2>/dev/null | grep -c . || true)
+  if [ "${n:-1}" -gt 1 ]; then die "${dev} 下面还有分区（或逻辑卷），要挂的是其中某一个，不是整块。点「查看磁盘」看它们的名字，把那个填进「设备」。没有动"; fi
+  # 现在挂在哪
+  at=$(disk_mounted_at "$dev")
+  if [ -n "$at" ]; then
+    if [ "$(printf '%s\n' "$at" | grep -cxF -- "$mp" || true)" -ge 1 ]; then already=1; else die "${dev} 已经挂在 $(echo $at) 上了。要换地方先点「卸载数据盘」。没有动"; fi
+  fi
+  src=$(disk_source_of "$mp")
+  if [ -n "$src" ] && [ "$already" != 1 ]; then die "${mp} 上已经挂着别的设备（${src}）。换一个挂载点，或者先把它卸掉。没有动"; fi
+  # 文件系统：有就用，绝不重新格式化；没有才按参数格式化
+  fstype=$(blkid -s TYPE -o value "$dev" 2>/dev/null) || fstype=""
+  case "$fstype" in
+    swap | LVM2_member | linux_raid_member | crypto_LUKS) die "${dev} 上是 ${fstype}，不是能直接挂载的文件系统。没有动" ;;
+  esac
+  if [ -z "$fstype" ]; then
+    [ "$fmt" != none ] || die "${dev} 上还没有文件系统（是块空盘 / 空分区），挂不上。要用它，把「格式化成」选成 ext4 或 xfs 再执行（盘上现在没有文件系统，所以不会丢数据）。没有动"
+    command -v "mkfs.$fmt" >/dev/null 2>&1 || die "这台服务器上没有 mkfs.${fmt}，格式化不了。换一种文件系统，或者先装上工具（xfs 是 xfsprogs，ext4 是 e2fsprogs）。没有动"
+    note "${dev} 是空的，格式化成 ${fmt}…"
+    # 不加强制的选项：万一上面其实有东西，mkfs 自己会拒绝
+    "mkfs.$fmt" -q "$dev" </dev/null || die "格式化 ${dev} 失败（上面是 mkfs 的原话）。没有挂载"
+    fstype=$(blkid -s TYPE -o value "$dev" 2>/dev/null) || fstype=""
+    [ -n "$fstype" ] || fstype=$fmt
+    note "已格式化成 ${fstype}"
+  elif [ "$fmt" != none ]; then
+    note "${dev} 上已经有文件系统（${fstype}），不格式化，直接挂（格式化会清掉上面的数据，这里不做）"
+  fi
+  # 挂载点：没有就建；里面有东西就不挂
+  if [ "$already" != 1 ]; then
+    if [ -e "$R$mp" ] && [ ! -d "$R$mp" ]; then die "${mp} 是个文件，不是目录。没有挂载"; fi
+    if [ -d "$R$mp" ] && [ -n "$(ls -A "$R$mp" 2>/dev/null)" ]; then
+      die "${mp} 里面已经有东西了。挂上去之后它们会被盖住、看起来像丢了（卸载后才回来）。换一个空目录当挂载点，或者先把里面的东西挪走。没有挂载"
+    fi
+    mkdir -p "$R$mp"
+  fi
+  if is_yes "$persist"; then
+    uuid=$(blkid -s UUID -o value "$dev" 2>/dev/null) || uuid=""
+    [ -n "$uuid" ] || die "查不出 ${dev} 的 UUID，没法写进 /etc/fstab（用盘符写的话，盘符一变就挂错盘）。可以把「开机自动挂载」关掉，先临时挂上。没有动"
+    line="UUID=$uuid $mp $fstype $opts,nofail 0 0 # qimen-disk"
+    mine=$(disk_fstab_lines "$mp" | grep -c 'qimen-disk' || true)
+    if [ -n "$(disk_fstab_lines "$mp" | grep -v 'qimen-disk' || true)" ]; then
+      note "/etc/fstab 里已经有挂到 ${mp} 的一行，不是 Qimen 写的，没有动它"
+      if [ "$already" != 1 ]; then mount "$mp" || die "按 /etc/fstab 里现有的那一行挂 ${mp} 没挂上（上面是 mount 的原话）"; fi
+    elif [ "$mine" -ge 1 ] && [ "$(disk_fstab_lines "$mp")" = "$line" ]; then
+      if [ "$already" != 1 ]; then mount "$mp" || die "挂载 ${mp} 失败（上面是 mount 的原话）"; fi
+    else
+      disk_backup_fstab
+      # 先去掉 Qimen 以前给这个挂载点、这块盘写的行，再加新的
+      awk -v m="$mp" -v u="UUID=$uuid" '/qimen-disk/ && !/^[[:space:]]*#/ && ($2 == m || $1 == u) { next } { print }' "$FSTAB_BAK" >"$FSTAB"
+      if [ -s "$FSTAB" ] && [ -n "$(tail -c 1 "$FSTAB")" ]; then echo >>"$FSTAB"; fi
+      echo "$line" >>"$FSTAB"
+      if [ "$already" != 1 ] && ! mount "$mp"; then
+        cat "$FSTAB_BAK" >"$FSTAB"
+        die "按新写的 /etc/fstab 挂 ${mp} 没挂上（上面是 mount 的原话），/etc/fstab 已经改回去"
+      fi
+      systemctl daemon-reload >/dev/null 2>&1 || true
+      note "已写进 /etc/fstab（开机自动挂上；原来的备份在 ${FSTAB_BAK}）：${line}"
+    fi
+  else
+    if [ "$already" != 1 ]; then mount -o "$opts" "$dev" "$mp" || die "挂载 ${dev} 到 ${mp} 失败（上面是 mount 的原话）"; fi
+    note "这次是临时挂载：没有写 /etc/fstab，重启之后要重新挂"
+  fi
+  # 说「挂上了」之前看一眼是不是真的挂上了
+  [ -n "$(disk_source_of "$mp")" ] || die "mount 没有报错，但 ${mp} 上看不到挂着东西。请点「查看磁盘」确认"
+  if [ "$already" = 1 ]; then note "${dev} 本来就挂在 ${mp} 上"; else note "已把 ${dev}（${fstype}）挂到 ${mp}"; fi
+  df -h "$mp" 2>/dev/null | sed 's/^/  /' || true
+}
+
+do_disk_umount() {
+  local mp=${DISK_MOUNT_POINT:-} persist=${DISK_PERSIST:-true} src mine other out
+  disk_mp_ok "$mp" || die "「挂载点」要是规整的绝对路径，如 /data（现在是「${mp}」）。没有动"
+  case "$mp" in
+    /boot | /boot/* | /usr | /usr/* | /var | /etc | /etc/* | /dev | /dev/* | /proc | /proc/* | /sys | /sys/* | /run | /run/*)
+      die "${mp} 是系统在用的目录，不能卸载。没有动" ;;
+  esac
+  src=$(disk_source_of "$mp")
+  if [ -n "$src" ]; then
+    if disk_is_system "$src" && [ "$mp" = / ]; then die "不能卸载根目录"; fi
+    if ! out=$(umount "$mp" 2>&1); then
+      printf '%s\n' "$out" >&2
+      case "$out" in
+        *busy* | *忙*) die "${mp} 正在被使用，卸不下来（上面是 umount 的原话）：有程序开着里面的文件，或者有终端正停在这个目录里。先把它们关掉 / 退出这个目录再试。这里不做强制卸载（可能损坏数据）。没有动" ;;
+        *) die "卸载 ${mp} 失败（上面是 umount 的原话）。没有动" ;;
+      esac
+    fi
+    [ -z "$(disk_source_of "$mp")" ] || die "umount 没有报错，但 ${mp} 上还挂着东西。请点「查看磁盘」确认"
+    note "已卸载 ${mp}（原来挂的是 ${src}）。盘上的数据没有动，目录 ${mp} 留着（现在是空的）"
+  else
+    note "${mp} 上现在没有挂着东西"
+  fi
+  mine=$(disk_fstab_lines "$mp" | grep -c 'qimen-disk' || true)
+  other=$(disk_fstab_lines "$mp" | grep -vc 'qimen-disk' || true)
+  if is_yes "$persist"; then
+    if [ "$mine" -ge 1 ] || [ "$other" -ge 1 ]; then
+      disk_backup_fstab
+      # Qimen 写的行删掉；别人写的不删，注释掉（前面加 # qimen-off: ），想恢复时去掉这个前缀就行
+      awk -v m="$mp" '!/^[[:space:]]*#/ && $2 == m { if ($0 ~ /qimen-disk/) next; print "# qimen-off: " $0; next } { print }' "$FSTAB_BAK" >"$FSTAB"
+      systemctl daemon-reload >/dev/null 2>&1 || true
+      if [ "$other" -ge 1 ]; then
+        note "已从 /etc/fstab 里停用（那一行不是 Qimen 写的，所以没有删，改成了注释「# qimen-off: …」；原来的备份在 ${FSTAB_BAK}）。以后开机不会再自动挂上"
+      else
+        note "已从 /etc/fstab 里去掉（原来的备份在 ${FSTAB_BAK}）。以后开机不会再自动挂上"
+      fi
+    else
+      note "/etc/fstab 里本来就没有它"
+    fi
+  elif [ "$mine" -ge 1 ] || [ "$other" -ge 1 ]; then
+    note "这次是临时卸载：/etc/fstab 里还留着它，重启之后会自动再挂上"
+  fi
+}
+
 # ---------------------------------------------------------------- 入口
 case "$ACTION" in
   check) do_check ;;
@@ -2102,6 +2432,10 @@ case "$ACTION" in
   timesync) do_timesync ;;
   ssh-key) do_ssh_key ;;
   ssh-password-off) do_ssh_password_off ;;
+  root-login) do_root_login ;;
+  disk-list) do_disk_list ;;
+  disk-mount) do_disk_mount ;;
+  disk-umount) do_disk_umount ;;
   custom) do_custom ;;
   repo-file) do_repo_file ;;
   fw-list) do_fw_list ;;

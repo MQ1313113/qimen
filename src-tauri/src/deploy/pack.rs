@@ -1550,6 +1550,7 @@ label = "多机集群"
                     // 必填的命令参数：新镜像、「哪个实例」（MySQL 的切主 / 移除）、公钥和新密码（服务器准备）
                     let sample = match p.key.as_str() {
                         "TARGET" => "10.0.0.11:3306",
+                        "DISK_DEVICE" => "/dev/sdb1",
                         "SSH_PUBKEY" => "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIexample me@laptop",
                         _ => "emqx/emqx:5.8.9",
                     };

@@ -362,7 +362,7 @@ check "安装 Docker 的函数和 Redis 包里的一字不差" /bin/bash -c '
   want=$(awk "/^install_docker\\(\\) \\{/{on=1} /^if ! command -v docker/{on=0} on" "$1/../redis/remote/prepare.sh")
   got=$(awk "/^install_docker\\(\\) \\{/{on=1} /^# ======== 原样部分结束/{on=0} on" "$2")
   [ -n "$want" ] && [ "$want" = "$got" ]' _ "$ROOT/src-tauri/packs/server" "$AGENT"
-for a in check repo tools docker nginx fw-open fw-enable ssh-port-add ssh-port-drop passwd ip-static ip-confirm hostname timezone timesync ssh-key ssh-password-off custom repo-file fw-list fw-close sshd nginx-site swap sysctl-extra limits hosts-extra; do
+for a in check repo tools docker nginx fw-open fw-enable ssh-port-add ssh-port-drop passwd ip-static ip-confirm hostname timezone timesync ssh-key ssh-password-off root-login disk-list disk-mount disk-umount custom repo-file fw-list fw-close sshd nginx-site swap sysctl-extra limits hosts-extra; do
   grep -q "^args = \\[\"$a\"\\]\$" "$PACK/pack.toml" && grep -q "^  $a) " "$AGENT" || bad "动作 ${a} 在清单和脚本里对不上"
 done
 ok "清单里的每个动作脚本都认"
@@ -679,6 +679,13 @@ mk chronyc <<'EOF2'
 #!/bin/bash
 echo "Reference ID    : CB6B0658 (ntp.aliyun.com)"
 echo "System time     : 0.000012345 seconds fast of NTP time"
+EOF2
+# passwd -S root：第二栏是状态（P 有密码 / L 锁着）
+mk passwd <<'EOF2'
+#!/bin/bash
+echo "passwd $*" >>"$CALLS"
+[ "$1" = -S ] && echo "$2 ${FAKE_ROOT_ST:-P} 2026-01-01 0 99999 7 -1"
+exit 0
 EOF2
 mk getent <<'EOF2'
 #!/bin/bash
@@ -1025,9 +1032,31 @@ FIREWALL_SERVICES=ssh expect "改过 SSH 端口：服务名 ssh 指的是实际�
 check "放行的是 2222 不是 22" /bin/bash -c 'grep -qx "2222/tcp" "$1" && ! grep -qx "22/tcp" "$1"' _ "$FAKE/fw-ports"
 
 # 3. SSH 选项：主配置不读 sshd_config.d 的老系统、被更靠前的设置盖住、Port=2222 这种写法
-fresh rocky; mkdir -p "$R/etc/ssh/sshd_config.d"; cp "$R/etc/ssh/sshd_config" "$TMP/sshd.orig"
-SSH_PERMIT_ROOT_LOGIN=no expect "主配置不读 sshd_config.d：拒绝并说明" 1 "不读取 sshd_config.d" sshd
-check "什么都没写、主配置没动、没有重新加载" /bin/bash -c '[ ! -f "$1/etc/ssh/sshd_config.d/10-qimen.conf" ] && cmp -s "$1/etc/ssh/sshd_config" "$2" && ! grep -q reload "$3"' _ "$R" "$TMP/sshd.orig" "$CALLS"
+# 主配置不读 sshd_config.d 的老系统（CentOS 7 / 8……）：写进主配置最前面 Qimen 自己的一段里
+fresh rocky; printf '# sshd 配置\nPermitRootLogin yes\nX11Forwarding yes\n' >"$R/etc/ssh/sshd_config"; cp "$R/etc/ssh/sshd_config" "$TMP/sshd.orig"
+MAIN="$R/etc/ssh/sshd_config"
+strip_block() { awk '/^# >>> qimen ssh/ { s = 1; next } /^# <<< qimen ssh/ { s = 0; next } !s' "$1"; }
+SSH_PERMIT_ROOT_LOGIN=no SSH_MAX_AUTH_TRIES=3 SSH_EXTRA="AllowUsers deploy" expect "老系统：写进主配置里 Qimen 的那一段" 0 "写在主配置 /etc/ssh/sshd_config 最前面" sshd
+check "那一段在最前面、内容对" /bin/bash -c '[ "$(sed -n 1p "$1")" = "# >>> qimen ssh" ] && [ "$(sed -n 3p "$1")" = "PermitRootLogin no" ] && [ "$(sed -n 4p "$1")" = "MaxAuthTries 3" ] && [ "$(sed -n 5p "$1")" = "AllowUsers deploy" ] && [ "$(sed -n 6p "$1")" = "# <<< qimen ssh" ]' _ "$MAIN"
+check "原来的行一行没动" /bin/bash -c 'cmp -s <(awk "/^# >>> qimen ssh/{s=1;next} /^# <<< qimen ssh/{s=0;next} !s" "$1") "$2"' _ "$MAIN" "$TMP/sshd.orig"
+check "没有去写用不上的 sshd_config.d、检查后重新加载了、有备份" /bin/bash -c '[ ! -e "$1/etc/ssh/sshd_config.d/10-qimen.conf" ] && grep -q "sshd -t" "$2" && grep -q "systemctl reload sshd" "$2" && cmp -s "$3"/sshd-options.2* "$4"' _ "$R" "$CALLS" "$ST" "$TMP/sshd.orig"
+check "输出里列出了生效的几项" /bin/bash -c 'printf "%s" "$1" | grep -q "  PermitRootLogin no" && printf "%s" "$1" | grep -q "  AllowUsers deploy"' _ "$OUT"
+: >"$CALLS"; cp "$MAIN" "$TMP/sshd.one"
+SSH_PERMIT_ROOT_LOGIN=no SSH_MAX_AUTH_TRIES=3 SSH_EXTRA="AllowUsers deploy" expect "老系统：一样的再做一遍，不动" 0 "和现在的一样，没有动" sshd
+check "没改、没重新加载" /bin/bash -c 'cmp -s "$1" "$2" && ! grep -q reload "$3"' _ "$MAIN" "$TMP/sshd.one" "$CALLS"
+SSH_MAX_AUTH_TRIES=5 expect "老系统：改参数 = 整段替换" 0 "SSH 选项已生效" sshd
+check "只有一段、是新的内容、原来的行还在" /bin/bash -c '[ "$(grep -c "^# >>> qimen ssh" "$1")" = 1 ] && grep -qx "MaxAuthTries 5" "$1" && ! grep -q "AllowUsers" "$1" && ! grep -qx "PermitRootLogin no" "$1" && grep -qx "X11Forwarding yes" "$1"' _ "$MAIN"
+cp "$MAIN" "$TMP/sshd.good"
+SSH_EXTRA="BROKEN" expect "老系统：sshd 不接受，主配置改回去" 1 "已经改回去了" sshd
+check "主配置还是上一份好的" cmp -s "$MAIN" "$TMP/sshd.good"
+FAKE_RELOAD_FAIL=1 SSH_MAX_AUTH_TRIES=6 expect "老系统：重新加载失败，主配置改回去" 1 "已经改回去了" sshd
+check "主配置还是上一份好的（重新加载失败）" cmp -s "$MAIN" "$TMP/sshd.good"
+expect "老系统：全部清空 = 去掉那一段" 0 "去掉了主配置里 Qimen 写的那一段" sshd
+check "主配置回到原样" cmp -s "$MAIN" "$TMP/sshd.orig"
+expect "老系统：本来就没有那一段，清空时不动" 0 "没有填 SSH 选项，没有动" sshd
+SSH_PERMIT_ROOT_LOGIN=no expect "老系统：再设一次" 0 "SSH 选项已生效" sshd
+expect "检查环境里看得到主配置里的那一段" 0 "主配置 /etc/ssh/sshd_config 里 Qimen 写的那一段" check
+fresh rocky; mkdir -p "$R/etc/ssh/sshd_config.d"
 printf 'PermitRootLogin yes\nInclude /etc/ssh/sshd_config.d/*.conf\n' >"$R/etc/ssh/sshd_config"
 SSH_PERMIT_ROOT_LOGIN=no expect "主配置里更靠前的设置盖住了：改回去并说明" 1 "没有生效" sshd
 check "没留下文件、没有重新加载" /bin/bash -c '[ ! -f "$1/etc/ssh/sshd_config.d/10-qimen.conf" ] && ! grep -q reload "$2"' _ "$R" "$CALLS"
@@ -1106,6 +1135,283 @@ fresh rocky; mkdir -p "$R/proc"; echo "Filename Type Size Used Priority" >"$R/pr
 expect "没有 swap：显示没有" 0 "swap：没有" check
 echo "/swapfile file 1048576 0 -2" >>"$R/proc/swaps"
 expect "有 swap：显示已启用" 0 "swap：已启用" check
+
+echo "== 开启 / 关闭 root 登录 =="
+KEY1="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIroot1 me@laptop"
+KEY2="ssh-rsa AAAAB3NzaC1yc2Eroot2 other"
+RK="$R/root/.ssh/authorized_keys"
+root_fresh() { # 一台不让 root 登录的服务器；Qimen 用普通账号 deploy 进来（它有一把公钥）
+  fresh ubuntu; more_env; unset ROOT_LOGIN_MODE ROOT_PUBKEYS ROOT_PASSWORD FAKE_ROOT_ST
+  printf '# sshd 配置\nPermitRootLogin %s\n' "${1:-no}" >"$R/etc/ssh/sshd_config"; cp "$R/etc/ssh/sshd_config" "$TMP/sshd.orig"
+  mkdir -p "$R/home/deploy/.ssh"; printf '# 注释\n%s\n' "$KEY1" >"$R/home/deploy/.ssh/authorized_keys"
+  export SUDO_USER=deploy
+}
+top() { sed -n 1p "$R/etc/ssh/sshd_config"; }
+
+# 密钥方式
+root_fresh
+expect "密钥方式、没填公钥：把登录账号的公钥给 root 也放一份" 0 "把账号 deploy 的公钥给 root 也放一份" root-login
+check "root 的 authorized_keys 里是那把公钥（注释行不带）" /bin/bash -c '[ "$(cat "$1")" = "$2" ]' _ "$RK" "$KEY1"
+check "SSH 改成只许密钥，写在最前面，原内容还在，重新加载了" /bin/bash -c '[ "$(sed -n 1p "$1")" = "PermitRootLogin prohibit-password" ] && grep -qx "PermitRootLogin no" "$1" && grep -q "systemctl reload sshd" "$2"' _ "$R/etc/ssh/sshd_config" "$CALLS"
+check "原配置有备份" /bin/bash -c 'cmp -s "$1"/sshd_config.2* "$2"' _ "$ST" "$TMP/sshd.orig"
+check "告诉用户下一步" /bin/bash -c 'printf "%s" "$1" | grep -q "用户名改成 root"' _ "$OUT"
+: >"$CALLS"; cp "$R/etc/ssh/sshd_config" "$TMP/sshd.after"
+expect "再做一遍：配置不动、公钥不重复" 0 "SSH 本来就允许 root 登录，配置没有动" root-login
+check "没有再改、没有重新加载、公钥还是一把" /bin/bash -c 'cmp -s "$1" "$2" && ! grep -q reload "$3" && [ "$(wc -l <"$4" | tr -d " ")" = 1 ]' _ "$R/etc/ssh/sshd_config" "$TMP/sshd.after" "$CALLS" "$RK"
+ROOT_PUBKEYS="$KEY2" expect "填了公钥：用填的" 0 "公钥已经放进 root 的 authorized_keys" root-login
+check "两把都在" /bin/bash -c 'grep -qxF "$2" "$1" && grep -qxF "$3" "$1"' _ "$RK" "$KEY1" "$KEY2"
+root_fresh yes
+expect "现在连密码都允许：不收紧成只许密钥" 0 "SSH 本来就允许 root 登录，配置没有动" root-login
+check "配置没动（yes 的时候）" cmp -s "$R/etc/ssh/sshd_config" "$TMP/sshd.orig"
+root_fresh; : >"$R/home/deploy/.ssh/authorized_keys"
+expect "没填公钥、登录账号也没有公钥：说清楚，不动" 1 "它是用密码登录的" root-login
+root_fresh; unset SUDO_USER
+expect "没填公钥、认不出登录账号：不动" 1 "认不出 Qimen 现在是用哪个账号登录的" root-login
+root_fresh
+ROOT_PUBKEYS="-----BEGIN OPENSSH PRIVATE KEY-----" expect "填的是私钥：不动" 1 "不是私钥" root-login
+ROOT_PUBKEYS=$(printf '%s\nssh-bogus AAAAxx' "$KEY2") expect "有一把不对：一把都不加" 1 "公钥开头不认识" root-login
+check "这几次 SSH 配置没动、root 没有多出公钥" /bin/bash -c 'cmp -s "$1" "$2" && [ ! -s "$3" ]' _ "$R/etc/ssh/sshd_config" "$TMP/sshd.orig" "$RK"
+root_fresh; echo "UsePAM no" >>"$R/etc/ssh/sshd_config"; cp "$R/etc/ssh/sshd_config" "$TMP/sshd.orig"
+FAKE_ROOT_ST=L expect "root 锁着、SSH 又没开 PAM：密钥登不进来，建议用密码方式" 1 "请改用「密码」方式" root-login
+check "什么都没动（锁着的 root）" /bin/bash -c 'cmp -s "$1" "$2" && [ ! -e "$3" ]' _ "$R/etc/ssh/sshd_config" "$TMP/sshd.orig" "$RK"
+FAKE_ROOT_ST=L sed -i.bak '/UsePAM no/d' "$R/etc/ssh/sshd_config"
+FAKE_ROOT_ST=L expect "root 锁着但开着 PAM（Ubuntu 默认）：密钥方式可以" 0 "SSH 已经允许 root 用密钥登录" root-login
+root_fresh
+FAKE_RELOAD_FAIL=1 expect "重新加载失败：SSH 配置改回去" 1 "SSH 的配置已经改回去" root-login
+check "配置改回去了（root 登录）" cmp -s "$R/etc/ssh/sshd_config" "$TMP/sshd.orig"
+FAKE_SSHD_FAIL=1 expect "查不出现在的设置：SSH 配置不动" 1 "查不出 SSH 现在让不让 root 登录" root-login
+check "配置没动（查不出）" cmp -s "$R/etc/ssh/sshd_config" "$TMP/sshd.orig"
+root_fresh; echo "AllowUsers deploy" >>"$R/etc/ssh/sshd_config"
+expect "AllowUsers 里没有 root：提醒" 0 "里面没有 root" root-login
+
+# 密码方式
+root_fresh; export ROOT_LOGIN_MODE=password
+ROOT_PASSWORD=short expect "密码太短：不动" 1 "至少 8 位" root-login
+FAKE_PWAUTH=no ROOT_PASSWORD='R00t:pa ss!word' expect "SSH 不允许密码登录：设了也白设，不动" 1 "请改用「密钥」方式" root-login
+FAKE_CHPASSWD_FAIL=1 ROOT_PASSWORD='R00t:pa ss!word' expect "设密码失败：SSH 配置不动" 1 "SSH 的配置没有动" root-login
+check "这几次配置都没动" cmp -s "$R/etc/ssh/sshd_config" "$TMP/sshd.orig"
+rm -f "$FAKE/chpasswd.stdin"
+ROOT_PASSWORD='R00t:pa ss!word' expect "密码方式：设密码、允许 root 用密码登录" 0 "SSH 已经允许 root 用密码登录" root-login
+check "密码从标准输入给 chpasswd，不在命令行上" /bin/bash -c '[ "$(cat "$1")" = "root:R00t:pa ss!word" ] && ! grep -q "R00t" "$2"' _ "$FAKE/chpasswd.stdin" "$CALLS"
+check "SSH 改成 yes" /bin/bash -c '[ "$(sed -n 1p "$1")" = "PermitRootLogin yes" ]' _ "$R/etc/ssh/sshd_config"
+check "提醒会有人猜密码、输出里没有密码" /bin/bash -c 'printf "%s" "$1" | grep -q "猜密码" && ! printf "%s" "$1" | grep -q "R00t"' _ "$OUT"
+root_fresh prohibit-password; export ROOT_LOGIN_MODE=password
+ROOT_PASSWORD='R00t-passw0rd' expect "原来只许密钥：密码方式要改成 yes" 0 "SSH 已经允许 root 用密码登录" root-login
+check "改成了 yes" /bin/bash -c '[ "$(sed -n 1p "$1")" = "PermitRootLogin yes" ]' _ "$R/etc/ssh/sshd_config"
+
+# 关闭
+root_fresh yes; export ROOT_LOGIN_MODE=off; unset SUDO_USER
+expect "Qimen 就是用 root 连的：不关" 1 "Qimen 自己就再也进不来了" root-login
+SUDO_USER=root expect "sudo 的发起人就是 root：也不关" 1 "Qimen 自己就再也进不来了" root-login
+check "配置没动（不关）" cmp -s "$R/etc/ssh/sshd_config" "$TMP/sshd.orig"
+export SUDO_USER=deploy
+expect "用普通账号连的：关掉 root 登录" 0 "SSH 已经不让 root 登录" root-login
+check "改成了 no" /bin/bash -c '[ "$(sed -n 1p "$1")" = "PermitRootLogin no" ]' _ "$R/etc/ssh/sshd_config"
+expect "再关一遍：没有动" 0 "本来就不让 root 登录" root-login
+ROOT_LOGIN_MODE=maybe expect "方式不认识：拒绝" 1 "只能是 key" root-login
+unset SUDO_USER ROOT_LOGIN_MODE
+
+echo "== 数据盘：查看 / 挂载 / 卸载 =="
+# 磁盘的替身：$FAKE/disks 每行「设备 类型 文件系统 UUID」（没有的写 -）；挂载情况在 $R/proc/mounts（和真的同一个格式）
+mk lsblk <<'EOF2'
+#!/bin/bash
+echo "lsblk $*" >>"$CALLS"
+flags=""; cols=""; dev=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -o) cols=$2; shift ;;
+    -*o) flags="$flags${1%o}"; cols=$2; shift ;;
+    -*) flags="$flags$1" ;;
+    *) dev=$1 ;;
+  esac
+  shift
+done
+T="$FAKE/disks"; M="$QIMEN_TEST_ROOT/proc/mounts"
+if [ -z "$dev" ]; then
+  echo "NAME SIZE TYPE FSTYPE MOUNTPOINT UUID"
+  while read -r d t f u; do echo "${d#/dev/} 100G $t $([ "$f" = - ] || echo "$f") $(awk -v d="$d" '$1 == d { print $2 }' "$M" 2>/dev/null | head -1) $([ "$u" = - ] || echo "$u")"; done <"$T"
+  exit 0
+fi
+grep -q "^$dev " "$T" || { echo "lsblk: $dev: not a block device" >&2; exit 32; }
+# 这块设备和它下面的（名字以它开头的）
+rows() { awk -v d="$dev" '$1 == d || index($1, d) == 1' "$T"; }
+case "$flags" in *d*) rows() { awk -v d="$dev" '$1 == d' "$T"; } ;; esac
+case "$cols" in
+  TYPE) rows | awk '{ print $2 }' ;;
+  NAME) rows | awk '{ sub("/dev/", "", $1); print $1 }' ;;
+  MOUNTPOINT) rows | while read -r d t f u; do if [ "$f" = swap ]; then echo "[SWAP]"; else awk -v d="$d" '$1 == d { print $2 }' "$M" 2>/dev/null; fi; done ;;
+esac
+exit 0
+EOF2
+mk blkid <<'EOF2'
+#!/bin/bash
+# blkid -s TYPE|UUID -o value <设备>
+what=$2; dev=$5
+v=$(awk -v d="$dev" -v w="$what" '$1 == d { print (w == "TYPE" ? $3 : $4) }' "$FAKE/disks")
+[ -n "$v" ] && [ "$v" != - ] || exit 2
+echo "$v"
+EOF2
+for fs in ext4 xfs; do
+  mk mkfs.$fs <<'EOF2'
+#!/bin/bash
+echo "$(basename "$0") $*" >>"$CALLS"
+dev=${!#}; fs=${0##*.}
+[ -z "${FAKE_MKFS_FAIL:-}" ] || { echo "mkfs: 写不进去" >&2; exit 1; }
+# 和真的一样：上面已经有文件系统时不带强制选项就拒绝
+cur=$(awk -v d="$dev" '$1 == d { print $3 }' "$FAKE/disks")
+[ "$cur" = - ] || { echo "mkfs: $dev contains a $cur file system" >&2; exit 1; }
+awk -v d="$dev" -v fs="$fs" '$1 == d { $3 = fs; $4 = "uuid-new-" fs } { print }' "$FAKE/disks" >"$FAKE/disks.new" && mv "$FAKE/disks.new" "$FAKE/disks"
+EOF2
+done
+mk mount <<'EOF2'
+#!/bin/bash
+echo "mount $*" >>"$CALLS"
+[ -z "${FAKE_MOUNT_FAIL:-}" ] || { echo "mount: wrong fs type, bad option, bad superblock" >&2; exit 32; }
+M="$QIMEN_TEST_ROOT/proc/mounts"; opts=rw
+if [ "$1" = -o ]; then opts=$2; shift 2; fi
+if [ $# -eq 2 ]; then dev=$1; mp=$2
+else
+  # 只给了挂载点：照 /etc/fstab 来（真的 mount 也是这样）
+  mp=$1
+  line=$(awk -v m="$mp" '!/^[[:space:]]*#/ && $2 == m' "$QIMEN_TEST_ROOT/etc/fstab" | head -1)
+  [ -n "$line" ] || { echo "mount: $mp: can't find in /etc/fstab." >&2; exit 1; }
+  spec=${line%% *}; opts=$(echo "$line" | awk '{ print $4 }')
+  case "$spec" in UUID=*) dev=$(awk -v u="${spec#UUID=}" '$4 == u { print $1 }' "$FAKE/disks") ;; *) dev=$spec ;; esac
+  [ -n "$dev" ] || { echo "mount: $mp: can't find $spec." >&2; exit 1; }
+fi
+fs=$(awk -v d="$dev" '$1 == d { print $3 }' "$FAKE/disks")
+echo "$dev $mp $fs $opts 0 0" >>"$M"
+EOF2
+mk umount <<'EOF2'
+#!/bin/bash
+echo "umount $*" >>"$CALLS"
+M="$QIMEN_TEST_ROOT/proc/mounts"
+[ -z "${FAKE_UMOUNT_BUSY:-}" ] || { echo "umount: $1: target is busy." >&2; exit 32; }
+awk -v m="$1" '$2 == m { f = 1 } END { exit f ? 0 : 1 }' "$M" || { echo "umount: $1: not mounted." >&2; exit 32; }
+awk -v m="$1" '$2 != m' "$M" >"$M.new"; mv "$M.new" "$M"
+EOF2
+mk df <<'EOF2'
+#!/bin/bash
+echo "Filesystem Size Used Avail Use% Mounted on"
+EOF2
+FSTAB="$R/etc/fstab"; MOUNTS="$R/proc/mounts"
+disk_fresh() {
+  fresh rocky; mkdir -p "$R/proc"
+  unset DISK_DEVICE DISK_MOUNT_POINT DISK_PERSIST DISK_FORMAT DISK_OPTIONS FAKE_MOUNT_FAIL FAKE_UMOUNT_BUSY FAKE_MKFS_FAIL
+  cat >"$FAKE/disks" <<'EOF3'
+/dev/sda disk - -
+/dev/sda1 part xfs uuid-boot
+/dev/sda2 part xfs uuid-root
+/dev/sda3 part swap uuid-swap
+/dev/sdb disk - -
+/dev/sdb1 part ext4 uuid-b1
+/dev/sdc disk - -
+/dev/sdd disk xfs uuid-d
+/dev/sde disk LVM2_member uuid-e
+/dev/sdf disk ext4 -
+EOF3
+  printf '/dev/sda2 / xfs rw 0 0\n/dev/sda1 /boot xfs rw 0 0\n' >"$MOUNTS"
+  printf 'UUID=uuid-root / xfs defaults 0 0\nUUID=uuid-boot /boot xfs defaults 0 0\n' >"$FSTAB"
+  cp "$FSTAB" "$TMP/fstab.orig"; cp "$MOUNTS" "$TMP/mounts.orig"
+}
+untouched() { cmp -s "$FSTAB" "$TMP/fstab.orig" && cmp -s "$MOUNTS" "$TMP/mounts.orig" && ! grep -Eq '^(mount|umount|mkfs)' "$CALLS"; }
+
+disk_fresh
+expect "查看磁盘：列出磁盘、挂载、fstab" 0 "== 开机自动挂载（/etc/fstab）==" disk-list
+check "看得到数据盘、不改任何东西" /bin/bash -c 'printf "%s" "$1" | grep -q "sdb1 100G part ext4" && printf "%s" "$1" | grep -q "UUID=uuid-root / xfs"' _ "$OUT"
+check "查看是只读的" untouched
+
+# 永久挂载
+export DISK_DEVICE=/dev/sdb1 DISK_MOUNT_POINT=/data
+expect "永久挂载：挂上并写进 fstab" 0 "已把 /dev/sdb1（ext4）挂到 /data" disk-mount
+check "真的挂上了" grep -qx "/dev/sdb1 /data ext4 defaults,nofail 0 0" "$MOUNTS"
+check "fstab 加了一行：UUID、nofail、带标记；原来的行没动" /bin/bash -c '[ "$(tail -1 "$1")" = "UUID=uuid-b1 /data ext4 defaults,nofail 0 0 # qimen-disk" ] && cmp -s <(sed "\$d" "$1") "$2"' _ "$FSTAB" "$TMP/fstab.orig"
+check "fstab 改之前有备份、挂载点建好了、是照 fstab 挂的（等于验证了那一行）" /bin/bash -c 'cmp -s "$1"/fstab.2* "$2" && [ -d "$3/data" ] && grep -qx "mount /data" "$4"' _ "$ST" "$TMP/fstab.orig" "$R" "$CALLS"
+: >"$CALLS"; cp "$FSTAB" "$TMP/fstab.one"
+expect "再挂一遍：本来就挂着，不重复写" 0 "本来就挂在 /data 上" disk-mount
+check "fstab 没变、没有再 mount" /bin/bash -c 'cmp -s "$1" "$2" && ! grep -q "^mount" "$3"' _ "$FSTAB" "$TMP/fstab.one" "$CALLS"
+DISK_OPTIONS=defaults,noatime expect "改挂载选项再执行：fstab 里那一行换掉，不多出一行" 0 "已写进 /etc/fstab" disk-mount
+check "只有一行、是新选项" /bin/bash -c '[ "$(grep -c "qimen-disk" "$1")" = 1 ] && grep -q "defaults,noatime,nofail" "$1"' _ "$FSTAB"
+
+# 永久卸载
+expect "永久卸载：卸掉并从 fstab 里去掉" 0 "已从 /etc/fstab 里去掉" disk-umount
+check "卸掉了、fstab 回到原样、目录留着" /bin/bash -c 'cmp -s "$1" "$2" && cmp -s "$3" "$4" && [ -d "$5/data" ]' _ "$MOUNTS" "$TMP/mounts.orig" "$FSTAB" "$TMP/fstab.orig" "$R"
+expect "再卸一遍：没有挂着、fstab 里也没有" 0 "/etc/fstab 里本来就没有它" disk-umount
+
+# 临时挂载 / 临时卸载
+disk_fresh; export DISK_DEVICE=/dev/sdb1 DISK_MOUNT_POINT=/data
+DISK_PERSIST=false expect "临时挂载：只挂这一次" 0 "没有写 /etc/fstab，重启之后要重新挂" disk-mount
+check "挂上了、fstab 没动、带着选项直接挂的" /bin/bash -c 'grep -q "^/dev/sdb1 /data " "$1" && cmp -s "$2" "$3" && grep -qx "mount -o defaults /dev/sdb1 /data" "$4"' _ "$MOUNTS" "$FSTAB" "$TMP/fstab.orig" "$CALLS"
+expect "临时挂着的再改成永久：只补 fstab" 0 "已写进 /etc/fstab" disk-mount
+cp "$FSTAB" "$TMP/fstab.one"
+DISK_PERSIST=false expect "临时卸载：fstab 留着，重启还会挂上" 0 "重启之后会自动再挂上" disk-umount
+check "卸掉了、fstab 没动" /bin/bash -c 'cmp -s "$1" "$2" && cmp -s "$3" "$4"' _ "$MOUNTS" "$TMP/mounts.orig" "$FSTAB" "$TMP/fstab.one"
+
+# 格式化：只格式化空盘
+disk_fresh; export DISK_DEVICE=/dev/sdc DISK_MOUNT_POINT=/data
+expect "空盘、没选格式化：说清楚，不动" 1 "还没有文件系统" disk-mount
+check "什么都没动（空盘）" untouched
+DISK_FORMAT=xfs expect "空盘、选了 xfs：格式化后挂上" 0 "已格式化成 xfs" disk-mount
+check "调了 mkfs.xfs（不带强制选项）、fstab 里是 xfs 和新的 UUID" /bin/bash -c 'grep -qx "mkfs.xfs -q /dev/sdc" "$1" && grep -q "^UUID=uuid-new-xfs /data xfs " "$2"' _ "$CALLS" "$FSTAB"
+disk_fresh; export DISK_DEVICE=/dev/sdb1 DISK_MOUNT_POINT=/data
+DISK_FORMAT=xfs expect "盘上已有文件系统、却选了格式化：不格式化，直接挂" 0 "不格式化，直接挂" disk-mount
+check "没有调 mkfs、文件系统还是原来的" /bin/bash -c '! grep -q "^mkfs" "$1" && grep -q "^/dev/sdb1 part ext4 " "$2"' _ "$CALLS" "$FAKE/disks"
+disk_fresh; export DISK_DEVICE=/dev/sdc DISK_MOUNT_POINT=/data
+FAKE_MKFS_FAIL=1 DISK_FORMAT=ext4 expect "格式化失败：不挂" 1 "格式化 /dev/sdc 失败" disk-mount
+check "没挂、fstab 没动" /bin/bash -c 'cmp -s "$1" "$2" && cmp -s "$3" "$4"' _ "$MOUNTS" "$TMP/mounts.orig" "$FSTAB" "$TMP/fstab.orig"
+
+# 不该碰的
+disk_fresh; export DISK_MOUNT_POINT=/data
+DISK_DEVICE=/dev/sda2 expect "系统盘的分区：不碰" 1 "系统在用的盘" disk-mount
+DISK_DEVICE=/dev/sda DISK_FORMAT=ext4 expect "整块系统盘：不碰" 1 "系统在用的盘" disk-mount
+DISK_DEVICE=/dev/sda3 expect "swap 分区：不碰" 1 "系统在用的盘" disk-mount
+DISK_DEVICE=/dev/sdb DISK_FORMAT=ext4 expect "盘下面有分区：让用户填分区，不格式化整块" 1 "下面还有分区" disk-mount
+DISK_DEVICE=/dev/sde expect "LVM 的成员盘：挂不了" 1 "LVM2_member" disk-mount
+DISK_DEVICE=/dev/sdz expect "没有这块设备" 1 "没有 /dev/sdz 这块设备" disk-mount
+DISK_DEVICE=sdb1 expect "设备写法不对" 1 "要写成 /dev/sdb1 这样" disk-mount
+DISK_DEVICE='/dev/sdb1;reboot' expect "设备里有怪字符" 1 "要写成 /dev/sdb1 这样" disk-mount
+export DISK_DEVICE=/dev/sdb1
+DISK_MOUNT_POINT=/etc expect "挂到系统目录：拒绝" 1 "不能挂到系统目录" disk-mount
+DISK_MOUNT_POINT=/usr/local expect "挂到 /usr 下面：拒绝" 1 "不能挂到系统目录" disk-mount
+DISK_MOUNT_POINT=data expect "挂载点不是绝对路径：拒绝" 1 "规整的绝对路径" disk-mount
+DISK_MOUNT_POINT=/data/../etc expect "挂载点里有 ..：拒绝" 1 "规整的绝对路径" disk-mount
+DISK_MOUNT_POINT=/ expect "挂到根目录：拒绝" 1 "规整的绝对路径" disk-mount
+DISK_FORMAT=ntfs expect "不认识的文件系统：拒绝" 1 "只能是 none" disk-mount
+DISK_OPTIONS='defaults;x' expect "挂载选项里有怪字符：拒绝" 1 "挂载选项写法不对" disk-mount
+mkdir -p "$R/data"; echo x >"$R/data/keep.txt"
+expect "挂载点里已经有东西：不挂" 1 "里面已经有东西了" disk-mount
+rm -f "$R/data/keep.txt"; : >"$R/datafile"
+DISK_MOUNT_POINT=/datafile expect "挂载点是个文件：不挂" 1 "是个文件，不是目录" disk-mount
+DISK_DEVICE=/dev/sdf expect "查不出 UUID 又要永久挂载：不写 fstab" 1 "查不出 /dev/sdf 的 UUID" disk-mount
+check "以上这些情况都什么也没动" untouched
+DISK_DEVICE=/dev/sdf DISK_PERSIST=false expect "查不出 UUID：临时挂载可以" 0 "已把 /dev/sdf（ext4）挂到 /data" disk-mount
+DISK_DEVICE=/dev/sdb1 expect "挂载点上已经挂着别的盘：拒绝" 1 "已经挂着别的设备（/dev/sdf）" disk-mount
+DISK_DEVICE=/dev/sdf DISK_MOUNT_POINT=/data2 expect "这块盘已经挂在别处：拒绝" 1 "已经挂在 /data 上了" disk-mount
+
+# 挂不上：fstab 改回去
+disk_fresh; export DISK_DEVICE=/dev/sdb1 DISK_MOUNT_POINT=/data
+FAKE_MOUNT_FAIL=1 expect "永久挂载时挂不上：fstab 改回去" 1 "/etc/fstab 已经改回去" disk-mount
+check "fstab 回到原样、没挂上" /bin/bash -c 'cmp -s "$1" "$2" && cmp -s "$3" "$4"' _ "$FSTAB" "$TMP/fstab.orig" "$MOUNTS" "$TMP/mounts.orig"
+FAKE_MOUNT_FAIL=1 DISK_PERSIST=false expect "临时挂载时挂不上：如实报" 1 "挂载 /dev/sdb1 到 /data 失败" disk-mount
+
+# fstab 里别人写的行
+disk_fresh; echo "/dev/sdd /mnt/old xfs defaults 0 0" >>"$FSTAB"; cp "$FSTAB" "$TMP/fstab.orig"
+DISK_DEVICE=/dev/sdd DISK_MOUNT_POINT=/mnt/old expect "fstab 里已有别人写的一行：照它挂，不改它" 0 "不是 Qimen 写的，没有动它" disk-mount
+check "fstab 没变、挂上了" /bin/bash -c 'cmp -s "$1" "$2" && grep -q "^/dev/sdd /mnt/old " "$3"' _ "$FSTAB" "$TMP/fstab.orig" "$MOUNTS"
+DISK_MOUNT_POINT=/mnt/old expect "永久卸载别人写的那一行：注释掉而不是删" 0 "改成了注释" disk-umount
+check "那一行变成了注释、别的行没动、卸掉了" /bin/bash -c 'grep -qx "# qimen-off: /dev/sdd /mnt/old xfs defaults 0 0" "$1" && grep -qx "UUID=uuid-root / xfs defaults 0 0" "$1" && ! grep -q "/mnt/old" "$2"' _ "$FSTAB" "$MOUNTS"
+
+# 卸载的保护
+disk_fresh; export DISK_DEVICE=/dev/sdb1 DISK_MOUNT_POINT=/data
+expect "先挂上" 0 "已把 /dev/sdb1" disk-mount
+cp "$FSTAB" "$TMP/fstab.one"; cp "$MOUNTS" "$TMP/mounts.one"
+FAKE_UMOUNT_BUSY=1 expect "正在被使用：不强制卸载，说明原因" 1 "正在被使用，卸不下来" disk-umount
+check "还挂着、fstab 没动、没有用强制选项" /bin/bash -c 'cmp -s "$1" "$2" && cmp -s "$3" "$4" && ! grep -Eq "umount .*-(f|l)" "$5"' _ "$MOUNTS" "$TMP/mounts.one" "$FSTAB" "$TMP/fstab.one" "$CALLS"
+DISK_MOUNT_POINT=/boot expect "卸载 /boot：拒绝" 1 "系统在用的目录" disk-umount
+DISK_MOUNT_POINT=/ expect "卸载根目录：拒绝" 1 "规整的绝对路径" disk-umount
+DISK_MOUNT_POINT=/var expect "卸载 /var：拒绝" 1 "系统在用的目录" disk-umount
+check "这几次都没动" /bin/bash -c 'cmp -s "$1" "$2" && cmp -s "$3" "$4"' _ "$MOUNTS" "$TMP/mounts.one" "$FSTAB" "$TMP/fstab.one"
+unset DISK_DEVICE DISK_MOUNT_POINT
 
 echo
 if [ "$failn" -eq 0 ]; then

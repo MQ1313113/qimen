@@ -566,6 +566,15 @@ args = ["ssh-key"]
 timeout = 120
 
 [[step]]
+id = "root-login"
+label = "开启 / 关闭 root 登录"
+mode = "serial"
+action = "run"
+script = "remote/agent.sh"
+args = ["root-login"]
+timeout = 300
+
+[[step]]
 id = "ssh-password-off"
 label = "禁止密码登录"
 mode = "serial"
@@ -671,6 +680,32 @@ action = "run"
 script = "remote/agent.sh"
 args = ["hosts-extra"]
 timeout = 120
+
+[[step]]
+id = "disk-list"
+label = "查看磁盘（只看不改）"
+action = "run"
+script = "remote/agent.sh"
+args = ["disk-list"]
+timeout = 120
+
+[[step]]
+id = "disk-mount"
+label = "挂载数据盘"
+mode = "serial"
+action = "run"
+script = "remote/agent.sh"
+args = ["disk-mount"]
+timeout = 1800
+
+[[step]]
+id = "disk-umount"
+label = "卸载数据盘"
+mode = "serial"
+action = "run"
+script = "remote/agent.sh"
+args = ["disk-umount"]
+timeout = 300
 
 [[step]]
 id = "custom"
@@ -842,6 +877,31 @@ required = true
 hint = "公钥文件（.pub）里的那些行，如 ssh-ed25519 AAAA… 备注。不是私钥；一次可以贴多行，已经有的不重复加"
 
 [[command]]
+id = "root-login"
+label = "开启 root 登录"
+steps = ["root-login"]
+danger = true
+confirm = "会改这台服务器「让不让 root 直接从 SSH 登录」的设置（很多系统装好之后是不让的，只能用普通账号再 sudo）。密钥方式：把公钥放给 root，只允许 root 用密钥登录——推荐。密码方式：给 root 设密码并允许用密码登录——方便，但从此会有人不停地来猜 root 的密码。关闭：不让 root 登录。SSH 的配置改之前会备份，重新加载失败会改回去。确认继续？"
+hint = "这台服务器只能用普通账号登录时用它：做完后把连接的用户名改成 root，以后就不用过 sudo 了"
+[[command.param]]
+key = "ROOT_LOGIN_MODE"
+label = "方式"
+type = "enum"
+default = "key"
+options = ["key", "password", "off"]
+hint = "key = 只允许用密钥（推荐）；password = 允许用密码，同时给 root 设密码；off = 不让 root 登录（Qimen 现在就是用 root 连的话不会做）"
+[[command.param]]
+key = "ROOT_PUBKEYS"
+label = "给 root 的公钥（密钥方式）"
+type = "text"
+hint = "一行一把。不填 = 把 Qimen 现在登录用的那个账号的公钥给 root 也放一份（同一把私钥就能登 root）；那个账号是用密码登录的话就必须填"
+[[command.param]]
+key = "ROOT_PASSWORD"
+label = "root 的新密码（密码方式）"
+type = "password"
+hint = "至少 8 位。只在「密码」方式下用；root 原来的密码是锁着的话会随之解开。不保存"
+
+[[command]]
 id = "ssh-password-off"
 label = "禁止密码登录"
 steps = ["ssh-password-off"]
@@ -919,6 +979,75 @@ id = "hosts-extra"
 label = "写自定义解析"
 steps = ["hosts-extra"]
 hint = "把参数里的「IP 名字…」写进 /etc/hosts 里 Qimen 自己的那一段，整段替换，不碰别人写的行"
+
+[[command]]
+id = "disk-list"
+label = "查看磁盘"
+steps = ["disk-list"]
+hint = "只看不改：有哪些磁盘和分区、各自多大、什么文件系统、挂在哪，以及开机自动挂载的清单。挂载之前先点它，看清楚设备的名字"
+
+[[command]]
+id = "disk-mount"
+label = "挂载数据盘"
+steps = ["disk-mount"]
+danger = true
+confirm = "会把指定的磁盘 / 分区挂到指定目录。几条保证：系统盘不碰；盘上已经有文件系统的绝不格式化（只有空盘、并且你选了格式化才会格式化）；挂载点里已经有东西的不挂；永久挂载会改 /etc/fstab（先备份，写完当场验证，挂不上就改回去）。请确认「设备」填的是你要的那块盘。确认继续？"
+[[command.param]]
+key = "DISK_DEVICE"
+label = "设备"
+type = "string"
+required = true
+pattern = "/dev/[A-Za-z0-9/_.-]+"
+hint = "如 /dev/sdb1、/dev/vdb、/dev/nvme1n1p1。先点「查看磁盘」看名字；盘下面有分区时要填分区，不是整块盘"
+[[command.param]]
+key = "DISK_MOUNT_POINT"
+label = "挂载点"
+type = "string"
+default = "/data"
+required = true
+pattern = "/[A-Za-z0-9/_.-]+"
+hint = "挂到哪个目录，如 /data。没有会自动建；里面已经有东西的不挂"
+[[command.param]]
+key = "DISK_PERSIST"
+label = "开机自动挂载（永久）"
+type = "bool"
+default = "true"
+hint = "勾上 = 永久：写进 /etc/fstab，重启后还在；不勾 = 临时：只挂这一次，重启后要重新挂"
+[[command.param]]
+key = "DISK_FORMAT"
+label = "空盘格式化成"
+type = "enum"
+default = "none"
+options = ["none", "ext4", "xfs"]
+hint = "none = 不格式化（盘上已经有文件系统时选它）。只对空盘起作用：盘上已经有文件系统的，选了也不会格式化"
+[[command.param]]
+key = "DISK_OPTIONS"
+label = "挂载选项"
+type = "string"
+default = "defaults"
+pattern = "[A-Za-z0-9=,._-]+"
+hint = "一般不用改。如 defaults,noatime。永久挂载时会自动加上 nofail（这块盘坏了或拔了也不耽误开机）"
+
+[[command]]
+id = "disk-umount"
+label = "卸载数据盘"
+steps = ["disk-umount"]
+danger = true
+confirm = "会把这个挂载点上的盘卸下来，之后这个目录里看不到盘上的数据（数据还在盘上，没有动）。正在用这块盘的程序要先停掉。系统目录不会卸；被占用时不会强制卸载。确认继续？"
+[[command.param]]
+key = "DISK_MOUNT_POINT"
+label = "挂载点"
+type = "string"
+default = "/data"
+required = true
+pattern = "/[A-Za-z0-9/_.-]+"
+hint = "要卸载哪个目录上的盘，如 /data"
+[[command.param]]
+key = "DISK_PERSIST"
+label = "以后开机也不再挂（永久）"
+type = "bool"
+default = "true"
+hint = "勾上 = 永久：同时从 /etc/fstab 里去掉，重启后不会再挂上；不勾 = 临时：只卸这一次，重启后还会自动挂上"
 
 [[command]]
 id = "custom"
