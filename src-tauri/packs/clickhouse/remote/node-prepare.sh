@@ -186,14 +186,13 @@ net.ipv4.ip_nonlocal_bind = 1
 EOF
   sysctl --system >/dev/null 2>&1 || warn "部分 sysctl 参数未生效（容器/虚拟化环境可能受限）"
 
-  cat >/etc/security/limits.d/99-clickhouse.conf <<'EOF'
-*    soft nofile  262144
-*    hard nofile  262144
-*    soft nproc   131072
-*    hard nproc   131072
-root soft nofile  262144
-root hard nofile  262144
-EOF
+  # 不要往 limits.d 里给登录用户写 nofile：有的系统上 sshd 抬不动这个硬上限，pam_limits 会拒绝开会话
+  # （SSH 登录后立刻断开，退出码 254）。ClickHouse 在容器里，上限在 compose 的 ulimits 里。
+  # 以前版本在有的服务器上写过这个文件，这里顺手删掉。
+  if [ -f /etc/security/limits.d/99-clickhouse.conf ]; then
+    rm -f /etc/security/limits.d/99-clickhouse.conf
+    log "删掉了以前写的 /etc/security/limits.d/99-clickhouse.conf（它会让 SSH 登录失败）"
+  fi
 
   # 透明大页会导致 ClickHouse 内存抖动，关闭并开机生效；同时把 CPU 调频设为 performance
   cat >/usr/local/sbin/chcluster-tune.sh <<'EOF'

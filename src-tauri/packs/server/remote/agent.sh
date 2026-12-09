@@ -771,7 +771,79 @@ do_tools() {
   note "本来就有：${had:- 无}"
   note "这次装上：${added:- 无}"
   if [ -n "$bad" ] && is_offline; then die "没装上：${bad# }——离线软件源（系统光盘）里没有。其余的都处理好了。要装它：把它的安装包打成一个包，用「安装离线软件包」；不需要的话，下次点这条命令时把它从「常用工具」里去掉"; fi
-  if [ -n "$bad" ]; then die "没装上：${bad# }（软件源里没有这个名字，或者下载失败）"; fi
+  if [ -n "$bad" ]; then
+    if [ "$OS_FAMILY" = rhel ]; then
+      die "没装上：${bad# }（软件源里没有这个名字，或者下载失败）。htop / tcpdump / iftop 这类在 EPEL 里：先点「配置 EPEL 源」再试"
+    fi
+    die "没装上：${bad# }（软件源里没有这个名字，或者下载失败）"
+  fi
+}
+
+# ---------------------------------------------------------------- 软件：EPEL 源
+# CentOS / RHEL / Rocky / AlmaLinux 的扩展源。htop、iftop、tcpdump 这一类工具不在系统自带的源里，在 EPEL 里。
+# 先试装官方的 epel-release；系统源里没有（CentOS 8 已经停更，部分镜像把 extras 撤了）就写一份镜像站的 EPEL 源。
+do_epel() {
+  need_family
+  if [ "$OS_FAMILY" = debian ]; then die "EPEL 是 RedHat 系的扩展源；Debian / Ubuntu 不需要它（要的软件直接用 apt 装）"; fi
+  case "${ID:-}" in
+    centos | rhel | rocky | almalinux) ;;
+    *) die "EPEL 只覆盖 CentOS / RHEL / Rocky / AlmaLinux（这台是 ${OS_SHOWN}）。${OS_SHOWN} 上要装工具请用它自己的软件源，或者用「安装离线软件包」" ;;
+  esac
+  if is_offline; then
+    die "这台服务器不能上网：EPEL 要从网上下。可以①先在能上网的机器上把 epel-release 和要装的包的 rpm 下载好，用「安装离线软件包」装；或者②先配好「离线软件源」（系统安装光盘里通常没有 EPEL 的包）"
+  fi
+  local d=$R/etc/yum.repos.d f=$R/etc/yum.repos.d/qimen-epel.repo x have="" major mirror
+  mirror=${EPEL_MIRROR:-https://mirrors.aliyun.com/epel}
+  mirror=${mirror%/}
+  # 已经有了（epel-release 装的，或者以前配过的）：不动它
+  for x in "$d"/*epel*.repo; do
+    if [ -e "$x" ]; then have="$have $(basename "$x")"; fi
+  done
+  if [ -n "$have" ]; then
+    note "这台服务器已经有 EPEL 源了：${have# }"
+    return 0
+  fi
+  # 先试官方那个小包：它会把源文件和公钥一起装好
+  if pkg_install epel-release >/dev/null 2>&1; then
+    for x in "$d"/*epel*.repo; do
+      if [ -e "$x" ]; then have="$have $(basename "$x")"; fi
+    done
+  fi
+  if [ -n "$have" ]; then
+    pkg_refresh >/dev/null 2>&1 || note "epel-release 装好了，但刷新索引失败：检查一下这台服务器能不能上网"
+    note "已装上 epel-release，EPEL 源配好了（${have# }）"
+    return 0
+  fi
+  # 系统源里没有：自己写一份
+  major=${VERSION_ID%%.*}
+  case "$major" in
+    7 | 8 | 9) ;;
+    *) die "认不出系统大版本（VERSION_ID=${VERSION_ID:-空}）：EPEL 只有 7 / 8 / 9 三个版本，请在参数里确认，或者手工配置" ;;
+  esac
+  case "$mirror" in
+    http://* | https://*) ;;
+    *) die "「EPEL 镜像」要写成 http(s):// 开头的地址（现在是「${mirror}」）" ;;
+  esac
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsS -m 15 -o /dev/null "$mirror/$major/Everything/x86_64/repodata/repomd.xml" >/dev/null 2>&1 ||
+      die "连不上 EPEL 镜像 ${mirror}（试的是 ${major} 的仓库）。这台服务器能上网吗？也可以在参数里把「EPEL 镜像」换成别的，比如 https://mirrors.tuna.tsinghua.edu.cn/epel"
+  fi
+  mkdir -p "$d"
+  cat >"$f" <<EOF_EPEL
+# 由 Qimen 的「配置 EPEL 源」写入。要改镜像就改 baseurl，或者在部署参数里改「EPEL 镜像」再执行一次
+[qimen-epel]
+name=EPEL $major (Qimen)
+baseurl=$mirror/$major/Everything/\$basearch
+enabled=1
+# 没有装 EPEL 的签名公钥，所以不校验签名。要校验：rpm --import https://mirrors.aliyun.com/epel/RPM-GPG-KEY-EPEL-${major}，再把这里改成 1
+gpgcheck=0
+skip_if_unavailable=1
+EOF_EPEL
+  if pkg_refresh >/dev/null 2>&1; then
+    note "EPEL 源已配置好（${mirror}/${major}），索引也刷新了。现在可以装 htop 这类工具了"
+  else
+    note "EPEL 源已写到 ${f}，但刷新索引失败：检查一下这台服务器能不能上网（或者换个「EPEL 镜像」再执行一次）"
+  fi
 }
 
 # ---------------------------------------------------------------- Docker
@@ -2485,7 +2557,12 @@ do_sysctl_extra() {
 
 do_limits() {
   local f=$R/etc/security/limits.d/99-qimen.conf nofile=${LIMITS_NOFILE:-} nproc=${LIMITS_NPROC:-} w=0
-  case "$nofile" in '') ;; *[!0-9]*) die "「文件句柄上限」要填数字" ;; *) w=1 ;; esac
+  case "$nofile" in '') ;; *[!0-9]*) die "「文件句柄上限」要填数字" ;; *)
+    w=1
+    # 给所有登录用户设很高的硬上限，有的系统上 sshd 抬不动，pam_limits 会拒绝开会话：SSH 登录后立刻断开（退出码 254）
+    [ "$nofile" -le 1048576 ] || die "「文件句柄上限」不要超过 1048576：有的系统上 sshd 抬不动这么高的硬上限，SSH 登录会直接失败（pam_limits: Operation not permitted）"
+    ;;
+  esac
   case "$nproc" in '') ;; *[!0-9]*) die "「进程数上限」要填数字" ;; *) w=1 ;; esac
   if [ "$w" = 0 ]; then
     if [ -f "$f" ]; then rm -f "$f"; note "资源上限已恢复默认（删掉了 ${f}）"; else note "没有填资源上限，没有动"; fi
@@ -2498,6 +2575,7 @@ do_limits() {
     if [ -n "$nproc" ]; then echo "* soft nproc $nproc"; echo "* hard nproc $nproc"; fi
   } >"$f" || die "写 ${f} 失败"
   note "资源上限已写入 ${f}（重新登录后生效）"
+  note "提醒：给所有登录用户设很高的硬上限，有的系统上会让 SSH 登录直接失败（pam_limits: Operation not permitted，登录后立刻断开、退出码 254）。真遇到了把 ${f} 删掉就能恢复"
 }
 
 do_hosts_extra() {
@@ -3368,6 +3446,7 @@ case "$ACTION" in
   check) do_check ;;
   repo) do_repo ;;
   tools) do_tools ;;
+  epel) do_epel ;;
   docker) do_docker ;;
   nginx) do_nginx ;;
   jdk) do_jdk ;;

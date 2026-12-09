@@ -190,14 +190,13 @@ EOF
   } >$f
   sysctl --system >/dev/null 2>&1 || warn "部分 sysctl 参数未生效（容器/虚拟化环境可能受限）"
 
-  cat >/etc/security/limits.d/99-mq.conf <<'EOF'
-*    soft nofile  655350
-*    hard nofile  655350
-*    soft nproc   655350
-*    hard nproc   655350
-*    soft memlock unlimited
-*    hard memlock unlimited
-EOF
+  # 不要往 limits.d 里给所有登录用户写 nofile / nproc / memlock：有的系统上 sshd 抬不动这个硬上限，
+  # pam_limits 会拒绝开会话——SSH 登录成功之后立刻断开（退出码 254，日志：pam_open_session(): Permission denied）。
+  # 容器需要的上限在 compose 的 ulimits 里。以前版本在有的服务器上写过这个文件，这里顺手删掉。
+  if [ -f /etc/security/limits.d/99-mq.conf ]; then
+    rm -f /etc/security/limits.d/99-mq.conf
+    log "删掉了以前写的 /etc/security/limits.d/99-mq.conf（它会让 SSH 登录失败）"
+  fi
 
   # 关闭透明大页（JVM / Erlang 延迟抖动），CPU 调频设为 performance，开机生效
   cat >/usr/local/sbin/mq-host-tune.sh <<'EOF'

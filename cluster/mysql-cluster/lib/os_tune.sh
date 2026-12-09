@@ -80,15 +80,10 @@ tune_thp() {
 }
 
 tune_limits() {
-  cat >/etc/security/limits.d/99-mysql-cluster.conf <<'EOF'
-# 由 mysql-cluster/deploy.sh 生成（systemd 服务另在 unit 文件里设置 LimitNOFILE）
-mysql        soft nofile 1048576
-mysql        hard nofile 1048576
-mysql        soft nproc  65535
-mysql        hard nproc  65535
-mysqlrouter  soft nofile 1048576
-mysqlrouter  hard nofile 1048576
-EOF
+  # 不要往 limits.d 里给用户写 nofile：有的系统上 sshd 抬不动这个硬上限，pam_limits 会拒绝开会话
+  # （SSH 登录成功之后立刻断开，退出码 254）。mysqld@ / mysqlrouter 的上限写在各自的 systemd unit 里（LimitNOFILE）。
+  # 以前版本在有的服务器上写过这个文件，这里顺手删掉。
+  rm -f /etc/security/limits.d/99-mysql-cluster.conf
 }
 
 tune_io_scheduler() {

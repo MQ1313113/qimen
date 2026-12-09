@@ -73,6 +73,15 @@ default = "true"
 hint = "CentOS / Rocky / AlmaLinux 上 htop 这类工具在 EPEL 源里；系统自带的源里找不到时自动加上"
 
 [[param]]
+key = "EPEL_MIRROR"
+label = "EPEL 镜像"
+group = "软件"
+type = "string"
+default = "https://mirrors.aliyun.com/epel"
+pattern = "https?://[^ ]+"
+hint = "「配置 EPEL 源」用：写一份 EPEL 源指向这个镜像（写 https://mirrors.aliyun.com/epel 这样的前缀，后面自动拼版本和架构）。国内也可以用 https://mirrors.tuna.tsinghua.edu.cn/epel"
+
+[[param]]
 key = "DOCKER_REPO"
 label = "Docker 安装源"
 group = "Docker"
@@ -394,7 +403,7 @@ group = "系统"
 type = "string"
 default = ""
 pattern = "[0-9]*"
-hint = "如 1048576（数据库、消息队列常见）。写到 /etc/security/limits.d/99-qimen.conf，重新登录后生效"
+hint = "如 1048576（数据库、消息队列常见）。写到 /etc/security/limits.d/99-qimen.conf，重新登录后生效。注意：给所有登录用户设很高的硬上限，有的系统上会让 SSH 登录直接失败（pam_limits: Operation not permitted，登录后立刻断开、退出码 254）；真遇到了删掉这个文件即可。服务自己的上限更推荐用 systemd 的 LimitNOFILE"
 
 [[param]]
 key = "LIMITS_NPROC"
@@ -583,6 +592,14 @@ action = "run"
 script = "remote/agent.sh"
 args = ["repo"]
 timeout = 900
+
+[[step]]
+id = "epel"
+label = "配置 EPEL 源"
+action = "run"
+script = "remote/agent.sh"
+args = ["epel"]
+timeout = 600
 
 [[step]]
 id = "tools"
@@ -1191,6 +1208,14 @@ default = "true"
 hint = "勾上 = 永久：同时从 /etc/fstab 里去掉，重启后不会再挂上；不勾 = 临时：只卸这一次，重启后还会自动挂上"
 
 [[command]]
+id = "epel"
+label = "配置 EPEL 源"
+group = "软件"
+steps = ["epel"]
+uses = ["EPEL_MIRROR"]
+hint = "CentOS / RHEL / Rocky / AlmaLinux 上加 EPEL 扩展源（htop、tcpdump、iftop 这类工具在里面）。系统源里找不到 epel-release 时自动写一份镜像站的 EPEL 源；需要能上网。装完工具再点「安装常用工具」"
+
+[[command]]
 id = "tools"
 label = "安装常用工具"
 group = "软件"
@@ -1433,7 +1458,7 @@ hint = "点的时候填一段 bash，在每台服务器上执行"
 id = "prepare"
 label = "按顺序准备"
 hint = "从上到下一条一条做。不想做的不勾；某一条失败了会记下来，接着做后面的。勾上的每一条下面可以直接改它的设置（会记住，下次还在）。服务器不能上网的话，先单独点一次「配置离线软件源」再来"
-commands = ["check", "ip-static", "timezone", "timesync", "repo", "repo-file", "swap", "sysctl-extra", "limits", "hosts-extra", "tools", "docker", "jdk", "maven", "python", "nginx", "nginx-site", "fw-enable", "fw-open", "sshd", "custom"]
+commands = ["check", "ip-static", "timezone", "timesync", "repo", "repo-file", "swap", "sysctl-extra", "limits", "hosts-extra", "epel", "tools", "docker", "jdk", "maven", "python", "nginx", "nginx-site", "fw-enable", "fw-open", "sshd", "custom"]
 default = ["check", "timezone", "timesync", "tools", "docker"]
 
 # ---------------- 部署方式 ----------------

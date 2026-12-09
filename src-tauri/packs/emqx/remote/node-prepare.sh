@@ -228,14 +228,13 @@ EOF
   if [ -n "$RESERVED_PORTS" ]; then reserve_ports "$RESERVED_PORTS"; fi
   sysctl --system >/dev/null 2>&1 || warn "部分 sysctl 参数未生效（容器/虚拟化环境可能受限）"
 
-  cat >/etc/security/limits.d/99-emqx.conf <<'EOF'
-*    soft nofile  4194304
-*    hard nofile  4194304
-root soft nofile  4194304
-root hard nofile  4194304
-*    soft nproc   131072
-*    hard nproc   131072
-EOF
+  # 不要往 limits.d 里给登录用户写 nofile：原来这里写 4194304，超过内核 fs.nr_open 的默认值（1048576），
+  # pam_limits 一定失败，SSH 登录会直接断开（退出码 254）。EMQX 在容器里，上限在 compose 的 ulimits 里。
+  # 以前版本在有的服务器上写过这个文件，这里顺手删掉。
+  if [ -f /etc/security/limits.d/99-emqx.conf ]; then
+    rm -f /etc/security/limits.d/99-emqx.conf
+    log "删掉了以前写的 /etc/security/limits.d/99-emqx.conf（它会让 SSH 登录失败）"
+  fi
 
   # 关闭透明大页（减少 Erlang 内存抖动），CPU 调频设为 performance
   cat >/usr/local/sbin/emqxcluster-tune.sh <<'EOF'

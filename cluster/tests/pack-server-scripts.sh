@@ -171,7 +171,11 @@ case "$1" in
     shift
     for p in "$@"; do
       case "$p" in *.rpm | *.deb) [ -z "${FAKE_LOCAL_FAIL:-}" ] || { echo "Error: nothing provides libfoo needed by $(basename "$p")" >&2; exit 1; }; basename "$p" >>"$FAKE/pkgs"; continue ;; esac
-      if grep -qxF -- "$p" "$FAKE/repo" 2>/dev/null || { grep -qxF epel-release "$FAKE/pkgs" 2>/dev/null && grep -qxF -- "$p" "$FAKE/repo-epel" 2>/dev/null; }; then echo "$p" >>"$FAKE/pkgs"; else exit 1; fi
+      if grep -qxF -- "$p" "$FAKE/repo" 2>/dev/null || { grep -qxF epel-release "$FAKE/pkgs" 2>/dev/null && grep -qxF -- "$p" "$FAKE/repo-epel" 2>/dev/null; }; then
+        echo "$p" >>"$FAKE/pkgs"
+        # 和真的一样：装上 epel-release 就有了 EPEL 的源文件
+        if [ "$p" = epel-release ]; then mkdir -p "$QIMEN_TEST_ROOT/etc/yum.repos.d"; : >"$QIMEN_TEST_ROOT/etc/yum.repos.d/epel.repo"; fi
+      else exit 1; fi
     done
     exit 0 ;;
 esac
@@ -385,7 +389,7 @@ fresh() {
     rocky) printf 'ID="rocky"\nID_LIKE="rhel centos fedora"\nVERSION_ID="9.4"\nPRETTY_NAME="Rocky Linux 9.4 (Blue Onyx)"\n' >"$R/etc/os-release" ;;
     weird) printf 'ID=plan9\nPRETTY_NAME="Plan 9"\n' >"$R/etc/os-release" ;;
   esac
-  unset REPO_MIRROR TOOLS EPEL NGINX_CONF FIREWALL_PORTS SSH_PORT TARGET_USER NEW_PASSWORD NEW_IP GATEWAY DNS_SERVERS IFACE SSH_CONNECTION QIMEN_NODE_SSH_PORT QIMEN_NODES QIMEN_FIELD_IP QIMEN_FIELD_GATEWAY QIMEN_FIELD_IFACE
+  unset REPO_MIRROR TOOLS EPEL EPEL_MIRROR NGINX_CONF FIREWALL_PORTS SSH_PORT TARGET_USER NEW_PASSWORD NEW_IP GATEWAY DNS_SERVERS IFACE SSH_CONNECTION QIMEN_NODE_SSH_PORT QIMEN_NODES QIMEN_FIELD_IP QIMEN_FIELD_GATEWAY QIMEN_FIELD_IFACE
   unset FAKE_SSHD_FAIL FAKE_PWAUTH FAKE_START_FAIL FAKE_RELOAD_FAIL FAKE_RELOAD_DEAF FAKE_FW_FAIL FAKE_SELINUX FAKE_SEMANAGE_FAIL FAKE_REFRESH_FAIL FAKE_NM_CON FAKE_NM_REJECT FAKE_NETPLAN_FAIL FAKE_TIMER_FAIL FAKE_PING_OK FAKE_CHPASSWD_FAIL
   unset TOOLS_PRESETS REPO_FILE REPO_FILE_NAME DOCKER_REPO REGISTRY_MIRROR DOCKER_DATA_ROOT DOCKER_LOG_MAX_SIZE DOCKER_LOG_MAX_FILE DOCKER_ADDRESS_POOLS DOCKER_IPTABLES DOCKER_GROUP_USER COMPOSE_STANDALONE_URL
   unset SITE_NAME SITE_DOMAIN SITE_TYPE SITE_ROOT SITE_BACKEND SITE_PORT SITE_TLS SITE_TLS_CERT SITE_TLS_KEY SITE_HTTPS_PORT FIREWALL_SERVICES FIREWALL_FROM
@@ -492,7 +496,11 @@ case "$1" in
     shift
     for p in "$@"; do
       case "$p" in *.rpm | *.deb) [ -z "${FAKE_LOCAL_FAIL:-}" ] || { echo "Error: nothing provides libfoo needed by $(basename "$p")" >&2; exit 1; }; basename "$p" >>"$FAKE/pkgs"; continue ;; esac
-      if grep -qxF -- "$p" "$FAKE/repo" 2>/dev/null || { grep -qxF epel-release "$FAKE/pkgs" 2>/dev/null && grep -qxF -- "$p" "$FAKE/repo-epel" 2>/dev/null; }; then echo "$p" >>"$FAKE/pkgs"; else exit 1; fi
+      if grep -qxF -- "$p" "$FAKE/repo" 2>/dev/null || { grep -qxF epel-release "$FAKE/pkgs" 2>/dev/null && grep -qxF -- "$p" "$FAKE/repo-epel" 2>/dev/null; }; then
+        echo "$p" >>"$FAKE/pkgs"
+        # 和真的一样：装上 epel-release 就有了 EPEL 的源文件
+        if [ "$p" = epel-release ]; then mkdir -p "$QIMEN_TEST_ROOT/etc/yum.repos.d"; : >"$QIMEN_TEST_ROOT/etc/yum.repos.d/epel.repo"; fi
+      else exit 1; fi
     done
     exit 0 ;;
 esac
@@ -977,6 +985,36 @@ FAKE_RELOAD_FAIL=1 expect "重新加载失败：改回去" 1 "配置已经改回
 check "配置改回去了（禁止密码登录）" cmp -s "$R/etc/ssh/sshd_config" "$TMP/sshd.orig"
 FAKE_SSHD_FAIL=1 expect "查不出现在的设置：不动" 1 "查不出 SSH 现在允不允许密码登录" ssh-password-off
 check "配置没动（查不出）" cmp -s "$R/etc/ssh/sshd_config" "$TMP/sshd.orig"
+
+echo "== EPEL 源 =="
+# 前面的用例可能把 dnf / apt-get 的替身换成了「怎么调都成功」的简化版：先换回通用的那套
+pkg_fakes
+fresh ubuntu
+expect "Debian / Ubuntu：不需要 EPEL" 1 "Debian / Ubuntu 不需要它" epel
+fresh rocky; more_env
+export OFFLINE=true
+expect "不能上网：说清楚两条出路" 1 "EPEL 要从网上下" epel
+unset OFFLINE
+mkdir -p "$R/etc/yum.repos.d"; : >"$R/etc/yum.repos.d/epel.repo"
+expect "已经有 EPEL 源：不动它" 0 "已经有 EPEL 源了：epel.repo" epel
+check "没有去装也没有去刷新" /bin/bash -c '! grep -Eq "^(dnf|yum|curl) " "$1"' _ "$CALLS"
+fresh rocky; more_env; : >"$CALLS"
+printf 'epel-release\n' >"$FAKE/repo"
+expect "系统源里有 epel-release：装它" 0 "已装上 epel-release" epel
+check "装的是 epel-release，装完刷新了索引" /bin/bash -c 'grep -q "^dnf install -y -q epel-release$" "$1" && grep -q "^dnf makecache" "$1"' _ "$CALLS"
+# 假 dnf 装 epel-release 不会真的生成源文件：写一份空的让它算「装好了」，免得走到写镜像源那一步
+fresh rocky; more_env; : >"$CALLS"
+expect "系统源里没有：写一份镜像站的源（el9）" 0 "EPEL 源已配置好" epel
+check "写的地址对（按 x86_64 试了镜像，baseurl 里留 \$basearch）" /bin/bash -c 'grep -q "^curl .*https://mirrors.aliyun.com/epel/9/Everything/x86_64/repodata/repomd.xml" "$1" && grep -q "^baseurl=https://mirrors.aliyun.com/epel/9/Everything/\\\$basearch$" "$2"' _ "$CALLS" "$R/etc/yum.repos.d/qimen-epel.repo"
+check "不校验签名，并写了怎么改回校验" /bin/bash -c 'grep -q "^gpgcheck=0$" "$1" && grep -q "RPM-GPG-KEY-EPEL-9" "$1"' _ "$R/etc/yum.repos.d/qimen-epel.repo"
+expect "再做一次：已经有了" 0 "已经有 EPEL 源了：qimen-epel.repo" epel
+fresh centos7; more_env
+FAKE_CURL_FAIL=1 expect "镜像连不上：报错并给替代" 1 "连不上 EPEL 镜像" epel
+check "没有留下半截的源文件" /bin/bash -c '[ ! -e "$1" ]' _ "$R/etc/yum.repos.d/qimen-epel.repo"
+fresh rocky; more_env
+EPEL_MIRROR="https://mirrors.tuna.tsinghua.edu.cn/epel" expect "可以换镜像" 0 "mirrors.tuna.tsinghua.edu.cn/epel/9" epel
+fresh rocky; more_env
+EPEL_MIRROR="ftp.example" expect "镜像地址写法不对" 1 "要写成 http(s)://" epel
 
 echo "== 工具组 =="
 fresh ubuntu
