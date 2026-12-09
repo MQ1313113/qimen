@@ -148,8 +148,8 @@ label = "管理员密码"
 group = "账号"
 type = "password"
 generate = "password:24"
-pattern = "[A-Za-z0-9_@+.:-]{8,}"
-hint = "至少 8 位，只能含字母、数字和 _ @ + . : -。集群建好后在这里改不会生效"
+pattern = "[A-Za-z0-9_@+.:-]{6,}"
+hint = "留空会自动生成。自己填的话至少 6 位，只能含字母、数字和 _ @ + . : -。集群建好后在这里改不会生效"
 
 [[param]]
 key = "APP_USER"
@@ -167,8 +167,8 @@ label = "业务账号密码"
 group = "账号"
 type = "password"
 generate = "password:24"
-pattern = "[A-Za-z0-9_@+.:-]{8,}"
-hint = "至少 8 位，只能含字母、数字和 _ @ + . : -。集群建好后在这里改不会生效"
+pattern = "[A-Za-z0-9_@+.:-]{6,}"
+hint = "留空会自动生成。自己填的话至少 6 位，只能含字母、数字和 _ @ + . : -。集群建好后在这里改不会生效"
 
 [[param]]
 key = "UI_USER"
@@ -185,8 +185,8 @@ label = "管理界面密码"
 group = "账号"
 type = "password"
 generate = "password:24"
-pattern = "[A-Za-z0-9_@+.:-]{8,}"
-hint = "至少 8 位，只能含字母、数字和 _ @ + . : -"
+pattern = "[A-Za-z0-9_@+.:-]{6,}"
+hint = "留空会自动生成。自己填的话至少 6 位，只能含字母、数字和 _ @ + . : -"
 
 [[param]]
 key = "BROKER_PORT"

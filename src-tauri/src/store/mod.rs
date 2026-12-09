@@ -3,7 +3,7 @@
 pub mod deploy;
 mod migrations;
 
-pub use deploy::{Deployment, DeploymentInput};
+pub use deploy::{DeployProject, Deployment, DeploymentInput};
 
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -136,13 +136,24 @@ impl Store {
         Ok(())
     }
 
-    /// 删除分组：其中的连接和子分组上移到父分组，不会删除任何连接。
+    /// 删除分组。**里面还有连接（包括子分组里的）就不许删**——先把连接移走或删掉；
+    /// 只剩空的子分组时，子分组上移到父分组（不会删任何连接）。
     pub fn delete_group(&mut self, id: &str) -> AppResult<()> {
-        let parent: Option<String> = self
+        let (name, parent): (String, Option<String>) = self
             .db
-            .query_row("SELECT parent_id FROM groups WHERE id = ?1", [id], |r| r.get(0))
+            .query_row("SELECT name, parent_id FROM groups WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))
             .optional()?
             .ok_or_else(|| AppError::NotFound(format!("分组 {id}")))?;
+        // 整棵子树里的连接数（用户 2026-12-08 定的规矩：有连接就不让删）
+        let inside: i64 = self.db.query_row(
+            "WITH RECURSIVE sub(id) AS (SELECT ?1 UNION ALL SELECT g.id FROM groups g JOIN sub ON g.parent_id = sub.id)
+             SELECT COUNT(*) FROM connections WHERE group_id IN (SELECT id FROM sub)",
+            [&id],
+            |r| r.get(0),
+        )?;
+        if inside > 0 {
+            return Err(AppError::Invalid(format!("分组「{name}」里还有 {inside} 个连接（包括子分组里的），先把它们移走或删掉，再删分组")));
+        }
         let tx = self.db.transaction()?;
         tx.execute("UPDATE connections SET group_id = ?2 WHERE group_id = ?1", params![id, parent])?;
         tx.execute("UPDATE groups SET parent_id = ?2 WHERE parent_id = ?1", params![id, parent])?;
@@ -613,7 +624,7 @@ mod tests {
     }
 
     #[test]
-    fn delete_group_keeps_connections() {
+    fn delete_group_is_refused_while_it_still_has_connections() {
         let mut s = Store::open_in_memory().unwrap();
         let parent = s.create_group("A", None).unwrap();
         let child = s.create_group("B", Some(&parent.id)).unwrap();
@@ -621,8 +632,14 @@ mod tests {
         i.group_id = Some(child.id.clone());
         let c = s.create_connection(&i).unwrap();
 
+        // 有连接（包括子分组里的）：上级也不许删
+        let e = s.delete_group(&child.id).unwrap_err().to_string();
+        assert!(e.contains("还有 1 个连接"), "{e}");
+        let e = s.delete_group(&parent.id).unwrap_err().to_string();
+        assert!(e.contains("还有 1 个连接"), "{e}");
+        // 把连接挪出来之后就能删；空的子分组上移到父分组，不会被删
+        s.move_connection(&c.id, None).unwrap();
         s.delete_group(&child.id).unwrap();
-        assert_eq!(s.get_connection(&c.id).unwrap().group_id, Some(parent.id.clone()));
         s.delete_group(&parent.id).unwrap();
         assert_eq!(s.get_connection(&c.id).unwrap().group_id, None);
     }

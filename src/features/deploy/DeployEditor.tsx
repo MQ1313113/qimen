@@ -2,7 +2,7 @@
 import { Plus, Trash2 } from "lucide-react";
 import { useMemo, useState } from "react";
 
-import { Button, Checkbox, Field, FileInput, Modal, Select, TextInput } from "../../components/ui";
+import { Button, Checkbox, Field, FileInput, FormError, Modal, Select, TextInput } from "../../components/ui";
 import { errorMessage, type DeployNode, type DeployPack, type DeployPackEntry, type DeployParam, type Deployment } from "../../lib/ipc";
 import { useConnections } from "../../stores/connections";
 import { useDeploy } from "../../stores/deploy";
@@ -68,19 +68,24 @@ export function ParamInput({ param, value, onChange, saved }: { param: DeployPar
   }
 }
 
-export function DeployEditor({ editing, packs, onClose, onSaved }: { editing: Deployment | null; packs: DeployPackEntry[]; onClose: () => void; onSaved: (d: Deployment) => void }) {
+export function DeployEditor({ editing, packs, defaultProject, onClose, onSaved }: { editing: Deployment | null; packs: DeployPackEntry[]; defaultProject: string; onClose: () => void; onSaved: (d: Deployment) => void }) {
   const usable = useMemo(() => packs.filter((e) => e.pack), [packs]);
   const connections = useConnections((s) => s.connections);
   const save = useDeploy((s) => s.save);
+  const deployments = useDeploy((s) => s.deployments);
 
   const [packId, setPackId] = useState(editing?.packId ?? usable[0]?.id ?? "");
   const pack = usable.find((e) => e.id === packId)?.pack ?? null;
   const [name, setName] = useState(editing?.name ?? "");
+  const projects = [...new Set([defaultProject, ...deployments.map((x) => x.project)])].filter(Boolean).sort((a, b) => a.localeCompare(b, "zh"));
   const [prod, setProd] = useState(editing?.prod ?? false);
   const [layoutId, setLayoutId] = useState(editing?.layout ?? defaultLayout(pack));
   const layout = pack?.layouts.find((l) => l.id === layoutId) ?? null;
   // 单节点 / 单机集群：只挑一台服务器，角色和字段照包里的预设来
   const preset = layout && layout.nodes.length > 0 ? layout.nodes[0] : null;
+  // 命令自己用的设置（清单里命令的 uses）在点命令时填，不在这个表单里出现；值照样跟着部署保存
+  const perCommand = new Set(pack?.commands.flatMap((c) => c.uses ?? []) ?? []);
+  const [project, setProject] = useState(editing?.project || defaultProject || "默认");
   const [params, setParams] = useState<Record<string, string>>(() => (pack ? initialParams(pack, editing?.params ?? {}) : {}));
   const [secrets, setSecrets] = useState<Record<string, string>>({});
   const [nodes, setNodes] = useState<DeployNode[]>(editing?.nodes ?? []);
@@ -127,7 +132,7 @@ export function DeployEditor({ editing, packs, onClose, onSaved }: { editing: De
       const typed = Object.fromEntries(Object.entries(secrets).filter(([, v]) => v));
       // 这种部署方式下固定的参数不送（后端以包里写的为准）
       const open = Object.fromEntries(Object.entries(params).filter(([k]) => !(layout && k in layout.params)));
-      onSaved(await save(editing?.id ?? null, { name, packId, params: open, nodes: cleaned, prod, layout: layoutId }, typed));
+      onSaved(await save(editing?.id ?? null, { name, project, packId, params: open, nodes: cleaned, prod, layout: layoutId }, typed));
     } catch (err) {
       setError(errorMessage(err));
     } finally {
@@ -144,20 +149,24 @@ export function DeployEditor({ editing, packs, onClose, onSaved }: { editing: De
       footer={
         <>
           <Button onClick={onClose}>取消</Button>
-          <Button variant="primary" type="submit" form="deploy-form" disabled={busy || !pack || !name.trim()}>
+          <Button variant="primary" type="submit" form="deploy-form" disabled={busy || !pack}>
             保存
           </Button>
         </>
       }
     >
       <form id="deploy-form" onSubmit={submit} className="text-[12px]" data-deploy-editor>
-        {error && (
-          <div className="mb-3 rounded bg-red-500/10 px-2 py-1.5 whitespace-pre-wrap text-danger" role="alert">
-            {error}
-          </div>
-        )}
-        <Field label="名称">
-          <TextInput autoFocus aria-label="部署名称" value={name} placeholder="例如：订单库 ClickHouse 集群" onChange={(e) => setName(e.target.value)} />
+        {error && <FormError>{error}</FormError>}
+        <Field label="项目" hint="左侧列表按项目分组。可以填新的项目名，也可以选现有的（同一个项目里可以放很多套部署）">
+          <TextInput aria-label="项目" list="deploy-projects" value={project} placeholder="例如：生产、测试、本地" onChange={(e) => setProject(e.target.value)} />
+          <datalist id="deploy-projects">
+            {projects.map((x) => (
+              <option key={x} value={x} />
+            ))}
+          </datalist>
+        </Field>
+        <Field label="名称" hint="不用自己起：留空就按部署类型（部署包的名称）来；同一个项目里重名会自动加编号">
+          <TextInput autoFocus aria-label="部署名称" value={name} placeholder={pack ? `留空 = ${pack.meta.name}` : "留空 = 按部署类型起名"} onChange={(e) => setName(e.target.value)} />
         </Field>
         <Field label="部署包" hint={editing ? "已有的部署不能换包" : pack?.meta.description || undefined}>
           <Select value={packId} onChange={choosePack} disabled={!!editing} options={usable.map((e) => ({ value: e.id, label: `${e.pack!.meta.name}（${e.pack!.meta.version}）` }))} />
@@ -329,7 +338,12 @@ export function DeployEditor({ editing, packs, onClose, onSaved }: { editing: De
                 「{layout.label}」下这几项由 Qimen 定好，不用填：{Object.keys(layout.params).map((k) => pack.params.find((p) => p.key === k)?.label ?? k).join("、")}
               </div>
             )}
-            {grouped(pack.params.filter((p) => !(layout && p.key in layout.params) && (p.layouts.length === 0 || p.layouts.includes(layoutId)))).map(({ group, items }) => (
+            {perCommand.size > 0 && (
+              <div className="mt-3 text-[11px] text-muted" data-per-command-note>
+                各条命令自己的设置（共 {perCommand.size} 项）不在这里：点那条命令时会摆出来让你填，填过的会记住。
+              </div>
+            )}
+            {grouped(pack.params.filter((p) => !perCommand.has(p.key) && !(layout && p.key in layout.params) && (p.layouts.length === 0 || p.layouts.includes(layoutId)))).map(({ group, items }) => (
               <section key={group}>
                 <h3 className="mt-4 mb-2 font-semibold">{group}</h3>
                 <div className="grid grid-cols-2 gap-x-6">

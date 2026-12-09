@@ -138,7 +138,7 @@ expect "启用 VIP 没填网卡" 1 "必须填写「VIP 网卡」" with VIP=10.0.
 expect "启用 VIP、两台入口、填了网卡" 0 "VIP 10.0.0.100" with VIP=10.0.0.100 VIP_IFACE=eth0 'run remote/check-inventory.sh'
 expect "内存告警阈值超范围" 1 "需为 20～80" with MEM_WATERMARK=95 'run remote/check-inventory.sh'
 expect "vhost 里有空格" 1 "不能包含引号或空格" with 'APP_VHOST=my vhost' 'run remote/check-inventory.sh'
-expect "节点间 Cookie 太短" 1 "ERLANG_COOKIE 至少 8 位" with ERLANG_COOKIE=short 'run remote/check-inventory.sh'
+expect "节点间 Cookie 太短" 1 "ERLANG_COOKIE 至少 6 位" with ERLANG_COOKIE=short 'run remote/check-inventory.sh'
 
 echo "== 探测的三种结果 =="
 base_env

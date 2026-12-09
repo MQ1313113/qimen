@@ -31,6 +31,9 @@ pub struct DeployNode {
 #[serde(rename_all = "camelCase")]
 pub struct DeploymentInput {
     pub name: String,
+    /// 项目：部署列表按它分组；同一个项目里的名字要唯一
+    #[serde(default = "default_project")]
+    pub project: String,
     pub pack_id: String,
     /// 非密码类参数。密码类的走 `set_deploy_secret`，不放这里
     #[serde(default)]
@@ -44,6 +47,22 @@ pub struct DeploymentInput {
     pub layout: String,
 }
 
+pub fn default_project() -> String {
+    "默认".into()
+}
+
+/// 部署的项目（左侧列表按它分组；和连接的分组一样能新建、改名、删除、排序）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeployProject {
+    pub id: String,
+    pub name: String,
+    /// 上级项目（子项目）；None = 顶层
+    #[serde(default)]
+    pub parent_id: Option<String>,
+    pub sort: i64,
+}
+
 pub fn default_layout() -> String {
     "cluster".into()
 }
@@ -53,6 +72,7 @@ pub fn default_layout() -> String {
 pub struct Deployment {
     pub id: String,
     pub name: String,
+    pub project: String,
     pub pack_id: String,
     pub params: BTreeMap<String, String>,
     pub nodes: Vec<DeployNode>,
@@ -74,22 +94,23 @@ fn bad_json(what: &str) -> AppError {
 }
 
 /// 表里的一行（JSON 还没解析）
-type Row = (String, String, String, String, String, bool, i64, i64, String);
-const COLUMNS: &str = "id, name, pack_id, params_json, nodes_json, prod, created_at, updated_at, layout";
+type Row = (String, String, String, String, String, String, bool, i64, i64, String);
+const COLUMNS: &str = "id, name, project, pack_id, params_json, nodes_json, prod, created_at, updated_at, layout";
 
 fn read_row(r: &rusqlite::Row) -> rusqlite::Result<Row> {
-    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?))
+    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?))
 }
 
 impl Store {
     fn deployment_from_row(&self, row: Row) -> AppResult<Deployment> {
-        let (id, name, pack_id, params, nodes, prod, created_at, updated_at, layout) = row;
+        let (id, name, project, pack_id, params, nodes, prod, created_at, updated_at, layout) = row;
         let secret_keys = self.deploy_secret_keys(&id)?;
         Ok(Deployment {
             params: serde_json::from_str(&params).map_err(|_| bad_json("参数"))?,
             nodes: serde_json::from_str(&nodes).map_err(|_| bad_json("节点清单"))?,
             id,
             name,
+            project,
             pack_id,
             prod,
             layout,
@@ -120,10 +141,21 @@ impl Store {
         if name.is_empty() {
             return Err(AppError::Invalid("部署名称不能为空".into()));
         }
-        let clash: Option<String> = self.db.query_row("SELECT id FROM deployments WHERE name = ?1", [name], |r| r.get(0)).optional()?;
-        if clash.as_deref().is_some_and(|c| Some(c) != id) {
-            return Err(AppError::Invalid(format!("已经有一个叫「{name}」的部署")));
+        let project = input.project.trim();
+        let project = if project.is_empty() { default_project() } else { project.to_string() };
+        // 同一个项目里重名：不报错，自动加编号（用户要的是「按部署类型起名、不用手动输入」）
+        let taken = |name: &str| -> AppResult<bool> {
+            let other: Option<String> = self.db.query_row("SELECT id FROM deployments WHERE name = ?1 AND project = ?2", params![name, project], |r| r.get(0)).optional()?;
+            Ok(other.is_some_and(|o| Some(o.as_str()) != id))
+        };
+        let base = name.to_string();
+        let mut name = base.clone();
+        let mut n = 1;
+        while taken(&name)? {
+            n += 1;
+            name = format!("{base} {n}");
         }
+        self.ensure_deploy_project(&project)?;
         let params = serde_json::to_string(&input.params).map_err(|e| AppError::Internal(e.to_string()))?;
         let nodes = serde_json::to_string(&input.nodes).map_err(|e| AppError::Internal(e.to_string()))?;
         let now = now_ms();
@@ -137,16 +169,16 @@ impl Store {
                     return Err(AppError::Invalid("已有的部署不能改部署方式（单节点 / 单机集群 / 多机集群），请新建一个部署".into()));
                 }
                 self.db.execute(
-                    "UPDATE deployments SET name = ?2, params_json = ?3, nodes_json = ?4, prod = ?5, updated_at = ?6 WHERE id = ?1",
-                    params![id, name, params, nodes, input.prod, now],
+                    "UPDATE deployments SET name = ?2, project = ?7, params_json = ?3, nodes_json = ?4, prod = ?5, updated_at = ?6 WHERE id = ?1",
+                    params![id, name, params, nodes, input.prod, now, project],
                 )?;
                 id.to_string()
             }
             None => {
                 let id = new_id();
                 self.db.execute(
-                    "INSERT INTO deployments (id, name, pack_id, params_json, nodes_json, prod, created_at, updated_at, layout) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?8)",
-                    params![id, name, input.pack_id, params, nodes, input.prod, now, input.layout],
+                    "INSERT INTO deployments (id, name, project, pack_id, params_json, nodes_json, prod, created_at, updated_at, layout) VALUES (?1, ?2, ?9, ?3, ?4, ?5, ?6, ?7, ?7, ?8)",
+                    params![id, name, input.pack_id, params, nodes, input.prod, now, input.layout, project],
                 )?;
                 id
             }
@@ -161,8 +193,10 @@ impl Store {
         if base.is_empty() || id.trim().is_empty() {
             return Err(AppError::Invalid("备份里有一个没有名字或没有 ID 的部署".into()));
         }
+        let project = input.project.trim();
+        let project = if project.is_empty() { default_project() } else { project.to_string() };
         let taken = |name: &str| -> AppResult<bool> {
-            let other: Option<String> = self.db.query_row("SELECT id FROM deployments WHERE name = ?1", [name], |r| r.get(0)).optional()?;
+            let other: Option<String> = self.db.query_row("SELECT id FROM deployments WHERE name = ?1 AND project = ?2", params![name, project], |r| r.get(0)).optional()?;
             Ok(other.is_some_and(|o| o != id))
         };
         let mut name = base.to_string();
@@ -174,11 +208,116 @@ impl Store {
         let params = serde_json::to_string(&input.params).map_err(|e| AppError::Internal(e.to_string()))?;
         let nodes = serde_json::to_string(&input.nodes).map_err(|e| AppError::Internal(e.to_string()))?;
         self.db.execute(
-            "INSERT INTO deployments (id, name, pack_id, params_json, nodes_json, prod, created_at, updated_at, layout) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-             ON CONFLICT (id) DO UPDATE SET name = excluded.name, pack_id = excluded.pack_id, params_json = excluded.params_json, nodes_json = excluded.nodes_json, prod = excluded.prod, updated_at = excluded.updated_at, layout = excluded.layout",
-            params![id, name, input.pack_id, params, nodes, input.prod, created_at, updated_at, input.layout],
+            "INSERT INTO deployments (id, name, project, pack_id, params_json, nodes_json, prod, created_at, updated_at, layout) VALUES (?1, ?2, ?10, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT (id) DO UPDATE SET name = excluded.name, project = excluded.project, pack_id = excluded.pack_id, params_json = excluded.params_json, nodes_json = excluded.nodes_json, prod = excluded.prod, updated_at = excluded.updated_at, layout = excluded.layout",
+            params![id, name, input.pack_id, params, nodes, input.prod, created_at, updated_at, input.layout, project],
         )?;
         Ok(name)
+    }
+
+    // ---------- 部署的项目 ----------
+
+    /// 全部项目（平的，按 sort、名字排）；父子的先后由界面按 parentId 拼
+    pub fn list_deploy_projects(&self) -> AppResult<Vec<DeployProject>> {
+        let mut stmt = self.db.prepare("SELECT id, name, parent_id, sort FROM deploy_projects ORDER BY sort, name")?;
+        let v = stmt.query_map([], |r| Ok(DeployProject { id: r.get(0)?, name: r.get(1)?, parent_id: r.get(2)?, sort: r.get(3)? }))?.collect::<Result<Vec<_>, _>>()?;
+        Ok(v)
+    }
+
+    /// 新建一个项目（`parent` 给了就是它的子项目）；同名的不重复建，直接返回现有的
+    pub fn create_deploy_project(&self, name: &str, parent: Option<&str>) -> AppResult<DeployProject> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(AppError::Invalid("项目名称不能为空".into()));
+        }
+        if let Some(p) = self.db.query_row("SELECT id, name, parent_id, sort FROM deploy_projects WHERE name = ?1", [name], |r| Ok(DeployProject { id: r.get(0)?, name: r.get(1)?, parent_id: r.get(2)?, sort: r.get(3)? })).optional()? {
+            return Ok(p);
+        }
+        if let Some(p) = parent {
+            let exists: bool = self.db.query_row("SELECT EXISTS(SELECT 1 FROM deploy_projects WHERE id = ?1)", [p], |r| r.get(0))?;
+            if !exists {
+                return Err(AppError::NotFound(format!("上级项目 {p}")));
+            }
+        }
+        let sort: i64 = self.db.query_row("SELECT COALESCE(MAX(sort), -1) + 1 FROM deploy_projects WHERE parent_id IS ?1", [parent], |r| r.get(0))?;
+        let p = DeployProject { id: new_id(), name: name.into(), parent_id: parent.map(Into::into), sort };
+        self.db.execute("INSERT INTO deploy_projects (id, name, parent_id, sort) VALUES (?1, ?2, ?3, ?4)", params![p.id, p.name, p.parent_id, p.sort])?;
+        Ok(p)
+    }
+
+    /// 改名：里面的部署跟着改（它们存的是项目名）
+    pub fn rename_deploy_project(&self, id: &str, name: &str) -> AppResult<()> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(AppError::Invalid("项目名称不能为空".into()));
+        }
+        let old: String = self.db.query_row("SELECT name FROM deploy_projects WHERE id = ?1", [id], |r| r.get(0)).optional()?.ok_or_else(|| AppError::NotFound(format!("项目 {id}")))?;
+        if old == name {
+            return Ok(());
+        }
+        if self.db.query_row("SELECT EXISTS(SELECT 1 FROM deploy_projects WHERE name = ?1)", [name], |r| r.get::<_, bool>(0))? {
+            return Err(AppError::Invalid(format!("已经有一个叫「{name}」的项目")));
+        }
+        let tx = self.db.unchecked_transaction()?;
+        tx.execute("UPDATE deploy_projects SET name = ?2 WHERE id = ?1", params![id, name])?;
+        tx.execute("UPDATE deployments SET project = ?2 WHERE project = ?1", params![old, name])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// 删除项目。**里面还有部署（包括子项目里的）就不许删**——先把部署移走或删掉；
+    /// 只剩空的子项目时，子项目上移到它的上级（用户 2026-12-08 定的规矩，和连接的分组一样）
+    pub fn delete_deploy_project(&mut self, id: &str) -> AppResult<()> {
+        let (old, parent): (String, Option<String>) = self
+            .db
+            .query_row("SELECT name, parent_id FROM deploy_projects WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?
+            .ok_or_else(|| AppError::NotFound(format!("项目 {id}")))?;
+        if old == default_project() && parent.is_none() {
+            return Err(AppError::Invalid("「默认」项目不能删除".into()));
+        }
+        // 整棵子树（含子项目）里的部署数：有部署就不让删
+        let inside: i64 = self.db.query_row(
+            "WITH RECURSIVE sub(id, name) AS (SELECT id, name FROM deploy_projects WHERE id = ?1 UNION ALL SELECT p.id, p.name FROM deploy_projects p JOIN sub ON p.parent_id = sub.id)
+             SELECT COUNT(*) FROM deployments WHERE project IN (SELECT name FROM sub)",
+            [id],
+            |r| r.get(0),
+        )?;
+        if inside > 0 {
+            return Err(AppError::Invalid(format!("项目「{old}」里还有 {inside} 个部署（包括子项目里的），先把它们移走或删掉，再删项目")));
+        }
+        let tx = self.db.transaction()?;
+        // 空项目：子项目挂到上级（没有上级就到顶层）
+        tx.execute("UPDATE deploy_projects SET parent_id = ?2 WHERE parent_id = ?1", params![id, parent])?;
+        tx.execute("DELETE FROM deploy_projects WHERE id = ?1", [id])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// 在**同一级**里往上 / 往下挪一位（整串重新编号，sort 有重复也换得开）
+    pub fn move_deploy_project(&self, id: &str, up: bool) -> AppResult<()> {
+        let all = self.list_deploy_projects()?;
+        let parent = all.iter().find(|p| p.id == id).ok_or_else(|| AppError::NotFound(format!("项目 {id}")))?.parent_id.clone();
+        let mut siblings: Vec<DeployProject> = all.into_iter().filter(|p| p.parent_id == parent).collect();
+        let i = siblings.iter().position(|p| p.id == id).ok_or_else(|| AppError::NotFound(format!("项目 {id}")))?;
+        let j = if up { i.checked_sub(1) } else { (i + 1 < siblings.len()).then_some(i + 1) };
+        let Some(j) = j else { return Ok(()) };
+        siblings.swap(i, j);
+        let tx = self.db.unchecked_transaction()?;
+        for (k, p) in siblings.iter().enumerate() {
+            tx.execute("UPDATE deploy_projects SET sort = ?2 WHERE id = ?1", params![p.id, k as i64])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// 保存部署时确保它的项目在表里（填了新项目名就自动建一个）
+    pub fn ensure_deploy_project(&self, name: &str) -> AppResult<()> {
+        let exists: bool = self.db.query_row("SELECT EXISTS(SELECT 1 FROM deploy_projects WHERE name = ?1)", [name], |r| r.get(0))?;
+        if !exists {
+            self.create_deploy_project(name, None)?;
+        }
+        Ok(())
     }
 
     /// 清掉一个部署保存的全部密码（从备份覆盖时先清，结果才和备份一致）
@@ -230,6 +369,7 @@ mod tests {
     fn input(name: &str) -> DeploymentInput {
         DeploymentInput {
             name: name.into(),
+            project: "默认".into(),
             pack_id: "clickhouse".into(),
             params: [("BASE_DIR".to_string(), "/opt/ch".to_string())].into(),
             nodes: vec![DeployNode { conn_id: "c1".into(), address: Some("10.0.0.11".into()), roles: vec!["ch".into(), "keeper".into()], fields: [("shard".to_string(), "1".to_string())].into() }],
@@ -256,9 +396,17 @@ mod tests {
         assert_eq!(d2.params["VIP"], "10.0.0.100");
         // 自己保存成自己的名字不算重名
         store.save_deployment(Some(&d.id), &next).unwrap();
+        // 同一个项目里重名：自动加编号，不报错
         let other = store.save_deployment(None, &input("另一个")).unwrap();
-        let e = store.save_deployment(Some(&other.id), &next).unwrap_err().to_string();
-        assert!(e.contains("已经有一个叫「订单集群-新」的部署"), "{e}");
+        let renamed = store.save_deployment(Some(&other.id), &next).unwrap();
+        assert_eq!(renamed.name, "订单集群-新 2");
+        // 不同项目可以同名
+        let mut p2 = input("订单集群-新");
+        p2.project = "项目二".into();
+        let in_p2 = store.save_deployment(None, &p2).unwrap();
+        assert_eq!((in_p2.name.as_str(), in_p2.project.as_str()), ("订单集群-新", "项目二"));
+        store.delete_deployment(&in_p2.id).unwrap();
+        // 名字不能是空的（空着按部署类型起名是上层的事）
         assert!(store.save_deployment(None, &input("  ")).is_err());
         let mut swapped = next.clone();
         swapped.pack_id = "redis".into();
@@ -277,8 +425,76 @@ mod tests {
         store.delete_deployment(&one.id).unwrap();
 
         let names: Vec<String> = store.list_deployments().unwrap().into_iter().map(|d| d.name).collect();
-        assert_eq!(names, ["另一个", "订单集群-新"]);
+        // 按项目、再按名字排（「另一个」在重名那次被改成了「订单集群-新 2」）
+        assert_eq!(names, ["订单集群-新", "订单集群-新 2"]);
         assert!(store.get_deployment("nope").is_err());
+    }
+
+    #[test]
+    fn projects_can_be_created_renamed_deleted_and_reordered() {
+        let mut store = Store::open_in_memory().unwrap();
+        // 空库里一个项目都没有；保存部署时自动建
+        assert!(store.list_deploy_projects().unwrap().is_empty());
+        let d = store.save_deployment(None, &input("甲")).unwrap();
+        assert_eq!(d.project, "默认");
+        assert_eq!(store.list_deploy_projects().unwrap().iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["默认"]);
+        // 新建：按先后排；同名的直接返回现有的
+        let ops = store.create_deploy_project("运维", None).unwrap();
+        let same = store.create_deploy_project(" 运维 ", None).unwrap();
+        assert_eq!(ops.id, same.id);
+        let backup = store.create_deploy_project("备份", None).unwrap();
+        // 顶层项目的先后（子项目挂在上级下面，不在这个列表里）
+        let order = |s: &Store| s.list_deploy_projects().unwrap().into_iter().filter(|p| p.parent_id.is_none()).map(|p| p.name).collect::<Vec<_>>();
+        assert_eq!(order(&store), ["默认", "运维", "备份"]);
+        assert!(store.create_deploy_project("  ", None).is_err());
+        // 上移下移：到头了不动
+        store.move_deploy_project(&backup.id, true).unwrap();
+        assert_eq!(order(&store), ["默认", "备份", "运维"]);
+        store.move_deploy_project(&backup.id, true).unwrap();
+        store.move_deploy_project(&backup.id, true).unwrap();
+        assert_eq!(order(&store), ["备份", "默认", "运维"]);
+        store.move_deploy_project(&backup.id, false).unwrap();
+        assert_eq!(order(&store), ["默认", "备份", "运维"]);
+        // 改名：里面的部署跟着改；重名拒绝
+        let mut moved = input("乙");
+        moved.project = "备份".into();
+        let b = store.save_deployment(None, &moved).unwrap();
+        store.rename_deploy_project(&backup.id, "冷备").unwrap();
+        assert_eq!(store.get_deployment(&b.id).unwrap().project, "冷备");
+        assert!(store.rename_deploy_project(&backup.id, "运维").unwrap_err().to_string().contains("已经有一个叫「运维」的项目"));
+        // 删除：里面有部署就不许删（先把部署移走或删掉）；「默认」不能删
+        let e = store.delete_deploy_project(&backup.id).unwrap_err().to_string();
+        assert!(e.contains("还有 1 个部署"), "{e}");
+        store.delete_deployment(&b.id).unwrap();
+        store.delete_deploy_project(&backup.id).unwrap();
+        assert_eq!(order(&store), ["默认", "运维"]);
+        let keep = store.list_deploy_projects().unwrap().into_iter().find(|p| p.name == "默认").unwrap();
+        assert!(store.delete_deploy_project(&keep.id).unwrap_err().to_string().contains("不能删除"));
+        // 子项目：挂在上级下面；同级里上移下移；删掉时子项目和部署都挪到上级
+        let sub1 = store.create_deploy_project("子一", Some(&ops.id)).unwrap();
+        let sub2 = store.create_deploy_project("子二", Some(&ops.id)).unwrap();
+        assert_eq!((sub1.parent_id.as_deref(), sub2.parent_id.as_deref()), (Some(ops.id.as_str()), Some(ops.id.as_str())));
+        assert!(store.create_deploy_project("孤儿", Some("nope")).is_err());
+        store.move_deploy_project(&sub2.id, true).unwrap();
+        let sibs: Vec<String> = store.list_deploy_projects().unwrap().into_iter().filter(|p| p.parent_id.as_deref() == Some(ops.id.as_str())).map(|p| p.name).collect();
+        assert_eq!(sibs, ["子二", "子一"]);
+        let mut in_sub = input("子项目里的");
+        in_sub.project = "子二".into();
+        let sd = store.save_deployment(None, &in_sub).unwrap();
+        let mut in_parent = input("上级里的");
+        in_parent.project = "运维".into();
+        let pd = store.save_deployment(None, &in_parent).unwrap();
+        // 里面有部署（包括子项目里的）：不许删
+        let e = store.delete_deploy_project(&ops.id).unwrap_err().to_string();
+        assert!(e.contains("还有 2 个部署"), "{e}");
+        let e = store.delete_deploy_project(&sub2.id).unwrap_err().to_string();
+        assert!(e.contains("还有 1 个部署"), "{e}");
+        // 把部署删掉之后就能删；空的子项目挂到上级（没有上级就到顶层）
+        store.delete_deployment(&sd.id).unwrap();
+        store.delete_deployment(&pd.id).unwrap();
+        store.delete_deploy_project(&ops.id).unwrap();
+        let sub2_now = store.list_deploy_projects().unwrap().into_iter().find(|p| p.id == sub2.id).unwrap();
+        assert_eq!(sub2_now.parent_id, None);
     }
 
     #[test]

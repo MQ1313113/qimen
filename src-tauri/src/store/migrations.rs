@@ -99,6 +99,50 @@ const MIGRATIONS: &[&str] = &[
     r#"
     ALTER TABLE deployments ADD COLUMN layout TEXT NOT NULL DEFAULT 'cluster';
     "#,
+    // v7：部署按项目分组。同一个项目里的名字要唯一，不同项目可以同名。
+    // 原来的表上 name 是全局唯一的，SQLite 改不了约束，只能重建；secrets 用外键指着它，
+    // 事务里 PRAGMA foreign_keys 改不了，所以用 defer_foreign_keys 把检查推迟到提交时（那时新表已经在了）
+    r#"
+    PRAGMA defer_foreign_keys = ON;
+    CREATE TABLE deployments_v7 (
+        id          TEXT PRIMARY KEY,
+        name        TEXT NOT NULL,
+        project     TEXT NOT NULL DEFAULT '默认',
+        pack_id     TEXT NOT NULL,
+        params_json TEXT NOT NULL DEFAULT '{}',
+        nodes_json  TEXT NOT NULL DEFAULT '[]',
+        prod        INTEGER NOT NULL DEFAULT 0,
+        created_at  INTEGER NOT NULL,
+        updated_at  INTEGER NOT NULL,
+        layout      TEXT NOT NULL DEFAULT 'cluster',
+        UNIQUE (project, name)
+    );
+    INSERT INTO deployments_v7 (id, name, project, pack_id, params_json, nodes_json, prod, created_at, updated_at, layout)
+        SELECT id, name, '默认', pack_id, params_json, nodes_json, prod, created_at, updated_at, layout FROM deployments;
+    -- 外键是 ON DELETE CASCADE：DROP 会把保存的密码一起级联删掉，先拷一份
+    CREATE TABLE deployment_secrets_v7 AS SELECT deploy_id, key, nonce, ciphertext FROM deployment_secrets;
+    DROP TABLE deployments;
+    ALTER TABLE deployments_v7 RENAME TO deployments;
+    INSERT INTO deployment_secrets (deploy_id, key, nonce, ciphertext) SELECT deploy_id, key, nonce, ciphertext FROM deployment_secrets_v7;
+    DROP TABLE deployment_secrets_v7;
+    "#,
+    // v8：部署的项目变成真表（和连接的分组一样）：新建、改名、删除、排序。
+    // 已有的部署里出现过的项目搬进来，「默认」排第一个
+    r#"
+    CREATE TABLE deploy_projects (
+        id   TEXT PRIMARY KEY,
+        name TEXT NOT NULL UNIQUE,
+        sort INTEGER NOT NULL DEFAULT 0
+    );
+    INSERT INTO deploy_projects (id, name, sort)
+        SELECT 'p-' || lower(hex(randomblob(8))), project,
+               row_number() OVER (ORDER BY CASE WHEN project = '默认' THEN 0 ELSE 1 END, project) - 1
+        FROM (SELECT DISTINCT project FROM deployments);
+    "#,
+    // v9：项目可以嵌套（子项目），和连接的分组一样
+    r#"
+    ALTER TABLE deploy_projects ADD COLUMN parent_id TEXT REFERENCES deploy_projects(id) ON DELETE SET NULL;
+    "#,
 ];
 
 pub const LATEST: i64 = MIGRATIONS.len() as i64;
@@ -161,5 +205,52 @@ mod tests {
         // 再跑一次什么都不做
         run(&mut db, Some(&path)).unwrap();
         assert_eq!(current_version(&db).unwrap(), LATEST);
+    }
+
+    /// v7 → v8：项目变成一张表，从已有部署里的项目名搬过来（「默认」排第一个）
+    #[test]
+    fn upgrades_to_deploy_projects_table() {
+        let mut db = Connection::open_in_memory().unwrap();
+        for (i, sql) in MIGRATIONS.iter().enumerate().take(7) {
+            db.execute_batch(sql).unwrap();
+            db.pragma_update(None, "user_version", (i + 1) as i64).unwrap();
+        }
+        db.execute("INSERT INTO deployments (id, name, project, pack_id, created_at, updated_at, layout) VALUES ('d1', 'a', '运维', 'clickhouse', 1, 1, 'single')", []).unwrap();
+        db.execute("INSERT INTO deployments (id, name, project, pack_id, created_at, updated_at, layout) VALUES ('d2', 'b', '默认', 'clickhouse', 1, 1, 'single')", []).unwrap();
+        db.execute("INSERT INTO deployments (id, name, project, pack_id, created_at, updated_at, layout) VALUES ('d3', 'c', '运维', 'clickhouse', 1, 1, 'single')", []).unwrap();
+        run(&mut db, None).unwrap();
+        let mut stmt = db.prepare("SELECT name FROM deploy_projects ORDER BY sort").unwrap();
+        let names: Vec<String> = stmt.query_map([], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap();
+        assert_eq!(names, ["默认", "运维"]);
+    }
+
+    /// v6 → v7：部署加「项目」（老部署归到「默认」），密码表的外键跟着活下来，不同项目可以同名
+    #[test]
+    fn upgrades_deployments_to_projects_without_losing_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("qimen.db");
+        let mut db = Connection::open(&path).unwrap();
+        for (i, sql) in MIGRATIONS.iter().enumerate().take(6) {
+            db.execute_batch(sql).unwrap();
+            db.pragma_update(None, "user_version", (i + 1) as i64).unwrap();
+        }
+        db.pragma_update(None, "foreign_keys", true).unwrap();
+        db.execute("INSERT INTO deployments (id, name, pack_id, created_at, updated_at, layout) VALUES ('d1', '集群', 'clickhouse', 1, 1, 'single')", []).unwrap();
+        db.execute("INSERT INTO deployment_secrets (deploy_id, key, nonce, ciphertext) VALUES ('d1', 'P', x'00', x'11')", []).unwrap();
+
+        run(&mut db, Some(&path)).unwrap();
+        assert_eq!(current_version(&db).unwrap(), LATEST);
+        let (name, project, layout): (String, String, String) = db.query_row("SELECT name, project, layout FROM deployments WHERE id = 'd1'", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
+        assert_eq!((name.as_str(), project.as_str(), layout.as_str()), ("集群", "默认", "single"));
+        // 密码没丢，外键还指得对
+        let secret: i64 = db.query_row("SELECT COUNT(*) FROM deployment_secrets WHERE deploy_id = 'd1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(secret, 1);
+        // 同一个项目里不能同名，换一个项目可以
+        db.execute("INSERT INTO deployments (id, name, project, pack_id, created_at, updated_at, layout) VALUES ('d2', '集群', '项目二', 'clickhouse', 1, 1, 'single')", []).unwrap();
+        assert!(db.execute("INSERT INTO deployments (id, name, project, pack_id, created_at, updated_at, layout) VALUES ('d3', '集群', '默认', 'clickhouse', 1, 1, 'single')", []).is_err());
+        // 删掉父记录，密码跟着级联删（外键还是活的）
+        db.execute("DELETE FROM deployments WHERE id = 'd1'", []).unwrap();
+        let left: i64 = db.query_row("SELECT COUNT(*) FROM deployment_secrets WHERE deploy_id = 'd1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(left, 0);
     }
 }

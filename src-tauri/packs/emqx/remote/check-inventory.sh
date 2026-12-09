@@ -37,7 +37,7 @@ image_needs_license() {
   [ "$major" -gt 5 ] || { [ "$major" -eq 5 ] && [ "$minor" -ge 9 ]; }
 }
 check_secret() { # <给人看的名字> <值> [最短位数]
-  local name=$1 val=$2 min=${3:-8}
+  local name=$1 val=$2 min=${3:-6}
   [ -n "$val" ] || { bad "${name}不能为空"; return 0; }
   printf '%s' "$val" | grep -Eq '^[A-Za-z0-9_@#%+=.,-]+$' || bad "${name}只能包含字母数字和 _@#%+=.,-"
   [ ${#val} -ge "$min" ] || bad "${name}至少 ${min} 位"
@@ -117,8 +117,9 @@ if [ "$lcount" -eq 0 ] && ! is_yes "${DIRECT_LISTENER:-true}"; then
 fi
 
 # ---------- 凭据与 MQTT 账号 ----------
-check_secret "Dashboard 密码" "${DASHBOARD_PASSWORD:-}"
-check_secret "节点间认证 Cookie" "${ERLANG_COOKIE:-}" 16
+# Dashboard 的密码 EMQX 自己要求 8～64 位，不够它不认；别的几项 6 位起
+check_secret "Dashboard 密码" "${DASHBOARD_PASSWORD:-}" 8
+check_secret "节点间认证 Cookie" "${ERLANG_COOKIE:-}"
 check_secret "HAProxy 状态页密码" "${HAPROXY_STATS_PASSWORD:-}"
 for u in ${MQTT_USERS:-}; do
   name=${u%%:*}; pw=${u#*:}; pw=${pw%:super}

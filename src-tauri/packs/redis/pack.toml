@@ -183,8 +183,8 @@ label = "Redis 密码"
 group = "安全"
 type = "password"
 generate = "alnum:32"
-pattern = "[A-Za-z0-9_@#%+=.,:-]{12,}"
-hint = "至少 12 位，只能含字母、数字和 _@#%+=.,:-。集群建好后不要改"
+pattern = "[A-Za-z0-9_@#%+=.,:-]{6,}"
+hint = "留空会自动生成一个强密码。自己填的话至少 6 位，只能含字母、数字和 _@#%+=.,:-（别的符号写进配置文件会出问题）。集群建好后不要改"
 
 [[param]]
 key = "DISABLE_COMMANDS"

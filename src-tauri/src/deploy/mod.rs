@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, State};
 use tokio_util::sync::CancellationToken;
 
-use self::pack::{Layout, NodeSpec, Pack, Param, ParamKind, substitute};
+use self::pack::{Layout, NodeSpec, Pack, Param, ParamKind, Step, substitute};
 use self::runner::{Connector, Emit, Event, Node, NodeState, Run, conn_of};
 use self::transport::{Sudo, SudoCheck, SudoProbe};
 use crate::commands::AppState;
@@ -246,6 +246,13 @@ pub fn save(state: &AppState, mgr: &DeployManager, id: Option<&str>, mut input: 
         return Err(AppError::Invalid("这个部署正在执行命令，等它结束再修改".into()));
     }
     let pack = mgr.pack(&input.pack_id)?;
+    // 名字不用手动起：空着就按部署类型（包的名称）来，重名时 store 会自动加编号
+    if input.name.trim().is_empty() {
+        input.name = pack.meta.name.clone();
+    }
+    if input.project.trim().is_empty() {
+        input.project = crate::store::deploy::default_project();
+    }
     let mut errs = Vec::new();
     // 部署方式：包得认；单节点 / 单机集群只挑一台服务器，角色和字段照包里的预设来（用户填的不算）
     if !pack.has_layout(&input.layout) {
@@ -269,12 +276,14 @@ pub fn save(state: &AppState, mgr: &DeployManager, id: Option<&str>, mut input: 
         // 这种方式下固定的参数不存（执行时以包里的为准）：以后包里改了固定值，老部署跟着走
         input.params.retain(|k, _| !layout.params.contains_key(k));
     }
+    // 包改过之后老部署里会留着已经删掉 / 挪到命令上的参数名：这里丢掉，不报错（不然这个部署再也存不了）
+    pack.prune_params(&mut input.params);
     for (k, v) in &input.params {
-        match global_param(&pack, k) {
-            None => errs.push(format!("这个包没有参数 {k}")),
+        match pack.any_param(k) {
             Some(p) if p.kind == ParamKind::Password => errs.push(format!("「{}」是密码，不能当普通参数保存", p.label)),
             Some(p) if !v.is_empty() => errs.extend(pack::check_value(p, v).err().map(|e| format!("「{}」{e}", p.label))),
             Some(_) => {}
+            None => {}
         }
     }
     for (k, v) in secrets {
@@ -382,6 +391,9 @@ fn prepare_how(state: &AppState, mgr: &DeployManager, deploy_id: &str, command: 
         Some(c) => Some(pack.command(c).ok_or_else(|| AppError::NotFound(format!("这个包没有命令 {c}")))?),
         None => None,
     };
+    if let Some(c) = cmd.filter(|c| !c.layouts.is_empty() && !c.layouts.contains(&deployment.layout)) {
+        return Err(AppError::Invalid(format!("这种部署方式下没有「{}」这条命令", c.label)));
+    }
     let mut errs = Vec::new();
 
     // 参数：保存的 + 解密的密码 + 这条命令自己的
@@ -425,6 +437,12 @@ fn prepare_how(state: &AppState, mgr: &DeployManager, deploy_id: &str, command: 
             Vec::new()
         }
     };
+    // 这条命令要的设置一项都没填：不执行（跑一遍什么都不做、还显示成功，用户会以为做了）
+    if let Some(c) = cmd
+        && let Some(msg) = pack.unmet_needs(&c.id, &params)
+    {
+        errs.push(msg);
+    }
     // 告诉节点脚本这是哪种部署方式（single / local / cluster）
     params.push(("QIMEN_LAYOUT".to_string(), deployment.layout.clone()));
 
@@ -705,6 +723,26 @@ async fn resolve_sudo(mgr: &DeployManager, link: &Link, hop: &HopSpec, conn_id: 
 pub struct ParamOption {
     pub value: String,
     pub label: String,
+    /// 哪几台服务器上没有这个值（几台一起做时；选了它，那几台上会失败，所以界面上不让选）
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing: Vec<String>,
+}
+
+/// 几台服务器各自问到的选项合成一份：都有的排前面；只有部分服务器有的排后面并记下缺它的是谁。
+/// 说明用第一台有这个值的服务器给的
+pub fn merge_options(per_node: Vec<(String, Vec<ParamOption>)>) -> Vec<ParamOption> {
+    let mut out: Vec<ParamOption> = Vec::new();
+    for (_, options) in &per_node {
+        for o in options {
+            if !out.iter().any(|x| x.value == o.value) {
+                let missing = per_node.iter().filter(|(_, os)| !os.iter().any(|x| x.value == o.value)).map(|(name, _)| name.clone()).collect();
+                out.push(ParamOption { missing, ..o.clone() });
+            }
+        }
+    }
+    out.sort_by_key(|o| !o.missing.is_empty());
+    out.truncate(200);
+    out
 }
 
 /// 把「值<TAB>说明」的输出整理成选项。没有 TAB 的行整行当值；空行不要；最多 200 项
@@ -719,7 +757,7 @@ pub fn parse_options(lines: &[String]) -> Vec<ParamOption> {
         if value.is_empty() || out.iter().any(|o| o.value == value) {
             continue;
         }
-        out.push(ParamOption { value: value.to_string(), label: if label.is_empty() { value.to_string() } else { label.to_string() } });
+        out.push(ParamOption { value: value.to_string(), label: if label.is_empty() { value.to_string() } else { label.to_string() }, missing: Vec::new() });
         if out.len() >= 200 {
             break;
         }
@@ -727,19 +765,36 @@ pub fn parse_options(lines: &[String]) -> Vec<ParamOption> {
     out
 }
 
-/// 某条命令的某个参数有哪些值可选：到第一台目标服务器上执行清单里指定的那个（只读的）步骤去问。
-/// 不算一次「执行」：不进执行记录、不占着部署。多台服务器时问的是第一台
+/// 某条命令的某个参数有哪些值可选：到每一台目标服务器上执行清单里指定的那个（只读的）步骤去问。
+/// 不算一次「执行」：不进执行记录、不占着部署。几台服务器时逐台问、合成一份（见 `merge_options`）：
+/// 命令是在每一台上各做一遍的，只有每一台都有的值才选得
 pub async fn param_options_on(mgr: &DeployManager, known_hosts: Arc<KnownHosts>, asker: Arc<dyn Asker>, prepared: Prepared, command: &str, key: &str, session: &str) -> AppResult<Vec<ParamOption>> {
     let pack = prepared.pack.clone();
     let cmd = pack.command(command).ok_or_else(|| AppError::NotFound(format!("命令「{command}」")))?;
     let param = cmd.params.iter().find(|p| p.key == key).ok_or_else(|| AppError::NotFound(format!("参数「{key}」")))?;
     let step = param.options_from.as_deref().and_then(|sid| pack.step(sid)).ok_or_else(|| AppError::Invalid(format!("「{}」的选项不是从服务器上取的", param.label)))?;
-    let node = prepared
-        .nodes
-        .iter()
-        .find(|n| step.on.is_empty() || n.roles.iter().any(|r| step.on.contains(r)))
-        .cloned()
-        .ok_or_else(|| AppError::Invalid("这个部署里还没有服务器".into()))?;
+    // 同一台服务器上预设了几个节点的，问一次就够
+    let mut targets: Vec<Node> = Vec::new();
+    for n in prepared.nodes.iter().filter(|n| step.on.is_empty() || n.roles.iter().any(|r| step.on.contains(r))) {
+        if !targets.iter().any(|t| conn_of(&t.id) == conn_of(&n.id)) {
+            targets.push(n.clone());
+        }
+    }
+    if targets.is_empty() {
+        return Err(AppError::Invalid("这个部署里还没有服务器".into()));
+    }
+    let mut per_node = Vec::new();
+    for node in targets {
+        let lines = capture_on(mgr, known_hosts.clone(), asker.clone(), &prepared, step, &node, session).await?;
+        per_node.push((node.name.clone(), parse_options(&lines)));
+    }
+    Ok(merge_options(per_node))
+}
+
+/// 连上一台服务器、执行一个只读步骤、把标准输出收回来、断开
+async fn capture_on(mgr: &DeployManager, known_hosts: Arc<KnownHosts>, asker: Arc<dyn Asker>, prepared: &Prepared, step: &Step, node: &Node, session: &str) -> AppResult<Vec<String>> {
+    let pack = prepared.pack.clone();
+    let node = node.clone();
     let cancel = CancellationToken::new();
     let conn_id = conn_of(&node.id).to_string();
     let hops = prepared.hops.get(&conn_id).ok_or_else(|| AppError::Internal("节点没有连接信息".into()))?;
@@ -768,7 +823,7 @@ pub async fn param_options_on(mgr: &DeployManager, known_hosts: Arc<KnownHosts>,
     }
     .await;
     link.disconnect().await;
-    Ok(parse_options(&outcome?))
+    outcome
 }
 
 /// 连接节点并执行（参数、节点都已经校验过，危险命令也已经确认过）
@@ -918,6 +973,32 @@ pub async fn deploy_list(state: State<'_, AppState>) -> AppResult<Vec<Deployment
     state.store()?.list_deployments()
 }
 
+// 部署的项目：左侧列表按它分组。和连接的分组一样能新建、改名、删除、排序
+#[tauri::command]
+pub async fn deploy_projects(state: State<'_, AppState>) -> AppResult<Vec<crate::store::DeployProject>> {
+    state.store()?.list_deploy_projects()
+}
+
+#[tauri::command]
+pub async fn deploy_project_create(state: State<'_, AppState>, name: String, parent_id: Option<String>) -> AppResult<crate::store::DeployProject> {
+    state.store()?.create_deploy_project(&name, parent_id.as_deref())
+}
+
+#[tauri::command]
+pub async fn deploy_project_rename(state: State<'_, AppState>, id: String, name: String) -> AppResult<()> {
+    state.store()?.rename_deploy_project(&id, &name)
+}
+
+#[tauri::command]
+pub async fn deploy_project_delete(state: State<'_, AppState>, id: String) -> AppResult<()> {
+    state.store()?.delete_deploy_project(&id)
+}
+
+#[tauri::command]
+pub async fn deploy_project_move(state: State<'_, AppState>, id: String, up: bool) -> AppResult<()> {
+    state.store()?.move_deploy_project(&id, up)
+}
+
 #[tauri::command]
 pub async fn deploy_save(
     state: State<'_, AppState>,
@@ -1024,6 +1105,24 @@ pub async fn deploy_cancel(mgr: State<'_, DeployManager>, run_id: String) -> App
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn options_from_several_servers_are_merged_and_marked() {
+        let o = |v: &str, l: &str| ParamOption { value: v.into(), label: l.into(), missing: Vec::new() };
+        // 一台：原样
+        assert_eq!(merge_options(vec![("a".into(), vec![o("/dev/sdb", "sdb 100G")])]), vec![o("/dev/sdb", "sdb 100G")]);
+        // 几台：都有的排前面（说明用第一台的）；只有部分服务器有的排后面，记下缺它的是谁
+        let got = merge_options(vec![
+            ("a".into(), vec![o("/dev/sdx", "只有 a 有"), o("/dev/sdb", "sdb 100G")]),
+            ("b".into(), vec![o("/dev/sdb", "sdb 200G"), o("/dev/sdc", "只有 b、c 有")]),
+            ("c".into(), vec![o("/dev/sdc", "x"), o("/dev/sdb", "y")]),
+        ]);
+        let brief: Vec<(&str, &str, Vec<&str>)> = got.iter().map(|x| (x.value.as_str(), x.label.as_str(), x.missing.iter().map(String::as_str).collect())).collect();
+        assert_eq!(brief, vec![("/dev/sdb", "sdb 100G", vec![]), ("/dev/sdx", "只有 a 有", vec!["b", "c"]), ("/dev/sdc", "只有 b、c 有", vec!["a"])]);
+        // 都有的那种不带 missing 这一项（一台服务器时送给界面的和原来一模一样）
+        assert_eq!(serde_json::to_value(&got[0]).unwrap(), serde_json::json!({ "value": "/dev/sdb", "label": "sdb 100G" }));
+        assert!(merge_options(vec![("a".into(), vec![]), ("b".into(), vec![])]).is_empty());
+    }
 
     #[test]
     fn option_lines_become_choices() {

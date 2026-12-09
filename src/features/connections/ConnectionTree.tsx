@@ -22,9 +22,9 @@ type Dialog =
 const menuCls = "min-w-[160px] rounded-md border border-line bg-bg p-1 text-[12px] shadow-lg";
 const itemCls = "flex cursor-default items-center rounded px-2 py-1 outline-none data-[highlighted]:bg-accent data-[highlighted]:text-white";
 
-function MenuItem({ children, onSelect, danger }: { children: ReactNode; onSelect: () => void; danger?: boolean }) {
+function MenuItem({ children, onSelect, danger, disabled, title }: { children: ReactNode; onSelect: () => void; danger?: boolean; disabled?: boolean; title?: string }) {
   return (
-    <ContextMenu.Item className={`${itemCls} ${danger ? "text-danger" : ""}`} onSelect={onSelect}>
+    <ContextMenu.Item className={`${itemCls} ${danger ? "text-danger" : ""} ${disabled ? "opacity-40 data-[disabled]:pointer-events-none" : ""}`} disabled={disabled} title={title} onSelect={onSelect}>
       {children}
     </ContextMenu.Item>
   );
@@ -270,7 +270,12 @@ export function ConnectionTree({ searchRef }: { searchRef: React.RefObject<HTMLI
               <MenuItem onSelect={() => setDialog({ type: "newGroup", parentId: g.id })}>新建子分组…</MenuItem>
               <ContextMenu.Separator className="my-1 h-px bg-line" />
               <MenuItem onSelect={() => setDialog({ type: "renameGroup", group: g })}>重命名…</MenuItem>
-              <MenuItem onSelect={() => setDialog({ type: "deleteGroup", group: g })} danger>
+              <MenuItem
+                danger
+                disabled={countIn(g.id, groups, connections) > 0}
+                title={countIn(g.id, groups, connections) > 0 ? `里面还有 ${countIn(g.id, groups, connections)} 个连接（包括子分组里的），先把它们移走或删掉` : undefined}
+                onSelect={() => setDialog({ type: "deleteGroup", group: g })}
+              >
                 删除分组
               </MenuItem>
             </ContextMenu.Content>
@@ -412,7 +417,7 @@ function TreeDialogs({ dialog, onClose }: { dialog: Dialog | null; onClose: () =
             <>
               确定删除分组「{dialog.group.name}」吗？
               <br />
-              其中的连接和子分组会移到上一级，不会被删除。
+              它的子分组会移到上一级。分组里还有连接时不能删。
             </>
           }
           onClose={onClose}

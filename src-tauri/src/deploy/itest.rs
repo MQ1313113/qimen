@@ -370,7 +370,8 @@ async fn an_upload_step_sends_the_chosen_file_and_scripts_only_see_its_name() {
     let (run, events) = go("");
     run.run_command("install").await.unwrap();
     let got = lines(&events);
-    assert_eq!(got.iter().filter(|l| *l == "没有选择文件，跳过").count(), 2, "{got:?}");
+    // 说清是哪一项没选（用的是参数的名字）
+    assert_eq!(got.iter().filter(|l| l.starts_with("没有选「") && l.ends_with("」，这一步跳过")).count(), 2, "{got:?}");
     assert_eq!(got.iter().filter(|l| *l == "tar=[]").count(), 2, "{got:?}");
     assert!(!work.path().join("images").exists());
 
@@ -914,7 +915,9 @@ async fn builtin_packs_reconfigure_through_the_engine() {
     // （包、部署方式、做完后应该有的文件）。节点的角色和字段、固定的参数都取自包里这种部署方式的预设——
     // 用户在界面上选「单节点」「单机集群」时用的就是它们
     type Case = (&'static str, &'static str, &'static [&'static str]);
-    let cases: [Case; 14] = [
+    let cases: [Case; 16] = [
+        ("minio", "single", &["minio/minio.env", "minio/endpoints.txt", "docker-compose.yml", ".env"]),
+        ("minio", "local", &["n1/minio/minio.env", "n4/minio/endpoints.txt", "n4/docker-compose.yml", "n5/haproxy/haproxy.cfg", "n5/docker-compose.yml"]),
         ("emqx", "single", &["emqx/emqx.conf", "emqx/api_keys.txt", "docker-compose.yml", ".env", ".hardware"]),
         ("kafka", "single", &["kafka/server.properties", "kafka/start.sh", "kafka/admin.properties", "kafka/jmx_prometheus_javaagent.jar", "docker-compose.yml", ".env"]),
         ("rocketmq", "single", &["rocketmq/namesrv.conf", "rocketmq/broker.conf", "rocketmq/rmq-proxy.json", "rocketmq/start.sh", "rocketmq/tools.yml", "dashboard/users.properties", "docker-compose.yml", ".env"]),
@@ -927,7 +930,7 @@ async fn builtin_packs_reconfigure_through_the_engine() {
         ("rocketmq", "local", &["n1/rocketmq/namesrv.conf", "n1/rocketmq/broker.conf", "n2/rocketmq/broker.conf", "n3/rocketmq/rmq-proxy.json", "n3/dashboard/users.properties", "n3/docker-compose.yml"]),
         ("kafka", "local", &["n1/kafka/server.properties", "n2/kafka/server.properties", "n3/kafka/server.properties", "n3/docker-compose.yml"]),
         // MySQL 的「重新计算配置」把结果写到每个实例目录的 my.cnf.new（数据目录下）
-        ("mysql", "single", &["../data/3306/my.cnf.new"]),
+        ("mysql", "single", &["../data/docker-3306/conf/my.cnf", "../data/docker-3306/docker-compose.yml"]),
         ("mysql", "local", &["../data/3306/my.cnf.new", "../data/3307/my.cnf.new", "../data/3308/my.cnf.new"]),
         // Redis 没有部署目录，东西都在数据目录下（和部署目录同级的 data/）
         ("redis", "single", &["../data/topology.txt", "../data/7000/conf/redis.conf"]),
@@ -1015,7 +1018,7 @@ async fn builtin_packs_reconfigure_through_the_engine() {
         assert_eq!(ends.iter().map(|(s, _)| s.as_str()).collect::<Vec<_>>(), want, "{id}");
         assert!(ends.iter().all(|(_, ok)| *ok), "{id}: {ends:?}");
         // 被跳过的步骤只报一次结束，并带着「已跳过」的说明（曾经报两次，第二次把说明冲掉了）
-        if !["kafka", "rocketmq", "redis", "mysql"].contains(&id) {
+        if !["kafka", "rocketmq", "redis", "mysql", "minio"].contains(&id) {
             let skipped: Vec<Option<String>> = events.lock().unwrap().iter().filter_map(|e| if let Event::StepEnd { step, message, .. } = e { (step == "vip-check").then(|| message.clone()) } else { None }).collect();
             assert_eq!(skipped, [Some("这次的参数用不到这一步，已跳过".to_string())], "{id}");
         }
@@ -1160,6 +1163,26 @@ async fn builtin_packs_reconfigure_through_the_engine() {
                 assert!(!base.join("haproxy").exists() && !conf.contains("listeners.tcp.lb0"));
                 assert!(lines.iter().any(|l| l.contains("校验通过：EMQX 1 台（core 1），入口 0 台；种子节点 10.0.0.11")), "{lines:?}");
             }
+            "mysql" if layout_id == "single" => {
+                // 单节点是 Docker 里的一个实例：my.cnf、compose 文件、root 密码文件都在 <数据目录>/docker-3306 下
+                let dir = data.join("docker-3306");
+                let conf = std::fs::read_to_string(dir.join("conf/my.cnf")).unwrap();
+                // 16GB 的机器、没填内存：按一半（8192MB）算，缓冲池 65% 再按 5 个池对齐
+                assert!(conf.contains("port = 3306") && conf.contains("innodb_buffer_pool_size = 5120M") && conf.contains("mysqlx = OFF"), "{conf}");
+                assert!(!conf.contains(&secret), "my.cnf 里不该有密码");
+                let compose = std::fs::read_to_string(dir.join("docker-compose.yml")).unwrap();
+                assert!(compose.contains("container_name: mysql-3306") && compose.contains("image: \"mysql:8.4\"") && !compose.contains(&secret), "{compose}");
+                // root 密码只在这个文件里，别人读不了
+                assert_eq!(std::fs::read_to_string(dir.join("secrets/root-password")).unwrap().trim(), secret);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    assert_eq!(std::fs::metadata(dir.join("secrets/root-password")).unwrap().permissions().mode() & 0o777, 0o400);
+                    assert_eq!(std::fs::metadata(dir.join("secrets")).unwrap().permissions().mode() & 0o777, 0o700);
+                }
+                // 集群那一套（安装包 + systemd）的步骤在单节点下一步都不做
+                assert!(!data.join("3306").exists(), "单节点不该再生成安装包版的实例目录");
+            }
             "mysql" => {
                 // 服务器清单里的「实例端口」变成了两个实例；16GB、本机还有 Router：（16384 - 1638 - 512）÷ 2
                 // 单节点：一个实例独占内存（16384 - 1638 系统预留 - 512 给同机的 Router）；单机集群：三个实例平分
@@ -1254,6 +1277,42 @@ async fn builtin_packs_reconfigure_through_the_engine() {
                 assert!(compose.contains("  kafka:") && compose.contains("  kafka-ui:") && compose.contains("-javaagent:/etc/kafka/mq/jmx_prometheus_javaagent.jar=7071"));
                 assert!(lines.iter().any(|l| l.contains("校验通过：controller 1 台，broker 1 台，ui 1 台；副本数 1")), "{lines:?}");
                 assert!(lines.iter().any(|l| l.contains("不用下载")), "{lines:?}");
+            }
+            "minio" => {
+                // 管理员密码只在 minio.env 里；compose 文件、硬盘列表、入口的配置里都没有
+                let env_at = if layout_id == "single" { "minio/minio.env" } else { "n1/minio/minio.env" };
+                let env = std::fs::read_to_string(base.join(env_at)).unwrap();
+                assert!(env.contains("MINIO_ROOT_USER=minioadmin") && env.contains(&format!("MINIO_ROOT_PASSWORD={secret}")), "{env}");
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    assert_eq!(std::fs::metadata(base.join(env_at)).unwrap().permissions().mode() & 0o777, 0o600);
+                }
+                if layout_id == "single" {
+                    // 单机：硬盘就是本机的目录，不带地址
+                    assert_eq!(std::fs::read_to_string(base.join("minio/endpoints.txt")).unwrap(), "/data1\n");
+                    let compose = std::fs::read_to_string(base.join("docker-compose.yml")).unwrap();
+                    assert!(compose.contains("command: [\"server\", \"--address\", \":9002\", \"--console-address\", \":9001\", \"/data1\"]") && !compose.contains("haproxy") && !compose.contains(&secret), "{compose}");
+                    assert!(lines.iter().any(|l| l.contains("校验通过：MinIO 单机（1 台，1 块盘），入口 0 台")), "{lines:?}");
+                } else {
+                    // 单机集群：四个节点各自算出来的硬盘列表一模一样，写的是内部网段里的地址
+                    let want = "http://172.30.76.11:9002/data1\nhttp://172.30.76.12:9002/data1\nhttp://172.30.76.13:9002/data1\nhttp://172.30.76.14:9002/data1\n";
+                    for n in ["n1", "n2", "n3", "n4"] {
+                        assert_eq!(std::fs::read_to_string(base.join(n).join("minio/endpoints.txt")).unwrap(), want, "{n}");
+                    }
+                    let c1 = std::fs::read_to_string(base.join("n1/docker-compose.yml")).unwrap();
+                    assert!(c1.contains("container_name: minio-1") && c1.contains("network_mode: \"service:net\"") && c1.contains("ipv4_address: 172.30.76.11") && !c1.contains("ports:"), "{c1}");
+                    // 入口：只有它把端口映射到服务器上，后面挂着四个节点
+                    let c5 = std::fs::read_to_string(base.join("n5/docker-compose.yml")).unwrap();
+                    assert!(c5.contains("container_name: minio-haproxy-5") && c5.contains("- \"9002:9002\"") && c5.contains("- \"9001:9001\"") && !c5.contains("  minio:"), "{c5}");
+                    assert!(!base.join("n5/minio").exists(), "入口节点不该有 MinIO 的配置");
+                    let ha = std::fs::read_to_string(base.join("n5/haproxy/haproxy.cfg")).unwrap();
+                    for n in 1..=4 {
+                        assert!(ha.contains(&format!("server minio{n} 172.30.76.1{n}:9002 check")) && ha.contains(&format!("server minio{n} 172.30.76.1{n}:9001 check port 9002")), "{ha}");
+                    }
+                    assert!(!ha.contains(&secret), "入口的配置里不该有管理员密码");
+                    assert!(lines.iter().any(|l| l.contains("校验通过：MinIO 4 台 × 每台 1 块盘 = 4 块，入口 1 台")), "{lines:?}");
+                }
             }
             _ => {
                 let macros = std::fs::read_to_string(base.join("clickhouse/config.d/macros.xml")).unwrap();
@@ -1360,7 +1419,7 @@ impl Stack {
                 fields: [("shard".to_string(), if i == 2 { "2" } else { "1" }.to_string())].into(),
             })
             .collect();
-        DeploymentInput { name: name.into(), pack_id: "itest".into(), params: [("WORK".to_string(), self.work.path().to_str().unwrap().to_string())].into(), nodes, prod: false, layout: "cluster".into() }
+        DeploymentInput { name: name.into(), project: "默认".into(), pack_id: "itest".into(), params: [("WORK".to_string(), self.work.path().to_str().unwrap().to_string())].into(), nodes, prod: false, layout: "cluster".into() }
     }
 
     fn request(&self, deploy_id: &str, run_id: &str, command: &str, confirmed: bool) -> RunRequest {
@@ -1424,7 +1483,8 @@ async fn a_saved_deployment_installs_end_to_end() {
     bad.nodes[0].roles.push("ghost".into());
     bad.nodes.push(bad.nodes[1].clone());
     let e = super::save(&s.state, &s.mgr, None, bad, &none).unwrap_err().to_string();
-    for want in ["没有参数 NOPE", "「密码」是密码，不能当普通参数保存", "没有角色 ghost", "同一台服务器选了两次"] {
+    // 包不认识的参数（老部署里留下的）不报错，存的时候丢掉；其余的问题照样一次说全
+    for want in ["「密码」是密码，不能当普通参数保存", "没有角色 ghost", "同一台服务器选了两次"] {
         assert!(e.contains(want), "{e}\n应包含：{want}");
     }
     let mut gone = s.input("少了连接");
@@ -1717,13 +1777,13 @@ fn checking_a_deployment_never_touches_the_keychain() {
         for c in &conns {
             state.store().unwrap().set_secret(&vault, c, crate::model::SecretField::Password, "login-pw").unwrap();
         }
-        let server = DeploymentInput { name: "工作站".into(), pack_id: "server".into(), params: Map::new(), nodes: vec![DeployNode { conn_id: conns[0].clone(), address: None, roles: vec![], fields: Map::new() }], prod: false, layout: "single".into() };
+        let server = DeploymentInput { name: "工作站".into(), project: "默认".into(), pack_id: "server".into(), params: Map::new(), nodes: vec![DeployNode { conn_id: conns[0].clone(), address: None, roles: vec![], fields: Map::new() }], prod: false, layout: "single".into() };
         let nodes = conns
             .iter()
             .enumerate()
             .map(|(i, c)| DeployNode { conn_id: c.clone(), address: Some(format!("n{}", i + 1)), roles: if i == 1 { vec!["data".into(), "proxy".into()] } else { vec!["data".into()] }, fields: [("shard".to_string(), "1".to_string())].into() })
             .collect();
-        let cluster = DeploymentInput { name: "带密码的集群".into(), pack_id: "itest".into(), params: [("WORK".to_string(), "/tmp/x".to_string())].into(), nodes, prod: false, layout: "cluster".into() };
+        let cluster = DeploymentInput { name: "带密码的集群".into(), project: "默认".into(), pack_id: "itest".into(), params: [("WORK".to_string(), "/tmp/x".to_string())].into(), nodes, prod: false, layout: "cluster".into() };
         let a = super::save(&state, &mgr, None, server, &none).unwrap();
         let b = super::save(&state, &mgr, None, cluster, &none).unwrap();
         assert!(a.secret_keys.is_empty() && !b.secret_keys.is_empty(), "一套没有密码、一套有（自动生成的）");
@@ -1739,17 +1799,17 @@ fn checking_a_deployment_never_touches_the_keychain() {
     assert!(!state.store().unwrap().list_deployments().unwrap().is_empty());
     // 检查照样查得出问题（不是什么都放过）
     let broken = state.store().unwrap().get_deployment(&cluster_id).unwrap();
-    let input = DeploymentInput { name: broken.name.clone(), pack_id: broken.pack_id.clone(), params: broken.params.clone(), nodes: vec![], prod: false, layout: "cluster".into() };
+    let input = DeploymentInput { name: broken.name.clone(), project: "默认".into(), pack_id: broken.pack_id.clone(), params: broken.params.clone(), nodes: vec![], prod: false, layout: "cluster".into() };
     super::save(&state, &mgr, Some(&cluster_id), input, &none).unwrap();
     assert!(matches!(super::check(&state, &mgr, &cluster_id), Err(AppError::Invalid(_))));
     // 保存没有密码的部署：也不碰
-    let again = DeploymentInput { name: "工作站".into(), pack_id: "server".into(), params: [("TZ_NAME".to_string(), "Asia/Tokyo".to_string())].into(), nodes: vec![DeployNode { conn_id: conns[0].clone(), address: None, roles: vec![], fields: Map::new() }], prod: false, layout: "single".into() };
+    let again = DeploymentInput { name: "工作站".into(), project: "默认".into(), pack_id: "server".into(), params: [("TZ_NAME".to_string(), "Asia/Tokyo".to_string())].into(), nodes: vec![DeployNode { conn_id: conns[0].clone(), address: None, roles: vec![], fields: Map::new() }], prod: false, layout: "single".into() };
     super::save(&state, &mgr, Some(&server_id), again, &none).unwrap();
     // 对照：真要执行时才需要钥匙串（连接保存的登录密码要解出来）——这时候弹授权框是应该的
     let e = super::prepare(&state, &mgr, &server_id, Some("check"), &none).err().map(|e| e.to_string()).unwrap_or_default();
     assert!(e.contains("这里不该去读系统钥匙串"), "真要执行时应该去读钥匙串（这把假的会报错）：{e}");
     // 对照：往部署里存一个新密码，也需要
-    let with_pw = DeploymentInput { name: "又一套".into(), pack_id: "itest".into(), params: [("WORK".to_string(), "/tmp/y".to_string())].into(), nodes: vec![], prod: false, layout: "cluster".into() };
+    let with_pw = DeploymentInput { name: "又一套".into(), project: "默认".into(), pack_id: "itest".into(), params: [("WORK".to_string(), "/tmp/y".to_string())].into(), nodes: vec![], prod: false, layout: "cluster".into() };
     assert!(matches!(super::save(&state, &mgr, None, with_pw, &none), Err(AppError::Keyring(_))));
 }
 
@@ -2188,6 +2248,7 @@ fn builtin_packs_report_conflicts_on_a_shared_server() {
     let make = |name: &str, pack: &str, layout: &str, server: &str, params: &[(&str, &str)]| {
         let input = DeploymentInput {
             name: name.into(),
+            project: "默认".into(),
             pack_id: pack.into(),
             params: params.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
             nodes: vec![DeployNode { conn_id: server.into(), address: None, roles: vec![], fields: Map::new() }],
@@ -2218,7 +2279,7 @@ fn builtin_packs_report_conflicts_on_a_shared_server() {
     let emqx = make("emqx", "emqx", "local", &box1, &[]);
     assert_eq!(clash(&emqx), ["服务器 box-1 上：这里的「HAProxy 状态页端口」（端口 8405），和部署「ch」的「HAProxy 状态页端口」（端口 8405）撞了"]);
     // 错开就好
-    let moved = DeploymentInput { name: "emqx".into(), pack_id: "emqx".into(), params: [("LB_STATS_PORT".to_string(), "8406".to_string())].into(), nodes: vec![DeployNode { conn_id: box1.clone(), address: None, roles: vec![], fields: Map::new() }], prod: false, layout: "local".into() };
+    let moved = DeploymentInput { name: "emqx".into(), project: "默认".into(), pack_id: "emqx".into(), params: [("LB_STATS_PORT".to_string(), "8406".to_string())].into(), nodes: vec![DeployNode { conn_id: box1.clone(), address: None, roles: vec![], fields: Map::new() }], prod: false, layout: "local".into() };
     super::save(&state, &mgr, Some(&emqx), moved, &none).unwrap();
     assert_eq!(clash(&emqx), Vec::<String>::new());
 
@@ -2241,11 +2302,15 @@ fn builtin_packs_report_conflicts_on_a_shared_server() {
     let r3 = make("redis-c", "redis", "local", &box2, &[("CLUSTER_NAME", "cache-c")]);
     let c = clash(&r3);
     assert!(c.iter().any(|l| l.contains("端口 7000-7031") && l.contains("部署「redis-a」")) && c.iter().any(|l| l.contains("目录 /data/redis-cluster")), "{c:?}");
-    // 两套 MySQL：单节点（3306）和单机集群（3306 / 3307 / 3308）在同一台上——实例端口撞，Router 也只能有一个
+    // 两套 MySQL：单节点（Docker 里的一个实例，3306）和单机集群（3306 / 3307 / 3308）在同一台上——端口撞。
+    // 单节点没有 Router，所以 Router 不撞；再来一套单机集群，Router 才撞（一台服务器上只能有一个）
     let m1 = make("mysql-a", "mysql", "single", &box2, &[]);
     let m2 = make("mysql-b", "mysql", "local", &box2, &[]);
     let c = clash(&m2);
-    assert!(c.iter().any(|l| l.contains("「实例端口」（端口 3306）") && l.contains("部署「mysql-a」")), "{c:?}");
-    assert!(c.iter().any(|l| l.contains("已经有部署「mysql-a」的MySQL Router")), "{c:?}");
+    assert!(c.iter().any(|l| l.contains("「实例端口」（端口 3306）") && l.contains("部署「mysql-a」的「MySQL 端口」")), "{c:?}");
+    assert!(!c.iter().any(|l| l.contains("MySQL Router")), "{c:?}");
+    let m3 = make("mysql-c", "mysql", "local", &box2, &[("CLUSTER_NAME", "c3")]);
+    let c = clash(&m3);
+    assert!(c.iter().any(|l| l.contains("已经有部署「mysql-b」的MySQL Router")), "{c:?}");
     let _ = (ch, r1, m1, ids);
 }

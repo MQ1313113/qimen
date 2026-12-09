@@ -76,7 +76,7 @@ case "${APP_VHOST:-/}" in *[\"\'\ ]*) bad "业务 vhost 不能包含引号或空
 [ "${ADMIN_USER:-}" != "${APP_USER:-}" ] || bad "管理员账号和业务账号不能相同"
 for name in ADMIN_PASSWORD APP_PASSWORD MONITOR_PASSWORD ERLANG_COOKIE STATS_PASSWORD; do
   val=${!name:-}
-  printf '%s' "$val" | grep -Eq '^[A-Za-z0-9_@+.:-]{8,}$' || bad "${name} 至少 8 位，只能包含字母、数字和 _ @ + . : -"
+  printf '%s' "$val" | grep -Eq '^[A-Za-z0-9_@+.:-]{6,}$' || bad "${name} 至少 6 位，只能包含字母、数字和 _ @ + . : -"
 done
 [ $errs -eq 0 ] || die "节点清单或参数校验没有通过，请按上面的提示修改"
 qs=${QUORUM_GROUP_SIZE:-3}; if [ "$qs" -gt "$rc" ]; then qs=$rc; fi

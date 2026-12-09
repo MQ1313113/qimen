@@ -1,0 +1,591 @@
+# MinIO 对象存储（S3 兼容；单机 / 多节点纠删码集群 + 可选 HAProxy 入口；Docker Compose 部署）
+#
+# 这个包不是从 cluster/ 里的旧脚本迁移来的，是新写的。说明和还没有做到的地方见 README.md。
+
+[pack]
+id = "minio"
+name = "MinIO 对象存储"
+version = "0.1.0"
+description = "MinIO（S3 兼容的对象存储）：单机，或多台组成纠删码集群（坏盘、坏节点不丢数据）+ HAProxy 统一入口，Docker Compose 部署。"
+# 一个都还没有：这个包没在真实 Linux 节点上端到端跑过
+verified = []
+
+# ---------------- 参数 ----------------
+
+[[param]]
+key = "CLUSTER_NAME"
+label = "集群名"
+group = "基础"
+type = "string"
+default = "minio_prod"
+required = true
+pattern = "[A-Za-z0-9_-]{1,48}"
+hint = "只能含字母、数字、_ 和 -"
+
+[[param]]
+key = "BASE_DIR"
+label = "部署目录"
+group = "基础"
+type = "string"
+default = "/opt/minio"
+required = true
+pattern = "/[A-Za-z0-9_./-]+"
+hint = "节点上放 compose 文件和配置的目录"
+
+[[param]]
+key = "DATA_DIR"
+label = "数据目录"
+group = "基础"
+type = "string"
+default = "/data/minio"
+required = true
+pattern = "/[A-Za-z0-9_./-]+"
+hint = "每块盘一个子目录：data1、data2…。生产环境请先把每块硬盘各挂到一个 dataN 目录上（「服务器准备」里有「挂载数据盘」）"
+
+[[param]]
+key = "DRIVES_PER_NODE"
+label = "每台的硬盘数"
+group = "基础"
+type = "int"
+default = "1"
+min = 1
+max = 16
+required = true
+hint = "每台 MinIO 节点上有几块数据盘（= 数据目录下有几个 dataN）。集群的硬盘总数（台数 × 这个数）至少 4 块，最好是 4 的倍数。装好之后不能改"
+
+[[param]]
+key = "TZ_NAME"
+label = "时区"
+group = "基础"
+type = "string"
+default = "Asia/Shanghai"
+required = true
+pattern = "[A-Za-z0-9_/+-]+"
+
+[[param]]
+key = "LOCAL_SUBNET"
+label = "内部网段"
+group = "基础"
+type = "string"
+default = "172.30.76"
+required = true
+pattern = "[0-9]{1,3}\\.[0-9]{1,3}\\.[0-9]{1,3}"
+layouts = ["local"]
+hint = "单机集群里几个节点互相通信用的内部网段，写前三段（如 172.30.76）。和这台服务器上已有的网段撞了就换一个"
+
+[[param]]
+key = "MINIO_IMAGE"
+label = "MinIO 镜像"
+group = "镜像"
+type = "string"
+default = "minio/minio:RELEASE.2025-09-07T16-13-09Z"
+required = true
+pattern = "[A-Za-z0-9._/:@-]+"
+hint = "官方镜像（里面自带管理工具 mc）。2025 年 5 月之后的版本，网页管理界面只剩浏览文件，账号、策略这些要用 mc 管"
+
+[[param]]
+key = "HAPROXY_IMAGE"
+label = "HAProxy 镜像"
+group = "镜像"
+type = "string"
+default = "haproxy:2.8-alpine"
+required = true
+pattern = "[A-Za-z0-9._/:@-]+"
+
+[[param]]
+key = "IMAGE_TAR"
+label = "离线镜像包"
+group = "镜像"
+type = "file"
+hint = "节点不能上网拉镜像时用：在能上网的机器上把上面几个镜像用 docker save 导出到同一个文件，在这里选它。选了之后安装和升级都不再联网拉镜像"
+
+[[param]]
+key = "DOCKER_REPO"
+label = "Docker 安装源"
+group = "镜像"
+type = "string"
+default = "https://mirrors.aliyun.com/docker-ce"
+hint = "国内用阿里云镜像；官方源是 https://download.docker.com"
+
+[[param]]
+key = "REGISTRY_MIRROR"
+label = "镜像加速地址"
+group = "镜像"
+type = "string"
+default = ""
+hint = "如 https://docker.m.daocloud.io，多个用空格分隔"
+
+[[param]]
+key = "ROOT_USER"
+label = "管理员账号"
+group = "账号"
+type = "string"
+default = "minioadmin"
+required = true
+pattern = "[A-Za-z0-9_.-]{3,64}"
+hint = "至少 3 位。装好之后不要改（改了登录不了已有的数据）"
+
+[[param]]
+key = "ROOT_PASSWORD"
+label = "管理员密码"
+group = "账号"
+type = "password"
+generate = "password:24"
+pattern = "[A-Za-z0-9_.~-]{8,64}"
+hint = "留空会自动生成。自己填的话 8～64 位（MinIO 自己要求至少 8 位），只能含字母、数字和 _ . ~ -"
+
+[[param]]
+key = "BUCKET"
+label = "存储桶"
+group = "账号"
+type = "string"
+default = ""
+pattern = "([a-z0-9][a-z0-9.-]{1,61}[a-z0-9])?"
+hint = "填了就在安装时建好。3～63 位，小写字母、数字、- 和 .。留空 = 不建"
+
+[[param]]
+key = "APP_USER"
+label = "业务账号"
+group = "账号"
+type = "string"
+default = ""
+pattern = "([A-Za-z0-9_.-]{3,64})?"
+hint = "给应用用的账号（S3 的 Access Key），能读写所有存储桶。留空 = 不建"
+
+[[param]]
+key = "APP_PASSWORD"
+label = "业务账号密码"
+group = "账号"
+type = "password"
+generate = "password:32"
+pattern = "[A-Za-z0-9_.~-]{8,64}"
+hint = "S3 的 Secret Key。留空会自动生成。自己填的话 8～64 位，只能含字母、数字和 _ . ~ -。改了之后再点一次「安装」就会同步过去"
+
+[[param]]
+key = "STATS_PASSWORD"
+label = "HAProxy 状态页密码"
+group = "账号"
+type = "password"
+generate = "password:24"
+pattern = "[A-Za-z0-9_@+.:-]{6,}"
+hint = "留空会自动生成。自己填的话至少 6 位，只能含字母、数字和 _ @ + . : -"
+
+[[param]]
+key = "API_PORT"
+label = "S3 端口"
+group = "端口"
+type = "int"
+default = "9002"
+min = 1
+max = 65535
+hint = "应用连的端口。默认 9002：MinIO 官方的默认是 9000，但 ClickHouse 的 TCP 端口官方默认也是 9000，两个装在同一台服务器上会撞。装好之后不能改（它是集群里各节点互相认的地址的一部分）"
+
+[[param]]
+key = "CONSOLE_PORT"
+label = "管理界面端口"
+group = "端口"
+type = "int"
+default = "9001"
+min = 1
+max = 65535
+
+[[param]]
+key = "PROXY_API_PORT"
+label = "入口的 S3 端口"
+group = "端口"
+type = "int"
+default = "9002"
+min = 1
+max = 65535
+hint = "要和 MinIO 节点上的 S3 端口一致（应用、客户端连的就是它）"
+
+[[param]]
+key = "PROXY_CONSOLE_PORT"
+label = "入口的管理界面端口"
+group = "端口"
+type = "int"
+default = "9001"
+min = 1
+max = 65535
+
+[[param]]
+key = "PROXY_STATS_PORT"
+label = "HAProxy 状态页端口"
+group = "端口"
+type = "int"
+default = "8407"
+min = 1
+max = 65535
+hint = "同一台机器上还有别的集群的 HAProxy 时要错开"
+
+# ---------------- 角色 ----------------
+# 节点表里每行：地址 SSH端口 角色(逗号分隔)
+
+[[role]]
+id = "minio"
+label = "MinIO 节点"
+min = 1
+
+[[role]]
+id = "proxy"
+label = "入口节点"
+min = 0
+
+# ---------------- 探测 ----------------
+
+[[probe]]
+id = "minio-healthy"
+label = "MinIO 在响应"
+script = "probe/minio-healthy.sh"
+timeout = 30
+
+[[probe]]
+id = "cluster-ok"
+label = "集群可以正常读写"
+script = "probe/cluster-ok.sh"
+timeout = 30
+
+# ---------------- 步骤 ----------------
+
+[[step]]
+id = "inventory"
+label = "校验节点和参数"
+single = true
+action = "run"
+script = "remote/check-inventory.sh"
+timeout = 120
+
+[[step]]
+id = "check"
+label = "检查每台节点"
+action = "run"
+script = "remote/check-node.sh"
+timeout = 120
+
+[[step]]
+id = "prepare"
+label = "初始化节点（Docker、内核调优、时间同步、目录、防火墙）"
+mode = "serial"
+action = "run"
+script = "remote/node-prepare.sh"
+timeout = 1800
+
+[[step]]
+id = "local-net"
+label = "建好单机集群的内部网络"
+layouts = ["local"]
+single = true
+action = "run"
+script = "remote/local.sh"
+args = ["net"]
+timeout = 120
+
+[[step]]
+id = "render"
+label = "在本机生成配置"
+action = "run"
+script = "remote/render.sh"
+timeout = 300
+
+[[step]]
+id = "localize"
+label = "把各节点安排到内部网络里（只有入口对外）"
+layouts = ["local"]
+action = "run"
+script = "remote/local.sh"
+args = ["compose", "proxy:${PROXY_API_PORT}", "proxy:${PROXY_CONSOLE_PORT}", "proxy:${PROXY_STATS_PORT}"]
+timeout = 120
+
+[[step]]
+id = "apply"
+label = "同步配置到部署目录"
+action = "run"
+script = "remote/apply.sh"
+timeout = 300
+
+[[step]]
+id = "image-upload"
+label = "上传离线镜像包"
+action = "upload"
+file = "IMAGE_TAR"
+dest = "${BASE_DIR}/.images"
+timeout = 7200
+
+[[step]]
+id = "image-load"
+label = "从离线镜像包导入新镜像"
+action = "run"
+script = "remote/pull.sh"
+args = ["${IMAGE}"]
+timeout = 3600
+
+[[step]]
+id = "pull"
+label = "准备镜像（在线拉取，或从离线镜像包导入）"
+action = "run"
+script = "remote/pull.sh"
+timeout = 3600
+
+[[step]]
+id = "up-minio"
+label = "启动 MinIO（各台一起起，自己组成集群）"
+on = ["minio"]
+action = "run"
+script = "remote/compose.sh"
+args = ["up", "-d", "minio"]
+timeout = 600
+
+[[step]]
+id = "wait-cluster"
+label = "等待集群可以读写"
+on = ["minio"]
+action = "wait"
+probe = "cluster-ok"
+timeout = 300
+interval = 3
+
+[[step]]
+id = "post-up"
+label = "确认管理员能登录，建存储桶和业务账号"
+on = ["minio"]
+action = "run"
+script = "remote/post-up.sh"
+timeout = 300
+
+[[step]]
+id = "up-proxy"
+label = "启动入口（HAProxy）"
+on = ["proxy"]
+action = "run"
+script = "remote/compose.sh"
+args = ["up", "-d", "haproxy"]
+timeout = 600
+
+[[step]]
+id = "status"
+label = "状态"
+action = "run"
+script = "remote/status.sh"
+timeout = 300
+
+[[step]]
+id = "roll-minio"
+label = "逐台重建 MinIO"
+on = ["minio"]
+mode = "rolling"
+action = "run"
+script = "remote/recreate.sh"
+args = ["minio"]
+timeout = 900
+precheck = "cluster-ok"
+gate = "cluster-ok"
+gate_timeout = 300
+interval = 3
+settle = 5
+
+[[step]]
+id = "roll-proxy"
+label = "逐台重建入口"
+on = ["proxy"]
+mode = "rolling"
+action = "run"
+script = "remote/recreate.sh"
+args = ["haproxy"]
+timeout = 600
+settle = 5
+
+[[step]]
+id = "smoke"
+label = "冒烟测试（建临时存储桶、写一个对象、读回核对）"
+on = ["minio"]
+action = "run"
+script = "remote/smoke.sh"
+timeout = 300
+
+[[step]]
+id = "stop-proxy"
+label = "停入口"
+on = ["proxy"]
+action = "run"
+script = "remote/compose.sh"
+args = ["stop", "haproxy"]
+timeout = 300
+
+[[step]]
+id = "stop-minio"
+label = "停 MinIO"
+on = ["minio"]
+action = "run"
+script = "remote/compose.sh"
+args = ["stop", "minio"]
+timeout = 600
+
+[[step]]
+id = "down-all"
+label = "移除容器"
+action = "run"
+script = "remote/compose.sh"
+args = ["down"]
+timeout = 300
+
+# ---------------- 命令 ----------------
+
+[[command]]
+id = "install"
+label = "安装"
+steps = ["inventory", "check", "prepare", "local-net", "render", "localize", "apply", "image-upload", "pull", "up-minio", "wait-cluster", "post-up", "up-proxy", "status"]
+checkConflicts = true
+hint = "校验 → 检查 → 初始化 → 生成配置 → 拉镜像 → 启动各节点（自己组成集群）→ 等集群可以读写 → 建存储桶和业务账号 → 启动入口。可重复执行；改了业务账号密码、加了存储桶后再点一次就会补上"
+
+[[command]]
+id = "reconfigure"
+label = "更新配置"
+steps = ["inventory", "render", "localize", "apply"]
+hint = "改了参数后用：重新生成并分发配置。要再点「滚动重启」才生效。节点和每台的硬盘数装好之后不能改"
+
+[[command]]
+id = "status"
+label = "状态"
+steps = ["status"]
+hint = "容器、每台在不在响应、整个集群各台各盘在不在线、用了多少空间"
+
+[[command]]
+id = "restart"
+label = "滚动重启"
+steps = ["roll-minio", "roll-proxy"]
+danger = true
+confirm = "会逐台重建 MinIO 容器：每台先确认停掉它之后集群还能读写，重建后等集群恢复才动下一台；最后重建入口。只有一台时，重启的十几秒里服务不可用。开始前要求集群可以正常读写。确认继续？"
+
+[[command]]
+id = "smoke"
+label = "冒烟测试"
+steps = ["smoke"]
+hint = "用管理员账号建一个临时存储桶，写一个对象再读回来核对，完成后删除"
+[[command.param]]
+key = "SMOKE_KEEP"
+label = "保留测试用的存储桶"
+type = "bool"
+default = "false"
+hint = "测试完不删除"
+
+[[command]]
+id = "upgrade"
+label = "滚动升级"
+steps = ["image-upload", "image-load", "roll-minio"]
+hint = "输入新镜像，如 minio/minio:RELEASE.2025-09-07T16-13-09Z"
+danger = true
+confirm = "会按新镜像逐台重建 MinIO 容器（过程和滚动重启一样）。只能往新版本升，不能降级。升级后记得把参数里的 MinIO 镜像也改成新版本，否则下次「更新配置」会回退。确认继续？"
+[[command.param]]
+key = "IMAGE"
+label = "新镜像"
+type = "string"
+required = true
+pattern = "[A-Za-z0-9._/:@-]+"
+
+[[command]]
+id = "down"
+label = "停止"
+steps = ["stop-proxy", "stop-minio", "down-all"]
+danger = true
+confirm = "会停止这套 MinIO（数据保留），所有应用都连不上，直到再点「安装」。确认继续？"
+
+# ---------------- 部署方式 ----------------
+# single = 单节点（一台服务器、一个节点）；local = 单机集群（一台服务器上起一整套集群）；cluster = 多机集群。
+# 前两种用户只挑一台服务器，角色和字段照这里的预设来；[layout.params] 里的参数在这种方式下固定，表单里不让填。
+
+[[layout]]
+id = "single"
+label = "单节点"
+hint = "一台服务器、一个 MinIO，应用直连它（S3 端口 9002，管理界面 9001）。没有冗余，硬盘坏了数据就没了；适合开发、测试"
+[[layout.node]]
+roles = ["minio"]
+
+[[layout]]
+id = "local"
+label = "单机集群"
+hint = "一台服务器上起 4 个 MinIO 节点 + 1 个入口（HAProxy）。对外只开入口的端口。坏一个节点不影响读写，但防不了整台机器出问题；几个节点的数据其实在同一台机器的硬盘上"
+[[layout.node]]
+roles = ["minio"]
+address = "${LOCAL_SUBNET}.11"
+[layout.node.params]
+BASE_DIR = "${BASE_DIR}/n1"
+DATA_DIR = "${DATA_DIR}/n1"
+[[layout.node]]
+roles = ["minio"]
+address = "${LOCAL_SUBNET}.12"
+[layout.node.params]
+BASE_DIR = "${BASE_DIR}/n2"
+DATA_DIR = "${DATA_DIR}/n2"
+[[layout.node]]
+roles = ["minio"]
+address = "${LOCAL_SUBNET}.13"
+[layout.node.params]
+BASE_DIR = "${BASE_DIR}/n3"
+DATA_DIR = "${DATA_DIR}/n3"
+[[layout.node]]
+roles = ["minio"]
+address = "${LOCAL_SUBNET}.14"
+[layout.node.params]
+BASE_DIR = "${BASE_DIR}/n4"
+DATA_DIR = "${DATA_DIR}/n4"
+# 入口单独一个节点：它和 MinIO 默认用同样的端口，放在同一个节点里会撞
+[[layout.node]]
+roles = ["proxy"]
+address = "${LOCAL_SUBNET}.15"
+[layout.node.params]
+BASE_DIR = "${BASE_DIR}/n5"
+DATA_DIR = "${DATA_DIR}/n5"
+
+[[layout]]
+id = "cluster"
+label = "多机集群"
+hint = "自己挑服务器、指派角色。生产建议 4 台 MinIO 节点（坏一台照常读写），前面放 1～2 台入口节点。节点和每台的硬盘数装好之后不能改"
+
+# ---------------- 在服务器上占什么 ----------------
+# 用来查同一台服务器上的几套部署会不会撞（端口、目录、内部网段、只能有一份的东西）。只是声明，不影响执行。
+# 单机集群（local）时节点的端口都在各自的内部地址上，不占服务器的；占的是映射出来的那几个。
+
+[[claim]]
+kind = "port"
+value = "${API_PORT}"
+on = ["minio"]
+layouts = ["single", "cluster"]
+
+[[claim]]
+kind = "port"
+value = "${CONSOLE_PORT}"
+on = ["minio"]
+layouts = ["single", "cluster"]
+
+[[claim]]
+kind = "port"
+value = "${PROXY_API_PORT}"
+on = ["proxy"]
+
+[[claim]]
+kind = "port"
+value = "${PROXY_CONSOLE_PORT}"
+on = ["proxy"]
+
+[[claim]]
+kind = "port"
+value = "${PROXY_STATS_PORT}"
+on = ["proxy"]
+
+[[claim]]
+kind = "dir"
+value = "${BASE_DIR}"
+
+[[claim]]
+kind = "dir"
+value = "${DATA_DIR}"
+on = ["minio"]
+
+[[claim]]
+kind = "subnet"
+value = "${LOCAL_SUBNET}"
+layouts = ["local"]
+
+[[claim]]
+kind = "exclusive"
+value = "MinIO 容器（容器名是固定的，同一台服务器上只能装一套 MinIO 部署）"

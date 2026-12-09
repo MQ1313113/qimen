@@ -60,7 +60,7 @@ rf=$(min "${REPLICATION_FACTOR:-3}" "$bc")
 [ "$uc" -le 1 ] || warn "多个 ui 节点各自独立运行，无需负载均衡"
 for name in ADMIN_PASSWORD APP_PASSWORD UI_PASSWORD; do
   val=${!name:-}
-  printf '%s' "$val" | grep -Eq '^[A-Za-z0-9_@+.:-]{8,}$' || bad "${name} 至少 8 位，只能包含字母、数字和 _ @ + . : -"
+  printf '%s' "$val" | grep -Eq '^[A-Za-z0-9_@+.:-]{6,}$' || bad "${name} 至少 6 位，只能包含字母、数字和 _ @ + . : -"
 done
 printf '%s' "${CLUSTER_ID:-}" | grep -Eq '^[A-Za-z0-9_-]{22}$' || bad "集群 ID 应该是 22 个字符（留空会自动生成；集群建好后不能改）"
 [ $errs -eq 0 ] || die "节点清单或参数校验没有通过，请按上面的提示修改"

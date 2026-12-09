@@ -1,5 +1,8 @@
-# MySQL InnoDB Cluster（组复制单主 + MySQL Shell 管理）+ MySQL Router + 可选 keepalived VIP
-# 官方通用二进制包安装，systemd 管理，不用 Docker。
+# 两套做法，按部署方式分：
+#   单节点（single）       Docker 里的一个 MySQL 实例（remote/docker.sh）：没有组复制、没有 Router，应用直接连「服务器:端口」
+#   单机集群 / 多机集群     MySQL InnoDB Cluster（组复制单主 + MySQL Shell 管理）+ MySQL Router + 可选 keepalived VIP，
+#                          官方通用二进制包安装，systemd 管理，不用 Docker（remote/agent.sh）
+# 步骤和命令上的 layouts 决定哪种方式下有哪些。
 #
 # 由原来的 cluster/mysql-cluster（./deploy.sh）迁移而来。
 # 和原脚本的对应关系、还没有做到的地方见 README.md。
@@ -8,7 +11,7 @@
 id = "mysql"
 name = "MySQL InnoDB Cluster"
 version = "0.1.0"
-description = "MySQL 8.4 组复制（单主，自动选主）+ MySQL Router 读写分离入口（+ keepalived VIP）。二进制包安装，systemd 管理。"
+description = "单节点：Docker 里的一个 MySQL 8.4 实例。集群：MySQL 8.4 组复制（单主，自动选主）+ MySQL Router 读写分离入口（+ keepalived VIP），二进制包安装，systemd 管理。"
 # 一个都还没有：这个包没在真实 Linux 节点上端到端跑过
 verified = []
 
@@ -16,6 +19,7 @@ verified = []
 
 [[param]]
 key = "CLUSTER_NAME"
+layouts = ["local", "cluster"]
 label = "集群名"
 group = "基础"
 type = "string"
@@ -25,7 +29,39 @@ pattern = "[A-Za-z0-9_][A-Za-z0-9_.-]{0,62}"
 hint = "装好后不要改"
 
 [[param]]
+key = "MYSQL_IMAGE"
+label = "镜像"
+group = "安装"
+type = "string"
+default = "mysql:8.4"
+required = true
+pattern = "[A-Za-z0-9._/:@-]+"
+layouts = ["single"]
+hint = "官方镜像，建议 8.4 LTS。以后要换版本：改这里再点一次「安装」（只能往新的换）"
+
+[[param]]
+key = "IMAGE_TAR"
+label = "离线镜像包"
+group = "安装"
+type = "file"
+layouts = ["single"]
+hint = "服务器拉不到镜像时用：在能上网的机器上 docker pull mysql:8.4 && docker save mysql:8.4 -o mysql.tar，在这里选它。选了就不再联网拉镜像"
+
+[[param]]
+key = "MYSQL_PORT"
+label = "端口"
+group = "安装"
+type = "int"
+default = "3306"
+min = 1024
+max = 65535
+required = true
+layouts = ["single"]
+hint = "应用连的就是「服务器地址:这个端口」"
+
+[[param]]
 key = "INSTALL_MODE"
+layouts = ["local", "cluster"]
 label = "安装包来源"
 group = "安装"
 type = "enum"
@@ -35,6 +71,7 @@ hint = "online = 服务器上没有安装包时自己联网下载；offline = �
 
 [[param]]
 key = "SERVER_PKG"
+layouts = ["local", "cluster"]
 label = "MySQL Server 安装包"
 group = "安装"
 type = "file"
@@ -42,6 +79,7 @@ hint = "选了就由 Qimen 传到每台数据库服务器的「软件目录/pack
 
 [[param]]
 key = "SHELL_PKG"
+layouts = ["local", "cluster"]
 label = "MySQL Shell 安装包"
 group = "安装"
 type = "file"
@@ -49,6 +87,7 @@ hint = "选了就由 Qimen 传到每台数据库服务器的「软件目录/pack
 
 [[param]]
 key = "ROUTER_PKG"
+layouts = ["local", "cluster"]
 label = "MySQL Router 安装包"
 group = "安装"
 type = "file"
@@ -56,6 +95,7 @@ hint = "选了就由 Qimen 传到每台 Router 服务器的「软件目录/packa
 
 [[param]]
 key = "MYSQL_VERSION"
+layouts = ["local", "cluster"]
 label = "MySQL 版本"
 group = "安装"
 type = "string"
@@ -66,6 +106,7 @@ hint = "Server / Shell / Router 用同一个版本，建议 8.4 LTS"
 
 [[param]]
 key = "MYSQL_MIRROR"
+layouts = ["local", "cluster"]
 label = "下载源"
 group = "安装"
 type = "string"
@@ -76,6 +117,7 @@ hint = "内网有镜像时改成镜像地址（目录结构要和官方一致）
 
 [[param]]
 key = "TLS_CERT"
+layouts = ["local", "cluster"]
 label = "TLS 证书"
 group = "TLS 证书"
 type = "file"
@@ -83,6 +125,7 @@ hint = "一般不用选：MySQL 自带一张自己签的证书，连接默认就
 
 [[param]]
 key = "TLS_KEY"
+layouts = ["local", "cluster"]
 label = "证书的私钥"
 group = "TLS 证书"
 type = "file"
@@ -90,6 +133,7 @@ hint = "和证书配对的私钥（PEM 格式），不能带口令。和证书�
 
 [[param]]
 key = "TLS_CA"
+layouts = ["local", "cluster"]
 label = "CA 证书"
 group = "TLS 证书"
 type = "file"
@@ -97,6 +141,7 @@ hint = "一般不用选。选了的话 MySQL 用它来验证客户端出示的�
 
 [[param]]
 key = "OPT_DIR"
+layouts = ["local", "cluster"]
 label = "软件目录"
 group = "安装"
 type = "string"
@@ -107,6 +152,7 @@ hint = "软件解压到这里；安装包缓存在它下面的 packages"
 
 [[param]]
 key = "BASE_DIR"
+layouts = ["local", "cluster"]
 label = "MySQL 软链接"
 group = "安装"
 type = "string"
@@ -123,10 +169,11 @@ type = "string"
 default = "/data/mysql"
 required = true
 pattern = "/[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*"
-hint = "每个实例一个子目录（按端口）。建议独立 SSD / NVMe 数据盘"
+hint = "每个实例一个子目录（集群按端口；单节点是 docker-<端口>，数据、配置都在里面）。建议独立 SSD / NVMe 数据盘"
 
 [[param]]
 key = "ROUTER_DIR"
+layouts = ["local", "cluster"]
 label = "Router 目录"
 group = "安装"
 type = "string"
@@ -140,11 +187,12 @@ label = "root 密码"
 group = "账号"
 type = "password"
 generate = "password:24"
-pattern = "[A-Za-z0-9_@#%^*+=.,:~!-]{8,64}"
-hint = "root 只能在服务器本机登录。8～64 位，只能含字母、数字和 _@#%^*+=.,:~!-。集群装好后改这里不会同步到数据库"
+pattern = "[A-Za-z0-9_@#%^*+=.,:~!-]{6,64}"
+hint = "root 只能在服务器本机登录。留空会自动生成。自己填的话 6～64 位，只能含字母、数字和 _@#%^*+=.,:~!-。集群装好后改这里不会同步到数据库"
 
 [[param]]
 key = "CLUSTER_ADMIN_USER"
+layouts = ["local", "cluster"]
 label = "集群管理账号"
 group = "账号"
 type = "string"
@@ -154,15 +202,17 @@ pattern = "[A-Za-z0-9_]{1,32}"
 
 [[param]]
 key = "CLUSTER_ADMIN_PASSWORD"
+layouts = ["local", "cluster"]
 label = "集群管理账号密码"
 group = "账号"
 type = "password"
 generate = "password:24"
-pattern = "[A-Za-z0-9_@#%^*+=.,:~!-]{8,64}"
-hint = "8～64 位，只能含字母、数字和 _@#%^*+=.,:~!-。集群装好后改这里不会同步到数据库"
+pattern = "[A-Za-z0-9_@#%^*+=.,:~!-]{6,64}"
+hint = "留空会自动生成。自己填的话 6～64 位，只能含字母、数字和 _@#%^*+=.,:~!-。集群装好后改这里不会同步到数据库"
 
 [[param]]
 key = "ADMIN_HOST"
+layouts = ["local", "cluster"]
 label = "管理账号允许的来源"
 group = "账号"
 type = "string"
@@ -173,6 +223,7 @@ hint = "建议收紧到内网段，如 10.0.0.%"
 
 [[param]]
 key = "ROUTER_USER"
+layouts = ["local", "cluster"]
 label = "Router 账号"
 group = "账号"
 type = "string"
@@ -182,12 +233,13 @@ pattern = "[A-Za-z0-9_]{1,32}"
 
 [[param]]
 key = "ROUTER_PASSWORD"
+layouts = ["local", "cluster"]
 label = "Router 账号密码"
 group = "账号"
 type = "password"
 generate = "password:24"
-pattern = "[A-Za-z0-9_@#%^*+=.,:~!-]{8,64}"
-hint = "8～64 位，只能含字母、数字和 _@#%^*+=.,:~!-。集群装好后改这里不会同步到数据库"
+pattern = "[A-Za-z0-9_@#%^*+=.,:~!-]{6,64}"
+hint = "留空会自动生成。自己填的话 6～64 位，只能含字母、数字和 _@#%^*+=.,:~!-。集群装好后改这里不会同步到数据库"
 
 [[param]]
 key = "APP_USER"
@@ -213,8 +265,8 @@ label = "业务账号密码"
 group = "账号"
 type = "password"
 generate = "password:24"
-pattern = "[A-Za-z0-9_@#%^*+=.,:~!-]{8,64}"
-hint = "8～64 位，只能含字母、数字和 _@#%^*+=.,:~!-。集群装好后改这里不会同步到数据库"
+pattern = "[A-Za-z0-9_@#%^*+=.,:~!-]{6,64}"
+hint = "留空会自动生成。自己填的话 6～64 位，只能含字母、数字和 _@#%^*+=.,:~!-。集群装好后改这里不会同步到数据库"
 
 [[param]]
 key = "APP_HOST"
@@ -227,6 +279,7 @@ pattern = "[A-Za-z0-9.%_:-]+"
 
 [[param]]
 key = "VIP"
+layouts = ["local", "cluster"]
 label = "VIP 地址"
 group = "VIP"
 type = "string"
@@ -236,6 +289,7 @@ hint = "留空 = 不用 VIP。要至少 2 台 Router 且在同一个二层网段
 
 [[param]]
 key = "VIP_IFACE"
+layouts = ["local", "cluster"]
 label = "VIP 网卡"
 group = "VIP"
 type = "string"
@@ -245,6 +299,7 @@ hint = "留空 = 自动取 Router 地址所在的网卡"
 
 [[param]]
 key = "VIP_PREFIX"
+layouts = ["local", "cluster"]
 label = "VIP 掩码位数"
 group = "VIP"
 type = "string"
@@ -254,6 +309,7 @@ hint = "留空 = 取网卡的掩码"
 
 [[param]]
 key = "VRRP_ROUTER_ID"
+layouts = ["local", "cluster"]
 label = "VRRP 编号"
 group = "VIP"
 type = "int"
@@ -264,6 +320,7 @@ hint = "同一网段里有多套 keepalived 时要唯一"
 
 [[param]]
 key = "VRRP_PASSWORD"
+layouts = ["local", "cluster"]
 label = "VRRP 通告口令"
 group = "VIP"
 type = "password"
@@ -330,7 +387,7 @@ group = "数据库参数"
 type = "string"
 default = ""
 pattern = "([0-9]+)?"
-hint = "留空自动：（总内存 - 系统预留）÷ 本机实例数"
+hint = "留空自动：集群是（总内存 - 系统预留）÷ 本机实例数；单节点按这台服务器内存的一半（它通常和别的服务挤在一台机器上）"
 
 [[param]]
 key = "DISK_TYPE"
@@ -352,6 +409,7 @@ hint = "留空按内存估算（300～8000）"
 
 [[param]]
 key = "ROUTER_MAX_CONNECTIONS"
+layouts = ["local", "cluster"]
 label = "Router 总连接上限"
 group = "数据库参数"
 type = "int"
@@ -368,6 +426,7 @@ hint = "每行一个，如 long_query_time = 0.5；会覆盖自动计算的同�
 
 [[param]]
 key = "MGR_CONSISTENCY"
+layouts = ["local", "cluster"]
 label = "一致性级别"
 group = "组复制"
 type = "enum"
@@ -377,6 +436,7 @@ hint = "默认值：切主后新主先应用完积压的事务再接受读写"
 
 [[param]]
 key = "MGR_EXPEL_TIMEOUT"
+layouts = ["local", "cluster"]
 label = "失联多少秒后踢出"
 group = "组复制"
 type = "int"
@@ -387,6 +447,7 @@ hint = "越小切换越快；网络抖动大时调大"
 
 [[param]]
 key = "MGR_AUTO_REJOIN_TRIES"
+layouts = ["local", "cluster"]
 label = "被踢出后自动重新加入的次数"
 group = "组复制"
 type = "int"
@@ -396,6 +457,7 @@ max = 2016
 
 [[param]]
 key = "OS_TUNE"
+layouts = ["local", "cluster"]
 label = "系统调优"
 group = "系统"
 type = "bool"
@@ -413,6 +475,7 @@ hint = "open = 在 firewalld / ufw 里放行需要的端口；skip = 不动"
 
 [[param]]
 key = "SELINUX_ACTION"
+layouts = ["local", "cluster"]
 label = "SELinux"
 group = "系统"
 type = "enum"
@@ -453,6 +516,7 @@ min = 0
 
 [[step]]
 id = "validate"
+layouts = ["local", "cluster"]
 label = "校验服务器清单和参数"
 action = "run"
 script = "remote/agent.sh"
@@ -462,6 +526,7 @@ timeout = 120
 
 [[step]]
 id = "precheck"
+layouts = ["local", "cluster"]
 label = "检查每台服务器（系统、端口、磁盘、内存、时间差、VIP 条件）"
 action = "run"
 script = "remote/agent.sh"
@@ -470,6 +535,7 @@ timeout = 300
 
 [[step]]
 id = "prepare"
+layouts = ["local", "cluster"]
 label = "系统调优、SELinux、防火墙"
 action = "run"
 script = "remote/agent.sh"
@@ -478,6 +544,7 @@ timeout = 1800
 
 [[step]]
 id = "upload-server"
+layouts = ["local", "cluster"]
 label = "上传 MySQL Server 安装包"
 on = ["db"]
 action = "upload"
@@ -487,6 +554,7 @@ timeout = 7200
 
 [[step]]
 id = "upload-shell"
+layouts = ["local", "cluster"]
 label = "上传 MySQL Shell 安装包"
 on = ["db"]
 action = "upload"
@@ -496,6 +564,7 @@ timeout = 7200
 
 [[step]]
 id = "upload-router"
+layouts = ["local", "cluster"]
 label = "上传 MySQL Router 安装包"
 on = ["router"]
 action = "upload"
@@ -505,6 +574,7 @@ timeout = 7200
 
 [[step]]
 id = "fetch"
+layouts = ["local", "cluster"]
 label = "准备安装包"
 action = "run"
 script = "remote/agent.sh"
@@ -513,6 +583,7 @@ timeout = 7200
 
 [[step]]
 id = "install"
+layouts = ["local", "cluster"]
 label = "安装 MySQL、初始化并启动实例"
 action = "run"
 script = "remote/agent.sh"
@@ -522,6 +593,7 @@ timeout = 7200
 
 [[step]]
 id = "init"
+layouts = ["local", "cluster"]
 label = "创建集群 / 补齐成员、建账号"
 action = "run"
 script = "remote/agent.sh"
@@ -532,6 +604,7 @@ timeout = 43200
 
 [[step]]
 id = "router"
+layouts = ["local", "cluster"]
 label = "部署 MySQL Router"
 action = "run"
 script = "remote/agent.sh"
@@ -542,6 +615,7 @@ timeout = 1800
 
 [[step]]
 id = "vip-check"
+layouts = ["local", "cluster"]
 label = "检查能不能部署 VIP"
 action = "run"
 script = "remote/agent.sh"
@@ -552,6 +626,7 @@ timeout = 120
 
 [[step]]
 id = "vip"
+layouts = ["local", "cluster"]
 label = "部署 keepalived VIP"
 action = "run"
 script = "remote/agent.sh"
@@ -563,6 +638,7 @@ timeout = 900
 
 [[step]]
 id = "status"
+layouts = ["local", "cluster"]
 label = "集群状态"
 action = "run"
 script = "remote/agent.sh"
@@ -573,6 +649,7 @@ timeout = 300
 
 [[step]]
 id = "router-status"
+layouts = ["local", "cluster"]
 label = "Router / VIP 状态"
 action = "run"
 script = "remote/agent.sh"
@@ -583,6 +660,7 @@ timeout = 120
 
 [[step]]
 id = "access"
+layouts = ["local", "cluster"]
 label = "连接信息"
 action = "run"
 script = "remote/agent.sh"
@@ -592,6 +670,7 @@ timeout = 60
 
 [[step]]
 id = "preview"
+layouts = ["local", "cluster"]
 label = "预览每台服务器会生成的配置"
 action = "run"
 script = "remote/agent.sh"
@@ -601,6 +680,7 @@ timeout = 120
 
 [[step]]
 id = "reconfigure"
+layouts = ["local", "cluster"]
 label = "按现在的参数重新计算 my.cnf（不覆盖正在用的）"
 action = "run"
 script = "remote/agent.sh"
@@ -610,6 +690,7 @@ timeout = 300
 
 [[step]]
 id = "switchover"
+layouts = ["local", "cluster"]
 label = "切换主节点"
 action = "run"
 script = "remote/agent.sh"
@@ -620,6 +701,7 @@ timeout = 1800
 
 [[step]]
 id = "recover"
+layouts = ["local", "cluster"]
 label = "重新拉起集群"
 action = "run"
 script = "remote/agent.sh"
@@ -630,6 +712,7 @@ timeout = 7200
 
 [[step]]
 id = "remove"
+layouts = ["local", "cluster"]
 label = "把实例移出集群"
 action = "run"
 script = "remote/agent.sh"
@@ -640,6 +723,7 @@ timeout = 1800
 
 [[step]]
 id = "stop-removed"
+layouts = ["local", "cluster"]
 label = "停掉被移出的实例"
 action = "run"
 script = "remote/agent.sh"
@@ -649,6 +733,7 @@ timeout = 1200
 
 [[step]]
 id = "cert-upload"
+layouts = ["local", "cluster"]
 label = "上传 TLS 证书"
 action = "upload"
 file = "TLS_CERT"
@@ -657,6 +742,7 @@ timeout = 300
 
 [[step]]
 id = "key-upload"
+layouts = ["local", "cluster"]
 label = "上传证书的私钥"
 action = "upload"
 file = "TLS_KEY"
@@ -665,6 +751,7 @@ timeout = 300
 
 [[step]]
 id = "ca-upload"
+layouts = ["local", "cluster"]
 label = "上传 CA 证书"
 action = "upload"
 file = "TLS_CA"
@@ -673,6 +760,7 @@ timeout = 300
 
 [[step]]
 id = "certs"
+layouts = ["local", "cluster"]
 label = "检查 TLS 证书（格式、有没有过期、和私钥配不配）"
 action = "run"
 script = "remote/certs.sh"
@@ -682,6 +770,7 @@ timeout = 120
 # 一台一台做：Router 要重启，两台不能同时断
 [[step]]
 id = "tls"
+layouts = ["local", "cluster"]
 label = "换上 TLS 证书（实例不重启；Router 重启）"
 mode = "serial"
 action = "run"
@@ -691,6 +780,7 @@ timeout = 300
 
 [[step]]
 id = "uninstall"
+layouts = ["local", "cluster"]
 label = "卸载"
 action = "run"
 script = "remote/agent.sh"
@@ -698,42 +788,179 @@ args = ["uninstall"]
 mode = "serial"
 timeout = 1800
 
+# ---- 单节点（Docker）：remote/docker.sh ----
+
+[[step]]
+id = "d-check"
+layouts = ["single"]
+label = "检查（参数、Docker、端口）"
+action = "run"
+script = "remote/docker.sh"
+args = ["check"]
+timeout = 120
+
+[[step]]
+id = "d-prepare"
+layouts = ["single"]
+label = "建目录、放行端口"
+action = "run"
+script = "remote/docker.sh"
+args = ["prepare"]
+timeout = 300
+
+[[step]]
+id = "d-render"
+layouts = ["single"]
+label = "生成 my.cnf 和 docker-compose.yml"
+action = "run"
+script = "remote/docker.sh"
+args = ["render"]
+timeout = 120
+
+[[step]]
+id = "d-image-upload"
+layouts = ["single"]
+label = "上传离线镜像包"
+action = "upload"
+file = "IMAGE_TAR"
+dest = "${DATA_ROOT}/docker-${MYSQL_PORT}/.images"
+timeout = 7200
+
+[[step]]
+id = "d-pull"
+layouts = ["single"]
+label = "准备镜像（在线拉取，或从离线镜像包导入）"
+action = "run"
+script = "remote/docker.sh"
+args = ["pull"]
+timeout = 3600
+
+[[step]]
+id = "d-up"
+layouts = ["single"]
+label = "启动 MySQL 并等它就绪"
+action = "run"
+script = "remote/docker.sh"
+args = ["up"]
+timeout = 900
+
+[[step]]
+id = "d-accounts"
+layouts = ["single"]
+label = "创建业务库和账号"
+action = "run"
+script = "remote/docker.sh"
+args = ["accounts"]
+timeout = 300
+
+[[step]]
+id = "d-status"
+layouts = ["single"]
+label = "状态"
+action = "run"
+script = "remote/docker.sh"
+args = ["status"]
+timeout = 120
+
+[[step]]
+id = "d-access"
+layouts = ["single"]
+label = "连接信息"
+action = "run"
+script = "remote/docker.sh"
+args = ["access"]
+timeout = 60
+
+[[step]]
+id = "d-restart"
+layouts = ["single"]
+label = "重启 MySQL 并等它就绪"
+action = "run"
+script = "remote/docker.sh"
+args = ["restart"]
+timeout = 900
+
+[[step]]
+id = "d-stop"
+layouts = ["single"]
+label = "停止 MySQL"
+action = "run"
+script = "remote/docker.sh"
+args = ["stop"]
+timeout = 600
+
+[[step]]
+id = "d-uninstall"
+layouts = ["single"]
+label = "卸载"
+action = "run"
+script = "remote/docker.sh"
+args = ["uninstall"]
+timeout = 900
+
+[[step]]
+id = "uninstall-legacy"
+layouts = ["single"]
+label = "卸载以前用安装包装的那一套（实例 + Router）"
+action = "run"
+script = "remote/agent.sh"
+args = ["uninstall-legacy"]
+timeout = 900
+
 # ---------------- 命令 ----------------
 
 [[command]]
 id = "install"
 label = "安装 / 扩容"
-steps = ["validate", "precheck", "prepare", "upload-server", "upload-shell", "upload-router", "fetch", "install", "init", "router", "vip-check", "vip", "cert-upload", "key-upload", "ca-upload", "certs", "tls", "status", "router-status", "access"]
+steps = ["d-check", "d-prepare", "d-render", "d-image-upload", "d-pull", "d-up", "d-accounts", "d-status", "d-access", "validate", "precheck", "prepare", "upload-server", "upload-shell", "upload-router", "fetch", "install", "init", "router", "vip-check", "vip", "cert-upload", "key-upload", "ca-upload", "certs", "tls", "status", "router-status", "access"]
 checkConflicts = true
-hint = "校验 → 检查 → 系统调优 → 准备安装包 → 装 MySQL 并启动实例 → 建集群 → Router → VIP。可重复执行；加了服务器或实例后再点一次就是扩容（新实例整库克隆后加入）"
+hint = "单节点：检查 → 准备镜像 → 在 Docker 里启动一个 MySQL → 建业务库和账号。集群：校验 → 检查 → 系统调优 → 准备安装包 → 装 MySQL 并启动实例 → 建集群 → Router → VIP。可重复执行；集群加了服务器或实例后再点一次就是扩容（新实例整库克隆后加入）"
 
 [[command]]
 id = "preview"
 label = "预览配置"
+layouts = ["local", "cluster"]
 steps = ["validate", "preview"]
 hint = "只读：按每台服务器的硬件算出的 my.cnf 和 keepalived.conf，不改动任何东西"
 
 [[command]]
 id = "reconfigure"
 label = "重新计算配置"
-steps = ["validate", "reconfigure"]
-hint = "改了数据库参数后用：新配置写到每个实例目录的 my.cnf.new，正在用的 my.cnf 不动。对比后手工替换并逐台重启"
+steps = ["d-render", "validate", "reconfigure"]
+hint = "改了数据库参数后用。单节点：重新生成 my.cnf（原来的留一份），再点「重启」生效。集群：新配置写到每个实例目录的 my.cnf.new，正在用的 my.cnf 不动，对比后手工替换并逐台重启"
 
 [[command]]
 id = "status"
 label = "状态"
-steps = ["status", "router-status"]
-hint = "集群成员、主节点、延迟，已注册的 Router，VIP 在哪台"
+steps = ["d-status", "status", "router-status"]
+hint = "单节点：容器在不在运行、版本、连接数；起不来时带出它最后的输出。集群：成员、主节点、延迟，已注册的 Router，VIP 在哪台"
 
 [[command]]
 id = "info"
 label = "连接信息"
-steps = ["access"]
+steps = ["d-access", "access"]
 hint = "应用该连哪个地址、哪个端口"
+
+[[command]]
+id = "restart"
+label = "重启"
+layouts = ["single"]
+steps = ["d-restart"]
+danger = true
+confirm = "会重启这个 MySQL（改过的配置这时候生效）。重启的十几秒到几十秒里应用连不上，已有的连接会断开。确认继续？"
+
+[[command]]
+id = "stop"
+label = "停止"
+layouts = ["single"]
+steps = ["d-stop"]
+danger = true
+confirm = "会停掉这个 MySQL，应用连不上，直到再点「重启」或「安装」。数据不动。确认继续？"
 
 [[command]]
 id = "switchover"
 label = "切换主节点"
+layouts = ["local", "cluster"]
 steps = ["switchover"]
 danger = true
 confirm = "会把主节点切换到你填的实例（计划内维护用）。切换瞬间写入会短暂中断，经 Router 连接的应用会自动重连到新主。确认继续？"
@@ -748,6 +975,7 @@ hint = "IP:端口，如 10.0.0.12:3306"
 [[command]]
 id = "recover"
 label = "整体恢复"
+layouts = ["local", "cluster"]
 steps = ["recover"]
 danger = true
 confirm = "只在集群所有实例都宕过机（如机房断电）、起来后集群不自动恢复时用：以数据最新的实例为准重新拉起集群。集群其实还在线时不会做任何事。确认继续？"
@@ -761,6 +989,7 @@ hint = "可不填（自动判断）；填 IP:端口 指定数据最新的实例"
 [[command]]
 id = "remove-node"
 label = "移除实例"
+layouts = ["local", "cluster"]
 steps = ["remove", "stop-removed"]
 danger = true
 confirm = "会把你填的实例移出集群并停掉它（数据保留在服务器上）。做完后请把它从这个部署的服务器清单里去掉，否则下次「安装 / 扩容」会把它加回来。确认继续？"
@@ -781,6 +1010,7 @@ hint = "实例已经连不上时勾选"
 [[command]]
 id = "tls"
 label = "应用 TLS 证书"
+layouts = ["local", "cluster"]
 steps = ["cert-upload", "key-upload", "ca-upload", "certs", "tls"]
 danger = true
 confirm = "会把每个 MySQL 实例和 Router 的证书换成参数里选的那张：实例不用重启（新连接就用新证书，已有的连接不受影响）；Router 要重启，一台一台来，重启的一两秒里经它的连接会断开重连。证书有问题会自动放回原来的。参数里没选证书 = 恢复成自带的证书。确认继续？"
@@ -788,15 +1018,30 @@ confirm = "会把每个 MySQL 实例和 Router 的证书换成参数里选的那
 [[command]]
 id = "uninstall"
 label = "卸载"
-steps = ["uninstall"]
+steps = ["d-uninstall", "uninstall"]
 danger = true
-confirm = "会停止并卸载这个部署在所有服务器上的 MySQL 实例、Router 和本集群的 keepalived。默认保留数据；勾选「同时删除数据」后数据不可恢复。确认继续？"
+confirm = "会停止并卸载这个部署在所有服务器上的 MySQL（集群还包括 Router 和本集群的 keepalived）。默认保留数据；勾选「同时删除数据」后数据不可恢复。确认继续？"
 [[command.param]]
 key = "PURGE"
 label = "同时删除数据"
 type = "bool"
 default = "false"
 hint = "连数据目录和软件一起删，不可恢复"
+
+[[command]]
+id = "uninstall-legacy"
+label = "卸载旧的安装包版"
+layouts = ["single"]
+after = "uninstall"
+steps = ["uninstall-legacy"]
+danger = true
+confirm = "单节点以前是用安装包直接装在系统里的（一个实例 + Router），现在改成了在 Docker 里运行。这条命令把以前那一套停掉并卸载；现在 Docker 里的 MySQL 不受影响。默认保留旧的数据目录；勾选「同时删除数据」后不可恢复。这台服务器上从来没有那样装过的话不用点。确认继续？"
+[[command.param]]
+key = "PURGE"
+label = "同时删除数据"
+type = "bool"
+default = "false"
+hint = "连旧的数据目录和软件一起删，不可恢复"
 
 # ---------------- 部署方式 ----------------
 # single = 单节点（一台服务器、一个节点）；local = 单机集群（一台服务器上起一整套集群）；cluster = 多机集群。
@@ -805,11 +1050,11 @@ hint = "连数据目录和软件一起删，不可恢复"
 [[layout]]
 id = "single"
 label = "单节点"
-hint = "一台服务器：一个 MySQL 实例（3306）+ Router。没有副本，这台机器出问题服务就中断；适合开发、测试"
+hint = "一台服务器：Docker 里的一个 MySQL 实例，应用直接连它。没有副本，这台机器出问题服务就中断；适合开发、测试"
 [layout.params]
 ALLOW_SMALL_CLUSTER = "true"
 [[layout.node]]
-roles = ["db", "router"]
+roles = ["db"]
 [layout.node.fields]
 ports = "3306"
 
@@ -837,6 +1082,7 @@ field = "ports"
 default = "3306"
 label = "实例端口"
 on = ["db"]
+layouts = ["local", "cluster"]
 
 [[claim]]
 kind = "port"
@@ -844,6 +1090,7 @@ field = "ports"
 default = "3306"
 label = "管理端口（实例端口 + 20000）"
 on = ["db"]
+layouts = ["local", "cluster"]
 offset = 20000
 
 [[claim]]
@@ -852,7 +1099,21 @@ field = "ports"
 default = "3306"
 label = "X 协议端口（实例端口 + 30000）"
 on = ["db"]
+layouts = ["local", "cluster"]
 offset = 30000
+
+[[claim]]
+kind = "port"
+value = "${MYSQL_PORT}"
+label = "MySQL 端口"
+on = ["db"]
+layouts = ["single"]
+
+[[claim]]
+kind = "dir"
+value = "${DATA_ROOT}/docker-${MYSQL_PORT}"
+on = ["db"]
+layouts = ["single"]
 
 [[claim]]
 kind = "port"

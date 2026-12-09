@@ -16,6 +16,7 @@ trap 'rm -rf "$TMP"' EXIT
 pass=0 failn=0
 ok() { echo "  [ OK ] $*"; pass=$((pass + 1)); }
 bad() { echo "  [FAIL] $*" >&2; failn=$((failn + 1)); }
+check() { local what=$1; shift; if "$@"; then ok "$what"; else bad "$what"; fi; }
 # expect <说明> <期望退出码> <输出里要有的文字（可空）> <命令…>
 expect() {
   local what=$1 want=$2 text=$3 out rc; shift 3
@@ -44,8 +45,9 @@ case "$1" in
   image) [ -z "${FAKE_NO_IMAGE:-}" ] || [ -f "$STATE/image-loaded" ]; exit $? ;;
   load) [ -z "${FAKE_LOAD_FAIL:-}" ] || exit 1; [ -n "${FAKE_LOAD_OTHER:-}" ] || : >"$STATE/image-loaded"; exit 0 ;;
   pull) exit "${FAKE_PULL_RC:-0}" ;;
-  inspect) [ -f "$STATE/c/$last" ] || exit 1; if [ "$(cat "$STATE/c/$last")" = running ]; then echo true; else echo false; fi; exit 0 ;;
-  run) name=""; while [ $# -gt 0 ]; do [ "$1" = --name ] && name=$2; shift; done; echo running >"$STATE/c/$name"; echo cid; exit 0 ;;
+  # 和真的一样：查不到容器时往标准输出打一个空行、报错走标准错误、退出码非 0（新版 Docker 的行为）
+  inspect) [ -f "$STATE/c/$last" ] || { echo; echo "Error response from daemon: No such container: $last" >&2; exit 1; }; if [ "$(cat "$STATE/c/$last")" = running ]; then echo true; else echo false; fi; exit 0 ;;
+  run) [ -z "${FAKE_RUN_FAIL:-}" ] || { echo "docker: Error response from daemon: driver failed programming external connectivity" >&2; exit 125; }; name=""; while [ $# -gt 0 ]; do [ "$1" = --name ] && name=$2; shift; done; echo running >"$STATE/c/$name"; echo cid; exit 0 ;;
   start|restart) [ -f "$STATE/c/$last" ] || { echo "No such container: $last" >&2; exit 1; }; echo running >"$STATE/c/$last"; exit 0 ;;
   stop) [ -f "$STATE/c/$last" ] || { echo "No such container: $last" >&2; exit 1; }; echo stopped >"$STATE/c/$last"; exit 0 ;;
   rm) rm -f "$STATE/c/$last"; exit 0 ;;
@@ -196,8 +198,9 @@ expect "只有 2 台主机：默认拒绝" 1 "拓扑不满足高可用要求" wi
 expect "只有 2 台主机：明确允许后可以" 0 "参数里已允许" with "QIMEN_NODES=$TWO" ALLOW_NON_HA=true 'run remote/plan.sh'
 base_env
 expect "分片数小于 3" 1 "分片数至少为 3" with MASTERS=2 'run remote/plan.sh'
-expect "密码太短" 1 "至少 12 位" with REDIS_PASSWORD=short 'run remote/plan.sh'
-expect "密码里有不允许的字符" 1 "至少 12 位" with 'REDIS_PASSWORD=bad pass"12345678' 'run remote/plan.sh'
+expect "密码太短" 1 "至少 6 位" with REDIS_PASSWORD=short 'run remote/plan.sh'
+expect "6 位的密码可以用" 0 "" with REDIS_PASSWORD=abc123 'run remote/plan.sh'
+expect "密码里有不允许的字符" 1 "至少 6 位" with 'REDIS_PASSWORD=bad pass"12345678' 'run remote/plan.sh'
 expect "持久化方式不认识" 1 "持久化方式只能是" with PERSISTENCE=maybe 'run remote/plan.sh'
 expect "主机重复" 1 "出现了多次" with "QIMEN_NODES=$H3
 10.0.0.11 22 redis" 'run remote/plan.sh'
@@ -213,7 +216,13 @@ f="$TMP/data/7000/conf/redis.conf"
 [ ! -e "$TMP/data/7000/conf/redis.conf.tmp" ] && ok "临时文件没有留下" || bad "留下了临时文件"
 expect "再来一次：没有变化" 0 "7000: redis.conf 没有变化" run remote/instances.sh conf
 : >"$CALLS"
+expect "拉不到镜像：说清两个办法（镜像加速 / 离线镜像包）" 1 "在这套部署的「离线镜像包」里选上它" with FAKE_NO_IMAGE=1 FAKE_PULL_RC=1 'run remote/instances.sh up'
+check "拉不到时没有去建容器" /bin/bash -c '! grep -q "^docker run" "$1"' _ "$CALLS"
+expect "容器建不起来：当场报出来，不等 30 秒" 1 "7000: 容器 rc-7000 没能创建" with FAKE_RUN_FAIL=1 'run remote/instances.sh up'
+check "Docker 的原话也在" /bin/bash -c 'out=$(FAKE_RUN_FAIL=1 bash "$1/remote/instances.sh" up </dev/null 2>&1 || true); printf "%s" "$out" | grep -q "driver failed programming"' _ "$PACK"
+: >"$CALLS"
 expect "安装：新建并启动两个实例" 0 "全部实例就绪: 7000 7001" with FAKE_NO_IMAGE=1 'run remote/instances.sh up'
+check "真的建了两个容器（查不到容器时 Docker 往标准输出打空行也认得出「还没有」）" /bin/bash -c '[ "$(grep -c "^docker run " "$1")" = 2 ]' _ "$CALLS"
 grep -q '^docker pull -q redis:7.4$' "$CALLS" && ok "本机没有镜像时先拉取" || bad "没有拉镜像"
 grep -q "^docker run -d --name rc-7000 --network host --restart unless-stopped --ulimit nofile=100000:100000 --memory 7372m --memory-swap 7372m .* -v $TMP/data/7000/conf:/usr/local/etc/redis:ro -v $TMP/data/7000/data:/data redis:7.4 redis-server /usr/local/etc/redis/redis.conf$" "$CALLS" \
   && ok "容器的名字、网络、内存上限、挂载都对" || bad "docker run 的参数不对：$(grep '^docker run' "$CALLS" | head -1)"
@@ -386,7 +395,7 @@ expect "分片数、从节点数不管填什么都不影响" 0 "1 个实例" wit
 expect "给了不止一台主机：拒绝" 1 "只用一台主机，现在有 2 台" with "QIMEN_NODES=10.0.0.11 22 redis
 10.0.0.12 22 redis" 'run remote/plan.sh'
 expect "数据目录里已经是一套 Cluster 的拓扑：拒绝，不去改它" 1 "已经有一套 Redis Cluster 的拓扑（6 个实例）" with "QIMEN_COLLECT_TOPO=10.0.0.11 0;master;10.0.0.11;7000,1;master;10.0.0.11;7001,2;master;10.0.0.11;7002,0;replica;10.0.0.11;7003,1;replica;10.0.0.11;7004,2;replica;10.0.0.11;7005" 'run remote/plan-preview.sh'
-expect "密码太短照样拒绝" 1 "至少 12 位" with REDIS_PASSWORD=short 'run remote/plan.sh'
+expect "密码太短照样拒绝" 1 "至少 6 位" with REDIS_PASSWORD=short 'run remote/plan.sh'
 : >"$CALLS"
 expect "生成配置" 0 "7000: 已生成 redis.conf" run remote/instances.sh conf
 f="$TMP/data/7000/conf/redis.conf"

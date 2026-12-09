@@ -29,6 +29,12 @@ fn embed_packs() {
     let mut files = Vec::new();
     walk(&root, &mut files);
     files.sort();
+    // rerun-if-changed 盯的是目录本身的修改时间：目录里已有的文件被改（内容变了）时目录的时间不变，
+    // 不逐个列出来 cargo 就不会重新跑，编进去的还是旧内容（2026-12-09 改了 MinIO 的默认端口，
+    // 开发版重启后应用里还是 9000）
+    for f in &files {
+        println!("cargo:rerun-if-changed={}", f.display());
+    }
     let mut code = String::from("/// 内置部署包的全部文件：（包内相对路径，用 / 分隔；内容）\npub static BUILTIN_PACKS: &[(&str, &[u8])] = &[\n");
     for f in &files {
         let rel = f.strip_prefix(&root).unwrap().components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/");

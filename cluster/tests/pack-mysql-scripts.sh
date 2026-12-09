@@ -154,7 +154,7 @@ expect "配了 VIP 但只有 1 台 Router" 1 "配置 VIP 至少需要 2 台 Rout
 $H2 22 db -
 $H3 22 db -" 'run validate'
 expect "填了业务账号没填业务库" 1 "APP_DB 也必须设置" with APP_USER=shop 'run validate'
-expect "密码里有不允许的字符" 1 "ROOT_PASSWORD 长度需 8-64" with 'ROOT_PASSWORD=bad pass"1234' 'run validate'
+expect "密码里有不允许的字符" 1 "ROOT_PASSWORD 长度需 6-64" with 'ROOT_PASSWORD=bad pass"1234' 'run validate'
 expect "别的动作遇到错误的清单也拒绝（不只在第一步查）" 1 "至少需要 3 个实例" with "QIMEN_NODES=$H1 22 db -" 'run access'
 out=$(run access 2>&1); printf '%s' "$out" | grep -q 'WARN' && bad "别的动作不该重复打印校验时的提醒" || ok "别的动作不重复打印校验的提醒"
 expect "不认识的动作" 1 "未知动作: nope" run nope
@@ -364,6 +364,10 @@ expect "勾选删除数据" 0 "实例 3306 已停止并删除数据" with PURGE=
 as $H3; : >"$FAKE_LOG"
 expect "不是 Router 的服务器" 0 "卸载完成" run uninstall
 grep -q 'mysqlrouter' "$FAKE_LOG" && bad "不是 Router 的服务器不该去停 Router" || ok "没有去停 Router"
+# 单节点改成 Docker 之后，清单里只有 db 这个角色；以前装的那一套带着 Router，「卸载旧的安装包版」要连它一起卸
+: >"$FAKE_LOG"
+expect "卸载旧的安装包版：清单里没有 Router 角色也照样卸 Router" 0 "卸载完成" with "QIMEN_NODES=$H1 22 db 3306" QIMEN_NODE_HOST=$H1 FAKE_HOST=$H1 "FAKE_ROOT=$TMP/roots/$H1" ALLOW_SMALL_CLUSTER=true 'run uninstall-legacy'
+grep -q "systemctl disable --now mysqld@3306$" "$FAKE_LOG" && grep -q "systemctl disable --now mysqlrouter$" "$FAKE_LOG" && ok "实例和 Router 都停了" || bad "旧的安装包版没有卸干净"
 
 echo "== 临时目录 =="
 [ "$(tmp_left)" = "$TMP_BEFORE" ] && ok "跑了这么多次，/tmp 下没有留下任何 mysql-cluster.* 临时目录" || bad "留下了临时目录：$(ls -d /tmp/mysql-cluster.* | head -3)"

@@ -65,7 +65,7 @@ case "${AUTO_CREATE_TOPIC:-false}" in true|false) ;; *) bad "「自动建 topic�
 [ "${ADMIN_USER:-}" != "${APP_USER:-}" ] || bad "管理员账号和业务账号不能相同"
 for name in ADMIN_PASSWORD APP_PASSWORD UI_PASSWORD; do
   val=${!name:-}
-  printf '%s' "$val" | grep -Eq '^[A-Za-z0-9_@+.:-]{8,}$' || bad "${name} 至少 8 位，只能包含字母、数字和 _ @ + . : -"
+  printf '%s' "$val" | grep -Eq '^[A-Za-z0-9_@+.:-]{6,}$' || bad "${name} 至少 6 位，只能包含字母、数字和 _ @ + . : -"
 done
 [ $errs -eq 0 ] || die "节点清单或参数校验没有通过，请按上面的提示修改"
 echo "校验通过：namesrv ${nc} 台，broker ${bc} 台（组：${summary# }），grpc $(count_role grpc) 台，dashboard $(count_role dashboard) 台"

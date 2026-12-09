@@ -26,10 +26,10 @@ expect() {
 }
 
 echo "== 五个包里的 pull.sh 内容相同 =="
-for p in emqx kafka rocketmq rabbitmq; do
+for p in emqx kafka rocketmq rabbitmq minio; do
   cmp -s "$PACKS/clickhouse/remote/pull.sh" "$PACKS/$p/remote/pull.sh" && ok "$p 和 clickhouse 的一字不差" || bad "$p 的 pull.sh 和 clickhouse 的不一样"
 done
-for p in clickhouse emqx kafka rocketmq rabbitmq; do
+for p in clickhouse emqx kafka rocketmq rabbitmq minio; do
   f="$PACKS/$p/pack.toml"
   grep -q '^key = "IMAGE_TAR"$' "$f" && grep -q '^dest = "${BASE_DIR}/.images"$' "$f" && awk '/^id = "install"$/{f=1} f && /^steps = /{print; exit}' "$f" | grep -q '"image-upload", "pull"' \
     && ok "$p 的安装：先上传离线镜像包，再准备镜像" || bad "$p 的清单没有接好离线镜像包"

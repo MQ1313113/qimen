@@ -94,6 +94,9 @@ struct SavedSnippet {
 struct SavedDeployment {
     id: String,
     name: String,
+    /// 项目（没有这一项的旧备份归到「默认」）
+    #[serde(default = "crate::store::deploy::default_project")]
+    project: String,
     pack_id: String,
     #[serde(default)]
     params: BTreeMap<String, String>,
@@ -187,7 +190,7 @@ pub fn export(store: &Store, vault: &Vault, password: &str) -> AppResult<(String
                 saved.insert(k.clone(), v.to_string());
             }
         }
-        deployments.push(SavedDeployment { id: d.id, name: d.name, pack_id: d.pack_id, params: d.params, nodes: d.nodes, prod: d.prod, layout: d.layout, created_at: d.created_at, updated_at: d.updated_at, secrets: saved });
+        deployments.push(SavedDeployment { id: d.id, name: d.name, project: d.project, pack_id: d.pack_id, params: d.params, nodes: d.nodes, prod: d.prod, layout: d.layout, created_at: d.created_at, updated_at: d.updated_at, secrets: saved });
     }
     let mut favorites = Vec::new();
     for c in &tree.connections {
@@ -392,7 +395,7 @@ pub fn restore(
             r.skipped += 1;
             continue;
         }
-        let input = DeploymentInput { name: d.name.clone(), pack_id: d.pack_id.clone(), params: d.params.clone(), nodes: d.nodes.clone(), prod: d.prod, layout: d.layout.clone() };
+        let input = DeploymentInput { name: d.name.clone(), project: d.project.clone(), pack_id: d.pack_id.clone(), params: d.params.clone(), nodes: d.nodes.clone(), prod: d.prod, layout: d.layout.clone() };
         let name = store.restore_deployment(&d.id, &input, d.created_at, d.updated_at)?;
         if name != d.name.trim() {
             r.deployments_renamed.push(name);
@@ -528,6 +531,7 @@ mod tests {
     fn deployment(name: &str, conn: &str) -> DeploymentInput {
         DeploymentInput {
             name: name.into(),
+            project: "默认".into(),
             pack_id: "clickhouse".into(),
             params: [("BASE_DIR".to_string(), "/opt/ch".to_string()), ("IMAGE_TAR".to_string(), "/Users/me/images.tar".to_string())].into(),
             nodes: vec![DeployNode { conn_id: conn.into(), address: Some("10.0.0.11".into()), roles: vec!["ch".into(), "keeper".into()], fields: [("shard".to_string(), "1".to_string())].into() }],

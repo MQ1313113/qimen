@@ -60,10 +60,15 @@
           dp("METRICS", "监控指标", "bool", { default: "true", group: "基础", hint: "开启 Prometheus 指标端口" }),
           dp("LOCAL_SUBNET", "内部网段", "string", { default: "172.30.71", required: true, group: "基础", layouts: ["local"], hint: "单机集群里几个节点互相通信用的内部网段" }),
           dp("IMAGE_TAR", "离线镜像包", "file", { group: "基础", hint: "服务器不能上网时用：docker save 导出的镜像包" }),
+          dp("APP_USER", "业务账号", "string", { default: "app", group: "账号" }),
           dp("DEFAULT_PASSWORD", "管理员密码", "password", { group: "账号", generate: "password:24" }),
           dp("APP_PASSWORD", "业务账号密码", "password", { group: "账号", generate: "password:24" }),
           dp("CH_HTTP_PORT", "HTTP 端口", "int", { default: "8123", group: "端口", min: 1, max: 65535 }),
           dp("VIP", "VIP 地址", "string", { default: "", group: "VIP", hint: "留空 = 不用 VIP" }),
+          // 命令自己用的设置（清单里命令的 uses）：点命令时填，「编辑部署」里不出现
+          dp("SWAP_SIZE", "swap 大小", "string", { default: "", group: "系统", hint: "如 4G" }),
+          dp("TOOLS", "常用工具", "string", { default: "nano htop", group: "系统" }),
+          dp("TOOL_GROUPS", "工具组", "string", { default: "", group: "系统" }),
         ],
         roles: [
           { id: "ch", label: "数据节点", min: 1, max: null, odd: false, fields: [{ key: "shard", label: "分片号", type: "int", required: true, unique: false }, { key: "replica", label: "副本号", type: "int", required: true, unique: false }] },
@@ -85,14 +90,33 @@
         commands: [
           { id: "install", label: "安装", steps: ["check", "render", "up-keeper", "up-ch", "up-proxy"], hint: "校验 → 生成配置 → 按 Keeper → ClickHouse → HAProxy 启动", danger: false, confirm: null, params: [] },
           { id: "status", label: "状态", steps: ["status"], hint: "每台节点的容器和复制状态", danger: false, confirm: null, params: [] },
+          // 只在某几种部署方式下有的命令（真实的包里：MySQL 的「切换主节点」单节点没有）
+          { id: "rebalance", label: "副本再均衡", steps: ["status"], hint: "只有多台服务器时才有意义", danger: false, confirm: null, layouts: ["local", "cluster"], params: [] },
           { id: "restart", label: "滚动重启", steps: ["restart-keeper", "restart-ch"], hint: null, danger: true, confirm: "会逐台重启 Keeper 和 ClickHouse，每台恢复后才动下一台。确认继续？", params: [] },
           { id: "smoke", label: "冒烟测试", steps: ["smoke"], hint: "建表、写 10 万行、核对各副本一致", danger: false, confirm: null, params: [dp("SMOKE_KEEP", "保留测试库", "bool", { default: "false", hint: "测试完不清理" })] },
           { id: "upgrade-ch", label: "滚动升级 ClickHouse", steps: ["set-image-ch", "restart-ch"], hint: "输入新镜像", danger: true, confirm: "会按新镜像逐台重建 ClickHouse 容器。", params: [dp("IMAGE", "新镜像", "string", { required: true })] },
           // 参数的可选值要到服务器上去问的命令（真实的包里是「挂载数据盘」）
           { id: "mount", label: "挂载数据盘", group: "数据盘", steps: ["status"], hint: null, danger: false, confirm: null, params: [dp("DISK_DEVICE", "设备", "string", { required: true, optionsFrom: "status", hint: "列出来的是这台服务器上现在能挂的盘" }), dp("DISK_MOUNT_POINT", "挂载点", "string", { default: "/data", required: true })] },
+          // 用到全局设置的命令：点的时候摆出来填，执行时存回部署；needs 里的至少要填一项
+          { id: "swap", label: "配置 swap", group: "系统", steps: ["status"], hint: null, danger: false, confirm: null, uses: ["SWAP_SIZE"], needs: ["SWAP_SIZE"], params: [] },
+          { id: "tools", label: "配工具", group: "系统", steps: ["status"], hint: null, danger: false, confirm: null, uses: ["TOOL_GROUPS", "TOOLS"], needs: ["TOOL_GROUPS", "TOOLS"], params: [] },
+          // 只是提醒去做一件 Qimen 之外的事（没有「下一条命令」）
+          { id: "root-on", label: "开启 root 登录", group: "分两步的", steps: ["status"], hint: null, danger: false, confirm: null, followUp: { command: null, text: "到连接设置里把登录用户名改成 root。", within: null, expired: null }, params: [] },
+          // 输出里有约定的那句话才提醒（mock 的步骤输出是「[步骤] 在 <地址> 上执行」，里面没有「地址变了」）
+          { id: "maybe-yes", label: "有时要下一步", group: "分两步的", steps: ["status"], hint: null, danger: false, confirm: null, followUp: { command: null, text: "这次要下一步。", within: null, expired: null, ifOutput: "] 在 10.0.0.1 上执行" }, params: [] },
+          { id: "maybe-no", label: "这次不用", group: "分两步的", steps: ["status"], hint: null, danger: false, confirm: null, followUp: { command: null, text: "不该出现。", within: null, expired: null, ifOutput: "地址变了" }, params: [] },
+          // 分两步的事：做完第一步留一条提醒，直到第二步做成（真实的包里是「SSH 加新端口」和「换成新的固定 IP」）
+          { id: "port-add", label: "加新端口", group: "分两步的", steps: ["status"], hint: null, danger: false, confirm: null, followUp: { command: "port-drop", text: "新端口已经加上，旧端口还开着。改好连接端口后点「关掉旧端口」。", within: null, expired: null }, params: [] },
+          { id: "port-drop", label: "关掉旧端口", group: "分两步的", after: "port-add", steps: ["status"], hint: null, danger: false, confirm: null, params: [] },
+          { id: "ip-change", label: "换新地址", group: "分两步的", steps: ["status"], hint: null, danger: false, confirm: null, followUp: { command: "ip-ok", text: "地址已经换了，还没有确认。", within: 3, expired: "超过时限没有确认：服务器已经自己改回去了。" }, params: [] },
+          { id: "ip-ok", label: "确认新地址", group: "分两步的", after: "ip-change", steps: ["status"], hint: null, danger: false, confirm: null, params: [] },
         ],
         // 「按顺序做一遍」：只能放不用另外填参数的命令
-        plans: [{ id: "routine", label: "按顺序做一遍", hint: "从上到下一条一条做，失败了不耽误后面的", commands: ["install", "restart", "status"], default: ["install", "status"] }],
+        plans: [
+          { id: "routine", label: "按顺序做一遍", hint: "从上到下一条一条做，失败了不耽误后面的", commands: ["install", "restart", "status"], default: ["install", "status"] },
+          // 带设置的：勾上的每一条下面可以直接改它的设置
+          { id: "prepare", label: "按顺序准备", hint: null, commands: ["status", "swap", "tools"], default: ["status", "swap", "tools"] },
+        ],
         layouts: [
           { id: "single", label: "单节点", hint: "一台服务器：一个 ClickHouse + 一个 Keeper。没有副本；适合开发、测试", params: { VIP: "" }, nodes: [{ roles: ["ch", "keeper"], fields: { shard: "1", replica: "1", "keeper-id": "1" }, address: null, params: {} }] },
           {
@@ -110,7 +134,19 @@
     },
     { id: "my-kafka", builtin: false, pack: null, error: "参数无效：部署包「my-kafka」的清单有 1 处问题：\n步骤 start：包里没有文件「remote/start.sh」" },
   ];
-  const deployView = (d) => ({ layout: "cluster", ...d, secretKeys: Object.keys(db.deploySecrets?.[d.id] ?? {}).sort() });
+  // 部署的项目：和真实程序一样是单独一张表（新建、改名、删除、排序）；部署里出现过的项目自动补进来
+  const ensureProjects = () => {
+    db.deployProjects ??= [];
+    for (const d of db.deployments ?? []) {
+      const name = d.project || "默认";
+      if (!db.deployProjects.some((p) => p.name === name)) {
+        const sibs = db.deployProjects.filter((p) => (p.parentId ?? null) === null);
+        db.deployProjects.push({ id: `proj-${++n}`, name, parentId: null, sort: sibs.length });
+      }
+    }
+    return db.deployProjects;
+  };
+  const deployView = (d) => ({ layout: "cluster", project: "默认", ...d, secretKeys: Object.keys(db.deploySecrets?.[d.id] ?? {}).sort() });
   /** 和后端冲突检查同一个意思的简化版：同一台服务器上两套部署的 HTTP 端口相同就算撞 */
   const deployClash = (did) => {
     const me = (db.deployments ?? []).find((x) => x.id === did);
@@ -352,7 +388,15 @@
     move_group: ({ id, parentId }) => void (db.groups.find((g) => g.id === id).parentId = parentId),
     delete_group: ({ id }) => {
       const g = db.groups.find((g) => g.id === id);
-      db.connections.forEach((c) => c.groupId === id && (c.groupId = g.parentId));
+      if (!g) return err("not_found", "未找到：分组（可能已被删除）");
+      // 和真实程序一样：里面还有连接（包括子分组里的）就不许删
+      const ids = new Set([id]);
+      for (let grew = true; grew; ) {
+        grew = false;
+        for (const x of db.groups) if (x.parentId && ids.has(x.parentId) && !ids.has(x.id)) (ids.add(x.id), (grew = true));
+      }
+      const inside = db.connections.filter((c) => c.groupId && ids.has(c.groupId)).length;
+      if (inside > 0) return err("invalid", `参数无效：分组「${g.name}」里还有 ${inside} 个连接（包括子分组里的），先把它们移走或删掉，再删分组`);
       db.groups.forEach((x) => x.parentId === id && (x.parentId = g.parentId));
       db.groups = db.groups.filter((x) => x.id !== id);
     },
@@ -1080,18 +1124,89 @@
     db_favorite_delete: ({ connId, id }) => void (db.favorites[connId] = (db.favorites?.[connId] ?? []).filter((f) => f.id !== id)),
     // ---- 部署编排 ----
     deploy_packs: () => deployPacks,
-    deploy_list: () => [...(db.deployments ??= [])].sort((a, b) => a.name.localeCompare(b.name)).map(deployView),
+    // 和后端一样：按项目（「默认」第一个）、再按名字
+    deploy_list: () => {
+      ensureProjects();
+      return [...(db.deployments ??=[])].sort((a, b) => {
+        const pa = a.project || "默认";
+        const pb = b.project || "默认";
+        if (pa !== pb) return pa === "默认" ? -1 : pb === "默认" ? 1 : pa.localeCompare(pb);
+        return a.name.localeCompare(b.name);
+      }).map(deployView);
+    },
+    deploy_projects: () =>
+      ensureProjects()
+        .slice()
+        .sort((a, b) => a.sort - b.sort || a.name.localeCompare(b.name))
+        .map(({ id: pid, name, parentId, sort }) => ({ id: pid, name, parentId: parentId ?? null, sort })),
+    deploy_project_create: ({ name, parentId }) => {
+      const list = ensureProjects();
+      const clean = (name ?? "").trim();
+      if (!clean) return err("invalid", "参数无效：项目名称不能为空");
+      const have = list.find((p) => p.name === clean);
+      if (have) return { id: have.id, name: have.name, parentId: have.parentId ?? null, sort: have.sort };
+      const parent = parentId ?? null;
+      if (parent && !list.some((p) => p.id === parent)) return err("not_found", "未找到：上级项目（可能已被删除）");
+      const sibs = list.filter((p) => (p.parentId ?? null) === parent);
+      const p = { id: `proj-${++n}`, name: clean, parentId: parent, sort: sibs.length };
+      list.push(p);
+      return { id: p.id, name: p.name, parentId: parent, sort: p.sort };
+    },
+    deploy_project_rename: ({ id: pid, name }) => {
+      const list = ensureProjects();
+      const p = list.find((x) => x.id === pid);
+      if (!p) return err("not_found", "未找到：项目（可能已被删除）");
+      const clean = (name ?? "").trim();
+      if (!clean) return err("invalid", "参数无效：项目名称不能为空");
+      if (list.some((x) => x.name === clean && x.id !== pid)) return err("invalid", `参数无效：已经有一个叫「${clean}」的项目`);
+      for (const d of db.deployments ?? []) if ((d.project || "默认") === p.name) d.project = clean;
+      p.name = clean;
+    },
+    deploy_project_delete: ({ id: pid }) => {
+      const list = ensureProjects();
+      const p = list.find((x) => x.id === pid);
+      if (!p) return err("not_found", "未找到：项目（可能已被删除）");
+      if (p.name === "默认" && !p.parentId) return err("invalid", "参数无效：「默认」项目不能删除");
+      // 里面还有部署（包括子项目里的）就不许删
+      const ids = new Set([pid]);
+      for (let grew = true; grew; ) {
+        grew = false;
+        for (const x of list) if (x.parentId && ids.has(x.parentId) && !ids.has(x.id)) (ids.add(x.id), (grew = true));
+      }
+      const names = new Set(list.filter((x) => ids.has(x.id)).map((x) => x.name));
+      const inside = (db.deployments ?? []).filter((d) => names.has(d.project || "默认")).length;
+      if (inside > 0) return err("invalid", `参数无效：项目「${p.name}」里还有 ${inside} 个部署（包括子项目里的），先把它们移走或删掉，再删项目`);
+      // 空项目：子项目挂到上级
+      for (const x of list) if (x.parentId === pid) x.parentId = p.parentId ?? null;
+      db.deployProjects = list.filter((x) => x.id !== pid);
+    },
+    deploy_project_move: ({ id: pid, up }) => {
+      const list = ensureProjects();
+      const me = list.find((x) => x.id === pid);
+      if (!me) return err("not_found", "未找到：项目（可能已被删除）");
+      // 在同一级里换位
+      const sibs = list.filter((x) => (x.parentId ?? null) === (me.parentId ?? null));
+      const i = sibs.indexOf(me);
+      const j = up ? i - 1 : i + 1;
+      if (j < 0 || j >= sibs.length) return;
+      [sibs[i], sibs[j]] = [sibs[j], sibs[i]];
+      sibs.forEach((p, k) => (p.sort = k));
+    },
     deploy_save: ({ id: did, input, secrets }) => {
       db.deployments ??= [];
       db.deploySecrets ??= {};
       const pack = deployPacks.find((e) => e.id === input.packId)?.pack;
       if (!pack) return err("not_found", `未找到：部署包「${input.packId}」（没有安装，或者它的清单有问题）`);
-      const name = input.name.trim();
-      if (!name) return err("invalid", "参数无效：部署名称不能为空");
-      if (db.deployments.some((d) => d.name === name && d.id !== did)) return err("invalid", `参数无效：已经有一个叫「${name}」的部署`);
+      const project = (input.project ?? "").trim() || "默认";
+      if (!ensureProjects().some((p) => p.name === project)) db.deployProjects.push({ id: `proj-${++n}`, name: project, sort: db.deployProjects.length });
+      // 名字不用手动起：空着按部署类型来；同一个项目里重名自动加编号
+      const base = input.name.trim() || pack.meta.name;
+      const taken = (n) => db.deployments.some((d) => d.name === n && (d.project || "默认") === project && d.id !== did);
+      let name = base;
+      for (let n = 2; taken(name); n++) name = `${base} ${n}`;
       if (did && db.deployRunning?.[did]) return err("invalid", "参数无效：这个部署正在执行命令，等它结束再修改");
       // 部署方式：包得认；建好之后不能改；单节点 / 单机集群只用一台服务器，角色和字段照预设来，固定的参数不存
-      input = { layout: "cluster", ...input, nodes: input.nodes.map((x) => ({ ...x })), params: { ...input.params } };
+      input = { layout: "cluster", ...input, project, nodes: input.nodes.map((x) => ({ ...x })), params: { ...input.params } };
       const lay = pack.layouts.find((l) => l.id === input.layout);
       if (!lay) return err("invalid", `参数无效：部署包「${pack.meta.name}」不支持部署方式 ${input.layout}`);
       const before = db.deployments.find((x) => x.id === did);
@@ -1137,7 +1252,7 @@
     },
     deploy_runs: ({ id: did }) => (db.deployHistory?.[did] ?? []).filter((r) => r.summary.runId !== db.deployRunning?.[did]?.runId).map((r) => r.summary),
     deploy_run_log: ({ id: did, runId }) => (db.deployHistory?.[did] ?? []).find((r) => r.summary.runId === runId) ?? err("not_found", "未找到：这次执行的记录（可能已经被更新的记录挤掉了）"),
-    // 某个参数有哪些值可选：到第一台服务器上去问。连不上（主机名里带 down）时报错；
+    // 某个参数有哪些值可选：到服务器上去问（真实程序是每台都问、合成一份；这里只看第一台）。连不上（主机名里带 down）时报错；
     // 测试可以往 db.paramOptions 里放想要的结果，每次调用记在 db.paramOptionCalls 里
     deploy_param_options: async ({ id: did, command, key, sessionId }) => {
       (db.paramOptionCalls ??= []).push({ command, key, sessionId });
@@ -1167,6 +1282,9 @@
       const cmd = pack.commands.find((c) => c.id === req.command);
       const problems = deployProblems(d);
       for (const p of cmd.params) if (p.required && !req.params[p.key]) problems.push(`「${p.label}」不能为空`);
+      // 这条命令要的设置一项都没填：不执行
+      const valueOf = (k) => d.params[k] ?? pack.params.find((p) => p.key === k)?.default ?? "";
+      if (cmd.needs?.length && !cmd.needs.some((k) => valueOf(k))) problems.push(`「${cmd.label}」还没有填设置。没有执行`);
       if (problems.length) return err("invalid", `参数无效：${problems.join("\n")}`);
       if (!req.confirmed) {
         // 要先确认的两种情况：安装时和别的部署撞了；危险命令

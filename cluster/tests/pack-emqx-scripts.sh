@@ -168,9 +168,11 @@ expect "镜像不能用 latest" 1 "必须写明版本号" with EMQX_IMAGE=emqx/e
 expect "5.9+ 镜像没有 License" 1 "BSL 许可" with EMQX_IMAGE=emqx/emqx:5.10.0 'run remote/check-inventory.sh'
 expect "5.9+ 镜像有 License 可以" 0 "" with EMQX_IMAGE=emqx/emqx:5.10.0 EMQX_LICENSE=k 'run remote/check-inventory.sh'
 expect "MQTT 账号格式不对" 1 "用户名:密码[:super]" with MQTT_USERS=onlyname 'run remote/check-inventory.sh'
-expect "MQTT 密码太短" 1 "至少 8 位" with MQTT_USERS=app:short 'run remote/check-inventory.sh'
+expect "MQTT 密码太短" 1 "至少 6 位" with MQTT_USERS=app:short 'run remote/check-inventory.sh'
 expect "没填 MQTT 账号只是提醒" 0 "没有配置 MQTT 账号" with MQTT_USERS= 'run remote/check-inventory.sh'
-expect "节点间 Cookie 太短" 1 "节点间认证 Cookie至少 16 位" with ERLANG_COOKIE=short123 'run remote/check-inventory.sh'
+expect "节点间 Cookie 太短" 1 "节点间认证 Cookie至少 6 位" with ERLANG_COOKIE=short 'run remote/check-inventory.sh'
+expect "6 位的密码和 Cookie 可以用" 0 "" with ERLANG_COOKIE=abc123 HAPROXY_STATS_PASSWORD=abc123 MQTT_USERS=app:abc123 'run remote/check-inventory.sh'
+expect "Dashboard 密码仍然要 8 位（EMQX 自己的要求）" 1 "Dashboard 密码至少 8 位" with DASHBOARD_PASSWORD=abc1234 'run remote/check-inventory.sh'
 
 echo "== 种子节点与滚动身份 =="
 base_env

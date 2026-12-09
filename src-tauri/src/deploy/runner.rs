@@ -446,7 +446,9 @@ impl Run {
                 let local = self.params.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str()).unwrap_or_default();
                 let say = |text: String| (self.emit)(Event::Line { step: step.id.clone(), node: node.id.clone(), stream: Stream::Out, text });
                 if local.is_empty() {
-                    say("没有选择文件，跳过".into());
+                    // 说清是哪一项：一条命令里常有好几个可选的文件（证书、私钥、离线包…），只说「没有选择文件」看不出指的是谁
+                    let label = self.pack.params.iter().chain(self.pack.commands.iter().flat_map(|c| &c.params)).find(|p| p.key == key).map_or(key, |p| p.label.as_str());
+                    say(format!("没有选「{label}」，这一步跳过"));
                     return Ok(());
                 }
                 let name = file_name_of(local).ok_or_else(|| AppError::Invalid(format!("文件名不合法：{local}")))?;

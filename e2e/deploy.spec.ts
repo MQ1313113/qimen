@@ -73,14 +73,15 @@ async function fillNodes(dlg: Locator, nodes: NodePlan[]) {
   }
 }
 
-async function createDeployment(page: Page, name: string, nodes: NodePlan[]) {
+async function createDeployment(page: Page, name: string, nodes: NodePlan[], project?: string) {
   await workspace(page).getByRole("button", { name: "新建部署" }).first().click();
   const dlg = page.getByRole("dialog", { name: "新建部署" });
-  await dlg.getByLabel("部署名称").fill(name);
+  if (project !== undefined) await dlg.getByLabel("项目").fill(project);
+  if (name) await dlg.getByLabel("部署名称").fill(name);
   await fillNodes(dlg, nodes);
   await dlg.getByRole("button", { name: "保存" }).click();
   await expect(dlg).toBeHidden();
-  await expect(page.locator(`[data-deployment="${name}"]`)).toBeVisible();
+  if (name) await expect(page.locator(`[data-deployment="${name}"]`)).toBeVisible();
 }
 
 const three: NodePlan[] = [
@@ -107,7 +108,8 @@ test("部署：新建（草稿 → 补齐）、参数校验、安装的进度和
   let dlg = page.getByRole("dialog", { name: "新建部署" });
   // 对话框要真的显示在部署页面上面（曾经被盖在下面：点了「新建部署」看着没反应）
   await expectOnTop(dlg);
-  await expect(dlg.getByRole("button", { name: "保存" })).toBeDisabled();
+  // 名称不用填（留空按部署类型起名），所以只要有部署包就能存
+  await expect(dlg.getByRole("button", { name: "保存" })).toBeEnabled();
   await dlg.getByLabel("部署名称").fill("订单集群");
   for (let i = 0; i < 3; i++) await dlg.getByRole("button", { name: "添加服务器" }).click();
   await expect(dlg.locator("tr[data-node]")).toHaveCount(3);
@@ -193,6 +195,26 @@ test("部署：新建（草稿 → 补齐）、参数校验、安装的进度和
   // 复制密码：值由后端直接放进剪贴板，界面上不出现
   await detail.locator("[data-deploy-secrets]").getByRole("button", { name: "管理员密码" }).click();
   await expect(detail.locator("[data-deploy-secrets]").getByRole("status")).toContainText("已复制「管理员密码」，30 秒后自动清空剪贴板");
+  // 「账号和密码」：服务器地址、账号、密码放在一处查（给别的服务连接用）；密码不显示明文，只能复制
+  await detail.getByRole("button", { name: "账号和密码", exact: true }).click();
+  const acc = page.getByRole("dialog", { name: "「订单集群」的账号和密码" });
+  await expect(acc.locator("[data-account-server]")).toHaveCount(3);
+  await expect(acc.locator('[data-account-server="node-3"]')).toContainText("172.16.0.13");
+  await expect(acc.locator('[data-account-server="node-1"]')).toContainText("10.0.0.11");
+  const group = acc.locator('[data-account-group="账号"]');
+  await expect(group.locator('[data-account-item="业务账号"]')).toContainText("app");
+  await expect(group.locator('[data-account-item="管理员密码"]')).toContainText("••••••••");
+  await group.locator('[data-account-item="管理员密码"]').getByRole("button", { name: "复制" }).click();
+  await expect(acc.getByRole("status")).toContainText("已复制「管理员密码」，30 秒后自动清空剪贴板");
+  const after = await mock(page);
+  expect(after.clipboard).toBe(after.deploySecrets![after.deployments![0].id].DEFAULT_PASSWORD);
+  // 留空自动生成的那个也查得到（有「复制」按钮）
+  await expect(group.locator('[data-account-item="业务账号密码"]').getByRole("button", { name: "复制" })).toBeVisible();
+  // 明文不在页面上
+  await expect(acc).not.toContainText(after.clipboard!);
+  // 没有密码的那几组（基础、端口…）不在这里
+  await expect(acc.locator('[data-account-group="基础"]')).toHaveCount(0);
+  await acc.getByRole("button", { name: "关闭" }).click();
   expect((await mock(page)).clipboard).toBe("My-Pass-123");
   await detail.locator("[data-deploy-secrets]").getByRole("button", { name: "业务账号密码" }).click();
   await expect.poll(async () => (await mock(page)).clipboard).toMatch(/^gen-APP_PASSWORD-/);
@@ -225,6 +247,7 @@ test("部署：危险命令先确认、检查没过一台都不动、跳过检�
   const confirm = page.getByRole("dialog", { name: "滚动重启", exact: true });
 
   // 没确认：什么都不做
+  await expect(detail.getByRole("button", { name: "副本再均衡" })).toBeVisible(); // 多机集群下有这条命令
   await detail.getByRole("button", { name: "滚动重启" }).click();
   await expect(confirm).toContainText("订单集群（2 台节点）");
   await expectOnTop(confirm);
@@ -341,13 +364,18 @@ test("部署：执行中可以取消、连不上节点时什么都不做、删�
   await expect(page.getByRole("option", { name: /慢集群/ }).getByLabel("正在执行")).toHaveCount(0);
   await expect(slow.getByRole("button", { name: "编辑部署" })).toBeEnabled();
 
-  // 重名不让存
+  // 同一个项目里重名：不报错，自动加编号
   await workspace(page).getByRole("button", { name: "新建部署" }).first().click();
   const dlg = page.getByRole("dialog", { name: "新建部署" });
   await dlg.getByLabel("部署名称").fill("慢集群");
+  await fillNodes(dlg, one("ok-1"));
   await dlg.getByRole("button", { name: "保存" }).click();
-  await expect(dlg.getByRole("alert")).toContainText("已经有一个叫「慢集群」的部署");
-  await dlg.getByRole("button", { name: "取消" }).click();
+  await expect(dlg).toBeHidden();
+  await expect(page.getByRole("option", { name: /慢集群 2/ })).toBeVisible();
+  await page.getByRole("option", { name: /慢集群 2/ }).click();
+  await page.locator('[data-deployment="慢集群 2"]').getByRole("button", { name: "删除部署" }).click();
+  await page.getByRole("dialog", { name: "删除部署" }).getByRole("button", { name: "删除", exact: true }).click();
+  await page.getByRole("option", { name: /慢集群/ }).click();
 
   // 删除：说明只删记录，不动服务器
   await slow.getByRole("button", { name: "删除部署" }).click();
@@ -589,6 +617,9 @@ test("部署方式：单节点只挑一台服务器，角色自动安排、固�
   const detail = page.locator('[data-deployment="开发用 ClickHouse"]');
   await expect(detail.locator("header")).toContainText("单节点 · 1 台服务器");
   await expect(detail.locator("[data-deploy-problems]")).toHaveCount(0);
+  // 命令写了「只在某几种部署方式下有」的：单节点下不出现（别的命令照常在）
+  await expect(detail.getByRole("button", { name: "状态", exact: true })).toBeVisible();
+  await expect(detail.getByRole("button", { name: "副本再均衡" })).toHaveCount(0);
   await detail.getByRole("button", { name: "安装" }).click();
   await expect(runPanel(page)).toHaveAttribute("data-deploy-run", "ok");
   await expect(log(page)).toContainText("在 172.16.0.32 上执行");
@@ -913,4 +944,464 @@ test("部署：按顺序做一遍——勾选要做的，一条一条执行；�
   await expect(item("status")).toHaveAttribute("data-plan-state", "skipped");
   expect((await commands()).length).toBe(before + 1);
   await expect(slow.getByRole("button", { name: "状态", exact: true })).toBeEnabled();
+});
+
+test("部署：分两步的命令——做完第一步常驻一条提醒（记在本机）；做了第二步才消失；限时的倒计时，过期换一句话", async ({ page }) => {
+  await newSshConn(page, "two-1", "10.0.0.1");
+  await openDeploy(page);
+  await createDeployment(page, "两步的", [{ conn: "two-1", roles: ["数据节点", "协调节点"], fields: { 分片号: "1", 副本号: "1", "Keeper 编号": "1" } }]);
+  const detail = page.locator('[data-deployment="两步的"]');
+  const banner = detail.locator("[data-deploy-followup]");
+  await page.getByRole("option", { name: /两步的/ }).click();
+  await expect(banner).toHaveCount(0);
+
+  // 不限时的：做完第一步出现提醒，说清接下来做什么，带着去做的按钮
+  await detail.getByRole("button", { name: "加新端口" }).click();
+  await expect(runPanel(page)).toHaveAttribute("data-deploy-run", "ok");
+  await expect(banner).toHaveAttribute("data-deploy-followup", "waiting");
+  await expect(banner).toContainText("「加新端口」还有一步没做");
+  await expect(banner).toContainText("改好连接端口后点「关掉旧端口」");
+  await expect(banner.locator("[data-followup-left]")).toHaveCount(0);
+  // 做别的命令不会让它消失
+  await detail.locator("[data-deploy-commands]").getByRole("button", { name: "状态", exact: true }).click();
+  await expect(runPanel(page)).toHaveAttribute("data-deploy-run", "ok");
+  await expect(banner).toBeVisible();
+  // 提醒记在本机（关掉重开 Qimen 还在：用户多半要先去改连接设置）。模拟的后端重开后不留部署，所以这里直接看存下来的东西
+  const saved = () => page.evaluate(() => JSON.parse(localStorage.getItem("qimen.deploy.followUps") ?? "{}") as Record<string, { from: string; command: string }>);
+  expect(Object.values(await saved())).toMatchObject([{ from: "port-add", command: "port-drop" }]);
+  // 点提醒里的按钮 = 执行第二步；做成了提醒消失
+  await banner.getByRole("button", { name: "关掉旧端口" }).click();
+  await expect(runPanel(page)).toHaveAttribute("data-deploy-run", "ok");
+  expect((await mock(page)).deployRuns!.at(-1)!).toMatchObject({ command: "port-drop" });
+  await expect(banner).toHaveCount(0);
+  expect(await saved()).toEqual({});
+
+  // 限时的：显示还剩多久；过了时限换成「来不及了」那句话，不再倒计时
+  await detail.getByRole("button", { name: "换新地址" }).click();
+  await expect(banner).toHaveAttribute("data-deploy-followup", "waiting");
+  await expect(banner.locator("[data-followup-left]")).toContainText(/还剩 0:0\d/);
+  await expect(banner).toContainText("地址已经换了，还没有确认。");
+  await expect(banner).toHaveAttribute("data-deploy-followup", "expired", { timeout: 8000 });
+  await expect(banner).toContainText("超过时限没有确认：服务器已经自己改回去了。");
+  await expect(banner.locator("[data-followup-left]")).toHaveCount(0);
+  await banner.getByRole("button", { name: "知道了" }).click();
+  await expect(banner).toHaveCount(0);
+
+  // 用户自己收起
+  await detail.getByRole("button", { name: "加新端口" }).click();
+  await expect(banner).toBeVisible();
+  await banner.getByRole("button", { name: "不用提醒了" }).click();
+  await expect(banner).toHaveCount(0);
+  expect(await saved()).toEqual({});
+});
+
+test("部署：命令自己的设置——点命令时摆出来填（记住上次的），没填不让执行；编辑部署里不出现；按顺序做时也能改", async ({ page }) => {
+  await newSshConn(page, "set-1", "10.0.0.1");
+  await openDeploy(page);
+  await createDeployment(page, "带设置的", [{ conn: "set-1", roles: ["数据节点", "协调节点"], fields: { 分片号: "1", 副本号: "1", "Keeper 编号": "1" } }]);
+  const detail = page.locator('[data-deployment="带设置的"]');
+  await page.getByRole("option", { name: /带设置的/ }).click();
+  const saved = async () => (await mock(page)).deployments!.find((x) => x.name === "带设置的")!.params;
+
+  // 编辑部署的表单里没有这几项，只有一句说明
+  await detail.getByRole("button", { name: "编辑部署" }).click();
+  const editor = page.locator("[data-deploy-editor]");
+  await expect(editor.getByLabel("集群名")).toBeVisible();
+  await expect(editor.getByLabel("swap 大小")).toHaveCount(0);
+  await expect(editor.getByLabel("常用工具")).toHaveCount(0);
+  await expect(editor.locator("[data-per-command-note]")).toContainText("共 3 项");
+  await page.getByRole("dialog").getByRole("button", { name: "取消" }).click();
+
+  // 点命令：弹出它的设置。必须填的还空着时不能执行，并说明缺什么
+  await detail.getByRole("button", { name: "配置 swap" }).click();
+  const dlg = page.getByRole("dialog", { name: "配置 swap" });
+  await expect(dlg.getByLabel("swap 大小")).toHaveValue("");
+  await expect(dlg.getByRole("button", { name: "执行" })).toBeDisabled();
+  // 不是一打开就红字报错：必须填的那一项标了星号，下面一句平常的说明
+  await expect(dlg.locator("[data-settings-note]")).toHaveText("带 * 的必须填。这里填的会记住，下次点开还在。");
+  await expect(dlg.locator("label", { hasText: "swap 大小 *" })).toBeVisible();
+  await expect(dlg.locator(".text-danger")).toHaveCount(0);
+  await dlg.getByLabel("swap 大小").fill("4G");
+  await dlg.getByRole("button", { name: "执行" }).click();
+  await expect(runPanel(page)).toHaveAttribute("data-deploy-run", "ok");
+  // 填的值存进了部署；这条命令没有自己的参数，所以执行时不另外带参数
+  expect(await saved()).toMatchObject({ SWAP_SIZE: "4G" });
+  expect((await mock(page)).deployRuns!.at(-1)!).toMatchObject({ command: "swap", params: {} });
+  // 再点开：上次填的还在
+  await detail.getByRole("button", { name: "配置 swap" }).click();
+  await expect(dlg.getByLabel("swap 大小")).toHaveValue("4G");
+  await dlg.getByRole("button", { name: "取消" }).click();
+
+  // 带默认值的设置：点开就是默认值；清空了就是空（不悄悄换回默认值），两项都空时不能执行
+  await detail.getByRole("button", { name: "配工具" }).click();
+  const tools = page.getByRole("dialog", { name: "配工具" });
+  await expect(tools.getByLabel("常用工具")).toHaveValue("nano htop");
+  await expect(tools.getByRole("button", { name: "执行" })).toBeEnabled();
+  await tools.getByLabel("常用工具").fill("");
+  await expect(tools.getByRole("button", { name: "执行" })).toBeDisabled();
+  await expect(tools.locator("[data-settings-note]")).toContainText("带 * 的至少填一项。");
+  await tools.getByLabel("工具组").fill("basic");
+  await tools.getByRole("button", { name: "执行" }).click();
+  await expect(runPanel(page)).toHaveAttribute("data-deploy-run", "ok");
+  expect(await saved()).toMatchObject({ SWAP_SIZE: "4G", TOOL_GROUPS: "basic", TOOLS: "" });
+  await detail.getByRole("button", { name: "配工具" }).click();
+  await expect(tools.getByLabel("常用工具")).toHaveValue("");
+  // 取消：改了也不存
+  await tools.getByLabel("工具组").fill("改了但取消");
+  await tools.getByRole("button", { name: "取消" }).click();
+  expect(await saved()).toMatchObject({ TOOL_GROUPS: "basic" });
+
+  // 按顺序做：勾上的每一条下面能看 / 改它的设置；设置空着的那条拦住「开始」，去掉勾或者填上才能开始
+  await createDeployment(page, "新的", [{ conn: "set-1", roles: ["数据节点", "协调节点"], fields: { 分片号: "1", 副本号: "1", "Keeper 编号": "1" } }]);
+  const fresh = page.locator('[data-deployment="新的"]');
+  await page.getByRole("option", { name: /新的/ }).click();
+  await fresh.getByRole("button", { name: "按顺序准备…" }).click();
+  const plan = page.getByRole("dialog", { name: "按顺序准备" });
+  const opt = (id: string) => plan.locator(`[data-plan-option="${id}"]`);
+  // 默认勾上的里面，设置还空着、做不了的（swap）先不勾；别的照常勾着
+  await expect(opt("status").getByRole("checkbox")).toBeChecked();
+  await expect(opt("swap").getByRole("checkbox")).not.toBeChecked();
+  await expect(opt("tools").getByRole("checkbox")).toBeChecked();
+  await expect(plan.getByRole("button", { name: "开始（2 条）" })).toBeEnabled();
+  // 没有设置的命令下面不出现设置；有设置、已经填了的收着，点一下才展开
+  await expect(opt("status").locator("[data-plan-settings]")).toHaveCount(0);
+  await expect(opt("tools").getByRole("textbox", { name: "常用工具" })).toHaveCount(0);
+  await opt("tools").getByRole("button", { name: "看 / 改它的设置（2 项）" }).click();
+  await expect(opt("tools").getByRole("textbox", { name: "常用工具" })).toHaveValue("nano htop");
+  // 勾上设置空着的那条：直接展开让填，没填之前不能开始
+  await opt("swap").getByRole("checkbox").check();
+  await expect(opt("swap")).toContainText("「swap 大小」还没有填，填了才能做");
+  await expect(plan.getByRole("button", { name: "开始（3 条）" })).toBeDisabled();
+  await opt("swap").getByLabel("swap 大小").fill("2G");
+  await opt("tools").getByRole("textbox", { name: "常用工具" }).fill("nano tree");
+  await plan.getByRole("button", { name: "开始（3 条）" }).click();
+  await expect(fresh.locator("[data-deploy-plan]")).toHaveAttribute("data-deploy-plan", "done");
+  // 改的设置先存进部署，再一条一条做
+  expect((await mock(page)).deployments!.find((x) => x.name === "新的")!.params).toMatchObject({ SWAP_SIZE: "2G", TOOLS: "nano tree" });
+  expect((await mock(page)).deployRuns!.slice(-3).map((r) => r.command)).toEqual(["status", "swap", "tools"]);
+  // 没勾的那条，设置改了也不存
+  await fresh.locator("[data-deploy-plan]").getByRole("button", { name: "收起这次的结果" }).click();
+  await fresh.getByRole("button", { name: "按顺序准备…" }).click();
+  await opt("swap").getByRole("button", { name: "看 / 改它的设置（1 项）" }).click();
+  await opt("swap").getByLabel("swap 大小").fill("64G");
+  await opt("swap").getByRole("checkbox").uncheck();
+  await plan.getByRole("button", { name: "开始（2 条）" }).click();
+  await expect.poll(async () => (await mock(page)).deployRuns!.at(-1)!.command).toBe("tools");
+  expect((await mock(page)).deployments!.find((x) => x.name === "新的")!.params).toMatchObject({ SWAP_SIZE: "2G" });
+});
+
+test("部署：只是提醒的后续（没有下一条命令）；几台服务器时，可选的值只能选每台都有的", async ({ page }) => {
+  await newSshConn(page, "m-1", "10.0.0.1");
+  await openDeploy(page);
+  await createDeployment(page, "提醒的", [{ conn: "m-1", roles: ["数据节点", "协调节点"], fields: { 分片号: "1", 副本号: "1", "Keeper 编号": "1" } }]);
+  const detail = page.locator('[data-deployment="提醒的"]');
+  await page.getByRole("option", { name: /提醒的/ }).click();
+  const banner = detail.locator("[data-deploy-followup]");
+  await detail.getByRole("button", { name: "开启 root 登录" }).click();
+  await expect(runPanel(page)).toHaveAttribute("data-deploy-run", "ok");
+  // 提醒里只有话和「不用提醒了」，没有去执行什么的按钮；做别的命令不会让它消失
+  await expect(banner).toContainText("到连接设置里把登录用户名改成 root。");
+  await expect(banner.getByRole("button")).toHaveCount(1);
+  await detail.locator("[data-deploy-commands]").getByRole("button", { name: "状态", exact: true }).click();
+  await expect(runPanel(page)).toHaveAttribute("data-deploy-run", "ok");
+  await expect(banner).toBeVisible();
+  await banner.getByRole("button", { name: "不用提醒了" }).click();
+  await expect(banner).toHaveCount(0);
+
+  // 同一条命令有时要下一步、有时不要：这次的输出里有约定的那句话才提醒
+  await detail.getByRole("button", { name: "这次不用" }).click();
+  await expect(runPanel(page)).toHaveAttribute("data-deploy-run", "ok");
+  await expect(runPanel(page)).toContainText("上执行");
+  await expect(banner).toHaveCount(0);
+  await detail.getByRole("button", { name: "有时要下一步" }).click();
+  await expect(banner).toContainText("这次要下一步。");
+  await banner.getByRole("button", { name: "不用提醒了" }).click();
+
+  // 一件事的两个按钮框在一起（做 → 下一步），不和别的按钮混着摆；单独的命令不带框
+  const family = detail.locator('[data-command-family="port-add"]');
+  await expect(family.getByRole("button")).toHaveText(["加新端口", "关掉旧端口"]);
+  await expect(detail.locator('[data-command-family="ip-change"]').getByRole("button")).toHaveText(["换新地址", "确认新地址"]);
+  await expect(detail.locator("[data-command-family]")).toHaveCount(2);
+  await expect(detail.locator('[data-command-group="分两步的"]').getByRole("button")).toHaveText(["开启 root 登录", "有时要下一步", "这次不用", "加新端口", "关掉旧端口", "换新地址", "确认新地址"]);
+
+  // 几台服务器一起做：有的服务器上没有的值灰掉、选不了，并说明原因
+  await page.evaluate(() => {
+    (window as unknown as { __QIMEN_MOCK__: { paramOptions: unknown[] } }).__QIMEN_MOCK__.paramOptions = [
+      { value: "/dev/sdb", label: "/dev/sdb　100G　空盘" },
+      { value: "/dev/sdc", label: "/dev/sdc　500G　空盘", missing: ["web-2", "web-3"] },
+    ];
+  });
+  await detail.getByRole("button", { name: "挂载数据盘" }).click();
+  const dlg = page.getByRole("dialog", { name: "挂载数据盘" });
+  const select = dlg.locator('[data-remote-param="DISK_DEVICE"]').getByRole("combobox");
+  await expect(select.locator("option")).toHaveText(["请选择…", "/dev/sdb　100G　空盘", "/dev/sdc　500G　空盘（web-2、web-3 上没有）"]);
+  await expect(select.locator("option").nth(2)).toBeDisabled();
+  await expect(select.locator("option").nth(1)).toBeEnabled();
+  await expect(dlg.locator("[data-options-partial]")).toContainText("只能选每台都有的");
+  await select.selectOption("/dev/sdb");
+  await expect(dlg.getByRole("button", { name: "执行" })).toBeEnabled();
+});
+
+test("部署：左侧按项目分组，同名分在不同项目；名称不用填，按部署类型自动起", async ({ page }) => {
+  await newSshConn(page, "p-1", "10.0.0.1");
+  await openDeploy(page);
+  const one: NodePlan[] = [{ conn: "p-1", roles: ["数据节点", "协调节点"], fields: { 分片号: "1", 副本号: "1", "Keeper 编号": "1" } }];
+  // 名称留空：按部署包的名字自动起
+  await createDeployment(page, "", one, "项目甲");
+  const auto = await mock(page);
+  expect(auto.deployments!.map((d) => [d.project, d.name])).toEqual([["项目甲", "ClickHouse 高可用集群"]]);
+  // 同一个项目里再来一套、也不填名字：自动加编号
+  await createDeployment(page, "", one, "项目甲");
+  expect((await mock(page)).deployments!.map((d) => d.name)).toEqual(["ClickHouse 高可用集群", "ClickHouse 高可用集群 2"]);
+  // 换一个项目、名字也不填：各自从类型名开始（不同项目可以同名）
+  await createDeployment(page, "", one, "项目乙");
+  const groups = page.locator("[data-project-group]");
+  await expect(groups).toHaveCount(2);
+  await expect(groups.nth(0)).toContainText("项目甲");
+  await expect(groups.nth(1)).toContainText("项目乙");
+  await expect(groups.nth(1).getByRole("option")).toHaveText([/ClickHouse 高可用集群/]);
+  // 收起一个项目：里面的部署不显示了，展开又回来
+  await groups.nth(0).getByRole("button", { name: /项目甲/ }).click();
+  await expect(groups.nth(0)).not.toContainText("ClickHouse 高可用集群 2");
+  await groups.nth(0).getByRole("button", { name: /项目甲/ }).click();
+  await expect(groups.nth(0)).toContainText("ClickHouse 高可用集群 2");
+  // 编辑时可以改项目；改到别的项目里、名字撞了也不报错
+  await page.getByRole("option", { name: /ClickHouse 高可用集群 2/ }).click();
+  await page.locator('[data-deployment="ClickHouse 高可用集群 2"]').getByRole("button", { name: "编辑部署" }).click();
+  const dlg = page.getByRole("dialog", { name: /编辑部署/ });
+  await expect(dlg.getByLabel("项目")).toHaveValue("项目甲");
+  await dlg.getByLabel("项目").fill("项目乙");
+  await dlg.getByLabel("部署名称").fill("ClickHouse 高可用集群");
+  await dlg.getByRole("button", { name: "保存" }).click();
+  await expect(dlg).toBeHidden();
+  const moved = (await mock(page)).deployments!.filter((d) => d.project === "项目乙").map((d) => d.name).sort();
+  expect(moved).toEqual(["ClickHouse 高可用集群", "ClickHouse 高可用集群 2"]);
+});
+
+test("部署：项目管理——新建、改名（部署跟着改）、上移下移、删除（部署挪到「默认」）", async ({ page }) => {
+  await newSshConn(page, "pm-1", "10.0.0.1");
+  await openDeploy(page);
+  const ws = workspace(page);
+  const groups = page.locator("[data-project-group]");
+  const names = async () => (await groups.evaluateAll((els) => els.map((e) => e.getAttribute("data-project-group")))) ?? [];
+
+  // 新建两个项目
+  for (const name of ["项目甲", "项目乙"]) {
+    await ws.getByRole("button", { name: "新建项目" }).click();
+    const dlg = page.getByRole("dialog", { name: "新建项目" });
+    await dlg.getByLabel("项目名称").fill(name);
+    await dlg.getByRole("button", { name: "确定" }).click();
+    await expect(dlg).toBeHidden();
+    await expect(groups.filter({ hasText: name })).toHaveCount(1);
+  }
+  expect(await names()).toEqual(["项目甲", "项目乙"]);
+
+  // 各自建一套部署（名称留空 = 按部署类型起）
+  const one: NodePlan[] = [{ conn: "pm-1", roles: ["数据节点", "协调节点"], fields: { 分片号: "1", 副本号: "1", "Keeper 编号": "1" } }];
+  await createDeployment(page, "", one, "项目甲");
+  await createDeployment(page, "", one, "项目乙");
+  await expect(groups.filter({ hasText: "项目甲" })).toContainText("ClickHouse 高可用集群");
+  await expect(groups.filter({ hasText: "项目乙" })).toContainText("ClickHouse 高可用集群");
+
+  // 右键项目：上移
+  await groups.filter({ hasText: "项目乙" }).getByRole("button", { name: /项目乙/ }).click({ button: "right" });
+  await page.getByRole("menuitem", { name: "上移" }).click();
+  await expect.poll(names).toEqual(["项目乙", "项目甲"]);
+
+  // 改名：里面的部署跟着改
+  await groups.filter({ hasText: "项目甲" }).getByRole("button", { name: /项目甲/ }).click({ button: "right" });
+  await page.getByRole("menuitem", { name: "重命名…" }).click();
+  const rename = page.getByRole("dialog", { name: "重命名项目" });
+  await expect(rename.getByRole("textbox")).toHaveValue("项目甲");
+  await rename.getByRole("textbox").fill("生产");
+  await rename.getByRole("button", { name: "确定" }).click();
+  await expect(groups.filter({ hasText: "生产" })).toHaveCount(1);
+  await expect(groups.filter({ hasText: "项目甲" })).toHaveCount(0);
+  expect((await mock(page)).deployments!.filter((d) => d.project === "生产").map((d) => d.name)).toEqual(["ClickHouse 高可用集群"]);
+
+  // 里面还有部署：删除是灰的，并说明原因
+  const other = page.locator('[data-project-group="项目乙"]');
+  await other.getByRole("button", { name: /项目乙/ }).click({ button: "right" });
+  const delItem = page.getByRole("menuitem", { name: "删除项目" });
+  await expect(delItem).toHaveAttribute("data-disabled");
+  await expect(delItem).toHaveAttribute("title", /还有 1 个部署/);
+  await page.keyboard.press("Escape");
+
+  // 把里面的部署删掉之后就能删项目；不会平白多出「默认」
+  await other.getByRole("option").click();
+  await page.locator('[data-deployment="ClickHouse 高可用集群"]').getByRole("button", { name: "删除部署" }).click();
+  await page.getByRole("dialog", { name: "删除部署" }).getByRole("button", { name: "删除", exact: true }).click();
+  await other.getByRole("button", { name: /项目乙/ }).click({ button: "right" });
+  await page.getByRole("menuitem", { name: "删除项目" }).click();
+  const del = page.getByRole("dialog", { name: "删除项目" });
+  await expect(del).toContainText("它的子项目会挪到上一级");
+  await del.getByRole("button", { name: "删除", exact: true }).click();
+  await expect(page.locator('[data-project-group="项目乙"]')).toHaveCount(0);
+  expect(await names()).toEqual(["生产"]);
+  expect((await mock(page)).deployments!.map((d) => d.project)).toEqual(["生产"]);
+});
+
+test("部署：列表空白处右键就是新建项目 / 新建部署（不是浏览器的菜单）", async ({ page }) => {
+  await newSshConn(page, "bl-1", "10.0.0.1");
+  await openDeploy(page);
+  const blank = page.locator("[data-deploy-blank]");
+  await blank.click({ button: "right" });
+  const menu = page.getByRole("menu");
+  await expect(menu).toContainText("新建项目…");
+  await expect(menu).toContainText("新建部署…");
+  await menu.getByRole("menuitem", { name: "新建项目…" }).click();
+  const dlg = page.getByRole("dialog", { name: "新建项目" });
+  await dlg.getByLabel("项目名称").fill("右键建的");
+  await dlg.getByRole("button", { name: "确定" }).click();
+  await expect(page.locator('[data-project-group="右键建的"]')).toBeVisible();
+  // 再来一次，点「新建部署…」直接打开新建部署的对话框
+  await blank.click({ button: "right" });
+  await page.getByRole("menuitem", { name: "新建部署…" }).click();
+  const editor = page.getByRole("dialog", { name: "新建部署" });
+  await expect(editor).toBeVisible();
+  await expect(editor.getByLabel("项目")).toHaveValue("默认");
+  await editor.getByRole("button", { name: "取消" }).click();
+});
+
+test("部署：项目右键可以新建部署、新建子项目；子项目缩进显示，有部署时不许删项目", async ({ page }) => {
+  await newSshConn(page, "sp-1", "10.0.0.1");
+  await openDeploy(page);
+  const ws = workspace(page);
+  const parent = page.locator('[data-project-group="数据平台"]');
+  const child = page.locator('[data-project-group="消息队列"]');
+  const one: NodePlan[] = [{ conn: "sp-1", roles: ["数据节点", "协调节点"], fields: { 分片号: "1", 副本号: "1", "Keeper 编号": "1" } }];
+
+  await ws.getByRole("button", { name: "新建项目" }).click();
+  const dlg = page.getByRole("dialog", { name: "新建项目" });
+  await dlg.getByLabel("项目名称").fill("数据平台");
+  await dlg.getByRole("button", { name: "确定" }).click();
+  await expect(parent).toHaveCount(1);
+
+  // 项目右键：新建部署… / 新建子项目…
+  await parent.getByRole("button", { name: /数据平台/ }).click({ button: "right" });
+  await expect(page.getByRole("menuitem", { name: "新建部署…" })).toBeVisible();
+  await page.getByRole("menuitem", { name: "新建子项目…" }).click();
+  const sub = page.getByRole("dialog", { name: "新建子项目" });
+  await sub.getByLabel("项目名称").fill("消息队列");
+  await sub.getByRole("button", { name: "确定" }).click();
+  await expect(child).toHaveAttribute("data-project-depth", "1");
+  expect((await mock(page)).deployProjects!.find((p) => p.name === "消息队列")!.parentId).toBeTruthy();
+
+  // 在「数据平台」上右键「新建部署…」：项目一栏自动是它；名称留空
+  await parent.getByRole("button", { name: /数据平台/ }).click({ button: "right" });
+  await page.getByRole("menuitem", { name: "新建部署…" }).click();
+  const editor = page.getByRole("dialog", { name: "新建部署" });
+  await expect(editor.getByLabel("项目")).toHaveValue("数据平台");
+  await fillNodes(editor, one);
+  await editor.getByRole("button", { name: "保存" }).click();
+  await expect(editor).toBeHidden();
+  expect((await mock(page)).deployments!.filter((d) => d.project === "数据平台").map((d) => d.name)).toEqual(["ClickHouse 高可用集群"]);
+  // 它挂在这个项目下面（直接子项，不是子项目里）
+  await expect(parent.locator(":scope > button[role='option']")).toHaveCount(1);
+
+  // 再建一个子项目；上移下移只和同级换
+  await parent.getByRole("button", { name: /数据平台/ }).click({ button: "right" });
+  await page.getByRole("menuitem", { name: "新建子项目…" }).click();
+  await page.getByRole("dialog", { name: "新建子项目" }).getByLabel("项目名称").fill("缓存");
+  await page.getByRole("dialog", { name: "新建子项目" }).getByRole("button", { name: "确定" }).click();
+  const subOrder = async () => (await mock(page)).deployProjects!.filter((p) => p.parentId).sort((a, b) => a.sort - b.sort).map((p) => p.name);
+  await expect.poll(subOrder).toEqual(["消息队列", "缓存"]);
+  await page.locator('[data-project-group="缓存"]').getByRole("button", { name: /缓存/ }).click({ button: "right" });
+  await page.getByRole("menuitem", { name: "上移" }).click();
+  await expect.poll(subOrder).toEqual(["缓存", "消息队列"]);
+
+  // 里面有部署：不许删，菜单项是灰的并说明原因
+  await parent.getByRole("button", { name: /数据平台/ }).click({ button: "right" });
+  const delItem = page.getByRole("menuitem", { name: "删除项目" });
+  await expect(delItem).toHaveAttribute("data-disabled");
+  await expect(delItem).toHaveAttribute("title", /还有 1 个部署/);
+  await page.keyboard.press("Escape");
+
+  // 把部署删掉之后就能删；子项目升到顶层（depth 0）
+  await parent.locator(":scope > button[role='option']").first().click();
+  await page.locator('[data-deployment="ClickHouse 高可用集群"]').getByRole("button", { name: "删除部署" }).click();
+  await page.getByRole("dialog", { name: "删除部署" }).getByRole("button", { name: "删除", exact: true }).click();
+  await parent.getByRole("button", { name: /数据平台/ }).click({ button: "right" });
+  await page.getByRole("menuitem", { name: "删除项目" }).click();
+  await page.getByRole("dialog", { name: "删除项目" }).getByRole("button", { name: "删除", exact: true }).click();
+  await expect(page.locator('[data-project-group="数据平台"]')).toHaveCount(0);
+  await expect(child).toHaveAttribute("data-project-depth", "0");
+  expect((await mock(page)).deployments).toEqual([]);
+});
+
+test("部署：保存报错时自动滚回顶部，错误一眼能看到", async ({ page }) => {
+  await newSshConn(page, "sc-1", "10.0.0.1");
+  await openDeploy(page);
+  await workspace(page).getByRole("button", { name: "新建部署" }).first().click();
+  const dlg = page.getByRole("dialog", { name: "新建部署" });
+  // 填一个不合规的值，然后把表单滚到最下面（用户通常是填完最后一项就点保存）
+  await dlg.getByLabel("集群名").fill("BAD NAME");
+  const last = dlg.getByLabel("VIP 地址");
+  await last.scrollIntoViewIfNeeded();
+  await expect(dlg.getByLabel("部署名称")).not.toBeInViewport();
+  await dlg.getByRole("button", { name: "保存" }).click();
+  const alert = dlg.getByRole("alert");
+  await expect(alert).toContainText("集群名");
+  await expect(alert).toBeInViewport();
+  // 改了再存、还是不对：新的报错同样滚进视野
+  await last.scrollIntoViewIfNeeded();
+  await dlg.getByRole("button", { name: "保存" }).click();
+  await expect(alert).toBeInViewport();
+});
+
+test("部署：项目的架构拓扑图——哪些服务器、每台上装了什么、哪套部署用到哪台；点部署直接打开", async ({ page }) => {
+  await newSshConn(page, "tp-1", "10.0.0.1");
+  await newSshConn(page, "tp-2", "10.0.0.2");
+  await openDeploy(page);
+  const role = (conn: string, replica: string, kid: string): NodePlan => ({ conn, roles: ["数据节点", "协调节点"], fields: { 分片号: "1", 副本号: replica, "Keeper 编号": kid } });
+  // 「平台」：一套跨两台的；子项目「缓存」里一套只在 tp-2 上的
+  await createDeployment(page, "订单库", [role("tp-1", "1", "1"), role("tp-2", "2", "2"), { conn: "tp-2", roles: [], fields: {} }].slice(0, 2), "平台");
+  const parent = page.locator('[data-project-group="平台"]');
+  await parent.getByRole("button", { name: /平台/ }).click({ button: "right" });
+  await page.getByRole("menuitem", { name: "新建子项目…" }).click();
+  await page.getByRole("dialog", { name: "新建子项目" }).getByLabel("项目名称").fill("缓存");
+  await page.getByRole("dialog", { name: "新建子项目" }).getByRole("button", { name: "确定" }).click();
+  await createDeployment(page, "日志库", [role("tp-2", "1", "1")], "缓存");
+
+  // 项目标题旁边的按钮打开拓扑图：画的是整棵子树
+  await parent.locator(":scope > div").first().getByRole("button", { name: "架构拓扑图" }).click();
+  const dlg = page.getByRole("dialog", { name: "「平台」的架构拓扑图" });
+  const topo = dlg.locator("[data-topology]");
+  await expect(topo).toContainText("2 套部署、2 台服务器");
+  await expect(topo.locator("[data-topo-deploy]")).toHaveCount(2);
+  await expect(topo.locator("[data-topo-server]")).toHaveCount(2);
+  // 每台服务器的框里：地址 + 上面装了什么、担任什么角色
+  const s1 = topo.locator('[data-topo-server="tp-1"]');
+  const s2 = topo.locator('[data-topo-server="tp-2"]');
+  await expect(s1).toContainText("10.0.0.1");
+  await expect(s1.locator("[data-topo-item]")).toHaveCount(1);
+  await expect(s1).toContainText("订单库（ClickHouse 高可用集群）");
+  await expect(s1).toContainText("数据节点、协调节点");
+  await expect(s2.locator("[data-topo-item]")).toHaveCount(2);
+  await expect(s2).toContainText("日志库（ClickHouse 高可用集群）");
+  // 连线：订单库连两台，日志库只连 tp-2
+  await expect(topo.locator("[data-topo-edge]")).toHaveCount(3);
+  await expect(topo.locator('[data-topo-edge="订单库→tp-1"]')).toHaveCount(1);
+  await expect(topo.locator('[data-topo-edge="订单库→tp-2"]')).toHaveCount(1);
+  await expect(topo.locator('[data-topo-edge="日志库→tp-2"]')).toHaveCount(1);
+  await page.screenshot({ path: "e2e/shots/20-deploy-topology.png" });
+  // 点上面的部署：关掉图、直接打开那套部署
+  await topo.locator('[data-topo-deploy="日志库"]').click();
+  await expect(dlg).toBeHidden();
+  await expect(page.locator('[data-deployment="日志库"]')).toBeVisible();
+
+  // 子项目自己的图只有它里面的；右键菜单也能进
+  await page.locator('[data-project-group="缓存"]').getByRole("button", { name: /缓存/ }).click({ button: "right" });
+  await page.getByRole("menuitem", { name: "架构拓扑图…" }).click();
+  const sub = page.getByRole("dialog", { name: "「缓存」的架构拓扑图" });
+  await expect(sub.locator("[data-topo-deploy]")).toHaveCount(1);
+  await expect(sub.locator("[data-topo-server]")).toHaveText([/tp-2/]);
+  await sub.getByRole("button", { name: "关闭" }).click();
+
+  // 空项目：说明一句
+  await workspace(page).getByRole("button", { name: "新建项目" }).click();
+  await page.getByRole("dialog", { name: "新建项目" }).getByLabel("项目名称").fill("空的");
+  await page.getByRole("dialog", { name: "新建项目" }).getByRole("button", { name: "确定" }).click();
+  await page.locator('[data-project-group="空的"]').getByRole("button", { name: "架构拓扑图" }).click();
+  await expect(page.getByRole("dialog", { name: "「空的」的架构拓扑图" })).toContainText("还没有部署");
 });

@@ -126,7 +126,7 @@ expect "没有 broker" 1 "至少需要 1 个 broker" with "QIMEN_NODES=10.0.0.11
 expect "broker 不足 3 台只是提醒，副本数自动降低" 0 "副本数将降为 1" with "QIMEN_NODES=10.0.0.11 22 controller,broker 1 -" 'run remote/check-inventory.sh'
 expect "最少同步副本数不小于副本数" 1 "必须小于「副本数」" with MIN_INSYNC_REPLICAS=3 'run remote/check-inventory.sh'
 expect "管理员和业务账号同名" 1 "不能相同" with APP_USER=admin 'run remote/check-inventory.sh'
-expect "密码里有不允许的字符" 1 "APP_PASSWORD 至少 8 位" with 'APP_PASSWORD=bad pass"1' 'run remote/check-inventory.sh'
+expect "密码里有不允许的字符" 1 "APP_PASSWORD 至少 6 位" with 'APP_PASSWORD=bad pass"1' 'run remote/check-inventory.sh'
 expect "集群 ID 格式不对" 1 "集群 ID 应该是 22 个字符" with CLUSTER_ID=short 'run remote/check-inventory.sh'
 
 echo "== 滚动身份（纯 controller 先、leader 其次、broker 最后） =="

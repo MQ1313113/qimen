@@ -214,7 +214,7 @@ case "${MAXMEMORY_POLICY:-allkeys-lru}" in
   noeviction|allkeys-lru|allkeys-lfu|allkeys-random|volatile-lru|volatile-lfu|volatile-random|volatile-ttl) ;;
   *) die "内存淘汰策略非法: ${MAXMEMORY_POLICY}" ;;
 esac
-[[ "${REDIS_PASSWORD:-}" =~ ^[A-Za-z0-9_@#%+=.,:-]{12,}$ ]] || die "Redis 密码至少 12 位，只能包含字母数字和 _@#%+=.,:-"
+[[ "${REDIS_PASSWORD:-}" =~ ^[A-Za-z0-9_@#%+=.,:-]{6,}$ ]] || die "Redis 密码至少 6 位，只能包含字母数字和 _@#%+=.,:-"
 for _i in "${!HOSTS[@]}"; do
   for ((_j = _i + 1; _j < ${#HOSTS[@]}; _j++)); do
     [ "${HOSTS[$_i]}" != "${HOSTS[$_j]}" ] || die "主机 ${HOSTS[$_i]} 出现了多次"

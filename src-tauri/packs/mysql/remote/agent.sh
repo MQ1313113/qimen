@@ -137,6 +137,9 @@ render_tpl() {
 }
 # ======== common.sh 结束 ========
 
+# 密码的要求：字符和上面原样的 is_safe_password 一样，长度放宽到 6～64（用户嫌 8 位起太强制；原样的库不动）
+is_ok_password() { [[ $1 =~ ^[A-Za-z0-9_@#%^*+=.,:~!-]{6,64}$ ]]; }
+
 # ======== 以下原样取自 cluster/mysql-cluster/lib/os_detect.sh ========
 #!/usr/bin/env bash
 # 节点：识别发行版 / 架构 / glibc，安装运行依赖（在线优先，失败时用离线包）。
@@ -1267,7 +1270,7 @@ validate_config() {
 
   for var in ROOT_PASSWORD CLUSTER_ADMIN_PASSWORD ROUTER_PASSWORD; do
     eval "val=\$$var"
-    is_safe_password "$val" || err "$var 长度需 8-64，且只能包含字母数字和 _@#%^*+=.,:~!-"
+    is_ok_password "$val" || err "$var 长度需 6-64，且只能包含字母数字和 _@#%^*+=.,:~!-"
   done
   [[ $VRRP_PASSWORD =~ ^[A-Za-z0-9_]{1,8}$ ]] || err "VRRP_PASSWORD 只能是 1-8 位字母数字"
   [[ $CLUSTER_ADMIN_USER =~ ^[A-Za-z0-9_]{1,32}$ ]] || err "CLUSTER_ADMIN_USER 只能包含字母数字下划线"
@@ -1277,7 +1280,7 @@ validate_config() {
     [[ $APP_USER =~ ^[A-Za-z0-9_]{1,32}$ ]] || err "APP_USER 只能包含字母数字下划线"
     [[ ${APP_DB:-} =~ ^[A-Za-z0-9_]{1,64}$ ]] || err "设置了 APP_USER 时 APP_DB 也必须设置（字母数字下划线）"
     [[ $APP_HOST =~ ^[A-Za-z0-9.%_:-]+$ ]] || err "APP_HOST 格式不合法"
-    is_safe_password "$APP_PASSWORD" || err "APP_PASSWORD 长度需 8-64，且只能包含字母数字和 _@#%^*+=.,:~!-"
+    is_ok_password "$APP_PASSWORD" || err "APP_PASSWORD 长度需 6-64，且只能包含字母数字和 _@#%^*+=.,:~!-"
   fi
 
   case $LOWER_CASE_TABLE_NAMES in 0 | 1) ;; *) err "LOWER_CASE_TABLE_NAMES 只能是 0 或 1" ;; esac
@@ -2183,6 +2186,14 @@ act_uninstall() {
   agent_uninstall "$(yes01 "${PURGE:-false}")" "$MY_ROUTER" $MY_PORTS
 }
 
+# 单节点现在是 Docker 里的一个实例；以前（2026-12-09 之前）单节点也是安装包装的：一个实例 + Router。
+# 这条把那一套卸掉（清单里现在没有 router 这个角色了，所以这里不看角色，Router 一律按「有」处理——本来没有也不会出错）
+act_uninstall_legacy() {
+  need_root
+  # shellcheck disable=SC2086
+  agent_uninstall "$(yes01 "${PURGE:-false}")" 1 $MY_PORTS
+}
+
 case $action in
   validate) act_validate ;;            # 校验服务器清单和参数
   precheck) act_precheck ;;            # 系统、端口、磁盘、内存、时间差、VIP 条件（只读）
@@ -2204,5 +2215,6 @@ case $action in
   reconfigure) act_reconfigure ;;      # 重新算 my.cnf（不覆盖）
   preview) act_preview ;;              # 预览配置（只读）
   uninstall) act_uninstall ;;          # 卸载
+  uninstall-legacy) act_uninstall_legacy ;;  # 卸载以前用安装包装的单节点
   *) die "未知动作: ${action}" ;;
 esac

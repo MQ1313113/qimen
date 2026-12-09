@@ -34,8 +34,22 @@ cat >"$BIN/docker" <<'EOS'
 #!/bin/bash
 echo "docker $*" >>"$CALLS"
 case "$1" in
-  inspect) [ "${FAKE_CONTAINER:-1}" = 1 ] || exit 1; echo "${FAKE_HEALTH:-healthy}"; exit 0 ;;
-  exec) [ "${FAKE_CONTAINER:-1}" = 1 ] || exit 1 ;;
+  inspect)
+    [ "${FAKE_CONTAINER:-1}" = 1 ] || exit 1
+    # 问「在不在运行」：只有 FAKE_RUNNING 里的容器在（默认三个都在）。不在的和真的一样：标准输出一个空行、报错、退出码 1
+    case "$*" in *State.Running*)
+      case " ${FAKE_RUNNING-rmq-broker rmq-namesrv rmq-proxy} " in *" ${@: -1} "*) echo true; exit 0 ;; esac
+      echo; echo "Error response from daemon: No such container: ${@: -1}" >&2; exit 1 ;;
+    esac
+    case "$*" in *RestartCount*) echo "${FAKE_RESTARTS:-0} ${FAKE_OOM:-false} 1"; exit 0 ;; esac
+    echo "${FAKE_HEALTH:-healthy}"; exit 0 ;;
+  logs) printf '%s\n' "${FAKE_LOGS:-}"; exit 0 ;;
+  ps) case "$*" in *'{{.Names}}'*) [ -n "${FAKE_PS:-}" ] && printf '%s\n' $FAKE_PS ;; esac; exit 0 ;;
+  exec)
+    [ "${FAKE_CONTAINER:-1}" = 1 ] || exit 1
+    # 往一个不存在的容器里 exec：和真的一样失败
+    box=""; for x in "$@"; do case "$x" in rmq-*) box=$x; break ;; esac; done
+    case " ${FAKE_RUNNING-rmq-broker rmq-namesrv rmq-proxy} " in *" $box "*) ;; *) echo "Error response from daemon: No such container: $box" >&2; exit 1 ;; esac ;;
   *) exit 0 ;;
 esac
 cmd="${@: -1}"   # docker exec [-e VAR] <容器> bash -c "<命令>"
@@ -128,7 +142,7 @@ expect "一个组只有 1 台只是提醒" 0 "该组无副本" with "QIMEN_NODES
 expect "最少同步副本数大于组里的台数：提醒会一直写不进去" 0 "会一直写不进去" with MIN_INSYNC_REPLICAS=3 'run remote/check-inventory.sh'
 expect "同一台上 grpc 和管理界面端口冲突" 1 "不能相同" with DASHBOARD_PORT=8082 'run remote/check-inventory.sh'
 expect "管理员和业务账号同名" 1 "不能相同" with APP_USER=rocketmq 'run remote/check-inventory.sh'
-expect "密码太短" 1 "UI_PASSWORD 至少 8 位" with UI_PASSWORD=short 'run remote/check-inventory.sh'
+expect "密码太短" 1 "UI_PASSWORD 至少 6 位" with UI_PASSWORD=short 'run remote/check-inventory.sh'
 
 echo "== 滚动身份 =="
 base_env
@@ -145,15 +159,29 @@ expect "broker：容器没在运行时问不出身份" 1 "" with FAKE_CONTAINER=
 
 echo "== 探测的三种结果 =="
 base_env
+CRASH_LOG=$(printf 'java.net.BindException: Address already in use\n\tat sun.nio.ch.Net.bind0(Native Method)\n\tat x.y.z(A.java:1)')
 for svc in namesrv broker proxy; do
   expect "rmq-${svc} 容器健康" 0 "" run "probe/$svc-healthy.sh"
   expect "rmq-${svc} 还在启动 = 不健康" 1 "容器 rmq-$svc 状态 starting" with FAKE_HEALTH=starting "run probe/$svc-healthy.sh"
   expect "rmq-${svc} 不存在 = 查不出来" 2 "容器 rmq-$svc 不存在" with FAKE_CONTAINER=0 "run probe/$svc-healthy.sh"
+  expect "rmq-${svc} 在反复重启：说出重启了几次" 1 "已经自己重启了 7 次" with FAKE_HEALTH=starting FAKE_RESTARTS=7 "run probe/$svc-healthy.sh"
+  expect "rmq-${svc} 被系统因为内存杀掉：直说" 1 "内存不够" with FAKE_HEALTH=starting FAKE_RESTARTS=3 FAKE_OOM=true "run probe/$svc-healthy.sh"
+  expect "rmq-${svc} 退出前的报错带出来（挑报错那一行，不是调用位置）" 1 "它最后的输出：java.net.BindException: Address already in use；" with FAKE_HEALTH=starting FAKE_RESTARTS=2 "FAKE_LOGS=$CRASH_LOG" "run probe/$svc-healthy.sh"
+  expect "rmq-${svc} 只是还在启动、没重启过：不多说" 1 "状态 starting；日志在" with FAKE_HEALTH=starting "run probe/$svc-healthy.sh"
 done
 expect "Controller 有 leader" 0 "" run probe/controller-ok.sh
 expect "Controller 还没选出 leader = 不健康" 1 "还没有选出 leader" with FAKE_LEADER= 'run probe/controller-ok.sh'
 expect "leader 是 null 也算没选出来" 1 "还没有选出 leader" with FAKE_LEADER=null 'run probe/controller-ok.sh'
 expect "容器没在运行 = 查不出来" 2 "查询 Controller 失败" with FAKE_CONTAINER=0 'run probe/controller-ok.sh'
+# 单节点：这台既是 namesrv 又是 broker。安装时先起 namesrv、等 Controller 选主、再起 broker——
+# 等的时候 broker 的容器还不存在，要在 namesrv 的容器里问（原来固定用 rmq-broker，真机上「No such container」）
+: >"$CALLS"
+expect "单节点、broker 还没起：在 namesrv 的容器里问，照样查得出 leader" 0 "" with $(as 10.0.0.31 namesrv,broker,grpc,dashboard) FAKE_RUNNING=rmq-namesrv 'run probe/controller-ok.sh'
+if grep -q '^docker exec rmq-namesrv ' "$CALLS" && ! grep -q '^docker exec rmq-broker ' "$CALLS"; then ok "用的是 rmq-namesrv，没有去碰还不存在的 rmq-broker"; else bad "容器挑错了：$(grep '^docker exec' "$CALLS" | head -3)"; fi
+: >"$CALLS"
+with $(as 10.0.0.31 namesrv,broker) 'run probe/controller-ok.sh' >/dev/null 2>&1
+if grep -q '^docker exec rmq-broker ' "$CALLS"; then ok "broker 在运行时照旧用 rmq-broker"; else bad "broker 在运行却没用它：$(grep '^docker exec' "$CALLS" | head -3)"; fi
+expect "一个容器都没在运行 = 查不出来（不是「健康」）" 2 "查询 Controller 失败" with $(as 10.0.0.31 namesrv,broker) FAKE_RUNNING= 'run probe/controller-ok.sh'
 expect "组有主且副本全部同步" 0 "" run probe/group-synced.sh
 expect "同步副本不够 = 不健康，给出数量和主" 1 "broker 组 broker-a 的同步副本 1/2（主 10.0.0.31:10911）" with FAKE_SYNC_broker_a=1 'run probe/group-synced.sh'
 expect "组里没有主 = 不健康" 1 "还没有选出主" with FAKE_MASTER_broker_a= 'run probe/group-synced.sh'

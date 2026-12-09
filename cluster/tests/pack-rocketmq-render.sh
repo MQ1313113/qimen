@@ -148,6 +148,15 @@ compare "角色全部分开、不带监控、与别的服务混部" 8 16 0 60 ""
 compare "单机全角色、手工指定堆、自动建 topic" 4 8 1 100 3072 true 1 "$SMALL"
 compare "小内存（堆取下限）" 2 4 1 100 "" false 1 "$EXAMPLE"
 
+# Proxy 的 gRPC 端口一定要有证书才起得来。没开 TLS 时要用它自己现签的那张（tlsTestModeEnable=true）：
+# 原来固定写 false 又没给证书，真机上 Proxy 一启动就退出（grpc tls set failed: …/conf/tls/rocketmq.key）
+pj="$TMP/单机全角色、手工指定堆、自动建 topic/new/10.0.0.11/.incoming/rocketmq/rmq-proxy.json"
+grep -q '^  "tlsTestModeEnable": true,$' "$pj" && ! grep -q 'tlsKeyPath' "$pj" && ok "没开 TLS：Proxy 用自己现签的证书（不然它起不来）" || bad "没开 TLS 时 Proxy 的 gRPC 证书设置不对：$(grep -i tls "$pj")"
+# Proxy 自己连 broker 时要带上管理员的签名：这个开关默认是关的，关着时上面那行凭据根本不会被用到，
+# broker 开着认证就拒绝它——真机上 Proxy 启动时建不了系统 topic、反复重启（create system broadcast topic … failed）
+grep -q '^  "enableAclRpcHookForClusterMode": true,$' "$pj" && grep -q '"innerClientAuthenticationCredentials": "{\\"accessKey\\":\\"rocketmq\\"' "$pj" && ok "Proxy 连 broker 时带管理员的签名（开关开着、凭据在）" || bad "Proxy 连 broker 的签名没有打开：$(grep -i -e acl -e inner "$pj")"
+if command -v python3 >/dev/null 2>&1; then python3 -I -c 'import json,sys; json.load(open(sys.argv[1]))' "$pj" 2>/dev/null && ok "rmq-proxy.json 是合法的 JSON" || bad "rmq-proxy.json 不是合法的 JSON"; fi
+
 # ---- 带 TLS 证书（接入方式 permissive：明文和加密都收，和原脚本一样） ----
 if command -v openssl >/dev/null 2>&1; then
   echo "  （本机的 openssl：$(openssl version)）"
@@ -158,6 +167,10 @@ if command -v openssl >/dev/null 2>&1; then
   grep -q '^tls.server.mode=permissive$' "$f/rocketmq/tls.properties" && grep -q '^tls.server.keyPath=/home/rocketmq/mq-conf/tls/node.key$' "$f/rocketmq/tls.properties" && grep -q '^tls.client.authServer=true$' "$f/rocketmq/tls.properties" \
     && ok "TLS 的配置（tls.properties）：permissive，节点之间互相验证书" || bad "tls.properties 不对"
   grep -q -- '-Dtls.config.file=/home/rocketmq/mq-conf/tls.properties -Dtls.enable=true' "$f/docker-compose.yml" && ok "三个 Java 服务都开了 TLS" || bad "服务的 JAVA_OPT 里没有 TLS"
+  pj="$TMP/TLS：示例配置/new/10.0.0.33/.incoming/rocketmq/rmq-proxy.json"
+  grep -q '^  "tlsTestModeEnable": false,$' "$pj" && grep -q '^  "tlsKeyPath": "/home/rocketmq/mq-conf/tls/node.key",$' "$pj" && grep -q '^  "tlsCertPath": "/home/rocketmq/mq-conf/tls/node.crt",$' "$pj" \
+    && ok "开了 TLS：Proxy 的 gRPC 端口用的是用户的证书和私钥" || bad "开了 TLS 时 Proxy 的 gRPC 证书设置不对：$(grep -i tls "$pj")"
+  if command -v python3 >/dev/null 2>&1; then python3 -I -c 'import json,sys; json.load(open(sys.argv[1]))' "$pj" 2>/dev/null && ok "带 TLS 的 rmq-proxy.json 是合法的 JSON" || bad "带 TLS 的 rmq-proxy.json 不是合法的 JSON"; fi
   [ "$(ls "$f/rocketmq/tls" | sort | tr '\n' ' ')" = "ca.crt node.crt node.key " ] && ok "证书三个文件都在（不再生成用不着的 node.pem）" || bad "证书文件不对：$(ls "$f/rocketmq/tls")"
   # 权限要在刚渲染出来的文件上看（上面比对时文件被重写过一遍，权限会变）
   pc="$TMP/permcheck"; mkdir -p "$pc/.certs/cert" "$pc/.certs/key" "$pc/.certs/ca"

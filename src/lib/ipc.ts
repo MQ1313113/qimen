@@ -774,6 +774,8 @@ export interface DeployParam {
 export interface DeployParamOption {
   value: string;
   label: string;
+  /** 几台服务器一起做时：哪几台上没有这个值（有的话不让选） */
+  missing?: string[];
 }
 
 /** 「按顺序做一遍」：几条命令排好先后，用户勾选要做哪些 */
@@ -820,7 +822,38 @@ export interface DeployCommand {
   hint: string | null;
   danger: boolean;
   confirm: string | null;
+  /** 做完之后还有一步要用户做：界面上常驻一条提醒，直到那一步做成 */
+  followUp?: DeployFollowUp | null;
+  /** 这条命令是另一条的「下一步 / 反过来做」：紧挨着那条、框在一起显示 */
+  after?: string | null;
+  /** 这条命令用到的全局参数：点命令时摆出来（带着部署里保存的值），执行时存回部署 */
+  uses?: string[];
+  /** `uses` 里至少要填一项的那几个：都空着就不执行 */
+  needs?: string[];
+  /** 只在这几种部署方式下有这条命令（不写 = 都有） */
+  layouts?: string[];
   params: DeployParam[];
+}
+
+export interface DeployFollowUp {
+  /** 接下来要做的那条命令；没有 = 只是提醒去做一件 Qimen 之外的事（比如改连接设置） */
+  command?: string | null;
+  text: string;
+  /** 要在多少秒之内做（服务器到点会自动撤销）；没有 = 不限时 */
+  within?: number | null;
+  /** 超时之后提醒换成这句话 */
+  expired?: string | null;
+  /** 只有这次执行的输出里出现了这段文字才提醒 */
+  ifOutput?: string | null;
+}
+
+/** 部署的项目：左侧列表按它分组，能新建、改名、删除、排序（和连接的分组一样） */
+export interface DeployProject {
+  id: string;
+  name: string;
+  /** 上级项目（子项目）；null = 顶层 */
+  parentId: string | null;
+  sort: number;
 }
 
 /** 部署方式：single 单节点 / local 单机集群 / cluster 多机集群 */
@@ -863,6 +896,8 @@ export interface DeployNode {
 
 export interface DeploymentInput {
   name: string;
+  /** 项目：部署列表按它分组；同一个项目里的名字要唯一（重名时后端自动加编号） */
+  project: string;
   packId: string;
   /** 非密码类参数 */
   params: Record<string, string>;
@@ -941,6 +976,15 @@ export const deployApi = {
   list: () => invoke<Deployment[]>("deploy_list"),
   /** id 为 null = 新建。`secrets` 是这次填的密码类参数，没填的保持原样（从没存过且标了自动生成的会生成一次） */
   save: (id: string | null, input: DeploymentInput, secrets: Record<string, string>) => invoke<Deployment>("deploy_save", { id, input, secrets }),
+  /** 部署的项目：左侧按它分组，能新建、改名、删除、上移下移 */
+  projects: () => invoke<DeployProject[]>("deploy_projects"),
+  /** parentId 给了就是新建子项目 */
+  projectCreate: (name: string, parentId: string | null = null) => invoke<DeployProject>("deploy_project_create", { name, parentId }),
+  /** 改名：里面的部署跟着改 */
+  projectRename: (id: string, name: string) => invoke<void>("deploy_project_rename", { id, name }),
+  /** 删除：里面的部署挪到「默认」，不删部署 */
+  projectDelete: (id: string) => invoke<void>("deploy_project_delete", { id }),
+  projectMove: (id: string, up: boolean) => invoke<void>("deploy_project_move", { id, up }),
   /** 只删 Qimen 里的记录和保存的密码，不动节点上的任何东西 */
   remove: (id: string) => invoke<void>("deploy_delete", { id }),
   /** 这个部署现在能不能执行命令；返回全部问题（空 = 可以） */
@@ -952,7 +996,7 @@ export const deployApi = {
   /** 执行一条命令，跑完才返回；过程经事件 `deploy://run` 送来。危险命令没确认时以 needs_confirm 拒绝 */
   run: (request: DeployRunRequest) => invoke<void>("deploy_run", { request }),
   cancel: (runId: string) => invoke<boolean>("deploy_cancel", { runId }),
-  /** 某条命令的某个参数有哪些值可选：到（第一台）服务器上去问。连接过程的提问用 `sessionId` 这个会话 */
+  /** 某条命令的某个参数有哪些值可选：到每台服务器上去问、合成一份（有的服务器上没有的带 missing）。连接过程的提问用 `sessionId` 这个会话 */
   paramOptions: (id: string, command: string, key: string, sessionId: string) => invoke<DeployParamOption[]>("deploy_param_options", { id, command, key, sessionId }),
   /** 这个部署以前的执行记录，从新到旧（正在执行的那一次不算）。记录在本机文件里，重启后还在 */
   runs: (id: string) => invoke<DeployRunSummary[]>("deploy_runs", { id }),

@@ -10,6 +10,7 @@ import {
   type DeployHealth,
   type DeployNodeState,
   type DeployPackEntry,
+  type DeployProject,
   type DeployRunEvent,
   type DeployRunLog,
   type DeployRunStatus,
@@ -101,18 +102,59 @@ export interface PlanRun {
   running: boolean;
 }
 
+/** 「还有一步没做」的提醒：哪条命令留下的、什么时候做完的 */
+export interface FollowUpReminder {
+  /** 留下提醒的那条命令 */
+  from: string;
+  /** 接下来要做的命令（没有 = 只是一条提醒，用户自己收起） */
+  command: string | null;
+  /** 那条命令做完的时刻（毫秒） */
+  at: number;
+}
+
+// 提醒要撑得过重启 Qimen：换完 IP、加完 SSH 端口之后，用户多半要先去改连接设置
+const REMIND_KEY = "qimen.deploy.followUps";
+function loadReminders(): Record<string, FollowUpReminder> {
+  try {
+    const v: unknown = JSON.parse(localStorage.getItem(REMIND_KEY) ?? "{}");
+    return v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, FollowUpReminder>) : {};
+  } catch {
+    return {};
+  }
+}
+function saveReminders(r: Record<string, FollowUpReminder>) {
+  try {
+    if (Object.keys(r).length === 0) localStorage.removeItem(REMIND_KEY);
+    else localStorage.setItem(REMIND_KEY, JSON.stringify(r));
+  } catch {
+    // 存不了只是重启后不再提醒
+  }
+}
+
 interface DeployState {
   packs: DeployPackEntry[];
   deployments: Deployment[];
+  /** 项目（左侧列表按它分组，顺序就是这里的顺序） */
+  projects: DeployProject[];
   loaded: boolean;
   error: string | null;
   /** 每个部署最近一次执行（部署 ID → 执行） */
   runs: Record<string, DeployRun>;
   /** 每个部署最近一次「按顺序做一遍」（部署 ID → 进度） */
   plans: Record<string, PlanRun>;
+  /** 每个部署「还有一步没做」的提醒（部署 ID → 提醒） */
+  reminders: Record<string, FollowUpReminder>;
+  dismissReminder: (deployId: string) => void;
 
   load: () => Promise<void>;
   save: (id: string | null, input: DeploymentInput, secrets: Record<string, string>) => Promise<Deployment>;
+  /** parentId 给了就是新建子项目 */
+  createProject: (name: string, parentId?: string | null) => Promise<void>;
+  /** 改名：里面的部署跟着改 */
+  renameProject: (id: string, name: string) => Promise<void>;
+  /** 删除：里面的部署挪到「默认」 */
+  deleteProject: (id: string) => Promise<void>;
+  moveProject: (id: string, up: boolean) => Promise<void>;
   remove: (id: string) => Promise<void>;
   /**
    * 执行一条命令。危险命令还没确认时不执行，返回要给用户看的确认文字；
@@ -186,16 +228,27 @@ function ensureListener() {
 export const useDeploy = create<DeployState>((set, get) => ({
   packs: [],
   deployments: [],
+  projects: [],
   loaded: false,
   error: null,
   runs: {},
   plans: {},
+  reminders: loadReminders(),
+
+  dismissReminder: (deployId) =>
+    set((s) => {
+      if (!s.reminders[deployId]) return s;
+      const reminders = { ...s.reminders };
+      delete reminders[deployId];
+      saveReminders(reminders);
+      return { reminders };
+    }),
 
   load: async () => {
     ensureListener();
     try {
-      const [packs, deployments] = await Promise.all([deployApi.packs(), deployApi.list()]);
-      set({ packs, deployments, loaded: true, error: null });
+      const [packs, deployments, projects] = await Promise.all([deployApi.packs(), deployApi.list(), deployApi.projects()]);
+      set({ packs, deployments, projects, loaded: true, error: null });
     } catch (e) {
       set({ loaded: true, error: errorMessage(e) });
     }
@@ -207,6 +260,26 @@ export const useDeploy = create<DeployState>((set, get) => ({
     return d;
   },
 
+  createProject: async (name, parentId = null) => {
+    await deployApi.projectCreate(name, parentId);
+    await get().load();
+  },
+
+  renameProject: async (id, name) => {
+    await deployApi.projectRename(id, name);
+    await get().load();
+  },
+
+  deleteProject: async (id) => {
+    await deployApi.projectDelete(id);
+    await get().load();
+  },
+
+  moveProject: async (id, up) => {
+    await deployApi.projectMove(id, up);
+    await get().load();
+  },
+
   remove: async (id) => {
     await deployApi.remove(id);
     set((s) => {
@@ -214,7 +287,10 @@ export const useDeploy = create<DeployState>((set, get) => ({
       delete runs[id];
       const plans = { ...s.plans };
       delete plans[id];
-      return { runs, plans };
+      const reminders = { ...s.reminders };
+      delete reminders[id];
+      saveReminders(reminders);
+      return { runs, plans, reminders };
     });
     await get().load();
   },
@@ -235,6 +311,18 @@ export const useDeploy = create<DeployState>((set, get) => ({
     try {
       await deployApi.run({ deployId, runId, command, params, force: opts.force, confirmed: opts.confirmed });
       finish({ status: "ok" });
+      // 做成了：这条命令后面还有一步的话留一条提醒；做的正是别人等着的那一步，提醒收掉
+      const s = get();
+      const packId = s.deployments.find((x) => x.id === deployId)?.packId;
+      const follow = s.packs.find((e) => e.id === packId)?.pack?.commands.find((c) => c.id === command)?.followUp;
+      const reminders = { ...s.reminders };
+      // 同一条命令有时要下一步、有时不要（地址没变的固定 IP 自己就确认了）：看这次的输出里有没有约定的那句话
+      const wanted = follow && (!follow.ifOutput || get().runs[deployId]?.lines.some((l) => l.text.includes(follow.ifOutput!)));
+      if (follow && wanted) reminders[deployId] = { from: command, command: follow.command ?? null, at: Date.now() };
+      else if (reminders[deployId]?.command === command) delete reminders[deployId];
+      else return null;
+      saveReminders(reminders);
+      set({ reminders });
     } catch (e) {
       const code = (e as AppError | null)?.code;
       if (code === "needs_confirm") {

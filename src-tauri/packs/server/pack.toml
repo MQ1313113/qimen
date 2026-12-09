@@ -19,30 +19,7 @@ label = "这台服务器不能上网"
 group = "离线安装"
 type = "bool"
 default = "false"
-hint = "勾上 = 这台服务器连不上外网：装软件只用下面配的离线软件源，不去连网上的源；Docker 用离线安装包装"
-
-[[param]]
-key = "OFFLINE_ISO"
-label = "系统安装光盘 ISO"
-group = "离线安装"
-type = "file"
-hint = "给「配置离线软件源」用：这台服务器所装系统的完整安装光盘（DVD ISO，几个 GB；不是 boot / netinstall 那种小的）。有网的时候下载好，在这里选它；会传到服务器上挂成软件源。光盘已经在服务器上（或者插着光驱 / U 盘）的话，填下一项就不用传"
-
-[[param]]
-key = "OFFLINE_ISO_PATH"
-label = "服务器上的光盘路径"
-group = "离线安装"
-type = "string"
-default = ""
-pattern = "(/[A-Za-z0-9/_.+@-]+)?"
-hint = "光盘已经在服务器上时填：ISO 文件的路径（如 /root/CentOS-8.5.2111-x86_64-dvd1.iso），或者设备（如 /dev/sr0）。上一项选了文件就以上一项为准"
-
-[[param]]
-key = "OFFLINE_PKGS"
-label = "离线软件包"
-group = "离线安装"
-type = "file"
-hint = "给「安装离线软件包」用：一个 .tar / .tar.gz，里面是 .rpm（CentOS 系）或 .deb（Ubuntu / Debian）文件，依赖要带齐；也可以是单个 .rpm / .deb。光盘里没有的软件（如 htop）用它装"
+hint = "一般不用勾：点过「配置离线软件源」之后，这台服务器装软件就自动只用离线源。没有系统光盘、只是想让安装时别去连网上的源（比如 Docker 用离线安装包装）时才勾"
 
 [[param]]
 key = "REPO_MIRROR"
@@ -110,7 +87,7 @@ key = "DOCKER_PKG"
 label = "Docker 离线安装包"
 group = "Docker"
 type = "file"
-hint = "服务器不能上网时用：Docker 官方的静态包 docker-<版本>.tgz（download.docker.com/linux/static/stable/<架构>/，国内可以用阿里云镜像的同一路径）。选了它就用它装，不走软件源。x86_64 和 aarch64 要下对应的"
+hint = "服务器不能上网时用：Docker 官方的静态包 docker-<版本>.tgz。有网的时候用浏览器打开 https://mirrors.aliyun.com/docker-ce/linux/static/stable/x86_64/ （ARM 服务器把 x86_64 换成 aarch64），下载最新的那个。选了它就用它装，不走软件源。x86_64 和 aarch64 要下对应的"
 
 [[param]]
 key = "COMPOSE_BIN"
@@ -468,6 +445,129 @@ type = "string"
 
 # ---------------- 步骤 ----------------
 
+[[param]]
+key = "IP_MODE"
+label = "地址从哪来"
+group = "网络"
+type = "enum"
+default = "current"
+options = ["current", "dhcp"]
+hint = "current = 固定现在这个地址（或者下面「新地址」里填的）。dhcp = 先向路由器自动要一个地址，再把它固定下来，不用自己想地址：要到的和现在一样就直接固定；不一样会先告诉你新地址是多少，再换过去（换完要把连接地址改成新的并点确认）。dhcp 只支持 NetworkManager（CentOS / Rocky 这类）"
+
+[[param]]
+key = "NEW_IP"
+label = "新地址"
+group = "网络"
+type = "string"
+pattern = "(([0-9]{1,3}\\.){3}[0-9]{1,3}(/[0-9]{1,2})?)?"
+hint = "留空 = 就用现在的地址（只是把它固定住，不再自动获取）。要换地址才填，如 10.0.0.11/24。部署里有多台服务器时留空，在服务器表的「固定 IP」里各填各的"
+[[param]]
+key = "GATEWAY"
+label = "网关"
+group = "网络"
+type = "string"
+pattern = "(([0-9]{1,3}\\.){3}[0-9]{1,3})?"
+hint = "不填 = 用现在的默认网关"
+[[param]]
+key = "DNS_SERVERS"
+label = "DNS"
+group = "网络"
+type = "string"
+pattern = "(([0-9]{1,3}\\.){3}[0-9]{1,3}( +([0-9]{1,3}\\.){3}[0-9]{1,3})*)?"
+hint = "空格分隔。不填 = 用现在的"
+[[param]]
+key = "IFACE"
+label = "网卡"
+group = "网络"
+type = "string"
+pattern = "[A-Za-z0-9_.:-]*"
+hint = "不填 = 默认路由所在的那块网卡"
+
+[[param]]
+key = "JDK_VERSION"
+label = "JDK 版本"
+group = "开发环境"
+type = "enum"
+default = "1.8"
+options = ["1.8", "11", "17", "21"]
+hint = "默认 1.8（也就是 Java 8）。从系统的软件源装 OpenJDK 的这个版本（配了离线软件源就从光盘里装：CentOS 8 的光盘里有 1.8 / 11 / 17）。下面选了安装包就以安装包为准"
+
+[[param]]
+key = "JDK_PKG"
+label = "JDK 安装包"
+group = "开发环境"
+type = "file"
+hint = "可以不选。想用指定的发行版 / 版本时选一个 Linux 版的 OpenJDK 压缩包（.tar.gz）：Eclipse Temurin（https://mirrors.tuna.tsinghua.edu.cn/Adoptium/ 里挑版本 → jdk → x64 或 aarch64 → linux）、阿里 Dragonwell、腾讯 Kona、华为毕昇、Amazon Corretto 都可以免费商用。Oracle JDK 商用有许可限制，会被拦下"
+
+[[param]]
+key = "MAVEN_PKG"
+label = "Maven 安装包"
+group = "开发环境"
+type = "file"
+hint = "可以不选：不选就先从系统的软件源装。想用新版本（3.9.x）时才选一个 apache-maven-<版本>-bin.tar.gz（不能上网的话有网时下好再选）"
+
+[[param]]
+key = "MAVEN_URL"
+label = "Maven 下载地址"
+group = "开发环境"
+type = "string"
+default = "https://mirrors.aliyun.com/apache/maven/maven-3/3.9.16/binaries/apache-maven-3.9.16-bin.tar.gz"
+pattern = "(https?://[A-Za-z0-9._~:/@+%-]+\\.(tar\\.gz|tgz))?"
+hint = "服务器能上网时，先从这个地址下载一个新的（失败会改用系统的软件源）。要别的版本就改地址里的版本号（两处）"
+
+[[param]]
+key = "MAVEN_MIRROR_URL"
+label = "仓库镜像地址"
+group = "开发环境"
+type = "string"
+default = ""
+pattern = "(https?://[A-Za-z0-9._~:/@+%-]+)?"
+hint = "可以不填。国内用阿里云：https://maven.aliyun.com/repository/public ；内网填自己的私服（Nexus）地址。会写进 Maven 的 settings.xml；清空再执行 = 放回原来的"
+
+[[param]]
+key = "MAVEN_MIRROR_OF"
+label = "镜像哪些仓库"
+group = "开发环境"
+type = "string"
+default = "central"
+pattern = "[A-Za-z0-9*,!:._-]*"
+hint = "central = 只代替中央仓库（用阿里云时这样填）；* = 所有仓库都走它（内网私服、服务器不能上网时这样填）"
+
+[[param]]
+key = "MAVEN_LOCAL_REPO"
+label = "本地仓库目录"
+group = "开发环境"
+type = "string"
+default = ""
+pattern = "(/[A-Za-z0-9/_.+@-]+)?"
+hint = "可以不填（默认在每个用户的 ~/.m2/repository）。想放到数据盘上就填，如 /data/maven-repo"
+
+[[param]]
+key = "PYTHON_VERSION"
+label = "Python 版本"
+group = "开发环境"
+type = "enum"
+default = "system"
+options = ["system", "3.6", "3.8", "3.9", "3.11", "3.12"]
+hint = "system = 系统自带的 Python 3（CentOS 8 是 3.6，Ubuntu 22.04 是 3.10）。指定版本要系统的软件源里有才装得上：CentOS 8 的光盘里有 3.6 / 3.8 / 3.9"
+
+[[param]]
+key = "PYTHON_LINK"
+label = "python / pip 命令"
+group = "开发环境"
+type = "bool"
+default = "true"
+hint = "让 python 和 pip 这两个命令指到装的这个版本（放在 /usr/local/bin，系统自己的 python3 不动）"
+
+[[param]]
+key = "PIP_INDEX_URL"
+label = "pip 镜像地址"
+group = "开发环境"
+type = "string"
+default = ""
+pattern = "(https?://[A-Za-z0-9._~:/@+%-]+)?"
+hint = "可以不填。国内用阿里云：https://mirrors.aliyun.com/pypi/simple/ ；内网填自己的 PyPI 镜像。写在 /etc/pip.conf；清空再执行 = 删掉"
+
 [[step]]
 id = "check"
 label = "检查环境（只看不改）"
@@ -507,6 +607,14 @@ action = "run"
 script = "remote/agent.sh"
 args = ["offline-repo"]
 timeout = 900
+
+[[step]]
+id = "offline-repo-off"
+label = "撤掉离线软件源"
+action = "run"
+script = "remote/agent.sh"
+args = ["offline-repo-off"]
+timeout = 300
 
 [[step]]
 id = "pkgs-upload"
@@ -611,12 +719,12 @@ timeout = 120
 
 [[step]]
 id = "ip-static"
-label = "改成固定 IP"
+label = "固定 IP"
 mode = "serial"
 action = "run"
 script = "remote/agent.sh"
 args = ["ip-static"]
-timeout = 120
+timeout = 240
 
 [[step]]
 id = "ip-confirm"
@@ -827,6 +935,46 @@ timeout = 1800
 
 # ---------------- 命令 ----------------
 
+[[step]]
+id = "jdk-pkg-upload"
+label = "上传 JDK 安装包"
+action = "upload"
+file = "JDK_PKG"
+dest = "/var/lib/qimen/server/upload"
+timeout = 1800
+
+[[step]]
+id = "jdk"
+label = "安装 JDK"
+action = "run"
+script = "remote/agent.sh"
+args = ["jdk"]
+timeout = 1200
+
+[[step]]
+id = "maven-pkg-upload"
+label = "上传 Maven 安装包"
+action = "upload"
+file = "MAVEN_PKG"
+dest = "/var/lib/qimen/server/upload"
+timeout = 900
+
+[[step]]
+id = "maven"
+label = "安装 Maven"
+action = "run"
+script = "remote/agent.sh"
+args = ["maven"]
+timeout = 1200
+
+[[step]]
+id = "python"
+label = "安装 Python"
+action = "run"
+script = "remote/agent.sh"
+args = ["python"]
+timeout = 1200
+
 [[command]]
 id = "check"
 label = "检查环境"
@@ -853,14 +1001,45 @@ id = "offline-repo"
 label = "配置离线软件源"
 group = "离线安装"
 steps = ["iso-upload", "offline-repo"]
-hint = "服务器不能上网时用：把系统安装光盘（参数里选的 ISO，或者已经在服务器上的）挂成软件源，之后「安装常用工具 / Nginx / 对时」都从它这里装。只读挂载，开机自动挂上；当场验证，用不了就撤掉。ISO 有几个 GB，第一次要传一会儿（传过的不会重传）"
+hint = "服务器不能上网时用：把系统安装光盘挂成软件源。配好之后，这台服务器上「安装常用工具 / Nginx / 对时」这些就只从它这里装，不再去连网上的源。只读挂载，开机自动挂上；当场验证，用不了就撤掉。下面两项填一项就行"
+[[command.param]]
+key = "OFFLINE_ISO"
+label = "系统安装光盘 ISO"
+type = "file"
+hint = "这台电脑上的 ISO 文件：这台服务器所装系统的完整安装光盘（DVD ISO，几个 GB；不是 boot / netinstall 那种小的）。会传到服务器上，第一次要传一会儿，传过的不会重传"
+[[command.param]]
+key = "OFFLINE_ISO_PATH"
+label = "服务器上的光盘路径"
+type = "string"
+pattern = "(/[A-Za-z0-9/_.+@-]+)?"
+hint = "光盘已经在服务器上时填这一项就不用传：ISO 文件的路径（如 /root/CentOS-8.5.2111-x86_64-dvd1.iso），或者光驱 / U 盘（如 /dev/sr0）。上一项选了文件就以上一项为准"
+[[command.param]]
+key = "OFFLINE_ISO_NOVERIFY"
+label = "不校验签名"
+type = "bool"
+default = "false"
+hint = "不校验光盘里软件包的签名（默认校验：用系统自带的公钥，确认包是发行版原版）。只在光盘来源可靠、又确实校验不了时勾"
+
+[[command]]
+id = "offline-repo-off"
+label = "撤掉离线软件源"
+group = "离线安装"
+steps = ["offline-repo-off"]
+after = "offline-repo"
+hint = "这台服务器以后能上网了，想改回用网上的软件源时点它：卸掉光盘、去掉离线源。传上去的光盘文件不删"
 
 [[command]]
 id = "offline-pkgs"
 label = "安装离线软件包"
 group = "离线安装"
 steps = ["pkgs-upload", "offline-pkgs"]
-hint = "服务器不能上网时用：把参数里选的离线软件包传上去，里面的 rpm / deb 全部装上（不碰任何软件源）。光盘里没有的软件用它"
+hint = "服务器不能上网时用：把一个离线软件包传上去，里面的 rpm / deb 全部装上（不碰任何软件源）。光盘里没有的软件（如 htop）用它"
+[[command.param]]
+key = "OFFLINE_PKGS"
+label = "离线软件包"
+type = "file"
+required = true
+hint = "这台电脑上的一个 .tar / .tar.gz，里面是 .rpm（CentOS 系）或 .deb（Ubuntu / Debian）文件，依赖要带齐；也可以是单个 .rpm / .deb"
 
 [[command]]
 id = "hostname"
@@ -880,6 +1059,7 @@ id = "timezone"
 label = "设置时区"
 group = "系统基础"
 steps = ["timezone"]
+uses = ["TZ_NAME"]
 hint = "把系统时区设成参数里的「时区」（默认 Asia/Shanghai）"
 
 [[command]]
@@ -887,6 +1067,7 @@ id = "timesync"
 label = "对时"
 group = "系统基础"
 steps = ["timesync"]
+uses = ["NTP_SERVERS"]
 hint = "安装 chrony、设成开机启动，对时服务器用参数里填的。装集群之前各台的时间要对齐"
 
 [[command]]
@@ -894,6 +1075,7 @@ id = "repo"
 label = "配置软件源"
 group = "系统基础"
 steps = ["repo"]
+uses = ["REPO_MIRROR"]
 danger = true
 confirm = "会把系统的软件源换成参数里选的国内镜像。改之前先备份，改完当场验证，新的源用不了会自动改回去。确认继续？"
 
@@ -902,15 +1084,19 @@ id = "repo-file"
 label = "放好自定义软件源"
 group = "系统基础"
 steps = ["repo-file-upload", "repo-file"]
+uses = ["REPO_FILE", "REPO_FILE_NAME"]
+needs = ["REPO_FILE"]
 danger = true
 confirm = "会把选的文件放进服务器的软件源目录并当场刷新索引。刷新不了会自动删掉 / 改回去。确认继续？"
-hint = "参数里的「自定义软件源文件」没选就什么都不做"
+hint = "点的时候选一个软件源文件，放进系统的软件源目录"
 
 [[command]]
 id = "swap"
 label = "设置 swap"
 group = "系统基础"
 steps = ["swap"]
+uses = ["SWAP_SIZE"]
+needs = ["SWAP_SIZE"]
 hint = "按参数建 / 调整 / 关掉 Qimen 的 swap 文件（/swapfile_qimen），写进 /etc/fstab 开机自动挂上。填 0 = 关掉"
 
 [[command]]
@@ -918,6 +1104,7 @@ id = "sysctl-extra"
 label = "写自定义内核参数"
 group = "系统基础"
 steps = ["sysctl-extra"]
+uses = ["SYSCTL_EXTRA"]
 hint = "把参数里的内核参数写到 /etc/sysctl.d/99-qimen-extra.conf 并当场生效；清空参数再执行 = 删掉这个文件"
 
 [[command]]
@@ -925,6 +1112,7 @@ id = "limits"
 label = "写资源上限"
 group = "系统基础"
 steps = ["limits"]
+uses = ["LIMITS_NOFILE", "LIMITS_NPROC"]
 hint = "把文件句柄 / 进程数上限写进 /etc/security/limits.d/99-qimen.conf（重新登录后生效）；清空参数再执行 = 删掉这个文件"
 
 [[command]]
@@ -932,6 +1120,7 @@ id = "hosts-extra"
 label = "写自定义解析"
 group = "系统基础"
 steps = ["hosts-extra"]
+uses = ["HOSTS_EXTRA"]
 hint = "把参数里的「IP 名字…」写进 /etc/hosts 里 Qimen 自己的那一段，整段替换，不碰别人写的行"
 
 [[command]]
@@ -948,7 +1137,7 @@ type = "string"
 required = true
 pattern = "/dev/[A-Za-z0-9/_.-]+"
 optionsFrom = "disk-choices"
-hint = "列出来的是这台服务器上现在能挂的盘（系统盘、已经挂着的不列）。多台服务器时列的是第一台的"
+hint = "列出来的是这台服务器上现在能挂的盘（系统盘、已经挂着的不列）。多台服务器时只能选每台都有的"
 [[command.param]]
 key = "DISK_MOUNT_POINT"
 label = "挂载点"
@@ -983,6 +1172,7 @@ id = "disk-umount"
 label = "卸载数据盘"
 group = "数据盘"
 steps = ["disk-umount"]
+after = "disk-mount"
 danger = true
 confirm = "会把这个挂载点上的盘卸下来，之后这个目录里看不到盘上的数据（数据还在盘上，没有动）。正在用这块盘的程序要先停掉。系统目录不会卸；被占用时不会强制卸载。确认继续？"
 [[command.param]]
@@ -992,7 +1182,7 @@ type = "string"
 required = true
 pattern = "/[A-Za-z0-9/_.-]+"
 optionsFrom = "disk-mounted"
-hint = "列出来的是这台服务器上现在挂着的数据盘（系统目录不列）。多台服务器时列的是第一台的"
+hint = "列出来的是这台服务器上现在挂着的数据盘（系统目录不列）。多台服务器时只能选每台都有的"
 [[command.param]]
 key = "DISK_PERSIST"
 label = "以后开机也不再挂（永久）"
@@ -1005,6 +1195,8 @@ id = "tools"
 label = "安装常用工具"
 group = "软件"
 steps = ["tools"]
+uses = ["TOOLS_PRESETS", "TOOLS", "EPEL"]
+needs = ["TOOLS_PRESETS", "TOOLS"]
 hint = "安装选中的工具组和自定义列表里的工具，已经有的不动"
 
 [[command]]
@@ -1012,6 +1204,7 @@ id = "docker"
 label = "安装 Docker"
 group = "软件"
 steps = ["docker-pkg-upload", "compose-upload", "docker"]
+uses = ["DOCKER_PKG", "COMPOSE_BIN", "DOCKER_REPO", "REGISTRY_MIRROR", "DOCKER_DATA_ROOT", "DOCKER_LOG_MAX_SIZE", "DOCKER_LOG_MAX_FILE", "DOCKER_ADDRESS_POOLS", "DOCKER_IPTABLES", "DOCKER_GROUP_USER", "COMPOSE_STANDALONE_URL"]
 hint = "安装 Docker 和 Compose 插件，设成开机启动（服务器不能上网时，在参数里选好 Docker 离线安装包和 Compose 离线文件，会先传上去再装）；参数里的镜像加速、数据目录、日志轮转、地址池会写进 daemon.json（只在服务器上还没有这个文件时写），指定了用户就加进 docker 组。已经装了的不重装"
 
 [[command]]
@@ -1019,6 +1212,7 @@ id = "nginx"
 label = "安装 Nginx"
 group = "软件"
 steps = ["nginx-upload", "nginx"]
+uses = ["NGINX_CONF"]
 hint = "安装 Nginx 并设成开机启动；参数里选了配置文件就一起放好（检查不通过自动改回去）。改了配置文件后再点一次就是更新配置"
 
 [[command]]
@@ -1026,52 +1220,65 @@ id = "nginx-site"
 label = "生成 Nginx 站点"
 group = "软件"
 steps = ["site-cert-upload", "site-key-upload", "nginx-site"]
+after = "nginx"
+uses = ["SITE_NAME", "SITE_DOMAIN", "SITE_TYPE", "SITE_ROOT", "SITE_BACKEND", "SITE_PORT", "SITE_TLS", "SITE_TLS_CERT", "SITE_TLS_KEY", "SITE_HTTPS_PORT"]
+needs = ["SITE_NAME"]
 hint = "按参数生成 /etc/nginx/conf.d/<站点名字>.conf；Nginx 检查不通过自动改回去。参数里选了 HTTPS 的证书和私钥会先传上去（文件复制到 /etc/nginx/qimen-certs/）"
 
 [[command]]
+id = "jdk"
+label = "安装 JDK"
+group = "开发环境"
+steps = ["jdk-pkg-upload", "jdk"]
+uses = ["JDK_VERSION", "JDK_PKG"]
+hint = "装 OpenJDK（可以免费商用）并设成默认的 java：写好 JAVA_HOME，java / javac 放进 /usr/local/bin。不选安装包 = 从系统的软件源装选定的版本；选了安装包 = 解开到 /opt/java。Oracle JDK 不装"
+
+[[command]]
+id = "maven"
+label = "安装 Maven"
+group = "开发环境"
+steps = ["maven-pkg-upload", "maven"]
+uses = ["MAVEN_PKG", "MAVEN_URL", "MAVEN_MIRROR_URL", "MAVEN_MIRROR_OF", "MAVEN_LOCAL_REPO"]
+hint = "装 Apache Maven（Apache 2.0 许可，可以免费商用）：不选安装包时先从系统的软件源装（配了离线软件源就从光盘装，CentOS 8 是 3.5.4；服务器能上网也会先试着按地址下一个新的），装不上才要求给安装包；可以顺手配好仓库镜像和本地仓库目录。已经装了的不重装，只改设置。要先有 JDK"
+
+[[command]]
+id = "python"
+label = "安装 Python"
+group = "开发环境"
+steps = ["python"]
+uses = ["PYTHON_VERSION", "PYTHON_LINK", "PIP_INDEX_URL"]
+hint = "从系统的软件源装 Python 3 和 pip（CPython，PSF 许可，可以免费商用）；可以顺手配好 pip 镜像。系统自己的 python3 不动"
+
+[[command]]
 id = "ip-static"
-label = "改成固定 IP"
+label = "固定 IP"
 group = "网络和防火墙"
 steps = ["ip-static"]
+uses = ["IP_MODE", "NEW_IP", "GATEWAY", "DNS_SERVERS", "IFACE"]
 danger = true
-confirm = "会把服务器的网卡改成固定 IP。保护：服务器上会定一个 5 分钟后的「自动改回去」，改完后你要点「确认新地址可用」才算数；没点（比如地址填错、连不上了）到点自动恢复原来的设置。地址变了的话这条连接会断，要先在 Qimen 里把连接地址改成新的。只支持 netplan 和 NetworkManager 管的网络。确认继续？"
-[[command.param]]
-key = "NEW_IP"
-label = "新地址"
-type = "string"
-pattern = "(([0-9]{1,3}\\.){3}[0-9]{1,3}(/[0-9]{1,2})?)?"
-hint = "如 10.0.0.11/24。不填 = 把现在的地址固定下来（从自动获取改成固定，地址不变）。部署里有多台服务器时这里留空，在服务器表里各填各的"
-[[command.param]]
-key = "GATEWAY"
-label = "网关"
-type = "string"
-pattern = "(([0-9]{1,3}\\.){3}[0-9]{1,3})?"
-hint = "不填 = 用现在的默认网关"
-[[command.param]]
-key = "DNS_SERVERS"
-label = "DNS"
-type = "string"
-pattern = "(([0-9]{1,3}\\.){3}[0-9]{1,3}( +([0-9]{1,3}\\.){3}[0-9]{1,3})*)?"
-hint = "空格分隔。不填 = 用现在的"
-[[command.param]]
-key = "IFACE"
-label = "网卡"
-type = "string"
-pattern = "[A-Za-z0-9_.:-]*"
-hint = "不填 = 默认路由所在的那块网卡"
+confirm = "会把服务器的网卡改成固定地址（不再跟路由器要地址，重启后也不会变）。「新地址」留空 = 就固定现在这个地址：生效时网络闪一下，之后自动确认，不用你再做什么。填了别的地址：换完这条连接会断，你要把这台服务器的连接地址改成新的，连上之后点「确认新地址可用」。不管哪种，5 分钟内没有确认成（比如地址填错、连不上了），服务器自己改回原来的设置。只支持 netplan 和 NetworkManager 管的网络。确认继续？"
+hint = "什么都不填直接执行 = 把现在的地址固定住，做完自动确认。不知道该用哪个地址：「地址从哪来」选 dhcp，让路由器分配一个再固定。要换成指定的地址就填「新地址」"
+[command.followUp]
+command = "ip-confirm"
+within = 300
+ifOutput = "地址变了，这条连接马上会断"
+text = "IP 已经换了，但还没有确认：把这台服务器的连接地址改成新的、连上之后，点下面的「确认新地址可用」。不确认的话，服务器到点会自己改回原来的地址。"
+expired = "超过 5 分钟没有确认：服务器应该已经自己改回了原来的地址（新地址没有保留）。还要换的话请重新来一遍。"
 
 [[command]]
 id = "ip-confirm"
 label = "确认新地址可用"
 group = "网络和防火墙"
 steps = ["ip-confirm"]
-hint = "改完固定 IP 后点它：取消「到点自动改回去」。能执行到这一步，就说明 Qimen 用新设置连得上"
+after = "ip-static"
+hint = "换完固定 IP、用新地址连上之后点它：取消「到点自动改回去」。能执行到这一步，就说明 Qimen 用新设置连得上。超时已经改回去了的话，会明说"
 
 [[command]]
 id = "fw-enable"
 label = "打开防火墙"
 group = "网络和防火墙"
 steps = ["fw-enable"]
+uses = ["FIREWALL_SERVICES", "FIREWALL_PORTS", "FIREWALL_FROM"]
 danger = true
 confirm = "会打开服务器的防火墙（CentOS 系是 firewalld，Ubuntu / Debian 是 ufw）并设成开机启动：先放行 SSH 现在用的端口和参数里填的端口，再打开。打开之后，没放行的端口从外面都连不进来——这台服务器上要是有别的服务在对外用，先把它们的端口填进「要放行的端口」。确认继续？"
 
@@ -1080,6 +1287,8 @@ id = "fw-open"
 label = "防火墙放行端口"
 group = "网络和防火墙"
 steps = ["fw-open"]
+uses = ["FIREWALL_SERVICES", "FIREWALL_PORTS", "FIREWALL_FROM"]
+needs = ["FIREWALL_SERVICES", "FIREWALL_PORTS"]
 hint = "防火墙开着时，放行选中的服务 / 端口；填了「只允许这些来源」就只让它们访问。没开防火墙就什么都不做"
 
 [[command]]
@@ -1087,6 +1296,9 @@ id = "fw-close"
 label = "防火墙关闭端口"
 group = "网络和防火墙"
 steps = ["fw-close"]
+after = "fw-open"
+uses = ["FIREWALL_SERVICES", "FIREWALL_PORTS", "FIREWALL_FROM"]
+needs = ["FIREWALL_SERVICES", "FIREWALL_PORTS"]
 danger = true
 confirm = "会把「按服务放行 / 要放行的端口」从防火墙里移除。如果这些端口里有你连服务器或别的服务要用的，做完就可能连不上了。确认继续？"
 
@@ -1096,6 +1308,9 @@ label = "下发 SSH 公钥"
 group = "SSH 和账号"
 steps = ["ssh-key"]
 hint = "把一把公钥加到某个用户的 authorized_keys 里（已经有的不重复加），之后就能用对应的私钥登录"
+[command.followUp]
+command = "ssh-password-off"
+text = "公钥已经放到服务器上了。接下来：到连接设置里把登录方式改成对应的私钥，确认连得上。想只允许密钥登录的话，再点下面的「禁止密码登录」；不想的话点「不用提醒了」。"
 [[command.param]]
 key = "TARGET_USER"
 label = "用户"
@@ -1118,6 +1333,8 @@ steps = ["root-login"]
 danger = true
 confirm = "会改这台服务器「让不让 root 直接从 SSH 登录」的设置（很多系统装好之后是不让的，只能用普通账号再 sudo）。密钥方式：把公钥放给 root，只允许 root 用密钥登录——推荐。密码方式：给 root 设密码并允许用密码登录——方便，但从此会有人不停地来猜 root 的密码。关闭：不让 root 登录。SSH 的配置改之前会备份，重新加载失败会改回去。确认继续？"
 hint = "这台服务器只能用普通账号登录时用它：做完后把连接的用户名改成 root，以后就不用过 sudo 了"
+[command.followUp]
+text = "如果刚才是开启 root 登录：到连接设置里把这台服务器的登录用户名改成 root（密钥方式还用原来那把私钥，密码方式填刚设的密码），以后执行命令就不用再过 sudo。改好、确认连得上之后点「不用提醒了」。"
 [[command.param]]
 key = "ROOT_LOGIN_MODE"
 label = "方式"
@@ -1134,7 +1351,7 @@ hint = "一行一把。不填 = 把 Qimen 现在登录用的那个账号的公�
 key = "ROOT_PASSWORD"
 label = "root 的新密码（密码方式）"
 type = "password"
-hint = "至少 8 位。只在「密码」方式下用；root 原来的密码是锁着的话会随之解开。不保存"
+hint = "至少 6 位（系统自己的密码策略更严的话以系统为准，不通过会原样报出来）。只在「密码」方式下用；root 原来的密码是锁着的话会随之解开。不保存"
 
 [[command]]
 id = "passwd"
@@ -1155,13 +1372,14 @@ key = "NEW_PASSWORD"
 label = "新密码"
 type = "password"
 required = true
-hint = "至少 8 位。这个部署里的每台服务器都会改成它"
+hint = "至少 6 位（系统自己的密码策略更严的话以系统为准，不通过会原样报出来）。这个部署里的每台服务器都会改成它"
 
 [[command]]
 id = "sshd"
 label = "设置 SSH 选项"
 group = "SSH 和账号"
 steps = ["sshd"]
+uses = ["SSH_PERMIT_ROOT_LOGIN", "SSH_MAX_AUTH_TRIES", "SSH_LOGIN_GRACE_TIME", "SSH_CLIENT_ALIVE_INTERVAL", "SSH_CLIENT_ALIVE_COUNT_MAX", "SSH_ALLOW_TCP_FORWARDING", "SSH_EXTRA"]
 danger = true
 confirm = "会按参数改 SSH 的常用选项（root 登录、认证次数、保活、端口转发、自定义选项），写在 /etc/ssh/sshd_config.d/10-qimen.conf，写完先用 sshd -t 检查、不通过自动改回去。注意「root 登录 = 不允许」之类的改动可能让现有的人登不进来。确认继续？"
 
@@ -1170,14 +1388,22 @@ id = "ssh-port-add"
 label = "SSH 加新端口"
 group = "SSH 和账号"
 steps = ["ssh-port-add"]
+uses = ["SSH_PORT"]
+needs = ["SSH_PORT"]
 danger = true
 confirm = "会让 SSH 多听一个端口（参数里的「新的 SSH 端口」），旧端口照常能用，所以这一步不会把你关在外面。做完后：云服务器要去安全组放行新端口；然后在 Qimen 里把连接端口改成新的、确认连得上，再点「关掉旧 SSH 端口」。确认继续？"
+[command.followUp]
+command = "ssh-port-drop"
+text = "SSH 已经多听了一个新端口，旧端口还开着。接下来：把这台服务器的连接端口改成新的、确认连得上，再点下面的「关掉旧 SSH 端口」。"
 
 [[command]]
 id = "ssh-port-drop"
 label = "关掉旧 SSH 端口"
 group = "SSH 和账号"
 steps = ["ssh-port-drop"]
+after = "ssh-port-add"
+uses = ["SSH_PORT"]
+needs = ["SSH_PORT"]
 danger = true
 confirm = "会让 SSH 只听新端口，旧端口关掉。只有 Qimen 这次就是从新端口连进来的才会做；不是的话什么都不动，并告诉你原因。确认继续？"
 
@@ -1186,6 +1412,7 @@ id = "ssh-password-off"
 label = "禁止密码登录"
 group = "SSH 和账号"
 steps = ["ssh-password-off"]
+after = "ssh-key"
 danger = true
 confirm = "会让 SSH 只能用私钥登录，密码登录关掉。只有 Qimen 里这台服务器的连接本来就是用私钥（或 Agent）登录的才会做；是用密码登录的话什么都不动，并告诉你原因。注意：这台服务器上别的靠密码登录的人、别的工具，做完之后都登不进来了。确认继续？"
 
@@ -1194,17 +1421,19 @@ id = "custom"
 label = "运行自定义脚本"
 group = "其它"
 steps = ["custom"]
+uses = ["CUSTOM_SCRIPT"]
+needs = ["CUSTOM_SCRIPT"]
 danger = true
 confirm = "会在每台服务器上以 root 运行参数里写的脚本。脚本自己会做什么只有你清楚——确认这是你要跑的。确认继续？"
-hint = "参数里的「自定义脚本」是整段 bash；不填就什么都不做"
+hint = "点的时候填一段 bash，在每台服务器上执行"
 
 # 「按顺序准备」：排好先后，勾上要做的，一条一条往下做；哪一条失败了不耽误后面的。
 # 只能放不用另外填参数的命令（要填参数的——挂盘、改密码、改 IP、SSH 端口这些——单独点）
 [[plan]]
 id = "prepare"
 label = "按顺序准备"
-hint = "从上到下一条一条做。不想做的不勾；某一条失败了会记下来，接着做后面的。每一条用的都是这个部署里保存的参数（点右上角的铅笔改）"
-commands = ["check", "offline-repo", "offline-pkgs", "timezone", "timesync", "repo", "repo-file", "swap", "sysctl-extra", "limits", "hosts-extra", "tools", "docker", "nginx", "nginx-site", "fw-enable", "fw-open", "sshd", "custom"]
+hint = "从上到下一条一条做。不想做的不勾；某一条失败了会记下来，接着做后面的。勾上的每一条下面可以直接改它的设置（会记住，下次还在）。服务器不能上网的话，先单独点一次「配置离线软件源」再来"
+commands = ["check", "ip-static", "timezone", "timesync", "repo", "repo-file", "swap", "sysctl-extra", "limits", "hosts-extra", "tools", "docker", "jdk", "maven", "python", "nginx", "nginx-site", "fw-enable", "fw-open", "sshd", "custom"]
 default = ["check", "timezone", "timesync", "tools", "docker"]
 
 # ---------------- 部署方式 ----------------

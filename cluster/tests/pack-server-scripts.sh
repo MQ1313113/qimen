@@ -67,9 +67,11 @@ set -- $args
 unit=${2:-}; unit=${unit%.service}
 case "$1" in
   is-active) grep -qxF -- "$unit" "$FAKE/active" 2>/dev/null; exit $? ;;
-  enable) [ "$now" = 1 ] || exit 0; echo "$unit" >>"$FAKE/active"; exit 0 ;;
+  is-enabled) if grep -qxF -- "$unit" "$FAKE/disabled" 2>/dev/null; then exit 1; fi; exit 0 ;;
+  enable) if [ -f "$FAKE/disabled" ]; then grep -vxF -- "$unit" "$FAKE/disabled" >"$FAKE/disabled.new"; mv -f "$FAKE/disabled.new" "$FAKE/disabled"; fi; [ "$now" = 1 ] || exit 0; echo "$unit" >>"$FAKE/active"; exit 0 ;;
   start) [ -z "${FAKE_START_FAIL:-}" ] || exit 1; for u in "$@"; do [ "$u" = "$1" ] || echo "${u%.service}" >>"$FAKE/active"; done; exit 0 ;;
-  stop) grep -vxF -- "$unit" "$FAKE/active" >"$FAKE/active.new" 2>/dev/null; mv -f "$FAKE/active.new" "$FAKE/active"; exit 0 ;;
+  stop) shift; for u in "$@"; do grep -vxF -- "${u%.service}" "$FAKE/active" >"$FAKE/active.new" 2>/dev/null; mv -f "$FAKE/active.new" "$FAKE/active"; done; exit 0 ;;
+  reset-failed) shift; touch "$FAKE/failed-units"; for u in "$@"; do grep -vxF -- "$u" "$FAKE/failed-units" >"$FAKE/failed.new"; mv -f "$FAKE/failed.new" "$FAKE/failed-units"; done; exit 0 ;;
   reload | restart)
     case "$unit" in
       sshd | ssh | ssh.socket)
@@ -217,18 +219,36 @@ read -r iface addr gw how <"$FAKE/net"
 case "$*" in
   "-4 route show default") echo "default via $gw dev $iface proto dhcp metric 100" ;;
   "-4 route show default dev "*) [ "$6" = "$iface" ] && echo "default via $gw proto dhcp metric 100" ;;
-  "-4 -o addr show dev "*) [ "$6" = "$iface" ] && echo "2: $iface    inet $addr brd 10.0.0.255 scope global $([ "$how" = dynamic ] && echo dynamic) $iface" ;;
+  "-4 -o addr show dev "*) [ "$6" = "$iface" ] && [ "$addr" != - ] && echo "2: $iface    inet $addr brd 10.0.0.255 scope global $([ "$how" = dynamic ] && echo dynamic) $iface" ;;
 esac
 exit 0
 EOF2
 mk nmcli <<'EOF2'
 #!/bin/bash
 echo "nmcli $*" >>"$CALLS"
+# 带状态的：连接的设置记在 $FAKE/nm 里（每行「属性 值」），modify 改它、show 读它、up 才让它生效（改 $FAKE/net）。
+# 和真的一样：固定地址（manual）没给地址时拒绝；up 之前网卡上的地址不变
+NM="$FAKE/nm"; [ -f "$NM" ] || printf 'ipv4.method auto\nipv4.addresses \nipv4.gateway \nipv4.dns \n' >"$NM"
+get() { awk -v k="$1" '$1 == k { print $2; exit }' "$NM"; }
 case "$*" in
   "-g GENERAL.CONNECTION device show "*) echo "${FAKE_NM_CON-System eth0}" ;;
-  "-g ipv4.method connection show "*) echo auto ;;
-  "-g ipv4.addresses connection show "* | "-g ipv4.gateway connection show "* | "-g ipv4.dns connection show "*) echo "" ;;
-  "connection modify "*) [ -z "${FAKE_NM_REJECT:-}" ] || { case "$*" in *manual*) exit 1 ;; esac; } ;;
+  "-g ipv4."*" connection show "* | "-g connection."*" connection show "*) get "$2" ;;
+  "connection modify "*)
+    [ -z "${FAKE_NM_REJECT:-}" ] || { case "$*" in *manual*) exit 1 ;; esac; }
+    shift 3; cp "$NM" "$NM.new"
+    while [ $# -ge 2 ]; do
+      grep -v "^$1 " "$NM.new" >"$NM.tmp"; echo "$1 $2" >>"$NM.tmp"; mv -f "$NM.tmp" "$NM.new"; shift 2
+    done
+    if [ "$(awk '$1 == "ipv4.method" { print $2 }' "$NM.new")" = manual ] && [ -z "$(awk '$1 == "ipv4.addresses" { print $2 }' "$NM.new")" ]; then
+      rm -f "$NM.new"; echo "Error: ipv4.addresses: this property cannot be empty for 'method=manual'." >&2; exit 2
+    fi
+    mv -f "$NM.new" "$NM" ;;
+  "connection up "*)
+    [ -z "${FAKE_NM_UP_FAIL:-}" ] || { echo "Error: Connection activation failed: IP configuration could not be reserved" >&2; exit 4; }
+    read -r iface _rest <"$FAKE/net"
+    if [ "$(get ipv4.method)" = manual ]; then echo "$iface $(get ipv4.addresses) $(get ipv4.gateway) static" >"$FAKE/net"
+    elif [ -s "$FAKE/dhcp" ]; then echo "$iface $(cat "$FAKE/dhcp") dynamic" >"$FAKE/net"
+    else echo "$iface ${FAKE_DHCP:-10.0.0.50/24 10.0.0.1} dynamic" >"$FAKE/net"; fi ;;
 esac
 exit 0
 EOF2
@@ -241,8 +261,21 @@ EOF2
 mk systemd-run <<'EOF2'
 #!/bin/bash
 echo "systemd-run $*" >>"$CALLS"
-[ -z "${FAKE_TIMER_FAIL:-}" ] || exit 1
-echo qimen-ip-rollback.timer >>"$FAKE/active"
+unit=""; timer=0
+for a in "$@"; do case "$a" in --unit=*) unit=${a#--unit=} ;; --on-active=*) timer=1 ;; esac; done
+[ "$timer" = 0 ] || [ -z "${FAKE_TIMER_FAIL:-}" ] || exit 1
+# 和真的一样：同名的单元还在运行、或者上次失败后还没 reset-failed，就拒绝
+for u in "$unit.timer" "$unit.service"; do
+  if grep -qxF -- "$u" "$FAKE/active" 2>/dev/null || grep -qxF -- "${u%.service}" "$FAKE/active" 2>/dev/null || grep -qxF -- "$u" "$FAKE/failed-units" 2>/dev/null; then
+    echo "Failed to start transient unit: Unit $u already exists or failed." >&2; exit 1
+  fi
+done
+# 定时器登记成在运行；一次性的服务默认不去跑（测试里自己跑那个脚本），FAKE_RUN_APPLY=1 时像真的那样跑掉
+[ "$timer" = 0 ] || echo "$unit.timer" >>"$FAKE/active"
+if [ "$timer" = 0 ] && [ -n "${FAKE_RUN_APPLY:-}" ]; then
+  for a in "$@"; do case "$a" in --*) shift ;; esac; done
+  "$@" >/dev/null 2>&1 || true
+fi
 exit 0
 EOF2
 mk ping <<'EOF2'
@@ -314,7 +347,7 @@ echo "curl $*" >>"$CALLS"
 out=""
 while [ $# -gt 0 ]; do case "$1" in -o) out=$2; shift ;; esac; shift; done
 [ -z "${FAKE_CURL_FAIL:-}" ] || exit 1
-[ -n "$out" ] && printf '#!/bin/sh\nexit 0\n' >"$out"
+if [ -n "$out" ]; then if [ -n "${FAKE_CURL_TGZ:-}" ]; then cp "$FAKE_CURL_TGZ" "$out"; else printf '#!/bin/sh\nexit 0\n' >"$out"; fi; fi
 exit 0
 EOF2
 mk id <<'EOF2'
@@ -357,7 +390,7 @@ fresh() {
   unset TOOLS_PRESETS REPO_FILE REPO_FILE_NAME DOCKER_REPO REGISTRY_MIRROR DOCKER_DATA_ROOT DOCKER_LOG_MAX_SIZE DOCKER_LOG_MAX_FILE DOCKER_ADDRESS_POOLS DOCKER_IPTABLES DOCKER_GROUP_USER COMPOSE_STANDALONE_URL
   unset SITE_NAME SITE_DOMAIN SITE_TYPE SITE_ROOT SITE_BACKEND SITE_PORT SITE_TLS SITE_TLS_CERT SITE_TLS_KEY SITE_HTTPS_PORT FIREWALL_SERVICES FIREWALL_FROM
   unset SSH_PERMIT_ROOT_LOGIN SSH_MAX_AUTH_TRIES SSH_LOGIN_GRACE_TIME SSH_CLIENT_ALIVE_INTERVAL SSH_CLIENT_ALIVE_COUNT_MAX SSH_ALLOW_TCP_FORWARDING SSH_EXTRA SWAP_SIZE SYSCTL_EXTRA LIMITS_NOFILE LIMITS_NPROC HOSTS_EXTRA CUSTOM_SCRIPT SSH_PUBKEYS
-  unset OFFLINE OFFLINE_ISO OFFLINE_ISO_PATH OFFLINE_PKGS DOCKER_PKG COMPOSE_BIN FAKE_LOCAL_FAIL
+  unset IP_MODE IP_DHCP_TRIES JDK_VERSION JDK_PKG MAVEN_PKG MAVEN_URL MAVEN_MIRROR_URL MAVEN_MIRROR_OF MAVEN_LOCAL_REPO PYTHON_VERSION PYTHON_LINK PIP_INDEX_URL FAKE_CURL_TGZ OFFLINE OFFLINE_ISO OFFLINE_ISO_PATH OFFLINE_ISO_NOVERIFY OFFLINE_PKGS DOCKER_PKG COMPOSE_BIN FAKE_LOCAL_FAIL
   unset FAKE_DOCKER_ROOT FAKE_MIRRORS FAKE_USERMOD_FAIL FAKE_SYSCTL_FAIL FAKE_MKSWAP_FAIL FAKE_CURL_FAIL FAKE_SWARM FAKE_NGINX_VER FAKE_XFS
 }
 ST="$R/var/lib/qimen/server"
@@ -367,7 +400,7 @@ check "安装 Docker 的函数和 Redis 包里的一字不差" /bin/bash -c '
   want=$(awk "/^install_docker\\(\\) \\{/{on=1} /^if ! command -v docker/{on=0} on" "$1/../redis/remote/prepare.sh")
   got=$(awk "/^install_docker\\(\\) \\{/{on=1} /^# ======== 原样部分结束/{on=0} on" "$2")
   [ -n "$want" ] && [ "$want" = "$got" ]' _ "$ROOT/src-tauri/packs/server" "$AGENT"
-for a in check repo tools docker nginx fw-open fw-enable ssh-port-add ssh-port-drop passwd ip-static ip-confirm hostname timezone timesync ssh-key ssh-password-off root-login disk-list disk-mount disk-umount disk-choices disk-mounted offline-repo offline-pkgs custom repo-file fw-list fw-close sshd nginx-site swap sysctl-extra limits hosts-extra; do
+for a in check repo tools docker nginx fw-open fw-enable ssh-port-add ssh-port-drop passwd ip-static ip-confirm jdk maven python hostname timezone timesync ssh-key ssh-password-off root-login disk-list disk-mount disk-umount disk-choices disk-mounted offline-repo offline-repo-off offline-pkgs custom repo-file fw-list fw-close sshd nginx-site swap sysctl-extra limits hosts-extra; do
   grep -q "^args = \\[\"$a\"\\]\$" "$PACK/pack.toml" && grep -q "^  $a) " "$AGENT" || bad "动作 ${a} 在清单和脚本里对不上"
 done
 ok "清单里的每个动作脚本都认"
@@ -586,7 +619,7 @@ check "密码不在命令行上、不在输出里" /bin/bash -c '! grep -q "S3cr
 check "提醒去更新 Qimen 里保存的密码" /bin/bash -c 'printf "%s" "$1" | grep -q "连接设置里改成新密码"' _ "$OUT"
 FAKE_PWAUTH=no expect "SSH 不允许密码登录时提示一句" 0 "不允许密码登录" passwd
 rm -f "$FAKE/chpasswd.stdin"
-NEW_PASSWORD=short expect "密码太短：拒绝" 1 "至少 8 位" passwd
+NEW_PASSWORD=short expect "密码太短：拒绝" 1 "至少 6 位" passwd
 TARGET_USER=nobody1 expect "用户不存在：拒绝" 1 "没有用户 nobody1" passwd
 TARGET_USER='root;id' expect "用户名里有怪字符：拒绝" 1 "不对" passwd
 check "这几种情况都没有调 chpasswd" test ! -e "$FAKE/chpasswd.stdin"
@@ -594,27 +627,147 @@ FAKE_CHPASSWD_FAIL=1 expect "系统拒绝新密码：报错" 1 "改密码失败"
 
 echo "== 改成固定 IP（NetworkManager） =="
 fresh rocky; echo NetworkManager >>"$FAKE/active"
-expect "不填地址：把现在的地址固定下来" 0 "10.0.0.50/24 → 10.0.0.50/24" ip-static
+# 一个按钮「固定 IP」：不填新地址 = 固定现在的，生效后自己确认，一步做完
+FAKE_RUN_APPLY=1 expect "不填新地址：固定现在的地址，自己确认" 0 "已确认：网卡 eth0 固定用 10.0.0.50/24" ip-static
+check "说了不用再点" /bin/bash -c 'printf "%s" "$1" | grep -q "这条命令会自己确认，不用再点" && printf "%s" "$1" | grep -q "新设置已经生效：网卡 eth0 10.0.0.50/24，网关 10.0.0.1"' _ "$OUT"
+check "输出里没有「地址变了」那句（界面靠它决定要不要挂提醒）" /bin/bash -c '! printf "%s" "$1" | grep -q "地址变了，这条连接马上会断"' _ "$OUT"
+check "网卡真的成了固定地址；定时器停了；等待标记清了" /bin/bash -c '[ "$(cat "$1")" = "eth0 10.0.0.50/24 10.0.0.1 static" ] && ! grep -qx qimen-ip-rollback.timer "$2" && [ ! -e "$3/ip-pending" ] && [ ! -e "$3/ip-rollback.sh" ]' _ "$FAKE/net" "$FAKE/active" "$ST"
+check "先定自动改回去、再生效、最后才停定时器" /bin/bash -c 'a=$(grep -n "systemd-run --unit=qimen-ip-rollback" "$1" | head -1 | cut -d: -f1); b=$(grep -n "systemd-run --unit=qimen-ip-apply" "$1" | head -1 | cut -d: -f1); c=$(grep -n "^systemctl stop qimen-ip-rollback.timer$" "$1" | tail -1 | cut -d: -f1); [ "$a" -lt "$b" ] && [ "$b" -lt "$c" ]' _ "$CALLS"
+FAKE_RUN_APPLY=1 expect "已经是固定的了再点一次：照样没事" 0 "已确认：网卡 eth0 固定用 10.0.0.50/24" ip-static
+# 生效不了：立刻改回去，这条命令如实报失败
+fresh rocky; echo NetworkManager >>"$FAKE/active"
+FAKE_RUN_APPLY=1 FAKE_NM_UP_FAIL=1 expect "没能生效：报失败，已经改回去" 1 "没能生效，已经立刻改回原来的设置" ip-static
+check "设置回到自动获取、定时器停了、没留等待标记" /bin/bash -c '[ "$(awk "\$1 == \"ipv4.method\" { print \$2 }" "$1")" = auto ] && ! grep -qx qimen-ip-rollback.timer "$2" && [ ! -e "$3/ip-pending" ]' _ "$FAKE/nm" "$FAKE/active" "$ST"
+# 生效一直没做完（后台那一步没跑起来）：不确认，定时器留着兜底
+fresh rocky; echo NetworkManager >>"$FAKE/active"
+IP_WAIT_SECS=1 expect "等不到生效：不确认" 1 "等了 1 秒" ip-static
+check "定时器还在、等待标记还在（到点会自己改回去）" /bin/bash -c 'grep -qx qimen-ip-rollback.timer "$1" && [ -e "$2/ip-pending" ]' _ "$FAKE/active" "$ST"
+# 填了新地址、但和现在的一样：也按「地址没变」走
+fresh rocky; echo NetworkManager >>"$FAKE/active"
+NEW_IP=10.0.0.50 GATEWAY=10.0.0.9 FAKE_RUN_APPLY=1 expect "填的就是现在的地址（换了网关）：自己确认" 0 "已确认：网卡 eth0 固定用 10.0.0.50/24" ip-static
+check "用的是填的网关" /bin/bash -c '[ "$(cat "$1")" = "eth0 10.0.0.50/24 10.0.0.9 static" ]' _ "$FAKE/net"
+
+# 开机自动连接：原来关着的（装机时没勾「开机连接」）一并打开；NetworkManager 没设开机启动的也设上
+fresh rocky; echo NetworkManager >>"$FAKE/active"; echo NetworkManager >"$FAKE/disabled"
+printf 'ipv4.method auto\nipv4.addresses \nipv4.gateway \nipv4.dns \nconnection.autoconnect no\n' >"$FAKE/nm"
+expect "检查环境：开机自动连接没开要醒目说出来" 0 "开机自动连接：没开——重启后这块网卡不会自己起来" check
+FAKE_RUN_APPLY=1 expect "固定 IP 时把开机自动连接一并打开" 0 "开机自动连接：原来是关着的（重启后网卡不会自己起来），已经打开" ip-static
+check "设置里是 yes；NetworkManager 设成了开机启动" /bin/bash -c '[ "$(awk "\$1 == \"connection.autoconnect\" { print \$2 }" "$1")" = yes ] && grep -q "systemctl enable NetworkManager" "$2" && printf "%s" "$3" | grep -q "NetworkManager 原来没有设成开机启动，已经设上"' _ "$FAKE/nm" "$CALLS" "$OUT"
+expect "检查环境：现在是开着的" 0 "开机自动连接：开着" check
+FAKE_RUN_APPLY=1 expect "已经开着的：不多说" 0 "开机自动连接：开着" ip-static
+# 没确认被自动改回去：地址改回去，但开机自动连接不撤销（开着只有好处）
+fresh rocky; echo NetworkManager >>"$FAKE/active"; export NEW_IP=10.0.0.88
+printf 'ipv4.method auto\nipv4.addresses \nipv4.gateway \nipv4.dns \nconnection.autoconnect no\n' >"$FAKE/nm"
+expect "换新地址" 0 "已经打开" ip-static
+/bin/bash "$ST/ip-apply.sh"; /bin/bash "$ST/ip-rollback.sh"
+check "改回去之后：地址回到自动获取，开机自动连接仍是开着的" /bin/bash -c '[ "$(awk "\$1 == \"ipv4.method\" { print \$2 }" "$1")" = auto ] && [ "$(awk "\$1 == \"connection.autoconnect\" { print \$2 }" "$1")" = yes ]' _ "$FAKE/nm"
+unset NEW_IP
+
+# 「先自动获取一个，再固定」（地址从哪来 = dhcp）
+static_box() { # 一台已经是固定地址的服务器（10.0.0.50），路由器会分配的地址写在 $FAKE/dhcp 里（「- -」= 没有 DHCP）
+  fresh rocky; echo NetworkManager >>"$FAKE/active"
+  echo "eth0 10.0.0.50/24 10.0.0.1 static" >"$FAKE/net"
+  printf 'ipv4.method manual\nipv4.addresses 10.0.0.50/24\nipv4.gateway 10.0.0.1\nipv4.dns 223.5.5.5\nconnection.autoconnect yes\n' >"$FAKE/nm"
+  echo "$1" >"$FAKE/dhcp"
+  export IP_MODE=dhcp IP_DHCP_TRIES=2 FAKE_RUN_APPLY=1
+}
+fresh rocky; echo NetworkManager >>"$FAKE/active"; export IP_MODE=dhcp FAKE_RUN_APPLY=1
+expect "地址本来就是自动获取的：不用再问路由器，直接固定" 0 "就是路由器自动分配的，直接把它固定下来" ip-static
+check "没有去探、自己确认了" /bin/bash -c '! grep -q "qimen-ip-dhcp" "$1" && printf "%s" "$2" | grep -q "已确认：网卡 eth0 固定用 10.0.0.50/24"' _ "$CALLS" "$OUT"
+static_box "10.0.0.50/24 10.0.0.1"
+expect "已经是固定的、路由器给的还是这个地址：直接固定、自己确认" 0 "路由器分配的就是现在这个地址（10.0.0.50/24）" ip-static
+check "探的过程交给 systemd；探完设置改回了固定；最后自己确认" /bin/bash -c 'grep -q "systemd-run --unit=qimen-ip-dhcp /bin/bash .*ip-dhcp.sh" "$1" && [ "$(awk "\$1 == \"ipv4.method\" { print \$2 }" "$2")" = manual ] && printf "%s" "$3" | grep -q "已确认：网卡 eth0 固定用 10.0.0.50/24"' _ "$CALLS" "$FAKE/nm" "$OUT"
+static_box "10.0.0.77/24 10.0.0.9"
+expect "路由器给了另一个地址：先告诉用户是多少，再换过去" 0 "路由器分配给这台服务器的地址是 10.0.0.77（现在是 10.0.0.50）" ip-static
+check "走的是换地址那一套：说了连接会断、要改连接地址；用路由器给的网关" /bin/bash -c 'printf "%s" "$1" | grep -q "地址变了，这条连接马上会断" && printf "%s" "$1" | grep -q "把这台服务器的连接地址改成 10.0.0.77" && printf "%s" "$1" | grep -q "10.0.0.50/24 → 10.0.0.77/24，网关 10.0.0.9"' _ "$OUT"
+check "先探（改成自动）→ 改回原来的固定 → 定自动改回 → 才换成新地址" /bin/bash -c 'n() { grep -n -- "$1" "$2" | head -1 | cut -d: -f1; }; a=$(n "ipv4.method auto ipv4.addresses" "$1"); b=$(n "ipv4.method manual ipv4.addresses 10.0.0.50/24" "$1"); c=$(n "systemd-run --unit=qimen-ip-rollback" "$1"); d=$(n "ipv4.addresses 10.0.0.77/24" "$1"); [ -n "$a" ] && [ -n "$b" ] && [ -n "$c" ] && [ -n "$d" ] && [ "$a" -lt "$b" ] && [ "$b" -lt "$d" ] && [ "$d" -lt "$c" ]' _ "$CALLS"
+cp "$ST/ip-dhcp.sh" /tmp/qfix2/ip-dhcp.sample 2>/dev/null || true
+check "等确认的是新地址；改回脚本回到的是原来的固定地址（不是自动获取）" /bin/bash -c 'read -r i a t <"$1/ip-pending"; [ "$a" = 10.0.0.77 ] && grep -q "ipv4.method manual ipv4.addresses 10.0.0.50/24" "$1/ip-rollback.sh"' _ "$ST"
+: >"$CALLS"
+expect "几分钟内再点：不重新探（上一次还在等确认）" 1 "还在等确认" ip-static
+static_box "- -"
+expect "这个网络没有自动分配：说清楚，原来的设置不变" 1 "路由器没有分配地址" ip-static
+check "设置和地址都还是原来的固定地址，没有定定时器" /bin/bash -c '[ "$(cat "$1")" = "eth0 10.0.0.50/24 10.0.0.1 static" ] && [ "$(awk "\$1 == \"ipv4.addresses\" { print \$2 }" "$2")" = 10.0.0.50/24 ] && ! grep -q "qimen-ip-rollback" "$3" && [ ! -e "$4/ip-pending" ]' _ "$FAKE/net" "$FAKE/nm" "$CALLS" "$ST"
+static_box "10.0.0.77/24 10.0.0.9"
+NEW_IP=10.0.0.88 expect "选了自动获取又填了新地址：拒绝" 1 "两样只能要一样" ip-static
+check "什么都没动" /bin/bash -c '! grep -Eq "connection modify|systemd-run" "$1"' _ "$CALLS"
+fresh ubuntu 22.04; mkdir -p "$R/etc/netplan"; echo "network: {version: 2}" >"$R/etc/netplan/50-cloud-init.yaml"; export IP_MODE=dhcp
+expect "netplan 管的网络：这种方式不支持，说清怎么办" 1 "现在只支持 NetworkManager" ip-static
+unset IP_MODE IP_DHCP_TRIES FAKE_RUN_APPLY
+
+# 下面是两个零件分开测：只固定不确认（ip-pin）、等生效（ip-wait）
+fresh rocky; echo NetworkManager >>"$FAKE/active"
+NEW_IP=10.0.0.99/24 GATEWAY=10.0.0.9 DNS_SERVERS=9.9.9.9 expect "固定现在的地址（参数里填的新地址一概不看）" 0 "10.0.0.50/24 → 10.0.0.50/24" ip-pin
 check "用现在的网关和 DNS" has "$CALLS" "nmcli connection modify System eth0 ipv4.method manual ipv4.addresses 10.0.0.50/24 ipv4.gateway 10.0.0.1 ipv4.dns 223.5.5.5,114.114.114.114"
 check "定了 5 分钟后自动改回去" has "$CALLS" "systemd-run --unit=qimen-ip-rollback --on-active=300 /bin/bash $ST/ip-rollback.sh"
 check "改回去的脚本会恢复成自动获取、清掉等待标记" /bin/bash -c 'grep -q "nmcli connection modify System\\\\ eth0 ipv4.method auto" "$1" && grep -q "nmcli connection up System\\\\ eth0" "$1" && grep -q "ip-pending" "$1" && [ -x "$1" ]' _ "$ST/ip-rollback.sh"
 check "记下了在等确认" /bin/bash -c 'read -r i a t <"$1"; [ "$i" = eth0 ] && [ "$a" = 10.0.0.50 ]' _ "$ST/ip-pending"
-check "生效的动作是重新激活这个连接" /bin/bash -c '[ "$(cat "$1")" = "nmcli connection up System\\ eth0" ]' _ "$ST/ip-apply.cmd"
-check "地址没变时提示直接去确认" /bin/bash -c 'printf "%s" "$1" | grep -q "地址没变"' _ "$OUT"
-expect "上一次还在等确认：不许再改" 1 "还在等确认" ip-static
-expect "确认：取消自动改回" 0 "已确认" ip-confirm
+check "生效交给 systemd 去做（不挂在这条 SSH 会话下面）" has "$CALLS" "systemd-run --unit=qimen-ip-apply /bin/bash $ST/ip-apply.sh"
+check "先清掉同名的旧单元再定（否则 systemd-run 会拒绝）" before "systemctl reset-failed qimen-ip-rollback.timer qimen-ip-rollback.service" "systemd-run --unit=qimen-ip-rollback"
+check "生效之前网卡上的地址还没变、还是自动获取" /bin/bash -c 'grep -q "dynamic$" "$1"' _ "$FAKE/net"
+check "后台生效的脚本：成了记一笔，不成立刻改回去并停掉定时器" /bin/bash -c 'grep -q "^sleep 2$" "$1" && grep -q "^if nmcli connection up System\\\\ eth0; then$" "$1" && grep -q "echo ok > .*ip-applied" "$1" && grep -q "echo failed > .*ip-applied" "$1" && grep -q "/bin/bash .*ip-rollback.sh" "$1" && grep -q "systemctl stop qimen-ip-rollback.timer" "$1" && [ -x "$1" ]' _ "$ST/ip-apply.sh"
+NEW_IP=10.0.0.88 expect "上一次还在等确认：不许再改" 1 "还在等确认" ip-static
+expect "上一次还在等确认：也不许再固定" 1 "还在等确认" ip-pin
+: >"$CALLS"
+IP_WAIT_SECS=1 expect "还没生效完：等到时限就停，不确认" 1 "等了 1 秒" ip-wait
+check "等不到时没有停定时器、等待标记还在" /bin/bash -c '! grep -q "stop qimen-ip-rollback.timer" "$1" && [ -e "$2/ip-pending" ]' _ "$CALLS" "$ST"
+echo failed >"$ST/ip-applied"
+expect "没能生效：如实报" 1 "没能生效，已经立刻改回原来的设置" ip-wait
+/bin/bash "$ST/ip-apply.sh"
+check "后台脚本真跑一遍：记下生效了" /bin/bash -c '[ "$(cat "$1")" = ok ]' _ "$ST/ip-applied"
+expect "生效了：核对地址和网关" 0 "新设置已经生效：网卡 eth0 10.0.0.50/24，网关 10.0.0.1" ip-wait
+check "等的这一步只看不改" /bin/bash -c '! grep -q "stop qimen-ip-rollback.timer" "$1" && [ -e "$2/ip-pending" ]' _ "$CALLS" "$ST"
+expect "确认：取消自动改回" 0 "不会再自动改回去（重启后也是这个地址）" ip-confirm
+check "生效的记号和后台脚本也清掉了" /bin/bash -c '[ ! -e "$1/ip-applied" ] && [ ! -e "$1/ip-apply.sh" ]' _ "$ST"
+expect "没有在等的：等这一步直接过" 0 "没有在等生效的改动" ip-wait
 check "定时器停了，等待标记和改回脚本清掉了" /bin/bash -c 'grep -q "systemctl stop qimen-ip-rollback.timer" "$1" && [ ! -e "$2/ip-pending" ] && [ ! -e "$2/ip-rollback.sh" ]' _ "$CALLS" "$ST"
 expect "没有在等确认的：说明一下" 0 "没有在等确认的改动" ip-confirm
+
+# 没确认、到点自动改回去了：之后再点确认要明说「来不及了」，不能说成没事
+fresh rocky; echo NetworkManager >>"$FAKE/active"
+expect "再固定一次" 0 "10.0.0.50/24 → 10.0.0.50/24" ip-pin
+/bin/bash "$ST/ip-rollback.sh"
+check "改回去时记下了时间、清了等待标记" /bin/bash -c '[ -s "$1/ip-rolled-back" ] && [ ! -e "$1/ip-pending" ]' _ "$ST"
+expect "改回去之后才点确认：明说来不及了" 1 "来不及了" ip-confirm
+expect "检查环境里也说" 0 "自动改回了原来的设置" check
+grep -vx qimen-ip-rollback.timer "$FAKE/active" >"$FAKE/active.new"; mv -f "$FAKE/active.new" "$FAKE/active"
+expect "重新固定：上次的记号清掉" 0 "10.0.0.50/24 → 10.0.0.50/24" ip-pin
+check "「改回去过」的记号没了" test ! -e "$ST/ip-rolled-back"
+# 服务器重启过：一次性的定时器没了，等待标记还在——不能永远卡在「还在等确认」
+grep -vx qimen-ip-rollback.timer "$FAKE/active" >"$FAKE/active.new"; mv -f "$FAKE/active.new" "$FAKE/active"
+expect "定时器已经不在了（重启过）：说明一下，接着改" 0 "定时器已经不在了" ip-pin
+check "重新定了定时器、重新记了等待标记" /bin/bash -c 'grep -qx qimen-ip-rollback.timer "$1" && [ -e "$2/ip-pending" ]' _ "$FAKE/active" "$ST"
 
 fresh rocky; echo NetworkManager >>"$FAKE/active"; export NEW_IP=10.0.0.88 GATEWAY=10.0.0.254 DNS_SERVERS="8.8.8.8 1.1.1.1"
 expect "换成别的地址（没写前缀就沿用现在的）" 0 "10.0.0.50/24 → 10.0.0.88/24" ip-static
 check "用填的网关和 DNS" has "$CALLS" "ipv4.addresses 10.0.0.88/24 ipv4.gateway 10.0.0.254 ipv4.dns 8.8.8.8,1.1.1.1"
 check "先定自动改回去，后记等待标记" before "nmcli connection modify System eth0 ipv4.method manual" "systemd-run"
+check "输出里有「地址变了」那句（界面看到它才挂「还没确认」的提醒）" /bin/bash -c 'printf "%s" "$1" | grep -q "地址变了，这条连接马上会断"' _ "$OUT"
 check "提示连接会断、要改连接地址" /bin/bash -c 'printf "%s" "$1" | grep -q "把这台服务器的连接地址改成 10.0.0.88"' _ "$OUT"
 expect "新地址还没生效时确认：拒绝" 1 "新设置还没生效" ip-confirm
 check "拒绝时定时器没停" /bin/bash -c '! grep -q "stop qimen-ip-rollback.timer" <(sed -n "/ip-confirm/,\$p" "$1") && [ -e "$2/ip-pending" ]' _ "$CALLS" "$ST"
-echo "eth0 10.0.0.88/24 10.0.0.254 static" >"$FAKE/net"
+/bin/bash "$ST/ip-apply.sh"
+check "生效脚本真跑一遍：网卡换成了新地址、新网关，不再是自动获取" /bin/bash -c '[ "$(cat "$1")" = "eth0 10.0.0.88/24 10.0.0.254 static" ] && [ "$(cat "$2")" = ok ]' _ "$FAKE/net" "$ST/ip-applied"
 expect "新地址生效后确认" 0 "固定用 10.0.0.88/24" ip-confirm
+
+# 生效失败（NetworkManager 激活不了）：立刻改回去，不等 5 分钟；到点改回去的脚本真跑一遍，设置和地址都回到原来的
+fresh rocky; echo NetworkManager >>"$FAKE/active"; export NEW_IP=10.0.0.88 GATEWAY=10.0.0.254
+expect "再换一次" 0 "10.0.0.50/24 → 10.0.0.88/24" ip-static
+FAKE_NM_UP_FAIL=1 /bin/bash "$ST/ip-apply.sh"
+check "没能生效：记下失败、设置改回自动获取、定时器停了、等待标记清了" /bin/bash -c '[ "$(cat "$1/ip-applied")" = failed ] && [ "$(awk "\$1 == \"ipv4.method\" { print \$2 }" "$2")" = auto ] && ! grep -qx qimen-ip-rollback.timer "$3" && [ ! -e "$1/ip-pending" ] && [ -s "$1/ip-rolled-back" ]' _ "$ST" "$FAKE/nm" "$FAKE/active"
+check "原话留在日志里" grep -q "Connection activation failed" "$ST/ip-apply.log"
+expect "等这一步如实报、带原话" 1 "Connection activation failed" ip-wait
+expect "重新来一遍" 0 "10.0.0.50/24 → 10.0.0.88/24" ip-static
+/bin/bash "$ST/ip-apply.sh"
+check "这次生效了" /bin/bash -c '[ "$(cat "$1")" = "eth0 10.0.0.88/24 10.0.0.254 static" ]' _ "$FAKE/net"
+/bin/bash "$ST/ip-rollback.sh"
+check "到点没确认：改回脚本真跑一遍，地址回到自动获取的那个" /bin/bash -c '[ "$(cat "$1")" = "eth0 10.0.0.50/24 10.0.0.1 dynamic" ] && [ "$(awk "\$1 == \"ipv4.method\" { print \$2 }" "$2")" = auto ]' _ "$FAKE/net" "$FAKE/nm"
+# 上次改回去时失败了：服务留在「失败」状态，同名的单元占着——下一次还得定得了定时器
+grep -vx qimen-ip-rollback.timer "$FAKE/active" >"$FAKE/active.new"; mv -f "$FAKE/active.new" "$FAKE/active"
+printf 'qimen-ip-rollback.service\nqimen-ip-apply.service\n' >"$FAKE/failed-units"
+expect "上次的单元留在失败状态：照样定得了定时器" 0 "10.0.0.50/24 → 10.0.0.88/24" ip-static
+check "定时器在、失败状态清掉了" /bin/bash -c 'grep -qx qimen-ip-rollback.timer "$1" && [ ! -s "$2" ]' _ "$FAKE/active" "$FAKE/failed-units"
+unset GATEWAY
 
 fresh rocky; echo NetworkManager >>"$FAKE/active"; export NEW_IP=10.0.0.88/24
 FAKE_PING_OK=1 expect "新地址已经有机器在用：拒绝" 1 "已经有别的机器在用" ip-static
@@ -627,7 +780,7 @@ IFACE='eth0;x' expect "网卡名有怪字符：拒绝" 1 "不对" ip-static
 FAKE_NM_CON=-- expect "NetworkManager 没管这块网卡：拒绝" 1 "没有在管网卡" ip-static
 check "这些情况都没改设置、没定定时器、没留等待标记" /bin/bash -c '! grep -Eq "connection modify|systemd-run" "$1" && [ ! -e "$2/ip-pending" ]' _ "$CALLS" "$ST"
 FAKE_TIMER_FAIL=1 expect "定不了自动改回去：不改，撤掉刚写的" 1 "刚写的配置已经撤掉" ip-static
-check "设置恢复成原来的（自动获取），没留等待标记" /bin/bash -c 'tail -1 "$1" | grep -q "nmcli connection modify System eth0 ipv4.method auto" && [ ! -e "$2/ip-pending" ] && [ ! -e "$2/ip-apply.cmd" ]' _ "$CALLS" "$ST"
+check "设置恢复成原来的（自动获取），没留等待标记，没有去生效" /bin/bash -c 'tail -1 "$1" | grep -q "nmcli connection modify System eth0 ipv4.method auto" && [ ! -e "$2/ip-pending" ] && [ ! -e "$2/ip-apply.sh" ] && ! grep -q "qimen-ip-apply" "$1" && [ "$(awk "\$1 == \"ipv4.method\" { print \$2 }" "$3")" = auto ]' _ "$CALLS" "$ST" "$FAKE/nm"
 : >"$CALLS"
 FAKE_NM_REJECT=1 expect "NetworkManager 不接受：改回去" 1 "不接受这组设置" ip-static
 check "没定定时器、没留等待标记" /bin/bash -c '! grep -q systemd-run "$1" && [ ! -e "$2/ip-pending" ]' _ "$CALLS" "$ST"
@@ -647,11 +800,11 @@ check "配置内容（新写法的默认路由）" /bin/bash -c 'grep -q "^    e
 check "先检查配置、再定自动改回去" before "netplan generate" "systemd-run"
 check "改回去 = 删掉这个文件再 netplan apply" /bin/bash -c 'grep -q "rm -f .*99-qimen-static.yaml" "$1" && grep -qx "netplan apply" "$1"' _ "$ST/ip-rollback.sh"
 check "原有的 netplan 文件没动" /bin/bash -c '[ "$(cat "$1")" = "network: {version: 2}" ]' _ "$R/etc/netplan/50-cloud-init.yaml"
-check "生效的动作是 netplan apply" /bin/bash -c '[ "$(cat "$1")" = "netplan apply" ]' _ "$ST/ip-apply.cmd"
-fresh ubuntu 20.04; mkdir -p "$R/etc/netplan"; echo "network: {version: 2}" >"$R/etc/netplan/50-cloud-init.yaml"
+check "生效的动作是 netplan apply" grep -qx "if netplan apply; then" "$ST/ip-apply.sh"
+fresh ubuntu 20.04; mkdir -p "$R/etc/netplan"; echo "network: {version: 2}" >"$R/etc/netplan/50-cloud-init.yaml"; export NEW_IP=10.0.0.77/24
 expect "Ubuntu 20.04：用老写法" 0 "由 netplan 管" ip-static
 check "老版本用 gateway4" /bin/bash -c 'grep -q "gateway4: 10.0.0.1" "$1" && ! grep -q "to: default" "$1"' _ "$Y"
-fresh ubuntu 22.04; mkdir -p "$R/etc/netplan"; echo "network: {version: 2}" >"$R/etc/netplan/50-cloud-init.yaml"
+fresh ubuntu 22.04; mkdir -p "$R/etc/netplan"; echo "network: {version: 2}" >"$R/etc/netplan/50-cloud-init.yaml"; export NEW_IP=10.0.0.77/24
 FAKE_NETPLAN_FAIL=1 expect "netplan 不接受：撤掉" 1 "netplan 不接受这份配置" ip-static
 check "没留下文件、没定定时器、没留等待标记" /bin/bash -c '[ ! -e "$1" ] && ! grep -q systemd-run "$2" && [ ! -e "$3/ip-pending" ]' _ "$Y" "$CALLS" "$ST"
 echo "# 以前的" >"$Y"
@@ -832,7 +985,7 @@ TOOLS_PRESETS="basic" TOOLS="curl extra" expect "预设 basic + 自定义：合�
 check "curl 只装了一次（去重了）" /bin/bash -c '[ "$(grep -c "^apt-get install .* curl$" "$1")" = 1 ]' _ "$CALLS"
 TOOLS_PRESETS=weird expect "不认识的工具组：拒绝" 1 "不认识的工具组" tools
 fresh ubuntu
-expect "没有工具组也没有自定义：不动" 0 "没有选工具组" tools
+expect "没有工具组也没有自定义：不算成功" 1 "没有选工具组" tools
 
 echo "== Docker 选项（daemon.json） =="
 fresh ubuntu
@@ -853,8 +1006,24 @@ fresh ubuntu
 FAKE_DOCKER_ROOT=/data/docker DOCKER_DATA_ROOT=/data/docker expect "数据目录本来就是它：写进去" 0 "已写入" docker
 check "有 data-root" has "$R/etc/docker/daemon.json" '"data-root": "/data/docker"'
 fresh ubuntu; mkdir -p "$R/etc/docker"; printf '{"x":1}\n' >"$R/etc/docker/daemon.json"
-REGISTRY_MIRROR=https://m.example expect "已经有 daemon.json：不动" 0 "没有改动" docker
+REGISTRY_MIRROR=https://m.example expect "已经有 daemon.json（别人写的）：不动" 0 "没有改动" docker
 check "文件没动" /bin/bash -c '[ "$(cat "$1")" = "{\"x\":1}" ]' _ "$R/etc/docker/daemon.json"
+check "把要加的内容说出来，让用户自己合进去" /bin/bash -c 'printf "%s" "$1" | grep -q "registry-mirrors" && printf "%s" "$1" | grep -q "手工合并进去"' _ "$OUT"
+# 自己写的那份可以跟着参数改：先没填镜像加速、后来才填（用户的真实情况）
+fresh ubuntu; export DOCKER_LOG_MAX_SIZE=50m
+expect "第一次：只有日志轮转" 0 "已写入" docker
+check "留了「这是我写的」的标记" test -e "$R/etc/docker/.qimen-server-managed"
+: >"$CALLS"
+REGISTRY_MIRROR=https://docker.m.daocloud.io expect "后来加了镜像加速：更新自己写的那份" 0 "已更新" docker
+check "新内容里有镜像加速、日志轮转还在、旧的留了一份、是合法 JSON" /bin/bash -c 'grep -q "https://docker.m.daocloud.io" "$1" && grep -q "max-size" "$1" && [ -s "$1.qimen-prev" ] && ! grep -q daocloud "$1.qimen-prev" && python3 -c "import json,sys; json.load(open(sys.argv[1]))" "$1"' _ "$R/etc/docker/daemon.json"
+check "让运行中的 Docker 用上（reload 或 restart）" /bin/bash -c 'grep -Eq "systemctl (reload|restart) docker" "$1"' _ "$CALLS"
+: >"$CALLS"
+REGISTRY_MIRROR=https://docker.m.daocloud.io expect "再来一次、没有变化：不动" 0 "Docker 已经装了" docker
+check "没有再写、没有 reload" /bin/bash -c '! grep -Eq "systemctl (reload|restart) docker" "$1" && ! printf "%s" "$2" | grep -q "已更新"' _ "$CALLS" "$OUT"
+cp "$R/etc/docker/daemon.json" "$TMP/dj.keep"
+REGISTRY_MIRROR=https://docker.m.daocloud.io DOCKER_DATA_ROOT=/data/docker expect "已经装好的 Docker 不替用户换数据目录" 0 "没有改成 /data/docker" docker
+check "文件一个字没动" cmp -s "$R/etc/docker/daemon.json" "$TMP/dj.keep"
+unset DOCKER_LOG_MAX_SIZE
 DOCKER_ADDRESS_POOLS=172.30.0.0/16 expect "地址池少写一段：拒绝" 1 "地址池写成" docker
 DOCKER_LOG_MAX_SIZE=100 expect "日志大小没写单位：拒绝" 1 "单位" docker
 DOCKER_IPTABLES=maybe expect "iptables 选项不对：拒绝" 1 "只能是" docker
@@ -980,7 +1149,7 @@ check "my.list 在" test -f "$R/etc/apt/sources.list.d/my.list"
 fresh ubuntu; printf 'x\n' >"$ST/upload/mine.list"
 FAKE_REFRESH_FAIL=1 REPO_FILE=mine.list expect "源用不了：删掉并说清楚" 1 "已经改回去了" repo-file
 check "没留下文件" test ! -f "$R/etc/apt/sources.list.d/qimen-custom.list"
-REPO_FILE="" expect "没选文件：不动" 0 "没有选自定义源文件" repo-file
+REPO_FILE="" expect "没选文件：不算成功" 1 "没有选自定义源文件" repo-file
 REPO_FILE_NAME="../x" REPO_FILE=mine.list expect "名字不合法：拒绝" 1 "只能用字母" repo-file
 
 echo "== 检查：新加的那几项 =="
@@ -1196,7 +1365,7 @@ expect "AllowUsers 里没有 root：提醒" 0 "里面没有 root" root-login
 
 # 密码方式
 root_fresh; export ROOT_LOGIN_MODE=password
-ROOT_PASSWORD=short expect "密码太短：不动" 1 "至少 8 位" root-login
+ROOT_PASSWORD=short expect "密码太短：不动" 1 "至少 6 位" root-login
 FAKE_PWAUTH=no ROOT_PASSWORD='R00t:pa ss!word' expect "SSH 不允许密码登录：设了也白设，不动" 1 "请改用「密钥」方式" root-login
 FAKE_CHPASSWD_FAIL=1 ROOT_PASSWORD='R00t:pa ss!word' expect "设密码失败：SSH 配置不动" 1 "SSH 的配置没有动" root-login
 check "这几次配置都没动" cmp -s "$R/etc/ssh/sshd_config" "$TMP/sshd.orig"
@@ -1441,6 +1610,14 @@ DISK_MOUNT_POINT=/var expect "卸载 /var：拒绝" 1 "系统在用的目录" di
 check "这几次都没动" /bin/bash -c 'cmp -s "$1" "$2" && cmp -s "$3" "$4"' _ "$MOUNTS" "$TMP/mounts.one" "$FSTAB" "$TMP/fstab.one"
 unset DISK_DEVICE DISK_MOUNT_POINT
 
+echo "== 设置没填就无事可做的：不算成功 =="
+fresh rocky; echo firewalld >>"$FAKE/active"; export FIREWALL_PORTS="" FIREWALL_SERVICES="" SWAP_SIZE=""
+expect "放行端口：一项都没填" 1 "没有选要放行的服务、也没有填端口。什么都没有做" fw-open
+expect "关闭端口：一项都没填" 1 "没有填要关闭的端口。什么都没有做" fw-close
+expect "swap：没填大小" 1 "没有填 swap 大小。什么都没有做" swap
+check "这几次什么都没碰" /bin/bash -c '! grep -Eq "firewall-cmd --(add|remove)|swapon|fallocate|mkswap" "$1"' _ "$CALLS"
+unset FIREWALL_PORTS FIREWALL_SERVICES SWAP_SIZE
+
 echo "== 不能上网：离线软件源、离线软件包、Docker 离线安装包 =="
 # 前面有几个用例把 apt-get / yum / dnf 的替身换成了简化版（怎么调都算成功）：这里换回通用的那一套；对时程序也当作还没装
 pkg_fakes; rm -f "$BIN/chronyd"
@@ -1451,6 +1628,8 @@ off_fresh() { # 一台不能上网的服务器：有 /proc/mounts、/etc/fstab�
   fresh "$1"; mkdir -p "$R/proc" "$R/root" "$ST/offline"
   printf '/dev/sda2 / xfs rw 0 0\n' >"$MOUNTS"; printf 'UUID=uuid-root / xfs defaults 0 0\n' >"$FSTAB"
   : >"$FAKE/disks"; : >"$R/root/dvd.iso"
+  # 红帽系：系统自带发行版的签名公钥
+  case "$1" in rocky | centos7) mkdir -p "$R/etc/pki/rpm-gpg"; : >"$R/etc/pki/rpm-gpg/RPM-GPG-KEY-official"; : >"$R/etc/pki/rpm-gpg/RPM-GPG-KEY-testing" ;; esac
   export OFFLINE=true
 }
 # 还没有离线软件源
@@ -1463,7 +1642,9 @@ check "没有去连网上的源" /bin/bash -c '! grep -Eq "makecache|install" "$
 expect "对时要装 chrony：同样的提示" 1 "还没有离线软件源" timesync
 REPO_MIRROR=aliyun expect "不能上网时不去换国内镜像" 0 "国内镜像也连不上，软件源没有改" repo
 expect "检查环境：说明现在是离线、还缺离线软件源" 0 "还没有离线软件源：点「配置离线软件源」" check
-expect "没有选光盘：不动" 0 "没有选系统安装光盘" offline-repo
+expect "没有选光盘：不算成功" 1 "没有选系统安装光盘" offline-repo
+check "什么都没做" /bin/bash -c '! grep -Eq "^mount |makecache" "$1" && [ ! -e "$2/etc/yum.repos.d/qimen-iso.repo" ]' _ "$CALLS" "$R"
+expect "没配过就撤：说明一下，不动" 0 "没有配过离线软件源" offline-repo-off
 
 # 配置离线软件源：CentOS 8 / Rocky 这类（BaseOS + AppStream）
 mkdir -p "$ISO/BaseOS/repodata" "$ISO/AppStream/repodata"
@@ -1471,21 +1652,53 @@ export OFFLINE_ISO_PATH=/root/dvd.iso
 expect "用服务器上的 ISO 配置离线软件源" 0 "离线软件源已配好：/root/dvd.iso 挂在 /mnt/qimen-iso" offline-repo
 check "只读、按回环设备挂上" grep -qx "mount -o loop,ro $R/root/dvd.iso /mnt/qimen-iso" "$CALLS"
 check "两个仓库都写进去了，平时不参与（enabled=0）" /bin/bash -c 'grep -qx "\[qimen-iso-baseos\]" "$1" && grep -qx "baseurl=file:///mnt/qimen-iso/BaseOS" "$1" && grep -qx "\[qimen-iso-appstream\]" "$1" && grep -qx "baseurl=file:///mnt/qimen-iso/AppStream" "$1" && [ "$(grep -c "^enabled=0$" "$1")" = 2 ] && ! grep -q "^enabled=1" "$1"' _ "$R/etc/yum.repos.d/qimen-iso.repo"
+check "装软件时校验签名：用系统自带的公钥（路径不带测试用的前缀）" /bin/bash -c '[ "$(grep -c "^gpgcheck=1$" "$1")" = 2 ] && ! grep -q "^gpgcheck=0" "$1" && [ "$(grep -c "^gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-official file:///etc/pki/rpm-gpg/RPM-GPG-KEY-testing$" "$1")" = 2 ]' _ "$R/etc/yum.repos.d/qimen-iso.repo"
+check "说了会校验签名" /bin/bash -c 'printf "%s" "$1" | grep -q "签名：装软件时校验签名"' _ "$OUT"
 check "当场验证：只用这个源刷新了索引" grep -q -- "dnf makecache -q --disablerepo=\* --enablerepo=qimen-iso\*" "$CALLS"
 check "开机自动挂上：只读、nofail、带标记；原来的行没动" /bin/bash -c 'grep -qx "/root/dvd.iso /mnt/qimen-iso iso9660 loop,ro,nofail 0 0 # qimen-iso" "$1" && grep -qx "UUID=uuid-root / xfs defaults 0 0" "$1"' _ "$FSTAB"
 # 之后装软件只走离线源
 printf 'htop\n' >"$FAKE/repo"; : >"$CALLS"
 expect "有了离线软件源：缺的工具从它这里装" 0 "这次装上： htop" tools
 check "装的时候别的源一律不碰" /bin/bash -c 'grep -q -- "dnf install -y -q --disablerepo=\* --enablerepo=qimen-iso\* htop" "$1" && ! grep "^dnf " "$1" | grep -v "clean" | grep -vq -- "--disablerepo=\*"' _ "$CALLS"
-expect "检查环境：离线软件源已配好" 0 "离线软件源：已配好（$R/root/dvd.iso 挂在 /mnt/qimen-iso）" check
+printf 'htop\n' >"$FAKE/repo"; echo nano >"$FAKE/pkgs"; export TOOLS="nano htop tmux"
+expect "光盘里没有的工具：说清是光盘里没有、该怎么办" 1 "没装上：tmux——离线软件源（系统光盘）里没有" tools
+check "有的那个照样装上了，并指到「安装离线软件包」" /bin/bash -c 'grep -qx htop "$1" && printf "%s" "$2" | grep -q "这次装上： htop" && printf "%s" "$2" | grep -q "用「安装离线软件包」"' _ "$FAKE/pkgs" "$OUT"
+export TOOLS="nano htop"
+expect "检查环境：离线软件源已配好" 0 "只用离线软件源（$R/root/dvd.iso 挂在 /mnt/qimen-iso）" check
 unset OFFLINE_ISO_PATH
 expect "已经配好、这次没选光盘：不动" 0 "离线软件源已经配好了" offline-repo
 # 换一张光盘：先卸掉原来的；fstab 里那一行是替换不是多写
 : >"$R/root/other.iso"; : >"$CALLS"
 OFFLINE_ISO_PATH=/root/other.iso expect "换一张光盘" 0 "/root/other.iso 挂在" offline-repo
 check "先卸后挂、fstab 里只有一行" /bin/bash -c 'before() { a=$(grep -n -- "$1" "$3" | head -1 | cut -d: -f1); b=$(grep -n -- "$2" "$3" | head -1 | cut -d: -f1); [ -n "$a" ] && [ -n "$b" ] && [ "$a" -lt "$b" ]; }; before "^umount /mnt/qimen-iso" "^mount -o loop,ro" "$1" && [ "$(grep -c "qimen-iso$" "$2")" = 1 ] && grep -q "^/root/other.iso " "$2"' _ "$CALLS" "$FSTAB"
-# 没勾「不能上网」时提醒要勾
-OFFLINE=false OFFLINE_ISO_PATH=/root/dvd.iso expect "配好了但没勾「不能上网」：提醒" 0 "还要在参数里勾上「这台服务器不能上网」" offline-repo
+# 配好了离线软件源就自动只用它，不用另外勾「不能上网」
+unset OFFLINE; printf 'htop\ntree\n' >"$FAKE/repo"; echo nano >"$FAKE/pkgs"; export TOOLS="nano tree"; : >"$CALLS"
+expect "没勾「不能上网」、但配了离线软件源：照样只从它这里装" 0 "这次装上： tree" tools
+check "别的源一律不碰（没勾也一样）" /bin/bash -c 'grep -q -- "dnf install -y -q --disablerepo=\* --enablerepo=qimen-iso\* tree" "$1" && ! grep "^dnf " "$1" | grep -v "clean" | grep -vq -- "--disablerepo=\*"' _ "$CALLS"
+OFFLINE_ISO_PATH=/root/dvd.iso expect "配的时候说清：从现在起只用它、怎么撤" 0 "点「撤掉离线软件源」" offline-repo
+# 撤掉：卸光盘、删源文件、去掉 fstab 里那一行；之后回到网上的源
+cp "$FSTAB" "$TMP/fstab.iso"; : >"$CALLS"
+expect "撤掉离线软件源" 0 "离线软件源已经撤掉" offline-repo-off
+check "光盘卸了、源文件删了、fstab 里那一行去掉了、别的行没动" /bin/bash -c 'grep -qx "umount /mnt/qimen-iso" "$1" && [ ! -e "$2/etc/yum.repos.d/qimen-iso.repo" ] && ! grep -q qimen-iso "$3" && grep -qx "UUID=uuid-root / xfs defaults 0 0" "$3" && ! grep -q qimen-iso "$4"' _ "$CALLS" "$R" "$FSTAB" "$MOUNTS"
+echo nano >"$FAKE/pkgs"; export TOOLS="nano htop"; : >"$CALLS"
+expect "撤掉之后装软件走网上的源" 0 "这次装上： htop" tools
+check "没有再限定离线源" /bin/bash -c 'grep -q "^dnf install" "$1" && ! grep -q -- "--disablerepo" "$1"' _ "$CALLS"
+OFFLINE=true expect "还勾着「不能上网」时撤：提醒去掉勾" 0 "没有配过离线软件源" offline-repo-off
+check "提醒了" /bin/bash -c 'printf "%s" "$1" | grep -q "还勾着「这台服务器不能上网」"' _ "$OUT"
+# 在线装失败（服务器其实上不了网）：告诉用户有「配置离线软件源」这条路
+echo nano >"$FAKE/pkgs"; : >"$CALLS"
+FAKE_REFRESH_FAIL=1 expect "在线的源用不了：指到「配置离线软件源」" 1 "点「配置离线软件源」" tools
+export OFFLINE=true
+
+# 系统里没有签名公钥：校验不了，不悄悄跳过——要用户明确勾「不校验签名」
+off_fresh rocky; rm -rf "$R/etc/pki"; mkdir -p "$ISO/BaseOS/repodata"; export OFFLINE_ISO_PATH=/root/dvd.iso
+expect "没有公钥、没勾不校验：不配" 1 "勾上「不校验签名」再点一次" offline-repo
+check "没留下源文件、光盘卸掉了、fstab 没动" /bin/bash -c '[ ! -e "$1/etc/yum.repos.d/qimen-iso.repo" ] && ! grep -q qimen-iso "$2" && ! grep -q qimen-iso "$3"' _ "$R" "$MOUNTS" "$FSTAB"
+OFFLINE_ISO_NOVERIFY=true expect "勾了不校验签名：照配，并如实说" 0 "签名：不校验签名" offline-repo
+check "源文件里是 gpgcheck=0、没有 gpgkey" /bin/bash -c 'grep -q "^gpgcheck=0$" "$1" && ! grep -q "^gpgcheck=1\|^gpgkey" "$1"' _ "$R/etc/yum.repos.d/qimen-iso.repo"
+off_fresh rocky; mkdir -p "$ISO/BaseOS/repodata"; export OFFLINE_ISO_PATH=/root/dvd.iso
+OFFLINE_ISO_NOVERIFY=true expect "有公钥但勾了不校验：按不校验配" 0 "签名：不校验签名" offline-repo
+check "gpgcheck=0" /bin/bash -c 'grep -q "^gpgcheck=0$" "$1" && ! grep -q "^gpgkey" "$1"' _ "$R/etc/yum.repos.d/qimen-iso.repo"
 
 # 不是完整光盘 / 用不了 / 写错
 off_fresh rocky; mkdir -p "$ISO"; export OFFLINE_ISO_PATH=/root/dvd.iso
@@ -1506,8 +1719,13 @@ OFFLINE_ISO=CentOS-8.5.2111-x86_64-dvd1.iso OFFLINE_ISO_PATH=/root/dvd.iso expec
 
 # Ubuntu / Debian 的光盘
 off_fresh ubuntu; mkdir -p "$ISO/dists/jammy/main" "$ISO/dists/jammy/restricted"; ln -s jammy "$ISO/dists/stable"; export OFFLINE_ISO_PATH=/root/dvd.iso
+expect "光盘没带签名文件、没勾不校验：不配" 1 "没有带签名文件" offline-repo
+check "没留下源文件、光盘卸掉了" /bin/bash -c '[ ! -e "$1/etc/apt/sources.list.d/qimen-iso.list" ] && ! grep -q qimen-iso "$2"' _ "$R" "$MOUNTS"
+OFFLINE_ISO_NOVERIFY=true expect "勾了不校验签名：按 trusted=yes 配" 0 "签名：不校验签名" offline-repo
+check "源文件带 trusted=yes" grep -qx "deb \[trusted=yes\] file:///mnt/qimen-iso jammy main restricted" "$R/etc/apt/sources.list.d/qimen-iso.list"
+off_fresh ubuntu; mkdir -p "$ISO/dists/jammy/main" "$ISO/dists/jammy/restricted"; ln -s jammy "$ISO/dists/stable"; : >"$ISO/dists/jammy/Release.gpg"; export OFFLINE_ISO_PATH=/root/dvd.iso
 expect "Ubuntu 光盘" 0 "可用的仓库：jammy：main restricted" offline-repo
-check "源文件：本机路径、代号是真的那个（不是 stable 这个链接）" grep -qx "deb \[trusted=yes\] file:///mnt/qimen-iso jammy main restricted" "$R/etc/apt/sources.list.d/qimen-iso.list"
+check "源文件：本机路径、代号是真的那个（不是 stable 这个链接）；带签名的光盘不写 trusted=yes，让 apt 照常校验" grep -qx "deb file:///mnt/qimen-iso jammy main restricted" "$R/etc/apt/sources.list.d/qimen-iso.list"
 check "刷新时只用这一个源" grep -q -- "apt-get update -q -o Dir::Etc::sourcelist=$R/etc/apt/sources.list.d/qimen-iso.list -o Dir::Etc::sourceparts=-" "$CALLS"
 export TOOLS=nano; echo nano >"$FAKE/repo"; : >"$CALLS"
 expect "Ubuntu：从离线源装" 0 "这次装上： nano" tools
@@ -1518,7 +1736,7 @@ expect "不是 Debian / Ubuntu 的安装光盘" 1 "没有 dists/…/main" offlin
 # 离线软件包
 off_fresh rocky; mkdir -p "$TMP/bundle/sub"; : >"$TMP/bundle/htop-3.rpm"; : >"$TMP/bundle/sub/libx-1.rpm"; : >"$TMP/bundle/readme.txt"
 tar -czf "$ST/offline/tools.tar.gz" -C "$TMP/bundle" .
-expect "没选离线软件包：不动" 0 "没有选离线软件包" offline-pkgs
+expect "没选离线软件包：不算成功" 1 "没有选离线软件包" offline-pkgs
 export OFFLINE_PKGS=tools.tar.gz
 expect "离线软件包：里面的 rpm 全部装上" 0 "已安装离线软件包里的 2 个包" offline-pkgs
 check "不碰任何软件源；两个都装了；解开的临时目录清掉了" /bin/bash -c 'grep -q -- "dnf install -y --disablerepo=\* .*htop-3.rpm" "$1" && grep -qx "htop-3.rpm" "$2" && grep -qx "libx-1.rpm" "$2" && [ ! -e "$3/offline-pkgs" ]' _ "$CALLS" "$FAKE/pkgs" "$ST"
@@ -1573,6 +1791,171 @@ fresh rocky; mkstatic docker-27.3.1.tgz
 DOCKER_PKG=docker-27.3.1.tgz expect "已经装了 Docker：选了离线安装包也不重装" 0 "Docker 已经装了，不重装" docker
 check "没有动 /usr/bin" test ! -e "$R/usr/bin/dockerd"
 unset OFFLINE
+
+echo "== 开发环境：JDK / Maven / Python =="
+pkg_fakes
+# 造一个压缩包：$1 = 名字  $2 之后是「相对路径=内容」或者「相对路径/」建目录
+mktgz() {
+  local name=$1 dir=$TMP/dev-$1 x
+  shift
+  rm -rf "$dir"; mkdir -p "$dir"
+  for x in "$@"; do
+    case "$x" in */) mkdir -p "$dir/${x%/}" ;; *=*) printf '%s' "${x#*=}" >"$dir/${x%%=*}" ;; esac
+  done
+  mkdir -p "$ST/upload"
+  tar -czf "$ST/upload/$name" -C "$dir" .
+}
+mkjava() { # $1 = 顶层目录  $2 = 版本那一行  $3 = 有没有 javac（yes / no）
+  local d=$TMP/dev-jdk
+  rm -rf "$d"; mkdir -p "$d/$1/bin"
+  printf '#!/bin/sh\necho "openjdk version \\"%s\\"" >&2\n' "$2" >"$d/$1/bin/java"
+  if [ "$3" = yes ]; then printf '#!/bin/sh\nexit 0\n' >"$d/$1/bin/javac"; fi
+  chmod 755 "$d/$1/bin/"*
+  mkdir -p "$ST/upload"; tar -czf "$ST/upload/$1.tar.gz" -C "$d" "$1"
+}
+# JDK：从软件源装（Rocky 上没有这个版本的源时的样子 / 正常的）
+fresh rocky; mkdir -p "$R/usr/lib/jvm/java-17-openjdk-17.0.13/bin"
+printf '#!/bin/sh\necho "openjdk version \\"17.0.13\\" 2024-10-15" >&2\nexit 0\n' >"$R/usr/lib/jvm/java-17-openjdk-17.0.13/bin/java"
+printf '#!/bin/sh\nexit 0\n' >"$R/usr/lib/jvm/java-17-openjdk-17.0.13/bin/javac"; chmod 755 "$R/usr/lib/jvm/java-17-openjdk-17.0.13/bin/"*
+echo java-17-openjdk-devel >"$FAKE/repo"
+JDK_VERSION=17 expect "从软件源装 OpenJDK 17" 0 "默认的 java 现在是：openjdk version" jdk
+check "装的是 java-17-openjdk-devel" grep -qx java-17-openjdk-devel "$FAKE/pkgs"
+check "JAVA_HOME 和 PATH 写在 profile.d" /bin/bash -c 'grep -qx "export JAVA_HOME=/usr/lib/jvm/java-17-openjdk-17.0.13" "$1" && grep -q "JAVA_HOME/bin:" "$1" && grep -qx "export PATH" "$1"' _ "$R/etc/profile.d/qimen-java.sh"
+check "java / javac 放进 /usr/local/bin（软链到真正的那个）" /bin/bash -c '[ "$(readlink "$1")" = "/usr/lib/jvm/java-17-openjdk-17.0.13/bin/java" ] && [ "$(readlink "$2")" = "/usr/lib/jvm/java-17-openjdk-17.0.13/bin/javac" ]' _ "$R/usr/local/bin/java" "$R/usr/local/bin/javac"
+check "说了可以免费商用" /bin/bash -c 'printf "%s" "$1" | grep -q "GPLv2 + Classpath Exception"' _ "$OUT"
+JDK_VERSION=9 expect "版本只能是 1.8 / 11 / 17 / 21" 1 "只能是 1.8 / 11 / 17 / 21" jdk
+# 默认就是 1.8：红帽系的包名是 java-1.8.0-openjdk-devel
+mkdir -p "$R/usr/lib/jvm/java-1.8.0-openjdk-1.8.0.312/bin"
+printf '#!/bin/sh\necho "openjdk version \\"1.8.0_312\\"" >&2\nexit 0\n' >"$R/usr/lib/jvm/java-1.8.0-openjdk-1.8.0.312/bin/java"
+printf '#!/bin/sh\nexit 0\n' >"$R/usr/lib/jvm/java-1.8.0-openjdk-1.8.0.312/bin/javac"; chmod 755 "$R/usr/lib/jvm/java-1.8.0-openjdk-1.8.0.312/bin/"*
+echo java-1.8.0-openjdk-devel >>"$FAKE/repo"
+expect "什么都不选：装 1.8" 0 'openjdk version "1.8.0_312"' jdk
+check "装的是 java-1.8.0-openjdk-devel，JAVA_HOME 换成 1.8 的" /bin/bash -c 'grep -qx java-1.8.0-openjdk-devel "$1" && grep -qx "export JAVA_HOME=/usr/lib/jvm/java-1.8.0-openjdk-1.8.0.312" "$2" && [ "$(readlink "$3")" = "/usr/lib/jvm/java-1.8.0-openjdk-1.8.0.312/bin/java" ]' _ "$FAKE/pkgs" "$R/etc/profile.d/qimen-java.sh" "$R/usr/local/bin/java"
+JDK_VERSION=1.8 expect "写 1.8 和写 8 是一回事" 0 "OpenJDK 8 已经装了" jdk
+JDK_VERSION=8 expect "写 8 也认" 0 "OpenJDK 8 已经装了" jdk
+cp "$R/etc/profile.d/qimen-java.sh" "$TMP/java.sh.before"
+JDK_VERSION=21 expect "源里没有这个版本：说清怎么办、指到安装包" 1 "软件源里装不上 OpenJDK 21" jdk
+check "提示里给了 Temurin 镜像地址；原来的默认 java 没动" /bin/bash -c 'printf "%s" "$1" | grep -q "mirrors.tuna.tsinghua.edu.cn/Adoptium/21/jdk/x64/linux/" && cmp -s "$2" "$3"' _ "$OUT" "$R/etc/profile.d/qimen-java.sh" "$TMP/java.sh.before"
+# JDK：用用户选的压缩包
+fresh rocky; mkjava OpenJDK17U-jdk_x64_linux_hotspot_17.0.13_11 17.0.13 yes
+JDK_PKG=OpenJDK17U-jdk_x64_linux_hotspot_17.0.13_11.tar.gz expect "用 OpenJDK 压缩包：解开到 /opt/java（不看版本下拉框）" 0 "已把 JDK 解开到 /opt/java/OpenJDK17U-jdk_x64_linux_hotspot_17.0.13_11" jdk
+check "JAVA_HOME 指到 /opt/java 下那个目录；没有碰软件源" /bin/bash -c 'grep -qx "export JAVA_HOME=/opt/java/OpenJDK17U-jdk_x64_linux_hotspot_17.0.13_11" "$1" && ! grep -Eq "install" "$2"' _ "$R/etc/profile.d/qimen-java.sh" "$CALLS"
+fresh rocky; mkjava jdk-oracle 1.8.0_201 yes
+printf '#!/bin/sh\necho "java version \\"1.8.0_201\\"" >&2\necho "Java(TM) SE Runtime Environment (build 1.8.0_201-b09)" >&2\nexit 0\n' >"$TMP/dev-jdk/jdk-oracle/bin/java"; chmod 755 "$TMP/dev-jdk/jdk-oracle/bin/java"
+tar -czf "$ST/upload/jdk-oracle.tar.gz" -C "$TMP/dev-jdk" jdk-oracle
+JDK_PKG=jdk-oracle.tar.gz expect "Oracle JDK：拦下，说清许可和该换成什么" 1 "这是 Oracle JDK" jdk
+check "说清换成哪些" /bin/bash -c 'printf "%s" "$1" | grep -q "Eclipse Temurin、阿里 Dragonwell、腾讯 Kona、华为毕昇、Amazon Corretto"' _ "$OUT"
+check "没解开到 /opt/java" test ! -e "$R/opt/java/jdk-oracle"
+mkjava jre-only 8 yes; rm -f "$TMP/dev-jdk/jre-only/bin/javac"; tar -czf "$ST/upload/jre.tgz" -C "$TMP/dev-jdk" jre-only
+JDK_PKG=jre.tgz expect "只有 JRE：说清要 JDK" 1 "这是 JRE（只能运行）" jdk
+mkjava arch 8 yes; printf '#!/bin/sh\necho "cannot execute binary file: Exec format error" >&2\nexit 126\n' >"$TMP/dev-jdk/arch/bin/java"; chmod 755 "$TMP/dev-jdk/arch/bin/java"
+tar -czf "$ST/upload/arm-jdk.tar.gz" -C "$TMP/dev-jdk" arch
+JDK_PKG=arm-jdk.tar.gz expect "架构不对：装之前就拦下" 1 "跑不起来" jdk
+echo 不是压缩包 >"$ST/upload/bad-jdk.tgz"
+JDK_PKG=bad-jdk.tgz expect "不是压缩包：说明" 1 "解不开 bad-jdk.tgz" jdk
+check "这几次都没有写 JAVA_HOME" /bin/bash -c '[ ! -e "$1/etc/profile.d/qimen-java.sh" ] && [ ! -e "$1/usr/local/bin/java" ]' _ "$R"
+
+# Maven：不能上网又没有安装包 / 能上网就下载 / 用安装包 / 配镜像和本地仓库
+fresh rocky
+MAVEN_URL="" expect "没选安装包、系统的源里也没有：说清两条路" 1 "系统软件源里也装不上 Maven" maven
+check "提示里有下载地址和安装包的做法" /bin/bash -c 'printf "%s" "$1" | grep -q "mirrors.aliyun.com/apache/maven/maven-3/" && printf "%s" "$1" | grep -q "在「Maven 安装包」里选上它"' _ "$OUT"
+check "没有去下载" /bin/bash -c '! grep -q "^curl " "$1"' _ "$CALLS"
+OFFLINE=true expect "不能上网、还没配离线软件源：指到「配置离线软件源」" 1 "还没有离线软件源" maven
+unset OFFLINE
+# 配了离线软件源（CentOS 8 的光盘里有 maven）：直接从光盘装，不用下载、也不用安装包
+mkdir -p "$R/etc/yum.repos.d"; echo "# qimen" >"$R/etc/yum.repos.d/qimen-iso.repo"; echo maven >"$FAKE/repo"; mkdir -p "$R/usr/share/maven"
+OFFLINE=true MAVEN_URL="" expect "不能上网、光盘里有 maven：从软件源装" 0 "从系统的软件源安装 Maven" maven
+check "装的是 maven，走的是离线源" /bin/bash -c 'grep -qx maven "$1" && grep -q -- "install -y -q --disablerepo=\* --enablerepo=qimen-iso\* maven" "$2"' _ "$FAKE/pkgs" "$CALLS"
+check "MAVEN_HOME 写的是 /usr/share/maven（系统的 maven）" /bin/bash -c 'grep -qx "export MAVEN_HOME=/usr/share/maven" "$1"' _ "$R/etc/profile.d/qimen-maven.sh"
+check "说了 mvn 在 /usr/bin" /bin/bash -c 'printf "%s" "$1" | grep -q "mvn 在 /usr/bin"' _ "$OUT"
+# 系统的 maven：镜像和本地仓库写在 /etc/maven/settings.xml，原来的留一份
+mkdir -p "$R/etc/maven"; printf '<settings>原来的</settings>\n' >"$R/etc/maven/settings.xml"
+MAVEN_MIRROR_URL=https://maven.aliyun.com/repository/public expect "系统的 maven：设置写在 /etc/maven/settings.xml" 0 "仓库镜像：https://maven.aliyun.com/repository/public" maven
+check "settings 和原件" /bin/bash -c 'grep -q "<url>https://maven.aliyun.com/repository/public</url>" "$1" && [ "$(cat "$1.qimen-orig")" = "<settings>原来的</settings>" ]' _ "$R/etc/maven/settings.xml"
+# 已经用系统的源装过（/usr/bin/mvn 在）：不重装
+: >"$CALLS"; mkdir -p "$R/usr/bin"; printf '#!/bin/sh\necho "Apache Maven 3.5.4"\n' >"$R/usr/bin/mvn"; chmod 755 "$R/usr/bin/mvn"
+MAVEN_URL="" expect "已经用系统的源装过：不重装" 0 "Maven 已经装了（系统的软件源装的" maven
+check "没有再装" /bin/bash -c '! grep -q " install " "$1"' _ "$CALLS"
+rm -f "$R/usr/bin/mvn" "$R/etc/yum.repos.d/qimen-iso.repo"; unset OFFLINE
+
+rm -rf "$TMP/dev-mvn"; mkdir -p "$TMP/dev-mvn/apache-maven-3.9.16/bin" "$TMP/dev-mvn/apache-maven-3.9.16/lib"
+printf '#!/bin/sh\necho "Apache Maven 3.9.16"\n' >"$TMP/dev-mvn/apache-maven-3.9.16/bin/mvn"; chmod 755 "$TMP/dev-mvn/apache-maven-3.9.16/bin/mvn"
+: >"$TMP/dev-mvn/apache-maven-3.9.16/lib/maven-core-3.9.16.jar"
+tar -czf "$TMP/maven-bin.tar.gz" -C "$TMP/dev-mvn" apache-maven-3.9.16
+fresh rocky; unset OFFLINE; : >"$CALLS"
+MAVEN_URL=https://example.com/apache-maven-3.9.16-bin.tar.gz FAKE_CURL_FAIL=1 expect "下载失败、源里也没有：说清两条路（先说明下载失败）" 1 "系统软件源里也装不上 Maven" maven
+check "说了下载失败、改用系统的源" /bin/bash -c 'printf "%s" "$1" | grep -q "下载失败（这台服务器能上网吗？），改用系统的软件源"' _ "$OUT"
+check "没留下半截文件、没装" /bin/bash -c '[ ! -e "$1/maven-download.tar.gz" ] && [ ! -e "$2/opt/maven" ]' _ "$ST" "$R"
+# 下载失败、但系统的源里有：照样装上
+fresh rocky; echo maven >"$FAKE/repo"
+MAVEN_URL=https://example.com/x.tar.gz FAKE_CURL_FAIL=1 expect "下载失败但源里有：改用系统的源装上" 0 "从系统的软件源安装 Maven" maven
+unset MAVEN_URL; : >"$R/etc/maven/settings.xml" 2>/dev/null || true
+MAVEN_URL=ftp://example.com/a.tar.gz expect "下载地址写法不对" 1 "要是 http(s)://" maven
+: >"$CALLS"
+MAVEN_URL=https://example.com/apache-maven-3.9.16-bin.tar.gz FAKE_CURL_TGZ="$TMP/maven-bin.tar.gz" expect "能上网：从填的地址下载" 0 "已把 Maven 解开到 /opt/maven/apache-maven-3.9.16" maven
+check "真的去下载了那个地址" /bin/bash -c 'grep -q "^curl -fsSL --connect-timeout 10 --max-time 900 -o .* https://example.com/apache-maven-3.9.16-bin.tar.gz$" "$1"' _ "$CALLS"
+check "MAVEN_HOME 写在 profile.d，mvn 放进 /usr/local/bin" /bin/bash -c 'grep -qx "export MAVEN_HOME=/opt/maven/apache-maven-3.9.16" "$1" && [ "$(readlink "$2")" = "/opt/maven/apache-maven-3.9.16/bin/mvn" ]' _ "$R/etc/profile.d/qimen-maven.sh" "$R/usr/local/bin/mvn"
+check "说了 Apache 2.0、可以免费商用" /bin/bash -c 'printf "%s" "$1" | grep -q "Apache License 2.0"' _ "$OUT"
+check "下载的临时文件删掉了" test ! -e "$ST/maven-download.tar.gz"
+# 已经装了、又没选新的包：不重装，只按参数改设置；原来的 settings.xml 留一份
+mkdir -p "$R/opt/maven/apache-maven-3.9.16/conf"; printf '<settings>原来的</settings>\n' >"$R/opt/maven/apache-maven-3.9.16/conf/settings.xml"
+: >"$CALLS"
+MAVEN_URL="" MAVEN_MIRROR_URL=https://maven.aliyun.com/repository/public MAVEN_LOCAL_REPO=/data/maven-repo expect "配仓库镜像和本地仓库目录" 0 "仓库镜像：https://maven.aliyun.com/repository/public" maven
+check "没有重新解包" /bin/bash -c '! grep -q "^curl " "$1"' _ "$CALLS"
+check "settings.xml：镜像、本地仓库、原来的留一份" /bin/bash -c 'grep -q "<url>https://maven.aliyun.com/repository/public</url>" "$1" && grep -q "<mirrorOf>central</mirrorOf>" "$1" && grep -q "<localRepository>/data/maven-repo</localRepository>" "$1" && [ "$(cat "$1.qimen-orig")" = "<settings>原来的</settings>" ]' _ "$R/opt/maven/apache-maven-3.9.16/conf/settings.xml"
+check "本地仓库目录建好了" test -d "$R/data/maven-repo"
+MAVEN_URL="" MAVEN_MIRROR_URL=http://nexus.lan:8081/repository/maven-public MAVEN_MIRROR_OF='*' expect "内网私服：镜像所有仓库" 0 "镜像 *" maven
+check "mirrorOf 是 *" grep -q "<mirrorOf>\\*</mirrorOf>" "$R/opt/maven/apache-maven-3.9.16/conf/settings.xml"
+MAVEN_URL="" MAVEN_MIRROR_URL="" MAVEN_LOCAL_REPO="" expect "两项都清空：settings.xml 放回原来的" 0 "已放回原来的" maven
+check "内容回到原来的" /bin/bash -c '[ "$(cat "$1")" = "<settings>原来的</settings>" ] && [ ! -e "$1.qimen-orig" ]' _ "$R/opt/maven/apache-maven-3.9.16/conf/settings.xml"
+MAVEN_MIRROR_URL='https://maven.example.com/x?a=<b' expect "镜像地址里有把 XML 弄坏的字符：拒绝" 1 "不能用的字符" maven
+MAVEN_LOCAL_REPO=repo expect "本地仓库目录不是绝对路径：拒绝" 1 "要是绝对路径" maven
+# 源码包（没有 bin/mvn 和 lib/maven-core）
+fresh rocky; rm -rf "$TMP/dev-src"; mkdir -p "$TMP/dev-src/apache-maven-3.9.16"; : >"$TMP/dev-src/apache-maven-3.9.16/pom.xml"
+tar -czf "$ST/upload/mvn-src.tar.gz" -C "$TMP/dev-src" apache-maven-3.9.16
+MAVEN_PKG=mvn-src.tar.gz expect "源码包：说清要带 -bin 的" 1 "带 -bin 的" maven
+MAVEN_PKG=nope.tar.gz expect "文件没传上来" 1 "找不到传上来的 Maven 安装包" maven
+cp "$TMP/maven-bin.tar.gz" "$ST/upload/apache-maven-3.9.16-bin.tar.gz"; : >"$CALLS"
+OFFLINE=true MAVEN_PKG=apache-maven-3.9.16-bin.tar.gz expect "不能上网：用选的安装包装" 0 "已把 Maven 解开到 /opt/maven/apache-maven-3.9.16" maven
+check "没有去下载" /bin/bash -c '! grep -q "^curl " "$1"' _ "$CALLS"
+
+# Python（假的 python3.x：只会报版本）
+for v in 3.6 3.11; do
+  printf '#!/bin/sh\necho "Python %s.0"\n' "$v" >"$BIN/python$v"; chmod 755 "$BIN/python$v"
+done
+fresh rocky; printf 'python3.11\npython3.11-pip\n' >"$FAKE/repo"
+PYTHON_VERSION=3.11 expect "Rocky 9：装 python3.11 和它的 pip" 0 "装好了：Python 3.11.0" python
+check "装了 python3.11 和 python3.11-pip" /bin/bash -c 'grep -qx python3.11 "$1" && grep -qx python3.11-pip "$1"' _ "$FAKE/pkgs"
+check "python / pip 放进 /usr/local/bin（系统自己的 python3 不动）" /bin/bash -c '[ "$(readlink "$1/python")" = "$2/python3.11" ] && grep -qx "exec $2/python3.11 -m pip \"\\\$@\"" "$1/pip" && [ -x "$1/pip" ] && [ ! -e "$1/python3" ]' _ "$R/usr/local/bin" "$BIN"
+check "说了可以免费商用" /bin/bash -c 'printf "%s" "$1" | grep -q "PSF 许可"' _ "$OUT"
+fresh rocky; printf 'python3.11\npython3.11-pip\n' >"$FAKE/repo"
+PYTHON_VERSION=3.11 PYTHON_LINK=false expect "不要快捷方式：只装" 0 "许可：CPython" python
+check "没有 python / pip" /bin/bash -c '[ ! -e "$1/python" ] && [ ! -e "$1/pip" ]' _ "$R/usr/local/bin"
+mkdir -p "$R/usr/local/bin"; echo 别人放的 >"$R/usr/local/bin/python"; echo 别人放的 >"$R/usr/local/bin/pip"
+PYTHON_VERSION=3.11 expect "/usr/local/bin 里已经有别人放的 python / pip：不盖" 0 "没有盖掉" python
+check "内容没动" /bin/bash -c '[ "$(cat "$1/python")" = 别人放的 ] && [ "$(cat "$1/pip")" = 别人放的 ]' _ "$R/usr/local/bin"
+fresh ubuntu; printf 'python3\npython3-pip\npython3-venv\n' >"$FAKE/repo"
+PYTHON_VERSION=system expect "Ubuntu：系统自带的 python3 + pip + venv" 0 "装好了：Python 3" python
+check "装了 python3、pip 和 venv" /bin/bash -c 'grep -qx python3 "$1" && grep -qx python3-pip "$1" && grep -qx python3-venv "$1"' _ "$FAKE/pkgs"
+fresh rocky; printf 'ID="centos"\nID_LIKE="rhel"\nVERSION_ID="8"\nPRETTY_NAME="CentOS Linux 8"\n' >"$R/etc/os-release"
+printf 'python36\npython3-pip\n' >"$FAKE/repo"
+PYTHON_VERSION=3.6 expect "CentOS 8：3.6 的包叫 python36" 0 "装好了：Python 3.6.0" python
+check "装了 python36、python3-pip" /bin/bash -c 'grep -qx python36 "$1" && grep -qx python3-pip "$1"' _ "$FAKE/pkgs"
+PYTHON_VERSION=3.11 expect "源里没有 3.11：说清" 1 "装不上 Python 3.11" python
+PYTHON_VERSION=2.7 expect "版本只能是列出来的那些" 1 "只能是 system" python
+PIP_INDEX_URL='https://x/simple/;rm' PYTHON_VERSION=3.6 expect "pip 镜像地址里有怪字符：拒绝" 1 "不能用的字符" python
+PIP_INDEX_URL=http://mirrors.aliyun.com/pypi/simple/ PYTHON_VERSION=3.6 expect "配 pip 镜像（http 自动加 trusted-host）" 0 "pip 镜像：http://mirrors.aliyun.com/pypi/simple/" python
+check "写在 /etc/pip.conf" /bin/bash -c 'grep -qx "index-url = http://mirrors.aliyun.com/pypi/simple/" "$1" && grep -qx "trusted-host = mirrors.aliyun.com" "$1"' _ "$R/etc/pip.conf"
+PYTHON_VERSION=3.6 expect "镜像清空：删掉 Qimen 写的那份" 0 "删掉了 Qimen 写的 /etc/pip.conf" python
+check "pip.conf 没了" test ! -e "$R/etc/pip.conf"
+printf '[global]\nindex-url = https://自己的/pypi\n' >"$R/etc/pip.conf"
+PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/ PYTHON_VERSION=3.6 expect "别人的 pip.conf：不盖" 0 "pip 镜像没有设" python
+check "内容没动" /bin/bash -c 'grep -q "自己的/pypi" "$1"' _ "$R/etc/pip.conf"
+PYTHON_VERSION=3.6 expect "别人的 pip.conf、这次没填镜像：也不删" 0 "许可：CPython" python
+check "还在" test -s "$R/etc/pip.conf"
+expect "检查环境里列出 Java / Maven / Python" 0 "== 开发环境 ==" check
+check "也列出各自的状态" /bin/bash -c 'printf "%s" "$1" | grep -q "Java：" && printf "%s" "$1" | grep -q "Maven：" && printf "%s" "$1" | grep -q "Python："' _ "$OUT"
+unset PYTHON_VERSION PYTHON_LINK PIP_INDEX_URL MAVEN_URL MAVEN_MIRROR_URL MAVEN_MIRROR_OF MAVEN_LOCAL_REPO JDK_VERSION JDK_PKG MAVEN_PKG
 
 echo
 if [ "$failn" -eq 0 ]; then

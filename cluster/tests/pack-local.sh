@@ -27,7 +27,7 @@ expect() {
 
 echo "== 有单机集群的包里，local.sh 内容相同 =="
 n=0
-for p in emqx kafka rocketmq rabbitmq; do
+for p in emqx kafka rocketmq rabbitmq minio; do
   [ -f "$PACKS/$p/remote/local.sh" ] || continue
   n=$((n + 1))
   cmp -s "$PACKS/clickhouse/remote/local.sh" "$PACKS/$p/remote/local.sh" && ok "$p 和 clickhouse 的一字不差" || bad "$p 的 local.sh 和 clickhouse 的不一样"
@@ -184,7 +184,7 @@ expect "集群名里有大写和点：项目名换成合规的" 0 "" with CLUSTE
 [ "$(y name)" = clickhouse-prod-ck-2 ] && ok "项目名是 clickhouse-prod-ck-2" || bad "项目名不对：$(y name)"
 
 echo "== 五个包生成的 compose 都是 local.sh 认得的写法 =="
-for p in clickhouse emqx kafka rocketmq rabbitmq; do
+for p in clickhouse emqx kafka rocketmq rabbitmq minio; do
   f="$PACKS/$p/remote/render.sh"
   [ "$(grep -c '^  network_mode: host$' "$f")" = 1 ] && ! grep -q '^networks:' "$f" && ! grep -q '^    depends_on:' "$f" && grep -q '^    container_name: ' "$f" \
     && ok "${p}：公共段里一行 network_mode: host，容器名各占一行，没有 networks / depends_on" || bad "$p 的 compose 写法 local.sh 处理不了"
@@ -271,6 +271,53 @@ if PATH="$PATH:/usr/sbin:/sbin" bash "$PACK/remote/apply-config.sh" --base-dir "
 else
   bad "apply-config.sh 没跑成：$(tail -2 "$TMP/apply.log")"
 fi
+
+echo "== Keeper 探测（probe/keeper-quorum.sh）：单节点报的是 standalone，也算就绪 =="
+# 一个假 Keeper：每来一个连接，按顺序回一个身份（写在 $TMP/kq-modes 里，一行一个；「down」= 不回话直接断开）
+KQB="$TMP/kq-bin"; mkdir -p "$KQB"
+printf '#!/bin/bash\nshift\nexec "$@"\n' >"$KQB/timeout"; chmod +x "$KQB/timeout"   # macOS 没有 timeout
+cat >"$TMP/kq-server.py" <<'EOF2'
+import socket, sys
+modes_file, port_file = sys.argv[1], sys.argv[2]
+s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", 0)); s.listen(8)
+open(port_file, "w").write(str(s.getsockname()[1]))
+while True:
+    c, _ = s.accept()
+    try:
+        lines = [l for l in open(modes_file).read().split("\n") if l]
+        mode = lines[0] if lines else "down"
+        open(modes_file, "w").write("\n".join(lines[1:]) + "\n")
+        c.recv(16)
+        if mode != "down":
+            c.sendall(("ClickHouse Keeper version: v25.8\nMode: %s\nNode count: 5\n" % mode).encode())
+    finally:
+        c.close()
+EOF2
+: >"$TMP/kq-modes"; rm -f "$TMP/kq-port"
+python3 "$TMP/kq-server.py" "$TMP/kq-modes" "$TMP/kq-port" & KQPID=$!
+trap 'kill "$KQPID" 2>/dev/null || true; rm -rf "$TMP"' EXIT   # 接着原来的清理（同一个信号只能挂一个 trap）
+for _ in 1 2 3 4 5 6 7 8 9 10; do [ -s "$TMP/kq-port" ] && break; sleep 0.3; done
+KQPORT=$(cat "$TMP/kq-port" 2>/dev/null || true)
+kq() { # $1 = 各台的身份（空格分隔，按节点清单的先后）  $2 = 期望的退出码  $3 = 期望的话  $4 = 说明
+  local modes=$1 want=$2 text=$3 what=$4 nodes="" out rc m
+  for m in $modes; do nodes="${nodes}127.0.0.1 22 ch,keeper"$'\n'; done
+  printf '%s\n' $modes >"$TMP/kq-modes"
+  out=$(PATH="$KQB:$PATH" KEEPER_PORT=$KQPORT QIMEN_NODES="$nodes" bash "$PACK/probe/keeper-quorum.sh" 2>&1 </dev/null); rc=$?
+  if [ "$rc" = "$want" ] && printf '%s' "$out" | grep -qF -- "$text"; then ok "$what"; else bad "${what}：退出码 ${rc}（期望 ${want}），输出：${out}"; fi
+}
+if [ -n "$KQPORT" ]; then
+  kq "standalone" 0 "Keeper 就绪：单节点（standalone）" "只有 1 台 Keeper、报 standalone：就绪（单节点部署就是这样）"
+  kq "leader follower follower" 0 "Keeper 就绪：1 leader + 2 follower" "3 台：1 个 leader + 2 个 follower：就绪"
+  kq "follower follower follower" 1 "leader 0 个" "3 台都是 follower（还没选出 leader）：没就绪"
+  kq "standalone standalone standalone" 1 "3 台是 standalone（没有加进集群" "3 台各自 standalone（没组成集群）：没就绪，不能当成好的"
+  kq "leader standalone follower" 1 "1 台是 standalone" "有一台没加进集群：没就绪"
+  kq "leader down follower" 1 "无响应" "有一台不回话：没就绪"
+  kq "down" 1 "所有 keeper 都没有响应" "唯一的一台不回话：没就绪"
+else
+  bad "假 Keeper 没起来，Keeper 探测没有测"
+fi
+kill "$KQPID" 2>/dev/null; wait "$KQPID" 2>/dev/null || true
 
 echo
 if [ "$failn" -eq 0 ]; then

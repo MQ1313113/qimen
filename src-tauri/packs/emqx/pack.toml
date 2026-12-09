@@ -110,7 +110,7 @@ group = "账号"
 type = "password"
 generate = "password:24"
 pattern = "[A-Za-z0-9_@#%+=.,-]{8,}"
-hint = "Dashboard 的 admin 初始密码（只在第一次启动时生效）；至少 8 位，只能含字母数字和 _@#%+=.,-"
+hint = "Dashboard 的 admin 初始密码（只在第一次启动时生效）；留空会自动生成。至少 8 位是 EMQX 自己的要求（不够它不认），这一项放宽不了，只能含字母数字和 _@#%+=.,-"
 
 [[param]]
 key = "ERLANG_COOKIE"
@@ -118,8 +118,8 @@ label = "节点间认证 Cookie"
 group = "账号"
 type = "password"
 generate = "alnum:32"
-pattern = "[A-Za-z0-9_@#%+=.,-]{16,}"
-hint = "集群内必须一致，至少 16 位。集群建好后不要改"
+pattern = "[A-Za-z0-9_@#%+=.,-]{6,}"
+hint = "集群内必须一致。留空会自动生成；自己填的话至少 6 位。集群建好后不要改"
 
 [[param]]
 key = "HAPROXY_STATS_PASSWORD"
@@ -127,8 +127,8 @@ label = "HAProxy 状态页密码"
 group = "账号"
 type = "password"
 generate = "password:24"
-pattern = "[A-Za-z0-9_@#%+=.,-]{8,}"
-hint = "至少 8 位，只能含字母数字和 _@#%+=.,-"
+pattern = "[A-Za-z0-9_@#%+=.,-]{6,}"
+hint = "留空会自动生成。自己填的话至少 6 位，只能含字母数字和 _@#%+=.,-"
 
 [[param]]
 key = "API_KEY"

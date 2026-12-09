@@ -368,9 +368,47 @@ pub struct Command {
     /// 执行前先看和同一台服务器上别的部署撞不撞（端口、目录……）；撞了要用户确认才继续。安装类的命令打开
     #[serde(default)]
     pub check_conflicts: bool,
+    /// 做完这条命令之后还有一步要用户做（分两步的事：换 IP → 确认、加 SSH 端口 → 关旧端口）：
+    /// 界面上常驻一条提醒，带着去做那一步的按钮，直到那一步做成（或用户收起）
+    #[serde(default)]
+    pub follow_up: Option<FollowUp>,
+    /// 这条命令是另一条命令的「下一步 / 反过来做」（确认新地址、关旧端口、卸载…）：界面上紧挨着那条命令、框在一起显示
+    #[serde(default)]
+    pub after: Option<String>,
+    /// 这条命令用到的全局参数：点命令时界面把它们摆出来（带着部署里保存的值），执行时存回部署。
+    /// 给「每条命令是一件独立的事」的包用——设置不用藏在「编辑部署」里
+    #[serde(default)]
+    pub uses: Vec<String>,
+    /// `uses` 里至少要填一项的那几个：都空着时这条命令无事可做，不执行（而不是跑一遍、显示成功）
+    #[serde(default)]
+    pub needs: Vec<String>,
+    /// 只在这几种部署方式下有这条命令（不写 = 都有）。同一个包里不同的部署方式是两套做法时用
+    /// （MySQL 的单节点是 Docker 里的一个实例，没有「切换主节点」这些集群的命令）
+    #[serde(default)]
+    pub layouts: Vec<String>,
     /// 这条命令自己的参数（如升级的镜像）
     #[serde(default, rename(deserialize = "param"))]
     pub params: Vec<Param>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct FollowUp {
+    /// 接下来要做的那条命令的 id
+    /// （可以不写：只是提醒用户去做一件 Qimen 之外的事，比如改连接设置）
+    #[serde(default)]
+    pub command: Option<String>,
+    /// 提醒的话
+    pub text: String,
+    /// 要在多少秒之内做（服务器那边到点会自动撤销时写上；界面上倒计时）
+    #[serde(default)]
+    pub within: Option<u64>,
+    /// 超过时限之后提醒换成这句话
+    #[serde(default)]
+    pub expired: Option<String>,
+    /// 只有这次执行的输出里出现了这段文字才提醒（同一条命令有时要下一步、有时不要：地址没变的固定 IP 自己就确认了）
+    #[serde(default)]
+    pub if_output: Option<String>,
 }
 
 fn d3() -> u64 {
@@ -701,6 +739,17 @@ impl Pack {
         self.params.iter().chain(self.commands.iter().flat_map(|c| &c.params)).filter(|p| p.kind == ParamKind::Password).map(|p| p.key.as_str()).collect()
     }
 
+    /// 这个包认得的每一个参数（全局的和各命令自己的），按名字找
+    pub fn any_param(&self, key: &str) -> Option<&Param> {
+        self.params.iter().chain(self.commands.iter().flat_map(|c| &c.params)).find(|p| p.key == key)
+    }
+
+    /// 去掉这个包不认识的参数。包改过之后老部署里会留着已经删掉 / 挪到命令上的参数名，
+    /// 存的时候顺手丢掉，不然每存一次都报「没有这个参数」
+    pub fn prune_params(&self, params: &mut BTreeMap<String, String>) {
+        params.retain(|k, _| self.any_param(k).is_some());
+    }
+
     /// 「文件」类型参数的名字（全局的和各命令自己的）
     pub fn file_keys(&self) -> HashSet<&str> {
         self.params.iter().chain(self.commands.iter().flat_map(|c| &c.params)).filter(|p| p.kind == ParamKind::File).map(|p| p.key.as_str()).collect()
@@ -942,9 +991,53 @@ impl Pack {
                     }
                 }
             }
+            if !c.layouts.iter().all(|l| matches!(l.as_str(), "single" | "local" | LAYOUT_CLUSTER)) {
+                errs.push(format!("{at}：layouts 里只能写 single / local / cluster"));
+            }
             // 命令自己的参数不能和全局参数重名；不同命令之间可以重名
             let mut k = global_keys.clone();
             check_params(&c.params, &mut k, &format!("{at} 的"), &mut errs);
+            // 做完之后的提醒：要指到一条存在的、别的命令上
+            if let Some(f) = &c.follow_up {
+                match f.command.as_deref() {
+                    Some(next) if next == c.id => errs.push(format!("{at}：followUp 不能指向自己")),
+                    Some(next) if self.command(next).is_none() => errs.push(format!("{at}：followUp 指的命令 {next} 没有定义")),
+                    _ => {}
+                }
+                if f.text.trim().is_empty() {
+                    errs.push(format!("{at}：followUp 要写 text（提醒用户接下来做什么）"));
+                }
+                if f.within == Some(0) {
+                    errs.push(format!("{at}：followUp 的 within 要大于 0（不限时就别写）"));
+                }
+                if f.expired.is_some() && f.within.is_none() {
+                    errs.push(format!("{at}：followUp 写了 expired 就要写 within（多少秒算过期）"));
+                }
+            }
+            // 紧挨着哪条命令显示：那条要存在、在同一组里、自己不能再挂在别人后面（只有一层）
+            if let Some(a) = &c.after {
+                match self.command(a) {
+                    _ if a == &c.id => errs.push(format!("{at}：after 不能指向自己")),
+                    None => errs.push(format!("{at}：after 指的命令 {a} 没有定义")),
+                    Some(p) if p.after.is_some() => errs.push(format!("{at}：after 指的命令 {a} 自己也写了 after，只能挂一层")),
+                    Some(p) if p.group != c.group => errs.push(format!("{at}：要和 after 指的命令 {a} 在同一个 group 里")),
+                    Some(_) => {}
+                }
+            }
+            if c.follow_up.as_ref().is_some_and(|f| f.if_output.as_deref().is_some_and(|t| t.trim().is_empty())) {
+                errs.push(format!("{at}：followUp 的 ifOutput 不能是空的"));
+            }
+            // 点命令时摆出来的全局参数
+            for k in &c.uses {
+                match self.params.iter().find(|p| &p.key == k) {
+                    None => errs.push(format!("{at}：uses 里的 {k} 不是全局参数")),
+                    Some(p) if p.kind == ParamKind::Password => errs.push(format!("{at}：uses 里不能放密码类型的参数 {k}")),
+                    Some(_) => {}
+                }
+            }
+            for k in c.needs.iter().filter(|k| !c.uses.contains(k)) {
+                errs.push(format!("{at}：needs 里的 {k} 要先写进 uses"));
+            }
             // 选项到服务器上去问的参数
             for p in c.params.iter().filter(|p| p.options_from.is_some()) {
                 let sid = p.options_from.as_deref().unwrap_or_default();
@@ -1077,6 +1170,16 @@ impl Pack {
         errs
     }
 
+    /// 这条命令「至少要填一项」的设置是不是都空着：是的话返回给用户看的话
+    pub fn unmet_needs(&self, command: &str, params: &[(String, String)]) -> Option<String> {
+        let c = self.command(command)?;
+        if c.needs.is_empty() || c.needs.iter().any(|k| params.iter().any(|(pk, v)| pk == k && !v.is_empty())) {
+            return None;
+        }
+        let labels: Vec<String> = c.needs.iter().map(|k| format!("「{}」", self.params.iter().find(|p| &p.key == k).map_or(k.as_str(), |p| p.label.as_str()))).collect();
+        Some(format!("「{}」还没有填设置：{}{}。没有执行", c.label, labels.join("、"), if labels.len() > 1 { "至少要填一项" } else { "不能为空" }))
+    }
+
     /// 把用户填的值整理成最终的参数表（补默认值、逐个校验）。`command` 给出时连同它自己的参数一起。
     /// 出错时返回全部问题。标了 `generate` 又没填的参数**不在这里生成**（生成一次后要存起来，由上层负责）
     #[cfg(test)]
@@ -1095,7 +1198,11 @@ impl Pack {
                 continue;
             }
             let given = input.get(&p.key).filter(|v| !v.is_empty());
+            // 点命令时填的设置（某条命令的 uses 里的）被用户明确清空了：就是空，不悄悄换回默认值
+            // （否则「常用工具」这类带默认值的设置永远清不掉）。别的参数照旧：空 = 用默认值
+            let cleared = given.is_none() && input.contains_key(&p.key) && !p.required && self.commands.iter().any(|c| c.uses.contains(&p.key));
             let v = match (given, &p.default) {
+                _ if cleared => String::new(),
                 (Some(v), _) => v.clone(),
                 (None, Some(d)) => d.clone(),
                 (None, None) if p.required || p.generate.is_some() => {
@@ -1111,10 +1218,7 @@ impl Pack {
             }
             out.push((p.key.clone(), v));
         }
-        let known: HashSet<&str> = self.params.iter().chain(own).map(|p| p.key.as_str()).collect();
-        for k in input.keys().filter(|k| !known.contains(k.as_str())) {
-            errs.push(format!("这个包没有参数 {k}"));
-        }
+        // 不认识的键不报错：可能是别的命令自己的参数，也可能是包改过之后老部署里留下的（存的时候会被丢掉）
         if errs.is_empty() { Ok(out) } else { Err(errs) }
     }
 }
@@ -1356,13 +1460,21 @@ required = true
         assert_eq!(ok, [("BASE_DIR", "/opt/demo"), ("ADMIN_PASSWORD", "s3cret-pass"), ("HTTP_PORT", "8123"), ("TIER", "small")].map(|(k, v)| (k.to_string(), v.to_string())));
 
         let errs = pack.resolve_params(Some("upgrade"), &input(&[("BASE_DIR", "relative"), ("HTTP_PORT", "0"), ("TIER", "x"), ("NOPE", "1")])).unwrap_err();
-        for want in ["「部署目录」必须是绝对路径", "「管理员密码」不能为空", "「端口」必须在 1～65535 之间", "「规格」只能是", "「新镜像」不能为空", "没有参数 NOPE"] {
+        for want in ["「部署目录」必须是绝对路径", "「管理员密码」不能为空", "「端口」必须在 1～65535 之间", "「规格」只能是", "「新镜像」不能为空"] {
             assert!(errs.iter().any(|e| e.contains(want)), "{errs:?} 应包含 {want}");
         }
+        // 保存时去掉包不认识的参数（包改过之后老部署里留下的），命令自己的参数留着
+        let mut saved: BTreeMap<String, String> = input(&[("BASE_DIR", "/opt/x"), ("IMAGE", "ch:25.8"), ("OLD_KEY", "1")]);
+        pack.prune_params(&mut saved);
+        assert_eq!(saved.keys().cloned().collect::<Vec<_>>(), vec!["BASE_DIR".to_string(), "IMAGE".to_string()]);
+        // 不认识的参数（包改过之后老部署里留下的、别的命令自己的）不报错，也不带出来
+        assert!(!errs.iter().any(|e| e.contains("NOPE")), "{errs:?}");
+        assert!(pack.resolve_params(Some("install"), &input(&[("ADMIN_PASSWORD", "x"), ("NOPE", "1")])).unwrap().iter().all(|(k, _)| k != "NOPE"));
         // 命令自己的参数只在那条命令里有
         let with = pack.resolve_params(Some("upgrade"), &input(&[("ADMIN_PASSWORD", "x"), ("IMAGE", "ch:25.8")])).unwrap();
         assert!(with.contains(&("IMAGE".to_string(), "ch:25.8".to_string())));
-        assert!(pack.resolve_params(Some("install"), &input(&[("ADMIN_PASSWORD", "x"), ("IMAGE", "ch:25.8")])).is_err());
+        // 另一条命令的参数在这条命令上也是「不认识的」：忽略（部署里存着所有命令的设置，执行时会一起送过来）
+        assert!(pack.resolve_params(Some("install"), &input(&[("ADMIN_PASSWORD", "x"), ("IMAGE", "ch:25.8")])).unwrap().iter().all(|(k, _)| k != "IMAGE"));
     }
 
     /// 仓库里自带的 ClickHouse 包必须能通过全部校验（改包时这条测试守着）
@@ -1532,6 +1644,13 @@ steps = ["list"]
 id = "pick"
 label = "要挑一个的"
 steps = ["do"]
+uses = ["G"]
+needs = ["G"]
+[command.followUp]
+command = "plain"
+within = 300
+text = "接下来点「不用填参数的」"
+expired = "来不及了"
 [[command.param]]
 key = "WHICH"
 label = "哪一个"
@@ -1557,6 +1676,28 @@ default = ["plain"]
         assert_eq!(json["plans"][0]["commands"][0], "plain");
         assert_eq!(json["commands"][1]["params"][0]["optionsFrom"], "list");
         assert_eq!(json["commands"][0]["group"], "第一组");
+        assert_eq!(json["commands"][1]["followUp"], serde_json::json!({ "command": "plain", "text": "接下来点「不用填参数的」", "within": 300, "expired": "来不及了", "ifOutput": null }));
+        assert!(json["commands"][0]["followUp"].is_null());
+        assert_eq!((json["commands"][1]["uses"].clone(), json["commands"][1]["needs"].clone()), (serde_json::json!(["G"]), serde_json::json!(["G"])));
+        // 至少要填一项的设置都空着：说出是哪条命令、缺什么；填了、或者这条命令没有这种要求，就没事
+        let msg = pack.unmet_needs("pick", &[("G".into(), String::new())]).unwrap();
+        assert!(msg.contains("「要挑一个的」还没有填设置") && msg.contains("不能为空"), "{msg}");
+        assert_eq!(pack.unmet_needs("pick", &[("G".into(), "c1".into())]), None);
+        assert_eq!(pack.unmet_needs("plain", &[]), None);
+        // 别的命令自己的参数、包改过之后留下的旧参数：不报错，也不带出来
+        let got = pack.resolve_params(None, &BTreeMap::from([("GHOST".to_string(), "x".to_string())])).unwrap();
+        assert!(got.iter().all(|(k, _)| k != "GHOST"));
+        // 明确清空的可选参数就是空；没提到的才用默认值
+        let with_default = load(&base.replace("key = \"G\"\nlabel = \"全局\"\ntype = \"string\"", "key = \"G\"\nlabel = \"全局\"\ntype = \"string\"\ndefault = \"dflt\"")).unwrap();
+        let g = |input: &[(&str, &str)]| {
+            let input: BTreeMap<String, String> = input.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            with_default.resolve_params(None, &input).unwrap().into_iter().find(|(k, _)| k == "G").unwrap().1
+        };
+        assert_eq!((g(&[]), g(&[("G", "")]), g(&[("G", "x")])), ("dflt".to_string(), String::new(), "x".to_string()));
+        // 只对点命令时填的设置这样；别的参数清空了还是用默认值（集群包的参数没有「清空」这回事）
+        let plain = load(&base.replace("key = \"G\"\nlabel = \"全局\"\ntype = \"string\"", "key = \"G\"\nlabel = \"全局\"\ntype = \"string\"\n\n[[param]]\nkey = \"H\"\nlabel = \"别的\"\ntype = \"string\"\ndefault = \"dflt\"")).unwrap();
+        let input: BTreeMap<String, String> = [("H".to_string(), String::new())].into();
+        assert_eq!(plain.resolve_params(None, &input).unwrap().into_iter().find(|(k, _)| k == "H").unwrap().1, "dflt");
 
         for (from, to, want) in [
             ("optionsFrom = \"list\"", "optionsFrom = \"nope\"", "optionsFrom 指的步骤 nope 没有定义"),
@@ -1570,12 +1711,49 @@ default = ["plain"]
             ("commands = [\"plain\"]", "commands = []", "commands 不能为空"),
             ("default = [\"plain\"]", "default = [\"pick\"]", "default 里的 pick 不在 commands 里"),
             ("id = \"all\"", "id = \"All\"", "id 只能用小写字母"),
+            ("command = \"plain\"\nwithin", "command = \"ghost\"\nwithin", "followUp 指的命令 ghost 没有定义"),
+            ("command = \"plain\"\nwithin", "command = \"pick\"\nwithin", "followUp 不能指向自己"),
+            ("within = 300", "within = 0", "within 要大于 0"),
+            ("within = 300", "within = 300\nifOutput = \" \"", "ifOutput 不能是空的"),
+            ("steps = [\"do\"]", "steps = [\"do\"]\nafter = \"ghost\"", "after 指的命令 ghost 没有定义"),
+            ("steps = [\"do\"]", "steps = [\"do\"]\nafter = \"pick\"", "after 不能指向自己"),
+            ("steps = [\"do\"]", "steps = [\"do\"]\nafter = \"plain\"", "要和 after 指的命令 plain 在同一个 group 里"),
+            ("uses = [\"G\"]", "uses = [\"GHOST\"]", "uses 里的 GHOST 不是全局参数"),
+            ("uses = [\"G\"]", "uses = []", "needs 里的 G 要先写进 uses"),
+            ("within = 300\n", "", "写了 expired 就要写 within"),
+            ("text = \"接下来点「不用填参数的」\"", "text = \" \"", "followUp 要写 text"),
         ] {
             let bad = base.replacen(from, to, 1);
             assert_ne!(bad, base, "{from}");
             let e = load(&bad).unwrap_err().to_string();
             assert!(e.contains(want), "把「{from}」改成「{to}」应该报「{want}」，实际：{e}");
         }
+    }
+
+    /// 命令可以只在某几种部署方式下有（MySQL：单节点是 Docker 里的一个实例，没有切主这些；集群没有「重启」）
+    #[test]
+    fn commands_can_be_limited_to_some_layouts() {
+        let pack = Pack::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("packs/mysql")).unwrap();
+        assert_eq!(pack.command("restart").unwrap().layouts, ["single"]);
+        assert_eq!(pack.command("switchover").unwrap().layouts, ["local", "cluster"]);
+        assert!(pack.command("install").unwrap().layouts.is_empty(), "安装三种方式都有，靠步骤上的 layouts 分开做法");
+        // 单节点下：集群那一套的步骤一步都不做，Docker 的步骤只在单节点下做
+        for s in &pack.steps {
+            if s.id.starts_with("d-") {
+                assert!(s.script.as_deref().is_none_or(|x| x.ends_with("docker.sh")), "{}", s.id);
+                assert_eq!(s.layouts, ["single"], "{}", s.id);
+            } else if s.id != "uninstall-legacy" {
+                assert_eq!(s.layouts, ["local", "cluster"], "{}", s.id);
+            }
+        }
+        // 写错了部署方式的名字要报出来
+        let text = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("packs/mysql/pack.toml")).unwrap();
+        let bad = text.replacen("id = \"restart\"\nlabel = \"重启\"\nlayouts = [\"single\"]", "id = \"restart\"\nlabel = \"重启\"\nlayouts = [\"singel\"]", 1);
+        assert_ne!(bad, text);
+        let mut broken: Pack = toml::from_str(&bad).unwrap();
+        broken.dir = pack.dir.clone();
+        let errs = broken.problems();
+        assert!(errs.iter().any(|e| e.contains("layouts 里只能写 single / local / cluster")), "{errs:?}");
     }
 
     #[test]
@@ -1734,6 +1912,7 @@ label = "多机集群"
                         "TARGET" => "10.0.0.11:3306",
                         "DISK_DEVICE" => "/dev/sdb1",
                         "DISK_MOUNT_POINT" => "/data",
+                        "OFFLINE_PKGS" => "/tmp/pkgs.tar.gz",
                         "SSH_PUBKEY" => "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIexample me@laptop",
                         _ => "emqx/emqx:5.8.9",
                     };
@@ -1750,7 +1929,7 @@ label = "多机集群"
             ids.push(pack.meta.id.clone());
         }
         ids.sort();
-        assert_eq!(ids, ["clickhouse", "emqx", "kafka", "mysql", "rabbitmq", "redis", "rocketmq", "server"]);
+        assert_eq!(ids, ["clickhouse", "emqx", "kafka", "minio", "mysql", "rabbitmq", "redis", "rocketmq", "server"]);
     }
 
     /// EMQX 包：节点清单的规则

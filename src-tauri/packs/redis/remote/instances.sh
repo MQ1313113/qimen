@@ -581,7 +581,7 @@ if [ "$mode" = up ] && ! docker image inspect "$REDIS_IMAGE" >/dev/null 2>&1; th
     docker image inspect "$REDIS_IMAGE" >/dev/null 2>&1 || die "离线镜像包里没有镜像 ${REDIS_IMAGE}：包里的镜像名要和「Redis 镜像」参数一致"
   else
     echo "拉取镜像 $REDIS_IMAGE ..."
-    docker pull -q "$REDIS_IMAGE"
+    docker pull -q "$REDIS_IMAGE" || die "拉取镜像 ${REDIS_IMAGE} 失败（上面是 Docker 的原话）。这台服务器连不上镜像仓库的话，有两个办法：① 到「服务器准备」里点「安装 Docker」，在「镜像加速地址」里填一个这台服务器连得上的加速站，再回来点「安装」；② 在能上网的机器上把这个镜像导出成一个文件（docker pull ${REDIS_IMAGE} && docker save -o redis.tar ${REDIS_IMAGE}），在这套部署的「离线镜像包」里选上它"
   fi
 fi
 
@@ -614,7 +614,14 @@ for p in $ports; do
 
   mem_opts=""
   if [ "$lim" -gt 0 ]; then mem_opts="--memory ${lim}m --memory-swap ${lim}m"; fi
-  state=$(docker inspect -f '{{.State.Running}}' "$name" 2>/dev/null || echo absent)
+  # 容器在不在看退出码，不看输出：新版 Docker（用户的 29.x）查不到容器时会往标准输出打一个空行，
+  # 原来的写法 $(… || echo absent) 拿到的是「空行 + absent」，下面哪一支都对不上——结果是悄悄什么都没建，
+  # 等了 30 秒才报「未能就绪 / No such container」（2026-12-08 用户真机上踩到）
+  if out=$(docker inspect -f '{{.State.Running}}' "$name" 2>/dev/null); then
+    state=$(printf '%s' "$out" | tr -d '[:space:]')
+  else
+    state=absent
+  fi
   case $state in
     true)
       if [ "$changed" = yes ]; then echo "$p: 运行中，配置已更新，执行「滚动重启」生效"; else echo "$p: 运行中"; fi ;;
@@ -628,8 +635,11 @@ for p in $ports; do
         -e TZ="$TZ_NAME" \
         --label redis-cluster="$CLUSTER_NAME" --label redis-port="$p" \
         -v "$d/conf:/usr/local/etc/redis:ro" -v "$d/data:/data" \
-        "$REDIS_IMAGE" redis-server /usr/local/etc/redis/redis.conf >/dev/null
+        "$REDIS_IMAGE" redis-server /usr/local/etc/redis/redis.conf >/dev/null \
+        || die "${p}: 容器 ${name} 没能创建（上面是 Docker 的原话）"
+      docker inspect "$name" >/dev/null 2>&1 || die "${p}: docker run 没有报错，但容器 ${name} 不存在"
       echo "$p: 已创建并启动（maxmemory ${mm}MB，容器内存上限 ${lim}MB）" ;;
+    *) die "${p}: 看不懂容器 ${name} 现在的状态（docker inspect 返回「${state}」），没有动" ;;
   esac
 done
 
@@ -638,6 +648,10 @@ if [ "$mode" = conf ]; then exit 0; fi
 for p in $ports; do
   LOCAL_PORT=$p
   if ! wait_ping "$h" "$p" 30; then
+    if ! docker inspect "$(cname "$p")" >/dev/null 2>&1; then
+      echo "${p}: 容器 $(cname "$p") 不存在（没有创建出来），所以连不上"
+      exit 1
+    fi
     echo "$p 未能在 30 秒内就绪，最近日志："
     docker logs --tail 30 "$(cname "$p")" 2>&1 || true
     exit 1

@@ -227,6 +227,19 @@ EOF
   } >"$out/rocketmq/broker.conf"
 }
 
+# Proxy 的 gRPC 端口一定要有一张证书才起得来（它同一个端口上明文和 TLS 都收）：
+#   没开 TLS：用 Proxy 自己在内存里现签的那张（tlsTestModeEnable=true，也是 RocketMQ 自己的默认值）；
+#   开了 TLS：指到我们放进去的证书和私钥。
+# 原来固定写 false 又没给证书，Proxy 去找自带路径下的 conf/tls/rocketmq.key，找不到就退出、反复重启
+# （2026-12-09 真机上：grpc tls set failed: …/conf/tls/rocketmq.key）
+proxy_grpc_tls() {
+  if [ "$TLS_ENABLE" = 1 ]; then
+    printf '  "tlsTestModeEnable": false,\n  "tlsKeyPath": "%s/tls/node.key",\n  "tlsCertPath": "%s/tls/node.crt",' "$RMQ_CONF_IN" "$RMQ_CONF_IN"
+  else
+    printf '  "tlsTestModeEnable": true,'
+  fi
+}
+
 render_proxy() {
   local out=$1   # $2 = 主机，用作 proxyName
   {
@@ -237,7 +250,7 @@ render_proxy() {
   "proxyMode": "cluster",
   "grpcServerPort": $GRPC_PORT,
   "remotingListenPort": $PROXY_REMOTING_PORT,
-  "tlsTestModeEnable": false,
+$(proxy_grpc_tls)
   "grpcBossLoopNum": 1,
   "grpcWorkerLoopNum": $(clamp "$CORES" 4 32),
   "grpcThreadPoolNums": $(clamp $((CORES * 4)) 16 128),
@@ -250,6 +263,7 @@ render_proxy() {
   "authorizationEnabled": true,
   "authorizationProvider": "org.apache.rocketmq.auth.authorization.provider.DefaultAuthorizationProvider",
   "authorizationMetadataProvider": "org.apache.rocketmq.proxy.auth.ProxyAuthorizationMetadataProvider",
+  "enableAclRpcHookForClusterMode": true,
   "innerClientAuthenticationCredentials": "{\"accessKey\":\"$ADMIN_USER\",\"secretKey\":\"$ADMIN_PASSWORD\"}",
 EOF
     if [ "$METRICS_ENABLE" = 1 ]; then

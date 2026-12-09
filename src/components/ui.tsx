@@ -1,7 +1,7 @@
 // 通用界面组件：对话框、表单控件、按钮、类型图标。
 import * as Dialog from "@radix-ui/react-dialog";
 import { X } from "lucide-react";
-import { useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 
 import type { ConnectionKind } from "../lib/ipc";
 import { KINDS } from "../lib/kinds";
@@ -125,7 +125,7 @@ export function FileInput(props: {
 export function Select<T extends string>(props: {
   value: T;
   onChange: (v: T) => void;
-  options: readonly { value: T; label: string }[];
+  options: readonly { value: T; label: string; disabled?: boolean }[];
   disabled?: boolean;
 }) {
   return (
@@ -136,7 +136,7 @@ export function Select<T extends string>(props: {
       onChange={(e) => props.onChange(e.target.value as T)}
     >
       {props.options.map((o) => (
-        <option key={o.value} value={o.value}>
+        <option key={o.value} value={o.value} disabled={o.disabled}>
           {o.label}
         </option>
       ))}
@@ -164,6 +164,19 @@ export function KindIcon({ kind, size = 16 }: { kind: ConnectionKind; size?: num
     >
       {m.badge}
     </span>
+  );
+}
+
+/** 表单顶部的报错。一出现就把自己滚进视野：表单很长时用户多半在下面点的「保存」，不滚回来看不到 */
+export function FormError({ children, className }: { children: ReactNode; className?: string }) {
+  const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    ref.current?.scrollIntoView({ block: "start", behavior: "auto" });
+  }, [children]);
+  return (
+    <div ref={ref} className={`rounded bg-red-500/10 px-2 py-1.5 whitespace-pre-wrap text-danger ${className ?? "mb-3"}`} role="alert">
+      {children}
+    </div>
   );
 }
 

@@ -1,5 +1,10 @@
 # MySQL InnoDB Cluster（Qimen 部署包）
 
+> **单节点现在是 Docker 里的一个 MySQL 实例**（`remote/docker.sh`）：没有组复制、没有 Router，应用直接连「服务器地址:端口」。
+> 数据、配置都在 `<数据目录>/docker-<端口>/` 下，容器名 `mysql-<端口>`。服务器拉不到镜像时在「离线镜像包」里选
+> `docker save mysql:8.4 -o mysql.tar` 导出的文件。以前用安装包装过单节点的服务器，先点「卸载旧的安装包版」再点「安装」。
+> 下面说的安装包 + systemd 的做法只用于单机集群和多机集群。单节点这一套还没有在真实的 Docker 上跑过。
+
 从 `cluster/mysql-cluster/`（`./deploy.sh`，bash 版）迁移而来。
 
 - **InnoDB Cluster**：组复制单主，主节点故障自动选主；由 MySQL Shell 管理

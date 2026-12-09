@@ -7,12 +7,14 @@
 #   repo             把软件源换成国内镜像（先备份；换完当场验证，用不了就改回去）
 #   tools            安装常用工具（nano、htop……）
 #   docker           安装 Docker（已有就不动）
+#   jdk / maven / python  安装 JDK（OpenJDK）/ Maven / Python，都是可以免费商用的
 #   nginx            安装 Nginx；参数里选了配置文件就放进 conf.d（先 nginx -t，不通过就改回去）
 #   fw-open          防火墙在运行时放行端口；没在运行就什么都不做
 #   fw-enable        打开防火墙（先放行 SSH 端口和参数里的端口，再打开）
 #   ssh-port-add     让 SSH 多听一个新端口（旧端口不关）
 #   ssh-port-drop    关掉旧 SSH 端口（只有 Qimen 已经是从新端口连进来的才肯做）
 #   passwd           改一个用户的登录密码
+#   ip-pin / ip-wait 固定 IP 的两个零件（清单里不直接用，离线测试用）：只固定现在的地址不确认 / 等新设置生效并核对
 #   ip-static        把网卡改成固定 IP（5 分钟内没「确认」就自动改回去）
 #   ip-confirm       确认新地址可用（取消自动改回）
 #   hostname         改主机名
@@ -23,6 +25,7 @@
 #   root-login       开启 / 关闭 root 登录（密钥方式、密码方式、关闭）
 #   offline-repo     配置离线软件源（挂上系统安装光盘 ISO 当软件源）
 #   offline-pkgs     安装离线软件包（一个装着 rpm / deb 的压缩包）
+#   offline-repo-off 撤掉离线软件源
 #   disk-list        查看磁盘、分区、挂载情况（只读）
 #   disk-mount       挂载数据盘（临时 / 永久；空盘可以先格式化）
 #   disk-choices     列出现在能挂载的设备（只读，给界面的下拉框用）
@@ -87,7 +90,8 @@ pkg_mgr() {
 # ---- 这台服务器不能上网（参数 OFFLINE）----
 # 勾上之后，装软件只用 Qimen 配的离线软件源（系统安装光盘，见 do_offline_repo），别的源一律不碰：
 # 连不上的在线源会让 yum / dnf / apt 卡半天再整个报错。
-is_offline() { case "${OFFLINE:-false}" in yes | y | true | 1) return 0 ;; esac; return 1; }
+# 两种情况算「不能上网」：参数里勾了；或者这台服务器上已经配了离线软件源（配了就用它，不用用户再去勾一次）
+is_offline() { case "${OFFLINE:-false}" in yes | y | true | 1) return 0 ;; esac; iso_repo_ready; }
 ISO_MOUNT=/mnt/qimen-iso
 ISO_REPO_RPM=$R/etc/yum.repos.d/qimen-iso.repo
 ISO_REPO_APT=$R/etc/apt/sources.list.d/qimen-iso.list
@@ -108,7 +112,7 @@ pkg_install() {
 # 刷新索引失败时给用户看的话：在线和离线该怎么办不一样
 pkg_why() {
   if ! is_offline; then
-    echo "软件源用不了（刷新索引失败）。这台服务器能上网吗？国内的服务器可以先点「配置软件源」；不能上网的话，在参数里勾上「这台服务器不能上网」，再点「配置离线软件源」"
+    echo "软件源用不了（刷新索引失败）。这台服务器能上网吗？能上网的国内服务器可以先点「配置软件源」换成国内镜像；不能上网的话，点「配置离线软件源」（用系统安装光盘），配好之后装软件就只用它"
   elif iso_repo_ready; then
     echo "离线软件源用不了（刷新索引失败）。系统光盘还挂着吗？重新点一次「配置离线软件源」"
   else
@@ -276,6 +280,8 @@ EOF
 # daemon.json 只在不存在（或为空）时写入；已存在则保持不变（可能由用户或同机其他集群工具维护）。
 # 内容 = 镜像加速 + live-restore，再加上参数里填的：数据目录、日志轮转、地址池、iptables 开关。
 DAEMON_JSON=$R/etc/docker/daemon.json
+# 标记「这份 daemon.json 是服务器准备写的」：有它才敢跟着参数改这个文件
+DAEMON_MARK=$R/etc/docker/.qimen-server-managed
 # 把参数整理成 daemon.json 里的几项；写法不对当场报错
 dj_add() { parts="$parts${parts:+, }$1"; }
 # Docker Swarm 的节点不能开 live-restore（开了 dockerd 起不来）
@@ -341,17 +347,37 @@ daemon_needs_restart() {
     || [ -n "${DOCKER_ADDRESS_POOLS:-}" ] || [ "${DOCKER_IPTABLES:-keep}" != keep ]
 }
 write_daemon_json() {
-  local parts
+  local parts new old_root new_root
   daemon_json_changed=0
   parts=$(daemon_json_parts) || exit 1
   # 参数里一项 Docker 选项都没填：不写（不平白给一台好好的机器添一份 daemon.json）
   if [ -z "${REGISTRY_MIRROR:-}" ] && ! daemon_needs_restart; then return 0; fi
+  new=$(printf '{\n  %s\n}' "$parts")
   if [ -s "$DAEMON_JSON" ]; then
-    echo "提示: $DAEMON_JSON 已存在（可能是别的工具写的），没有改动；参数里的 Docker 选项这次没有写进去"
+    if [ "$(cat "$DAEMON_JSON")" = "$new" ]; then return 0; fi
+    # 这份是不是「服务器准备」自己写的：是的话可以跟着参数改（比如后来才想起来填镜像加速地址）；
+    # 别人写的（或者手工改过、没有标记的）不动，把要加的内容说出来让用户自己合进去
+    if [ ! -e "$DAEMON_MARK" ]; then
+      echo "提示: $DAEMON_JSON 已存在（不是 Qimen 的「服务器准备」写的），没有改动；参数里的 Docker 选项这次没有写进去。要用的话请把下面这些手工合并进去，再执行 systemctl restart docker："
+      printf '%s\n' "$new"
+      return 0
+    fi
+    # 数据目录不跟着改：换了目录，原来的镜像和容器就「看不见」了
+    old_root=$(sed -n 's/.*"data-root": *"\([^"]*\)".*/\1/p' "$DAEMON_JSON" | head -n 1)
+    new_root=$(printf '%s\n' "$new" | sed -n 's/.*"data-root": *"\([^"]*\)".*/\1/p' | head -n 1)
+    if [ "$old_root" != "$new_root" ]; then
+      echo "!! $DAEMON_JSON 里的数据目录是「${old_root:-默认}」，参数里是「${new_root:-默认}」：已经装好的 Docker 不替你换数据目录（换了之后原来的镜像和容器会看不见）。别的选项也没有改；要换数据目录请自己迁移数据后手工改"
+      return 0
+    fi
+    cp -p "$DAEMON_JSON" "$DAEMON_JSON.qimen-prev"
+    printf '%s\n' "$new" >"$DAEMON_JSON"
+    daemon_json_changed=1
+    echo "已更新 ${DAEMON_JSON}（原来的留在 daemon.json.qimen-prev）"
     return 0
   fi
   mkdir -p "$(dirname "$DAEMON_JSON")"
-  printf '{\n  %s\n}\n' "$parts" >"$DAEMON_JSON"
+  printf '%s\n' "$new" >"$DAEMON_JSON"
+  : >"$DAEMON_MARK"
   daemon_json_changed=1
   echo "已写入 $DAEMON_JSON"
 }
@@ -414,7 +440,7 @@ ensure_docker_running() {
 
 # ---------------------------------------------------------------- 检查（只看不改）
 do_check() {
-  local t pkg have miss ports kind iface
+  local t pkg have miss ports kind iface ncon="" nauto=""
   note "== 系统 =="
   note "系统：${OS_SHOWN}"
   note "内核：$(uname -sr 2>/dev/null || echo 查不出来)　架构：$(uname -m 2>/dev/null || echo 查不出来)"
@@ -450,16 +476,16 @@ do_check() {
   note ""
   note "== 能不能上网 =="
   if is_offline; then
-    note "参数里勾了「这台服务器不能上网」：装软件只用离线软件源"
     if iso_repo_ready && [ -n "$(disk_source_of "$ISO_MOUNT")" ]; then
-      note "离线软件源：已配好（$(disk_source_of "$ISO_MOUNT") 挂在 ${ISO_MOUNT}）"
+      note "按不能上网来装软件：只用离线软件源（$(disk_source_of "$ISO_MOUNT") 挂在 ${ISO_MOUNT}）。要改回用网上的源，点「撤掉离线软件源」"
     elif iso_repo_ready; then
       note "!! 离线软件源配过，但光盘现在没有挂着：重新点一次「配置离线软件源」"
     else
+      note "参数里勾了「这台服务器不能上网」"
       note "!! 还没有离线软件源：点「配置离线软件源」（用系统安装光盘的 ISO）"
     fi
   else
-    note "按能上网来装软件（不能上网的话，在参数里勾上「这台服务器不能上网」）"
+    note "按能上网来装软件（不能上网的话，点「配置离线软件源」）"
   fi
 
   note ""
@@ -478,6 +504,17 @@ do_check() {
   else
     note "没装"
   fi
+
+  note ""
+  note "== 开发环境 =="
+  if command -v java >/dev/null 2>&1; then note "Java：$(java -version 2>&1 | head -n 1)"; else note "Java：没装"; fi
+  if command -v mvn >/dev/null 2>&1; then
+    dev=$(mvn -v 2>/dev/null) || dev=""
+    note "Maven：$(printf '%s\n' "$dev" | head -n 1)"
+  else
+    note "Maven：没装"
+  fi
+  if command -v python3 >/dev/null 2>&1; then note "Python：$(python3 --version 2>&1 | head -n 1)"; else note "Python：没装"; fi
 
   note ""
   note "== Nginx =="
@@ -549,10 +586,28 @@ do_check() {
     note "网卡：${iface}　地址：$(net_addr "$iface")　网关：$(net_gw "$iface")"
     note "DNS：$(net_dns | tr '\n' ' ')"
     note "由谁管：$(net_backend 2>/dev/null || echo '认不出来（改固定 IP 做不了）')　现在是：$(net_method "$iface")"
+    # 开机会不会自己连上（NetworkManager 管的网卡）
+    if command -v nmcli >/dev/null 2>&1 && systemctl is-active -q NetworkManager 2>/dev/null; then
+      ncon=$(nmcli -g GENERAL.CONNECTION device show "$iface" 2>/dev/null | head -n 1) || ncon=""
+      if [ -n "$ncon" ] && [ "$ncon" != "--" ]; then
+        nauto=$(nmcli -g connection.autoconnect connection show "$ncon" 2>/dev/null) || nauto=""
+        case "$nauto" in
+          no | false) note "!! 开机自动连接：没开——重启后这块网卡不会自己起来（服务器会连不上）。点「固定 IP」会一并打开" ;;
+          yes | true) note "开机自动连接：开着" ;;
+        esac
+      fi
+    fi
   else
     note "!! 找不到默认路由所在的网卡"
   fi
-  if [ -e "$STATE/ip-pending" ]; then note "!! 有一次改 IP 还在等「确认新地址可用」，不确认会自动改回去"; fi
+  if [ -e "$STATE/ip-pending" ]; then
+    if systemctl is-active -q qimen-ip-rollback.timer 2>/dev/null; then
+      note "!! 有一次改 IP 还在等「确认新地址可用」，不确认会自动改回去"
+    else
+      note "有一次改 IP 没有确认过，但「自动改回去」的定时器已经不在了（服务器重启过）：现在的设置会一直留着。点一下「确认新地址可用」把它了结"
+    fi
+  fi
+  if [ -e "$STATE/ip-rolled-back" ]; then note "!! 上一次改 IP 因为没有确认，已经在 $(cat "$STATE/ip-rolled-back") 自动改回了原来的设置"; fi
 }
 
 # ---------------------------------------------------------------- 软件源
@@ -680,7 +735,7 @@ do_tools() {
   need_family
   local t pkg added="" had="" bad="" epel_tried=0 list
   list=$(tools_all)
-  if [ -z "$list" ]; then note "参数里没有选工具组、也没有填要装的工具"; return 0; fi
+  [ -n "$list" ] || die "没有选工具组、也没有填要装的工具。什么都没有做"
   for t in $list; do
     case "$t" in [A-Za-z0-9]*) ;; *) die "工具名「${t}」不对" ;; esac
     case "$t" in *[!A-Za-z0-9+._-]*) die "工具名「${t}」不对" ;; esac
@@ -715,6 +770,7 @@ do_tools() {
   done
   note "本来就有：${had:- 无}"
   note "这次装上：${added:- 无}"
+  if [ -n "$bad" ] && is_offline; then die "没装上：${bad# }——离线软件源（系统光盘）里没有。其余的都处理好了。要装它：把它的安装包打成一个包，用「安装离线软件包」；不需要的话，下次点这条命令时把它从「常用工具」里去掉"; fi
   if [ -n "$bad" ]; then die "没装上：${bad# }（软件源里没有这个名字，或者下载失败）"; fi
 }
 
@@ -730,10 +786,10 @@ do_docker() {
   elif [ -n "${DOCKER_PKG:-}" ]; then
     install_docker_static "$STATE/upload/$DOCKER_PKG"
   elif is_offline; then
-    die "这台服务器不能上网，装 Docker 要用离线安装包：有网的时候把官方的静态包（docker-<版本>.tgz）下载好，在参数「Docker 离线安装包」里选上它，再点一次。没有动"
+    die "这台服务器不能上网，装 Docker 要用离线安装包：有网的时候把官方的静态包（docker-<版本>.tgz）下载好，然后再点一次「安装 Docker」，在弹出的框里的「Docker 离线安装包」选上它。没有动"
   else
     note "安装 Docker（源：${DOCKER_REPO}）…"
-    install_docker || die "Docker 没装上"
+    install_docker || die "Docker 没装上。这台服务器不能上网的话：再点一次「安装 Docker」，在弹出的框里选好「Docker 离线安装包」（官方的 docker-<版本>.tgz）"
   fi
   # 数据目录：已经装过 Docker 的机器上改它 = 现有镜像和容器「看不见」了（数据还在旧目录），只在新装的机器上设
   DAEMON_DATA_ROOT=""
@@ -764,7 +820,7 @@ do_docker() {
     if [ -n "${COMPOSE_BIN:-}" ]; then
       note "!! Compose 的文件放好了，但 docker compose 还是用不了（文件不对，或者架构和这台服务器不一样？）"
     elif is_offline; then
-      note "!! Compose 用不了（Qimen 的集群部署要用它）。这台服务器不能上网：有网的时候下载 docker-compose-linux-<架构> 这个文件，在参数「Compose 离线文件」里选上它，再点一次"
+      note "!! Compose 用不了（Qimen 的集群部署要用它）。这台服务器不能上网：有网的时候下载 docker-compose-linux-<架构> 这个文件，然后再点一次「安装 Docker」，在弹出的框里的「Compose 离线文件」选上它"
     elif [ -z "$compose_url" ]; then
       note "!! Compose 用不了。可以在参数里填「Compose 独立版下载地址」，或者自己装 docker-compose-plugin"
     else
@@ -860,7 +916,7 @@ do_nginx() {
 do_fw_open() {
   local kind list from p sp ssh hit closed="" kept=""
   list=$(fw_wanted)
-  [ -n "$list" ] || { note "参数里没有选要放行的服务、也没有填端口"; return 0; }
+  [ -n "$list" ] || die "没有选要放行的服务、也没有填端口。什么都没有做"
   # 来源先全部看一遍：有一个写错就一条规则都不加
   for from in ${FIREWALL_FROM:-}; do fw_check_from "$from"; done
   kind=$(fw_kind)
@@ -1097,7 +1153,7 @@ do_passwd() {
   local u=${TARGET_USER:-root} pw=${NEW_PASSWORD:-} auth
   case "$u" in '' | [!a-z_]* | *[!a-z0-9_-]*) die "用户名「${u}」不对" ;; esac
   id "$u" >/dev/null 2>&1 || die "这台服务器上没有用户 ${u}。没有动"
-  [ "${#pw}" -ge 8 ] || die "新密码至少 8 位。没有动"
+  [ "${#pw}" -ge 6 ] || die "新密码至少 6 位。没有动"
   # 密码从标准输入给 chpasswd，不出现在命令行上
   printf '%s:%s\n' "$u" "$pw" | chpasswd || die "改密码失败（密码太简单被系统拒绝了？）"
   note "用户 ${u} 的密码已经改了"
@@ -1137,10 +1193,77 @@ net_backend() {
   fi
 }
 
+# 「先自动获取一个，再固定」：向路由器（DHCP）要一个地址，看它给的是什么，**然后立刻改回原来的设置**。
+# 结果放在 PROBE_IP（带前缀，如 10.0.0.77/24）/ PROBE_GW / PROBE_DNS；一个都没拿到时 PROBE_IP 是空的。
+# 为什么要改回去：给的地址和现在不一样时，直接留在新地址上这条 SSH 连接就断了，用户连新地址是多少都不知道。
+# 改回去之后再由正常的「换地址」流程去换（先把新地址告诉用户，带 5 分钟自动改回）。
+# 整个过程交给 systemd 在后台做：中途连接闪断也不耽误它把设置改回去。结果留 10 分钟，这期间重新点不用再探一次
+ip_dhcp_probe() { # $1 = 网卡  $2 = NetworkManager 的连接名
+  local iface=$1 con=$2 res=$STATE/ip-dhcp-result tries=${IP_DHCP_TRIES:-20} wait=${IP_DHCP_WAIT_SECS:-90} i=0 om oa og od fresh=""
+  PROBE_IP=""; PROBE_GW=""; PROBE_DNS=""
+  state_dir
+  if [ -s "$res" ]; then fresh=$(find "$res" -mmin -10 2>/dev/null) || fresh=""; fi
+  if [ -z "$fresh" ]; then
+    rm -f "$res"
+    om=$(nmcli -g ipv4.method connection show "$con") || die "读不出连接「${con}」现在的设置。没有动"
+    oa=$(nmcli -g ipv4.addresses connection show "$con")
+    og=$(nmcli -g ipv4.gateway connection show "$con")
+    od=$(nmcli -g ipv4.dns connection show "$con")
+    {
+      echo '#!/bin/bash'
+      echo '# 向路由器要一个地址看看，然后不管结果怎样都改回原来的设置'
+      printf 'exec >%q 2>&1\n' "$STATE/ip-dhcp.log"
+      echo 'sleep 2'
+      printf 'nmcli connection modify %q ipv4.method auto ipv4.addresses "" ipv4.gateway "" ipv4.dns ""\n' "$con"
+      printf 'nmcli connection up %q\n' "$con"
+      echo 'got=""; n=0'
+      printf 'while [ "$n" -lt %s ]; do\n' "$tries"
+      printf '  got=$(ip -4 -o addr show dev %q scope global 2>/dev/null | awk %s)\n' "$iface" "'/dynamic/ { print \$4; exit }'"
+      echo '  [ -z "$got" ] || break'
+      echo '  sleep 1; n=$((n + 1))'
+      echo 'done'
+      printf 'gw=$(ip -4 route show default dev %q 2>/dev/null | awk %s)\n' "$iface" "'{ for (i = 1; i < NF; i++) if (\$i == \"via\") { print \$(i + 1); exit } }'"
+      printf 'dns=$(awk %s %q 2>/dev/null | head -n 3 | tr %s %s)\n' "'\$1 == \"nameserver\" && \$2 !~ /^127\\./ && \$2 !~ /:/ { print \$2 }'" "$R/etc/resolv.conf" "'\\n'" "' '"
+      printf 'nmcli connection modify %q ipv4.method %q ipv4.addresses %q ipv4.gateway %q ipv4.dns %q\n' "$con" "$om" "$oa" "$og" "$od"
+      printf 'nmcli connection up %q\n' "$con"
+      printf 'echo "${got:-none} ${gw:--} $dns" > %q\n' "$res.tmp"
+      printf 'mv -f %q %q\n' "$res.tmp" "$res"
+    } >"$STATE/ip-dhcp.sh"
+    chmod 700 "$STATE/ip-dhcp.sh"
+    note "向路由器要一个地址看看（过程中网络会闪一两下，要完立刻改回现在的设置）…"
+    systemctl stop qimen-ip-dhcp.service >/dev/null 2>&1 || true
+    systemctl reset-failed qimen-ip-dhcp.service >/dev/null 2>&1 || true
+    if ! systemd-run --unit=qimen-ip-dhcp /bin/bash "$STATE/ip-dhcp.sh" >/dev/null 2>&1; then
+      (setsid nohup /bin/bash "$STATE/ip-dhcp.sh" >/dev/null 2>&1 &)
+    fi
+    while [ ! -s "$res" ]; do
+      if [ "$i" -ge "$wait" ]; then die "等了 ${wait} 秒，还没有问出路由器给什么地址。原来的设置会自己改回去；过一会儿再点一次，或者在「新地址」里手动填"; fi
+      sleep 1
+      i=$((i + 1))
+    done
+  else
+    note "几分钟前刚向路由器问过，直接用那次的结果"
+  fi
+  read -r PROBE_IP PROBE_GW PROBE_DNS <"$res" || true
+  if [ "$PROBE_IP" = none ]; then PROBE_IP=""; fi
+  if [ "$PROBE_GW" = - ]; then PROBE_GW=""; fi
+}
+
+# 两条命令共用：
+#   ip-static 清单里的「固定 IP」。新地址留空 / 和现在一样：地址不变，这条 SSH 连接不会断，同一次执行里等它生效、核对、确认；
+#             地址变了：连接会断，要用户把连接地址改成新的、连上之后自己点「确认新地址可用」。
+#   ip-pin    只固定现在的地址、不确认（零件，离线测试用）
 do_ip_static() {
-  local iface cur want gw dns d backend secs=${IP_ROLLBACK_SECS:-300} con old_method old_addr old_gw old_dns f prefix nodes apply rb
+  local pin=${1:-} iface cur want gw dns d backend secs=${IP_ROLLBACK_SECS:-300} con old_method old_addr old_gw old_dns old_auto="" f prefix nodes apply rb dyn=""
   command -v systemd-run >/dev/null 2>&1 || die "这台服务器没有 systemd-run，做不了「到点自动改回去」的保护，所以不改 IP。没有动"
-  [ ! -e "$STATE/ip-pending" ] || die "上一次改 IP 还在等确认：能连上就点「确认新地址可用」，否则等它自动改回去之后再来。没有动"
+  if [ -e "$STATE/ip-pending" ]; then
+    if systemctl is-active -q qimen-ip-rollback.timer 2>/dev/null; then
+      die "上一次改 IP 还在等确认：能连上就点「确认新地址可用」，否则等它自动改回去之后再来。没有动"
+    fi
+    # 「自动改回去」是一次性的定时器，服务器一重启就没了：那次的设置其实一直留着，而 Qimen 现在又连得上它
+    note "上一次改 IP 没有确认，但「自动改回去」的定时器已经不在了（服务器重启过），那次的设置一直留到现在。这次接着改"
+    rm -f "$STATE/ip-pending"
+  fi
   backend=$(net_backend) || die "认不出这台服务器的网络是谁在管（只支持 netplan 和 NetworkManager），不敢改。没有动"
   iface=$(net_iface)
   [ -n "$iface" ] || die "找不到默认路由所在的网卡，请在参数里填网卡名。没有动"
@@ -1148,7 +1271,33 @@ do_ip_static() {
   cur=$(net_addr "$iface")
   [ -n "$cur" ] || die "网卡 ${iface} 上现在没有 IPv4 地址。没有动"
 
+  # 「先自动获取一个，再固定」：不用自己想地址。拿到的和现在一样就直接固定；不一样就接着走下面「换地址」那一套
+  if [ "$pin" = auto ] && [ "${IP_MODE:-current}" = dhcp ]; then
+    if [ -n "${NEW_IP:-}${QIMEN_FIELD_IP:-}" ]; then die "选了「先自动获取再固定」，又填了新地址：两样只能要一样。想用自己填的地址，把「地址从哪来」改回 current。没有动"; fi
+    [ "$backend" = NetworkManager ] || die "「先自动获取再固定」现在只支持 NetworkManager 管的网络（这台是 ${backend}）。请把「地址从哪来」改回 current：地址本来就是自动获取的话，直接固定现在这个就行。没有动"
+    dyn=$(ip -4 -o addr show dev "$iface" scope global 2>/dev/null) || dyn=""
+    case "$dyn" in
+      *dynamic*) note "现在这个地址（${cur}）就是路由器自动分配的，直接把它固定下来" ;;
+      *)
+        con=$(nmcli -g GENERAL.CONNECTION device show "$iface" 2>/dev/null | head -n 1)
+        if [ -z "$con" ] || [ "$con" = "--" ]; then die "NetworkManager 没有在管网卡 ${iface}，不敢改。没有动"; fi
+        ip_dhcp_probe "$iface" "$con"
+        [ -n "$PROBE_IP" ] || die "路由器没有分配地址（这个网络里可能没有开自动分配 / DHCP）。原来的设置没有变。请把「地址从哪来」改回 current，在「新地址」里手动填"
+        if [ "${PROBE_IP%/*}" = "${cur%/*}" ]; then
+          note "路由器分配的就是现在这个地址（${cur}），直接把它固定下来"
+        else
+          note "路由器分配给这台服务器的地址是 ${PROBE_IP%/*}（现在是 ${cur%/*}）。接下来把它固定下来"
+          NEW_IP=$PROBE_IP
+          if [ -n "$PROBE_GW" ]; then GATEWAY=$PROBE_GW; fi
+          if [ -n "$PROBE_DNS" ]; then DNS_SERVERS=$PROBE_DNS; fi
+        fi
+        ;;
+    esac
+  fi
+
   want=${NEW_IP:-${QIMEN_FIELD_IP:-}}
+  # 没填新地址 = 就固定现在这个（auto：清单里的「固定 IP」；pin：只固定、连填的网关 DNS 也不看）
+  if [ "$pin" = pin ]; then want=""; fi
   # 命令里填的新地址只能给一台用；几台一起做时，要么各自在服务器表里填，要么都不填（= 把各自现在的地址固定下来）
   nodes=$(printf '%s\n' "${QIMEN_NODES:-}" | grep -c . || true)
   if [ -n "${NEW_IP:-}" ] && [ "${nodes:-0}" -gt 1 ]; then die "这个部署里有 ${nodes} 台服务器，不能给它们填同一个新地址：请在服务器表的「固定 IP」一栏里各填各的，这里留空。没有动"; fi
@@ -1159,9 +1308,11 @@ do_ip_static() {
   esac
   if ! is_ipv4 "${want%/*}" || ! is_uint "$prefix" || [ "$prefix" -lt 8 ] || [ "$prefix" -gt 30 ]; then die "固定 IP 要写成 10.0.0.11/24 这样（现在是「${want}」）。没有动"; fi
   gw=${GATEWAY:-${QIMEN_FIELD_GATEWAY:-}}
+  if [ "$pin" = pin ]; then gw=""; fi
   [ -n "$gw" ] || gw=$(net_gw "$iface")
   is_ipv4 "$gw" || die "网关「${gw}」不是一个 IP（没填时用现在的默认网关，现在查不出来）。没有动"
   dns=${DNS_SERVERS:-}
+  if [ "$pin" = pin ]; then dns=""; fi
   [ -n "$dns" ] || dns=$(net_dns | tr '\n' ' ')
   dns=$(echo $dns)
   [ -n "$dns" ] || die "查不出现在用的 DNS，请在参数里填。没有动"
@@ -1170,6 +1321,7 @@ do_ip_static() {
   if [ "${want%/*}" != "${cur%/*}" ] && ping -c 1 -W 1 "${want%/*}" >/dev/null 2>&1; then die "${want%/*} 现在 ping 得通，已经有别的机器在用这个地址。没有动"; fi
 
   state_dir
+  rm -f "$STATE/ip-rolled-back" "$STATE/ip-applied"
   rb=$STATE/ip-rollback.sh
   case "$backend" in
     NetworkManager)
@@ -1185,6 +1337,7 @@ do_ip_static() {
         printf 'nmcli connection modify %q ipv4.method %q ipv4.addresses %q ipv4.gateway %q ipv4.dns %q\n' "$con" "$old_method" "$old_addr" "$old_gw" "$old_dns"
         printf 'nmcli connection up %q\n' "$con"
         printf 'rm -f %q\n' "$STATE/ip-pending"
+        printf "date '+%%Y-%%m-%%d %%H:%%M:%%S' > %q\n" "$STATE/ip-rolled-back"
       } >"$rb"
       apply=$(printf 'nmcli connection up %q' "$con")
       ;;
@@ -1201,6 +1354,7 @@ do_ip_static() {
         fi
         echo 'netplan apply'
         printf 'rm -f %q\n' "$STATE/ip-pending"
+        printf "date '+%%Y-%%m-%%d %%H:%%M:%%S' > %q\n" "$STATE/ip-rolled-back"
       } >"$rb"
       apply='netplan apply'
       ;;
@@ -1210,10 +1364,21 @@ do_ip_static() {
   # 先写好新配置（这时还没生效），写不成就不往下走
   case "$backend" in
     NetworkManager)
-      nmcli connection modify "$con" ipv4.method manual ipv4.addresses "$want" ipv4.gateway "$gw" ipv4.dns "$(echo "$dns" | tr ' ' ',')" || {
+      # 开机自动连接一起打开：CentOS 装机时没勾「开机连接」的网卡（ONBOOT=no）重启后不会自己起来，
+      # 固定了 IP 也白搭——用户的服务器就是这样「重启后网络没了」。这一项不跟着「自动改回去」撤销（开着只有好处）
+      old_auto=$(nmcli -g connection.autoconnect connection show "$con" 2>/dev/null) || old_auto=""
+      nmcli connection modify "$con" ipv4.method manual ipv4.addresses "$want" ipv4.gateway "$gw" ipv4.dns "$(echo "$dns" | tr ' ' ',')" connection.autoconnect yes || {
         bash "$rb" >/dev/null 2>&1 || true
         die "NetworkManager 不接受这组设置，已经改回去。没有动"
       }
+      case "$old_auto" in
+        no | false) note "开机自动连接：原来是关着的（重启后网卡不会自己起来），已经打开" ;;
+        *) note "开机自动连接：开着" ;;
+      esac
+      # NetworkManager 这个服务本身也得开机启动
+      if ! systemctl is-enabled -q NetworkManager 2>/dev/null; then
+        if systemctl enable NetworkManager >/dev/null 2>&1; then note "NetworkManager 原来没有设成开机启动，已经设上"; else note "!! NetworkManager 没有设成开机启动，设置失败：重启后网络可能起不来，请手工执行 systemctl enable NetworkManager"; fi
+      fi
       ;;
     netplan)
       {
@@ -1244,7 +1409,9 @@ do_ip_static() {
   esac
 
   # 定好「到点自动改回去」，定不成就把刚写的配置撤掉
-  systemctl stop qimen-ip-rollback.timer >/dev/null 2>&1 || true
+  # 同名的单元还在（上一次的定时器，或者上一次改回去时失败、留在「失败」状态的服务）时 systemd-run 会拒绝：先清掉
+  systemctl stop qimen-ip-rollback.timer qimen-ip-rollback.service >/dev/null 2>&1 || true
+  systemctl reset-failed qimen-ip-rollback.timer qimen-ip-rollback.service >/dev/null 2>&1 || true
   if ! systemd-run --unit=qimen-ip-rollback --on-active="$secs" /bin/bash "$rb" >/dev/null 2>&1; then
     case "$backend" in
       NetworkManager) nmcli connection modify "$con" ipv4.method "$old_method" ipv4.addresses "$old_addr" ipv4.gateway "$old_gw" ipv4.dns "$old_dns" >/dev/null 2>&1 || true ;;
@@ -1258,21 +1425,66 @@ do_ip_static() {
   note "2 秒后生效。$((secs / 60)) 分钟内没有点「确认新地址可用」，会自动改回原来的设置"
   if [ "${want%/*}" != "${cur%/*}" ]; then
     note "地址变了，这条连接马上会断。接下来：在 Qimen 里把这台服务器的连接地址改成 ${want%/*}，连上之后回来点「确认新地址可用」"
+  elif [ "$pin" = pin ] || [ "$pin" = auto ]; then
+    note "地址没变（只是改成固定的）。生效之后这条命令会自己确认，不用再点"
   else
-    note "地址没变（只是从自动获取改成固定）。接下来：点「确认新地址可用」"
+    note "地址没变。接下来：点「确认新地址可用」"
   fi
-  # 放到后台去做：改地址时这条 SSH 连接可能断，脚本要先把上面的话说完
-  if [ -n "${QIMEN_TEST_ROOT:-}" ]; then
-    echo "$apply" >"$STATE/ip-apply.cmd"
-  else
-    (setsid nohup bash -c "sleep 2; $apply" >"$STATE/ip-apply.log" 2>&1 &)
+  # 生效这一步放到后台去做：改地址时这条 SSH 连接可能断，脚本要先把上面的话说完。
+  # 没能生效（NetworkManager / netplan 报错）就立刻改回去，不让服务器在坏的设置上等满那几分钟
+  {
+    echo '#!/bin/bash'
+    printf 'exec >%q 2>&1\n' "$STATE/ip-apply.log"
+    echo 'sleep 2'
+    printf 'if %s; then\n  echo ok > %q\nelse\n  echo failed > %q\n  /bin/bash %q\n  systemctl stop qimen-ip-rollback.timer\nfi\n' "$apply" "$STATE/ip-applied" "$STATE/ip-applied" "$rb"
+  } >"$STATE/ip-apply.sh"
+  chmod 700 "$STATE/ip-apply.sh"
+  # 交给 systemd 去跑（不挂在这条 SSH 会话下面：连接断了、会话被清理都不影响它）；交不出去再退回自己放到后台
+  systemctl stop qimen-ip-apply.service >/dev/null 2>&1 || true
+  systemctl reset-failed qimen-ip-apply.service >/dev/null 2>&1 || true
+  if ! systemd-run --unit=qimen-ip-apply /bin/bash "$STATE/ip-apply.sh" >/dev/null 2>&1; then
+    (setsid nohup /bin/bash "$STATE/ip-apply.sh" >/dev/null 2>&1 &)
   fi
+  # 地址没变：这条连接不会断。等新设置生效、核对过，当场确认——用户不用再点一次
+  if [ "$pin" = auto ] && [ "${want%/*}" = "${cur%/*}" ]; then
+    do_ip_wait
+    do_ip_confirm
+  fi
+}
+
+# 等后台的「生效」做完，并核对结果（只看不改）。「固定 IP」在地址没变时接着做这一步和确认：
+# 这一步能跑完、下一步还能发得过来，就说明新设置生效之后 Qimen 还连得上这台服务器
+do_ip_wait() {
+  local secs=${IP_WAIT_SECS:-60} i=0 iface want t cur gw st
+  if [ ! -e "$STATE/ip-pending" ] && [ ! -e "$STATE/ip-applied" ]; then
+    note "没有在等生效的改动"
+    return 0
+  fi
+  while [ ! -e "$STATE/ip-applied" ]; do
+    if [ "$i" -ge "$secs" ]; then die "等了 ${secs} 秒，新的网络设置还没有生效完。没有确认：到点会自动改回原来的设置；要是其实已经好了，点「确认新地址可用」"; fi
+    sleep 1
+    i=$((i + 1))
+  done
+  st=$(cat "$STATE/ip-applied")
+  if [ "$st" != ok ]; then
+    die "新的网络设置没能生效，已经立刻改回原来的设置。原话：$(tail -n 3 "$STATE/ip-apply.log" 2>/dev/null | tr '\n' ' ')"
+  fi
+  [ -e "$STATE/ip-pending" ] || die "新设置生效过，但已经被自动改回去了（超过时限没有确认）"
+  read -r iface want t <"$STATE/ip-pending" || true
+  cur=$(net_addr "$iface")
+  if [ "${cur%/*}" != "$want" ]; then die "新设置生效之后，网卡 ${iface} 上的地址是 ${cur:-（没有）}，不是 ${want}。没有确认：到点会自动改回原来的设置"; fi
+  gw=$(net_gw "$iface")
+  [ -n "$gw" ] || die "新设置生效之后查不到默认网关。没有确认：到点会自动改回原来的设置"
+  note "新设置已经生效：网卡 ${iface} ${cur}，网关 ${gw}"
 }
 
 do_ip_confirm() {
   local iface want t cur
   if [ ! -e "$STATE/ip-pending" ]; then
-    note "没有在等确认的改动（没改过，或者已经超时自动改回去了）"
+    if [ -e "$STATE/ip-rolled-back" ]; then
+      die "来不及了：上次改完 IP 没有在限定时间内确认，服务器已经在 $(cat "$STATE/ip-rolled-back") 自动改回了原来的设置（不是固定 IP 了）。要固定 IP 请重新做一遍"
+    fi
+    note "没有在等确认的改动"
     return 0
   fi
   read -r iface want t <"$STATE/ip-pending" || true
@@ -1280,8 +1492,8 @@ do_ip_confirm() {
   if [ "${cur%/*}" != "$want" ]; then die "网卡 ${iface} 上现在的地址是 ${cur:-（没有）}，不是要改成的 ${want}：新设置还没生效，过几秒再点。没有动"; fi
   systemctl stop qimen-ip-rollback.timer >/dev/null 2>&1 || true
   if systemctl is-active -q qimen-ip-rollback.timer 2>/dev/null; then die "取消不了「自动改回去」的定时器（qimen-ip-rollback.timer），到点它还是会改回去"; fi
-  rm -f "$STATE/ip-pending" "$STATE/ip-rollback.sh" "$STATE/netplan-prev.yaml"
-  note "已确认：网卡 ${iface} 固定用 ${cur}，不会再自动改回去"
+  rm -f "$STATE/ip-pending" "$STATE/ip-rollback.sh" "$STATE/netplan-prev.yaml" "$STATE/ip-applied" "$STATE/ip-apply.sh" "$STATE/ip-rolled-back" "$STATE/ip-dhcp-result" "$STATE/ip-dhcp.sh"
+  note "已确认：网卡 ${iface} 固定用 ${cur}，不会再自动改回去（重启后也是这个地址）"
 }
 
 # ---------------------------------------------------------------- 主机名
@@ -1583,7 +1795,7 @@ do_root_login() {
       note "接下来：在 Qimen 里把这台服务器的连接的用户名改成 root（登录方式用私钥），连一次看通不通"
       ;;
     password)
-      [ "${#pw}" -ge 8 ] || die "root 的密码至少 8 位。没有动"
+      [ "${#pw}" -ge 6 ] || die "root 的密码至少 6 位。没有动"
       if [ "$(ssh_pwauth_of "$SSHD_CONFIG")" = no ]; then
         die "这台服务器的 SSH 不允许密码登录（只能用私钥），给 root 设了密码也登不进来。请改用「密钥」方式。没有动"
       fi
@@ -1626,7 +1838,7 @@ do_custom() {
 do_repo_file() {
   need_family
   local f=${REPO_FILE:-} name=${REPO_FILE_NAME:-} src dst bk had=0
-  [ -n "$f" ] || { note "没有选自定义源文件，没有动"; return 0; }
+  [ -n "$f" ] || die "没有选自定义源文件。什么都没有做"
   src=$STATE/upload/$f
   [ -s "$src" ] || die "找不到传上来的源文件 ${src}"
   if [ -z "$name" ]; then
@@ -1798,7 +2010,7 @@ do_fw_list() {
 do_fw_close() {
   local kind list p sp ssh from src line removed="" absent="" left="" did
   list=$(fw_wanted)
-  [ -n "$list" ] || { note "参数里没有填要关闭的端口"; return 0; }
+  [ -n "$list" ] || die "没有填要关闭的端口。什么都没有做"
   for from in ${FIREWALL_FROM:-}; do fw_check_from "$from"; done
   kind=$(fw_kind)
   if [ "$kind" = none ]; then
@@ -2187,7 +2399,7 @@ swap_create() {
 do_swap() {
   local size=${SWAP_SIZE:-} f=$R/swapfile_qimen want=0 n cur on=0
   case "$size" in
-    '') note "没有填 swap 大小，没有动"; return 0 ;;
+    '') die "没有填 swap 大小。什么都没有做" ;;
     0 | off | no) ;;
     *) case "$size" in *[!0-9MGmg]*) die "swap 大小写法不对（写成 4G / 512M，或者 0 关掉）：现在是「${size}」" ;; esac
        n=${size%[GgMm]}
@@ -2384,7 +2596,8 @@ install_compose_file() {
 # 光盘里的包是装系统时那个版本的，和系统自己配套；只读挂载，不改光盘。
 do_offline_repo() {
   need_family
-  local iso=${OFFLINE_ISO:-} path=${OFFLINE_ISO_PATH:-} src real opts m=$R$ISO_MOUNT codename comps="" c repos
+  local iso=${OFFLINE_ISO:-} path=${OFFLINE_ISO_PATH:-} src real opts m=$R$ISO_MOUNT codename comps="" c repos noverify=0 trust="" signed="" keys="" k
+  case "${OFFLINE_ISO_NOVERIFY:-false}" in yes | y | true | 1) noverify=1 ;; esac
   if [ -n "$iso" ]; then
     real=/var/lib/qimen/server/offline/$iso
   elif [ -n "$path" ]; then
@@ -2394,8 +2607,8 @@ do_offline_repo() {
     note "离线软件源已经配好了（挂的是 $(disk_source_of "$ISO_MOUNT")），没有动"
     return 0
   else
-    note "没有选系统安装光盘（参数里的「系统安装光盘 ISO」或「服务器上的光盘路径」），没有动"
-    return 0
+    # 什么都没给、又没配过：这不是「成功」，要让用户看到
+    die "没有选系统安装光盘：在「系统安装光盘 ISO」里选这台电脑上的 ISO 文件，或者在「服务器上的光盘路径」里填已经在服务器上的 ISO / 光驱。什么都没有做"
   fi
   src=$R$real
   [ -e "$src" ] || die "服务器上找不到 ${real}。没有动"
@@ -2419,10 +2632,19 @@ do_offline_repo() {
       umount "$ISO_MOUNT" 2>/dev/null || true
       die "这张光盘里没有软件仓库（没有 dists/…/main）。要的是 Debian / Ubuntu 的安装光盘 ISO。没有配置"
     fi
+    # 签名：光盘带着签名文件（Ubuntu 的有）就让 apt 照常校验；没有的（Debian 的光盘）校验不了，要用户明确说不校验
+    if [ "$noverify" = 1 ]; then
+      trust=" [trusted=yes]"; signed="不校验签名（你勾了「不校验签名」）"
+    elif [ -f "$m/dists/$codename/Release.gpg" ] || [ -f "$m/dists/$codename/InRelease" ]; then
+      trust=""; signed="装软件时校验签名（用系统自带的公钥）"
+    else
+      umount "$ISO_MOUNT" 2>/dev/null || true
+      die "这张光盘没有带签名文件（dists/${codename}/Release.gpg），没法校验里面的软件包是不是原版。确认光盘来源可靠的话，勾上「不校验签名」再点一次。没有配置"
+    fi
     mkdir -p "$(dirname "$ISO_REPO_APT")"
     {
-      echo "# 由 Qimen 的「配置离线软件源」写入：系统安装光盘。参数里勾了「这台服务器不能上网」时，装软件只用这一个源"
-      echo "deb [trusted=yes] file://$ISO_MOUNT $codename${comps}"
+      echo "# 由 Qimen 的「配置离线软件源」写入：系统安装光盘。配了它之后，Qimen 装软件只用这一个源"
+      echo "deb${trust} file://$ISO_MOUNT $codename${comps}"
     } >"$ISO_REPO_APT"
     repos="${codename}：${comps# }"
   else
@@ -2436,16 +2658,28 @@ do_offline_repo() {
       umount "$ISO_MOUNT" 2>/dev/null || true
       die "这张光盘里没有软件仓库（没有 repodata）。要的是完整的安装光盘（DVD ISO），不是 boot / netinstall 那种只有几百 MB 的。没有配置"
     fi
+    # 签名：用系统自带的发行版公钥（/etc/pki/rpm-gpg/）校验光盘里的包；系统里没有公钥就校验不了，要用户明确说不校验
+    keys=""
+    for k in "$R"/etc/pki/rpm-gpg/RPM-GPG-KEY-*; do
+      if [ -f "$k" ]; then keys="$keys file://${k#"$R"}"; fi
+    done
+    if [ "$noverify" = 1 ]; then
+      keys=""; signed="不校验签名（你勾了「不校验签名」）"
+    elif [ -n "$keys" ]; then
+      signed="装软件时校验签名（用系统自带的公钥）"
+    else
+      umount "$ISO_MOUNT" 2>/dev/null || true
+      die "这台服务器上没有系统自带的签名公钥（/etc/pki/rpm-gpg/ 是空的），没法校验光盘里的软件包是不是原版。确认光盘来源可靠的话，勾上「不校验签名」再点一次。没有配置"
+    fi
     mkdir -p "$(dirname "$ISO_REPO_RPM")"
     {
       echo "# 由 Qimen 的「配置离线软件源」写入：系统安装光盘。"
-      echo "# enabled=0：平时不参与；参数里勾了「这台服务器不能上网」时，Qimen 装软件只用它（--disablerepo=* --enablerepo=qimen-iso*）"
+      echo "# enabled=0：平时不参与；Qimen 装软件时点名只用它（--disablerepo=* --enablerepo=qimen-iso*）"
       for c in $repos; do
         if [ "$c" = . ]; then echo "[qimen-iso]"; echo "name=Qimen offline (install media)"; echo "baseurl=file://$ISO_MOUNT"
         else echo "[qimen-iso-$(echo "$c" | tr 'A-Z' 'a-z')]"; echo "name=Qimen offline (install media $c)"; echo "baseurl=file://$ISO_MOUNT/$c"; fi
         echo "enabled=0"
-        # 光盘是本机上的文件，不是从网上下载的；各发行版放密钥的位置又不一样，这里不校验签名
-        echo "gpgcheck=0"
+        if [ -n "$keys" ]; then echo "gpgcheck=1"; echo "gpgkey=${keys# }"; else echo "gpgcheck=0"; fi
         echo
       done
     } >"$ISO_REPO_RPM"
@@ -2455,7 +2689,7 @@ do_offline_repo() {
   if ! OFFLINE=true pkg_refresh; then
     rm -f "$ISO_REPO_RPM" "$ISO_REPO_APT"
     umount "$ISO_MOUNT" 2>/dev/null || true
-    die "光盘挂上了，但当软件源用不了（刷新索引失败），已经撤掉。光盘和这台服务器的系统版本对得上吗？"
+    die "光盘挂上了，但当软件源用不了（刷新索引失败），已经撤掉。光盘和这台服务器的系统版本对得上吗？（也可能是签名校验没过：确认光盘来源可靠的话，可以勾上「不校验签名」再试）"
   fi
   # 开机自动挂上：行尾带标记，重新配置时整行替换；nofail = 光盘文件没了也不耽误开机
   [ -f "$FSTAB" ] || : >"$FSTAB"
@@ -2465,12 +2699,38 @@ do_offline_repo() {
   cat "$FSTAB.qimen-new" >"$FSTAB"
   rm -f "$FSTAB.qimen-new"
   note "离线软件源已配好：${real} 挂在 ${ISO_MOUNT}（只读，开机自动挂上），可用的仓库：${repos}"
-  if is_offline; then
-    note "接下来「安装常用工具」「安装 Nginx」「对时」这些都会从它这里装"
-  else
-    note "!! 还要在参数里勾上「这台服务器不能上网」：勾上之后，装软件才只用这个离线源（不勾的话还是去连网上的源）"
-  fi
+  note "从现在起，这台服务器上「安装常用工具」「安装 Nginx」「对时」这些只从它这里装，不再去连网上的软件源"
+  note "签名：${signed}"
+  if [ "$noverify" != 1 ]; then note "以后装软件时要是报 GPG / 签名（signature）的错：光盘和系统不是同一家的，或者光盘被改过。确认来源可靠的话，重新点「配置离线软件源」并勾上「不校验签名」"; fi
+  note "以后这台服务器能上网了、想改回用网上的源：点「撤掉离线软件源」"
   note "提示：光盘里没有的软件（比如 htop 在 EPEL 里）装不上，要用「安装离线软件包」"
+}
+
+# 撤掉离线软件源：卸掉光盘、删掉源文件和开机自动挂载。传上来的光盘文件不删（几个 GB，再配时不用重传）
+do_offline_repo_off() {
+  need_family
+  local had=0
+  if [ -n "$(disk_source_of "$ISO_MOUNT")" ]; then
+    umount "$ISO_MOUNT" 2>/dev/null || die "挂在 ${ISO_MOUNT} 上的光盘卸不下来（有程序正在用它）。没有动"
+    had=1
+  fi
+  if [ -e "$ISO_REPO_RPM" ] || [ -e "$ISO_REPO_APT" ]; then
+    rm -f "$ISO_REPO_RPM" "$ISO_REPO_APT"
+    had=1
+  fi
+  if [ -f "$FSTAB" ] && grep -q '# qimen-iso$' "$FSTAB"; then
+    grep -v '# qimen-iso$' "$FSTAB" >"$FSTAB.qimen-new" 2>/dev/null || true
+    cat "$FSTAB.qimen-new" >"$FSTAB"
+    rm -f "$FSTAB.qimen-new"
+    had=1
+  fi
+  if [ "$had" = 1 ]; then
+    note "离线软件源已经撤掉：从现在起装软件走网上的软件源"
+    note "传上来的光盘文件还留在 /var/lib/qimen/server/offline/（以后再配不用重传；不要了可以自己删）"
+  else
+    note "这台服务器上没有配过离线软件源，没有动"
+  fi
+  case "${OFFLINE:-false}" in yes | y | true | 1) note "!! 参数里还勾着「这台服务器不能上网」：装软件仍然不会去连网上的源，要用网上的源请去掉这个勾" ;; esac
 }
 
 # 一个装着 rpm / deb 的压缩包（或者单个 rpm / deb）：传上来，全部装上，不碰任何软件源。
@@ -2478,7 +2738,7 @@ do_offline_repo() {
 do_offline_pkgs() {
   need_family
   local f=${OFFLINE_PKGS:-} src dir=$STATE/offline-pkgs ext list n
-  [ -n "$f" ] || { note "没有选离线软件包，没有动"; return 0; }
+  [ -n "$f" ] || die "没有选离线软件包。什么都没有做"
   src=$STATE/offline/$f
   [ -s "$src" ] || die "找不到传上来的离线软件包 ${src}"
   if [ "$OS_FAMILY" = debian ]; then ext=deb; else ext=rpm; fi
@@ -2728,18 +2988,399 @@ do_disk_umount() {
 }
 
 # ---------------------------------------------------------------- 入口
+# ---------------------------------------------------------------- 开发环境：JDK / Maven / Python
+# 三样都只装可以免费商用的：JDK 是 OpenJDK（GPLv2 + Classpath Exception；Oracle JDK 会拦下），
+# Maven 是 Apache 2.0，Python 是 CPython（PSF 许可）。
+LOCAL_BIN=$R/usr/local/bin
+PROFILE_D=$R/etc/profile.d
+
+# 把一个命令放到 /usr/local/bin（软链）：不登录的 shell、systemd 服务也找得到。
+# 那里已经有一个同名的普通文件（不是软链）时不盖——那不是 Qimen 放的
+dev_link() { # $1 = 名字  $2 = 目标（服务器上的真实路径）
+  local dst=$LOCAL_BIN/$1
+  mkdir -p "$LOCAL_BIN"
+  if [ -e "$dst" ] && [ ! -L "$dst" ]; then
+    note "!! /usr/local/bin/$1 已经有一个文件（不是 Qimen 放的），没有盖掉"
+    return 0
+  fi
+  ln -sfn "$2" "$dst"
+}
+
+# 解开一个 .tar.gz，要求里面只有一个顶层目录；结果放在 DEV_TOP（解开后的那个目录）
+dev_unpack() { # $1 = 压缩包  $2 = 临时目录  $3 = 给人看的名字
+  local n
+  [ -s "$1" ] || die "找不到传上来的 ${3}：${1}。没有动"
+  case "$1" in *.tar.gz | *.tgz) ;; *) die "${3} 要是 .tar.gz / .tgz（现在是 $(basename "$1")）。没有动" ;; esac
+  state_dir
+  rm -rf "$2"
+  mkdir -p "$2"
+  tar -xzf "$1" -C "$2" 2>/dev/null || { rm -rf "$2"; die "解不开 $(basename "$1")（文件不完整，或者不是 .tar.gz）。没有动"; }
+  n=$(find "$2" -mindepth 1 -maxdepth 1 | grep -c . || true)
+  DEV_TOP=$(find "$2" -mindepth 1 -maxdepth 1 -type d | head -n 1)
+  if [ "$n" != 1 ] || [ -z "$DEV_TOP" ]; then rm -rf "$2"; die "$(basename "$1") 解开后不是一个目录，不像是 ${3}。没有动"; fi
+}
+
+# Oracle JDK（不是 OpenJDK）的 java -version 里写的是 Java(TM) SE；各家 OpenJDK 发行版写的都是 OpenJDK
+jdk_is_oracle() { case "$1" in *"Java(TM) SE"*) return 0 ;; esac; return 1; }
+
+# 用户选的 OpenJDK 压缩包：放到 /opt/java/<包里的目录名>。结果：DEV_HOME（服务器上的路径，不带测试用的前缀）
+jdk_from_tarball() {
+  local tgz=$1 tmp=$STATE/jdk-unpack out name dest
+  dev_unpack "$tgz" "$tmp" "JDK 安装包"
+  # 有的包（macOS 版）里是 Contents/Home：那不是给 Linux 用的
+  if [ ! -f "$DEV_TOP/bin/java" ]; then rm -rf "$tmp"; die "这个包里没有 bin/java：要的是 Linux 版的 JDK 压缩包（文件名里一般有 linux）。没有动"; fi
+  if [ ! -f "$DEV_TOP/bin/javac" ]; then rm -rf "$tmp"; die "这个包里没有 bin/javac：这是 JRE（只能运行），要的是 JDK（文件名里是 jdk 不是 jre）。没有动"; fi
+  # 架构不对的话根本跑不起来：装之前先试一下，顺便看是哪一家的
+  if ! out=$("$DEV_TOP/bin/java" -version 2>&1); then
+    rm -rf "$tmp"
+    die "这个包里的 java 在这台服务器上跑不起来（这台是 $(uname -m)，包多半是给别的架构的：x64 和 aarch64 要分别下载）。没有动"
+  fi
+  if jdk_is_oracle "$out"; then
+    rm -rf "$tmp"
+    die "这是 Oracle JDK（java -version 里写着 Java(TM) SE），它的许可证对商用有限制（8u211 之后的 8、11～16 商用要付费订阅；17 以后免费但有期限），所以这里不装。请换成可以免费商用的 OpenJDK 发行版：Eclipse Temurin、阿里 Dragonwell、腾讯 Kona、华为毕昇、Amazon Corretto 都可以。没有动"
+  fi
+  name=$(basename "$DEV_TOP")
+  case "$name" in *[!A-Za-z0-9._+-]*) rm -rf "$tmp"; die "包里的目录名「${name}」里有怪字符。没有动" ;; esac
+  dest=$R/opt/java/$name
+  if [ -x "$dest/bin/java" ]; then
+    note "/opt/java/${name} 已经在了，不重新解开"
+  else
+    mkdir -p "$R/opt/java"
+    rm -rf "$dest"
+    mv "$DEV_TOP" "$dest" || { rm -rf "$tmp"; die "把 JDK 放到 /opt/java/${name} 失败"; }
+    chown -R 0:0 "$dest" 2>/dev/null || true
+    note "已把 JDK 解开到 /opt/java/${name}"
+  fi
+  rm -rf "$tmp"
+  DEV_HOME=/opt/java/$name
+}
+
+# 从系统的软件源装 OpenJDK（离线软件源里也有）。结果：DEV_HOME；装上了但找不到目录时是空的
+jdk_from_repo() {
+  local ver=$1 pkg pat d
+  if [ "$OS_FAMILY" = debian ]; then
+    pkg=openjdk-$ver-jdk; pat="java-$ver-openjdk*"
+  elif [ "$ver" = 8 ]; then
+    pkg=java-1.8.0-openjdk-devel; pat="java-1.8.0-openjdk*"
+  else
+    pkg=java-$ver-openjdk-devel; pat="java-$ver-openjdk*"
+  fi
+  if pkg_has "$pkg"; then
+    note "OpenJDK ${ver} 已经装了（${pkg}）"
+  else
+    pkg_refresh || die "$(pkg_why)"
+    note "从软件源安装 OpenJDK ${ver}（${pkg}）…"
+    if ! pkg_install "$pkg" >/dev/null 2>&1; then
+      die "软件源里装不上 OpenJDK ${ver}（包名 ${pkg}）：这个系统的源里多半没有这个版本（CentOS 8 的光盘里有 1.8 / 11 / 17，CentOS 7 只有 1.8 / 11）。可以换一个版本；或者下载一个 OpenJDK 压缩包（如 https://mirrors.tuna.tsinghua.edu.cn/Adoptium/${ver}/jdk/x64/linux/ 里的 .tar.gz，ARM 服务器把 x64 换成 aarch64），在「JDK 安装包」里选上它再点一次。没有动"
+    fi
+  fi
+  DEV_HOME=""
+  for d in "$R"/usr/lib/jvm/$pat; do
+    if [ -x "$d/bin/javac" ]; then DEV_HOME=${d#"$R"}; break; fi
+  done
+}
+
+# 设成默认的 java：写 JAVA_HOME（/etc/profile.d），并把常用命令软链到 /usr/local/bin
+java_activate() { # $1 = JDK 的目录（服务器上的路径）
+  local home=$1 x
+  mkdir -p "$PROFILE_D"
+  {
+    echo "# 由 Qimen 的「安装 JDK」写入；重新执行会整个替换"
+    echo "export JAVA_HOME=$home"
+    echo 'case ":$PATH:" in *":$JAVA_HOME/bin:"*) ;; *) PATH=$JAVA_HOME/bin:$PATH ;; esac'
+    echo "export PATH"
+  } >"$PROFILE_D/qimen-java.sh"
+  chmod 644 "$PROFILE_D/qimen-java.sh"
+  for x in java javac jar keytool jps jstack jmap jcmd; do
+    if [ -f "$R$home/bin/$x" ]; then dev_link "$x" "$home/bin/$x"; fi
+  done
+}
+
+do_jdk() {
+  need_family
+  local ver=${JDK_VERSION:-1.8} pkg=${JDK_PKG:-} out
+  # 1.8 和 8 是同一个版本的两种叫法
+  if [ "$ver" = 1.8 ]; then ver=8; fi
+  case "$ver" in 8 | 11 | 17 | 21) ;; *) die "JDK 版本只能是 1.8 / 11 / 17 / 21（现在是「${ver}」）" ;; esac
+  DEV_HOME=""
+  if [ -n "$pkg" ]; then
+    jdk_from_tarball "$STATE/upload/$pkg"
+  else
+    jdk_from_repo "$ver"
+  fi
+  if [ -z "$DEV_HOME" ]; then
+    note "!! OpenJDK 装上了，但在 /usr/lib/jvm 下面没找到它的目录，所以没有把它设成默认的 java（JAVA_HOME 没有写）。用 alternatives --config java 可以手工选"
+    return 0
+  fi
+  out=$("$R$DEV_HOME/bin/java" -version 2>&1) || die "${DEV_HOME}/bin/java 跑不起来：${out}"
+  if jdk_is_oracle "$out"; then die "${DEV_HOME} 是 Oracle JDK（不是 OpenJDK），商用有许可限制，没有把它设成默认的"; fi
+  java_activate "$DEV_HOME"
+  note "默认的 java 现在是：$(printf '%s\n' "$out" | head -n 1)"
+  note "JAVA_HOME=${DEV_HOME}（写在 /etc/profile.d/qimen-java.sh，重新登录后生效）；java / javac 等已经放进 /usr/local/bin，现在就能用"
+  note "许可：OpenJDK（GPLv2 + Classpath Exception），可以免费商用"
+}
+
+# Maven 的 settings.xml 里要拼进去的值：不许有会把 XML 弄坏的字符
+dev_xml_safe() { case "$1" in *[\<\>\&\"\']*) return 1 ;; esac; return 0; }
+
+do_maven() {
+  need_family
+  local pkg=${MAVEN_PKG:-} url=${MAVEN_URL:-} mirror=${MAVEN_MIRROR_URL:-} of=${MAVEN_MIRROR_OF:-central} repo=${MAVEN_LOCAL_REPO:-}
+  local tmp=$STATE/maven-unpack src="" name dest="" d conf="" out="" tried="" how="" major=${VERSION_ID%%.*} extra
+  if [ -n "$mirror" ]; then
+    case "$mirror" in http://* | https://*) ;; *) die "仓库镜像地址要以 http:// 或 https:// 开头。没有动" ;; esac
+    dev_xml_safe "$mirror" || die "仓库镜像地址里有不能用的字符（< > & 引号）。没有动"
+    dev_xml_safe "$of" || die "「镜像哪些仓库」里有不能用的字符。没有动"
+    [ -n "$of" ] || of=central
+  fi
+  if [ -n "$repo" ]; then
+    case "$repo" in /*) ;; *) die "本地仓库目录要是绝对路径。没有动" ;; esac
+    dev_xml_safe "$repo" || die "本地仓库目录里有不能用的字符。没有动"
+  fi
+  # 装在哪：① /opt/maven 下解开的一份（安装包或下载的）② 系统的软件源装的（mvn 在 /usr/bin，settings 在 /etc/maven）
+  if [ -z "$pkg" ]; then
+    for d in "$R"/opt/maven/*; do
+      if [ -f "$d/bin/mvn" ]; then dest=$d; fi
+    done
+  fi
+  if [ -n "$dest" ]; then
+    note "Maven 已经装了（${dest#"$R"}），不重装"
+    how=existing
+    conf=$dest/conf/settings.xml
+  elif [ -n "$pkg" ]; then
+    src=$STATE/upload/$pkg
+    how=tarball
+  else
+    # 先看能不能下载（只有能上网的时候才值得试）
+    if ! is_offline && [ -n "$url" ]; then
+      case "$url" in https://*.tar.gz | http://*.tar.gz | https://*.tgz | http://*.tgz) ;; *) die "Maven 下载地址要是 http(s)://….tar.gz。没有动" ;; esac
+      if ! command -v curl >/dev/null 2>&1; then
+        note "这台服务器没有 curl，下载不了，改用系统的软件源"
+      else
+        state_dir
+        src=$STATE/maven-download.tar.gz
+        note "下载 Maven：${url}"
+        if ! curl -fsSL --connect-timeout 10 --max-time 900 -o "$src" "$url"; then
+          rm -f "$src"
+          src=""
+          note "!! 下载失败（这台服务器能上网吗？），改用系统的软件源"
+        fi
+      fi
+    fi
+    if [ -n "$src" ]; then
+      how=download
+    else
+      # 系统的软件源：配了离线软件源就从光盘装（CentOS 8 的光盘里是 3.5.4），能上网的就从网上的源装
+      if [ -x "$R/usr/bin/mvn" ]; then
+        note "Maven 已经装了（系统的软件源装的：$(mvn -v 2>/dev/null | head -n 1)），不重装"
+        how=repo
+      else
+        pkg_refresh || die "$(pkg_why)"
+        note "从系统的软件源安装 Maven…"
+        tried=1
+        if ! pkg_install maven >/dev/null 2>&1; then
+          # CentOS 8 的 maven 在 AppStream 的模块里：先启用默认的那个流再装
+          if [ "$OS_FAMILY" = rhel ] && [ "$major" = 8 ] && command -v dnf >/dev/null 2>&1; then
+            extra=""
+            if is_offline; then extra="--disablerepo=* --enablerepo=qimen-iso*"; fi
+            # shellcheck disable=SC2086
+            dnf -y -q $extra module enable maven:3.5 >/dev/null 2>&1 || true
+          fi
+          if ! pkg_install maven >/dev/null 2>&1; then
+            die "系统软件源里也装不上 Maven（包名 maven）${tried:+：这个系统的源里没有它（CentOS 8 的光盘里有；没配离线软件源的话先点「配置离线软件源」）}。另一个办法：有网的时候下载 apache-maven-<版本>-bin.tar.gz（如 https://mirrors.aliyun.com/apache/maven/maven-3/ 里挑一个版本，进 binaries 目录），然后再点一次「安装 Maven」，在「Maven 安装包」里选上它。没有动"
+          fi
+        fi
+        how=repo
+      fi
+    fi
+  fi
+  case "$how" in
+  tarball | download)
+    dev_unpack "$src" "$tmp" "Maven 安装包"
+    rm -f "$STATE/maven-download.tar.gz"
+    if [ ! -f "$DEV_TOP/bin/mvn" ] || ! ls "$DEV_TOP"/lib/maven-core-*.jar >/dev/null 2>&1; then
+      rm -rf "$tmp"
+      die "这个包里没有 bin/mvn 和 lib/maven-core-*.jar：要的是 apache-maven-<版本>-bin.tar.gz（带 -bin 的，不是 -src 源码包）。没有动"
+    fi
+    name=$(basename "$DEV_TOP")
+    case "$name" in *[!A-Za-z0-9._+-]*) rm -rf "$tmp"; die "包里的目录名「${name}」里有怪字符。没有动" ;; esac
+    dest=$R/opt/maven/$name
+    mkdir -p "$R/opt/maven"
+    rm -rf "$dest"
+    mv "$DEV_TOP" "$dest" || { rm -rf "$tmp"; die "把 Maven 放到 /opt/maven/${name} 失败"; }
+    rm -rf "$tmp"
+    chown -R 0:0 "$dest" 2>/dev/null || true
+    chmod 755 "$dest/bin/mvn"
+    note "已把 Maven 解开到 /opt/maven/${name}"
+    d=${dest#"$R"}
+    mkdir -p "$PROFILE_D"
+    {
+      echo "# 由 Qimen 的「安装 Maven」写入；重新执行会整个替换"
+      echo "export MAVEN_HOME=$d"
+      echo 'case ":$PATH:" in *":$MAVEN_HOME/bin:"*) ;; *) PATH=$MAVEN_HOME/bin:$PATH ;; esac'
+      echo "export PATH"
+    } >"$PROFILE_D/qimen-maven.sh"
+    chmod 644 "$PROFILE_D/qimen-maven.sh"
+    dev_link mvn "$d/bin/mvn"
+    conf=$dest/conf/settings.xml
+    ;;
+  repo)
+    # 系统的 maven：mvn 已经在 /usr/bin；MAVEN_HOME 在 /usr/share/maven（settings 在 /etc/maven/settings.xml）
+    if [ -d "$R/usr/share/maven" ]; then
+      mkdir -p "$PROFILE_D"
+      {
+        echo "# 由 Qimen 的「安装 Maven」写入；重新执行会整个替换"
+        echo "export MAVEN_HOME=/usr/share/maven"
+        echo 'case ":$PATH:" in *":$MAVEN_HOME/bin:"*) ;; *) PATH=$MAVEN_HOME/bin:$PATH ;; esac'
+        echo "export PATH"
+      } >"$PROFILE_D/qimen-maven.sh"
+      chmod 644 "$PROFILE_D/qimen-maven.sh"
+    fi
+    conf=$R/etc/maven/settings.xml
+    how=repo
+    ;;
+  esac
+
+  # 设置：仓库镜像（国内镜像 / 内网私服）和本地仓库目录。原来的 settings.xml 留一份；两项都清空 = 放回原来的
+  if [ -n "$mirror" ] || [ -n "$repo" ]; then
+    mkdir -p "$(dirname "$conf")"
+    if [ -f "$conf" ] && [ ! -f "$conf.qimen-orig" ]; then cp -p "$conf" "$conf.qimen-orig"; fi
+    {
+      echo '<?xml version="1.0" encoding="UTF-8"?>'
+      echo '<!-- 由 Qimen 的「安装 Maven」写入；原来的在 settings.xml.qimen-orig。重新执行会整个替换 -->'
+      echo '<settings xmlns="http://maven.apache.org/SETTINGS/1.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://maven.apache.org/SETTINGS/1.0.0 https://maven.apache.org/xsd/settings-1.0.0.xsd">'
+      if [ -n "$repo" ]; then echo "  <localRepository>$repo</localRepository>"; fi
+      if [ -n "$mirror" ]; then
+        echo "  <mirrors>"
+        echo "    <mirror>"
+        echo "      <id>qimen-mirror</id>"
+        echo "      <mirrorOf>$of</mirrorOf>"
+        echo "      <name>Qimen mirror</name>"
+        echo "      <url>$mirror</url>"
+        echo "    </mirror>"
+        echo "  </mirrors>"
+      fi
+      echo '</settings>'
+    } >"$conf"
+    if [ -n "$mirror" ]; then note "仓库镜像：${mirror}（镜像 ${of}）"; fi
+    if [ -n "$repo" ]; then mkdir -p "$R$repo"; note "本地仓库目录：${repo}"; fi
+  elif [ -f "$conf.qimen-orig" ]; then
+    cat "$conf.qimen-orig" >"$conf"
+    rm -f "$conf.qimen-orig"
+    note "仓库镜像和本地仓库目录都清空了：settings.xml 已放回原来的"
+  fi
+
+  if [ "$how" = repo ]; then
+    note "Maven 装好了：$(mvn -v 2>/dev/null | head -n 1)"
+    note "mvn 在 /usr/bin，现在就能用"
+    if [ -d "$R/usr/share/maven" ]; then note "MAVEN_HOME=/usr/share/maven（写在 /etc/profile.d/qimen-maven.sh，重新登录后生效）"; fi
+  elif command -v java >/dev/null 2>&1 || [ -e "$LOCAL_BIN/java" ]; then
+    out=$("$dest/bin/mvn" -v 2>/dev/null) || out=""
+    out=$(printf '%s\n' "$out" | head -n 1)
+    note "Maven 装好了：${out:-${dest#"$R"}}"
+    note "MAVEN_HOME=${dest#"$R"}（写在 /etc/profile.d/qimen-maven.sh，重新登录后生效）；mvn 已经放进 /usr/local/bin，现在就能用"
+  else
+    note "Maven 已经放好（${dest#"$R"}），但这台服务器还没有 Java：Maven 要有 JDK 才能用，先点「安装 JDK」"
+    note "MAVEN_HOME=${dest#"$R"}（写在 /etc/profile.d/qimen-maven.sh，重新登录后生效）；mvn 已经放进 /usr/local/bin，现在就能用"
+  fi
+  note "许可：Apache Maven（Apache License 2.0），可以免费商用"
+}
+
+do_python() {
+  need_family
+  local ver=${PYTHON_VERSION:-system} link=${PYTHON_LINK:-true} index=${PIP_INDEX_URL:-} major=${VERSION_ID%%.*}
+  local main pip="" extra="" bin p real f=$R/etc/pip.conf host shown
+  case "$ver" in system | 3.6 | 3.8 | 3.9 | 3.11 | 3.12) ;; *) die "Python 版本只能是 system / 3.6 / 3.8 / 3.9 / 3.11 / 3.12（现在是「${ver}」）" ;; esac
+  if [ -n "$index" ]; then
+    case "$index" in http://* | https://*) ;; *) die "pip 镜像地址要以 http:// 或 https:// 开头。没有动" ;; esac
+    case "$index" in *[!A-Za-z0-9._:/@+~%-]*) die "pip 镜像地址里有不能用的字符。没有动" ;; esac
+  fi
+  # 各家的包名不一样：CentOS 8 上 3.6 / 3.8 / 3.9 叫 python36 / python38 / python39，别的都叫 python3.x
+  if [ "$ver" = system ]; then
+    main=python3; pip=python3-pip; bin=python3; shown="系统自带的 Python 3"
+    if [ "$OS_FAMILY" = debian ]; then extra=python3-venv; fi
+  elif [ "$OS_FAMILY" = debian ]; then
+    main=python$ver; pip=python3-pip; extra=python$ver-venv; bin=python$ver; shown="Python ${ver}"
+  elif [ "$major" = 8 ] && [ "$ver" = 3.6 ]; then
+    main=python36; pip=python3-pip; bin=python3.6; shown="Python 3.6"
+  elif [ "$major" = 8 ] && { [ "$ver" = 3.8 ] || [ "$ver" = 3.9 ]; }; then
+    main=python${ver/./}; pip=$main-pip; bin=python$ver; shown="Python ${ver}"
+  else
+    main=python$ver; pip=python$ver-pip; bin=python$ver; shown="Python ${ver}"
+  fi
+  if pkg_has "$main"; then
+    note "${shown} 已经装了（${main}）"
+  else
+    pkg_refresh || die "$(pkg_why)"
+    note "从软件源安装 ${shown}（${main}）…"
+    if ! pkg_install "$main" >/dev/null 2>&1; then
+      die "软件源里装不上 ${shown}（包名 ${main}）：这个系统的源里多半没有这个版本（CentOS 8 的光盘里有 3.6 / 3.8 / 3.9；Ubuntu / Debian 一般只有系统自带的那一个版本，选 system）。换一个版本再试。没有动"
+    fi
+  fi
+  for p in $pip $extra; do
+    if pkg_has "$p"; then continue; fi
+    pkg_refresh >/dev/null 2>&1 || true
+    if ! pkg_install "$p" >/dev/null 2>&1; then note "!! ${p} 没装上（${shown} 本身装好了；pip / venv 用不了的话要另外装这个包）"; fi
+  done
+  real=$(command -v "$bin" 2>/dev/null) || real=""
+  if [ -z "$real" ]; then
+    note "!! 包装上了，但找不到 ${bin} 这个命令，没有做 python / pip 的快捷方式"
+  else
+    note "装好了：$("$real" --version 2>&1 | head -n 1)（${real}）"
+    case "$link" in
+      yes | y | true | 1)
+        # 只加 python 和 pip 这两个名字；系统自己的 python3 不碰（Ubuntu 的 apt、CentOS 的 dnf 都靠它）
+        dev_link python "$real"
+        if [ -e "$LOCAL_BIN/pip" ] && ! grep -q '^# 由 Qimen' "$LOCAL_BIN/pip" 2>/dev/null; then
+          note "!! /usr/local/bin/pip 已经有一个文件（不是 Qimen 放的），没有盖掉"
+        else
+          rm -f "$LOCAL_BIN/pip"
+          printf '#!/bin/sh\n# 由 Qimen 的「安装 Python」写入\nexec %s -m pip "$@"\n' "$real" >"$LOCAL_BIN/pip"
+          chmod 755 "$LOCAL_BIN/pip"
+        fi
+        note "python 和 pip 这两个命令现在指到 ${bin}（放在 /usr/local/bin；系统自己的 python3 没有动）"
+        ;;
+    esac
+  fi
+  # pip 镜像：/etc/pip.conf。别人写的不盖；清空 = 把 Qimen 写的那份删掉
+  if [ -n "$index" ]; then
+    if [ -f "$f" ] && ! grep -q '^# 由 Qimen' "$f"; then
+      note "!! /etc/pip.conf 已经有了（不是 Qimen 写的），没有改；pip 镜像没有设"
+    else
+      host=${index#*://}; host=${host%%/*}; host=${host%%:*}
+      {
+        echo "# 由 Qimen 的「安装 Python」写入；重新执行会整个替换"
+        echo "[global]"
+        echo "index-url = $index"
+        case "$index" in http://*) echo "trusted-host = $host" ;; esac
+      } >"$f"
+      chmod 644 "$f"
+      note "pip 镜像：${index}"
+    fi
+  elif [ -f "$f" ] && grep -q '^# 由 Qimen' "$f"; then
+    rm -f "$f"
+    note "pip 镜像清空了：删掉了 Qimen 写的 /etc/pip.conf"
+  fi
+  note "许可：CPython（PSF 许可），可以免费商用"
+}
+
 case "$ACTION" in
   check) do_check ;;
   repo) do_repo ;;
   tools) do_tools ;;
   docker) do_docker ;;
   nginx) do_nginx ;;
+  jdk) do_jdk ;;
+  maven) do_maven ;;
+  python) do_python ;;
   fw-open) do_fw_open ;;
   fw-enable) do_fw_enable ;;
   ssh-port-add) do_ssh_port_add ;;
   ssh-port-drop) do_ssh_port_drop ;;
   passwd) do_passwd ;;
-  ip-static) do_ip_static ;;
+  ip-pin) do_ip_static pin ;;
+  ip-static) do_ip_static auto ;;
+  ip-wait) do_ip_wait ;;
   ip-confirm) do_ip_confirm ;;
   hostname) do_hostname ;;
   timezone) do_timezone ;;
@@ -2749,6 +3390,7 @@ case "$ACTION" in
   root-login) do_root_login ;;
   offline-repo) do_offline_repo ;;
   offline-pkgs) do_offline_pkgs ;;
+  offline-repo-off) do_offline_repo_off ;;
   disk-list) do_disk_list ;;
   disk-mount) do_disk_mount ;;
   disk-choices) do_disk_choices ;;
