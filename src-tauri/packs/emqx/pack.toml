@@ -44,6 +44,15 @@ pattern = "/[A-Za-z0-9_./-]+"
 hint = "EMQX 的数据和日志，建议 SSD"
 
 [[param]]
+key = "MEM_LIMIT_MB"
+label = "内存上限（MB）"
+group = "资源"
+type = "int"
+default = "1024"
+min = 0
+hint = "这个服务最多用多少内存：既按它算服务自己的堆 / 缓存，也是容器的硬上限（超了会被系统杀掉重启，不会拖垮整台机器）。同一台服务器上跑很多服务时不要给太大。0 = 不限制（按整台机器的内存算，容器不设上限）。EMQX 的连接上限按它算（1024MB 大约 2.6 万条连接 / 节点），入口（HAProxy）用同样大的上限"
+
+[[param]]
 key = "EMQX_IMAGE"
 label = "EMQX 镜像"
 group = "镜像"
@@ -110,7 +119,7 @@ group = "账号"
 type = "password"
 generate = "password:24"
 pattern = "[A-Za-z0-9_@#%+=.,-]{8,}"
-hint = "Dashboard 的 admin 初始密码（只在第一次启动时生效）；留空会自动生成。至少 8 位是 EMQX 自己的要求（不够它不认），这一项放宽不了，只能含字母数字和 _@#%+=.,-"
+hint = "Dashboard 的 admin 初始密码（只在第一次启动时生效；装好之后要改，点「修改账号密码」）；留空会自动生成。至少 8 位是 EMQX 自己的要求（不够它不认），这一项放宽不了，只能含字母数字和 _@#%+=.,-"
 
 [[param]]
 key = "ERLANG_COOKIE"
@@ -157,11 +166,29 @@ default = "false"
 hint = "允许匿名接入（不认证，仅测试用）"
 
 [[param]]
-key = "MQTT_USERS"
-label = "MQTT 账号"
+key = "MQTT_USER"
+label = "MQTT 连接账号"
+group = "MQTT 认证"
+type = "string"
+default = "app"
+pattern = "^[A-Za-z0-9_.-]{1,64}$"
+hint = "业务系统、设备连 MQTT 时用的账号。装好之后要换密码：点「修改账号密码」"
+
+[[param]]
+key = "MQTT_PASSWORD"
+label = "MQTT 连接密码"
 group = "MQTT 认证"
 type = "password"
-hint = "安装时建好的业务账号，空格分隔，格式 用户名:密码[:super]，如 app:App_Pass_123 backend:Bk_Pass_123:super。设备账号建议装好后在 Dashboard 批量导入"
+generate = "password:24"
+pattern = "^[A-Za-z0-9_@#%+=.,-]{6,64}$"
+hint = "留空 = 自动生成。至少 6 位，只能含字母、数字和 _@#%+=.,-"
+
+[[param]]
+key = "MQTT_USERS"
+label = "更多 MQTT 账号"
+group = "MQTT 认证"
+type = "password"
+hint = "除了上面那个连接账号之外还要的账号，可以不填。空格分隔，格式 用户名:密码[:super]，如 backend:Bk_Pass_123:super device:Dev_Pass_123。装好之后加账号、改它们的密码：改这里，再点「同步 MQTT 账号」。设备账号多的话建议装好后在 Dashboard 批量导入"
 
 [[param]]
 key = "ALLOW_CIDR"
@@ -647,6 +674,23 @@ script = "remote/setup-auth.sh"
 timeout = 300
 
 [[step]]
+id = "passwd"
+label = "在集群里修改账号密码，并用新密码登录验证"
+on = ["emqx"]
+action = "run"
+script = "remote/passwd.sh"
+timeout = 300
+
+[[step]]
+id = "passwd-lb"
+label = "入口换上新密码（只有状态页密码要）"
+on = ["lb"]
+mode = "serial"
+action = "run"
+script = "remote/passwd-lb.sh"
+timeout = 300
+
+[[step]]
 id = "up-lb"
 label = "启动 HAProxy"
 on = ["lb"]
@@ -788,6 +832,24 @@ timeout = 300
 
 # ---------------- 命令 ----------------
 
+[[step]]
+id = "vip-drop"
+label = "让出 VIP（卸载）"
+on = ["lb"]
+action = "run"
+script = "remote/vip.sh"
+args = ["release", "--owner", "emqx-cluster/${CLUSTER_NAME}"]
+timeout = 120
+
+[[step]]
+id = "uninstall"
+label = "卸载（移除容器）"
+action = "run"
+script = "remote/uninstall.sh"
+args = ["${DATA_DIR}"]
+mode = "serial"
+timeout = 900
+
 [[command]]
 id = "install"
 label = "安装"
@@ -821,6 +883,41 @@ steps = ["smoke", "lb-strict"]
 hint = "跨节点消息同步、MQTT 登录（经入口和各节点直连）、HAProxy 后端。测试账号和测试消息用完即删"
 
 [[command]]
+id = "mqtt-users"
+label = "同步 MQTT 账号"
+steps = ["inventory", "setup-auth"]
+hint = "在「编辑部署」里改了「更多 MQTT 账号」之后点：把参数里的账号（连同连接账号）写进运行中的集群（有就改密码，没有就新建；不用重启）。参数里删掉的账号不会从集群里删——要删请在 Dashboard 里删。「更新配置」不管 MQTT 账号"
+
+[[command]]
+id = "passwd"
+label = "修改账号密码"
+steps = ["inventory", "passwd", "hw", "cert-upload", "key-upload", "ca-upload", "certs", "render", "localize", "apply", "passwd-lb"]
+danger = true
+confirm = "会到运行中的 EMQX 集群里把选的那个账号的密码改掉。MQTT 连接账号：已经连着的设备不断开，但下次重连要用新密码——业务系统、设备里配的密码要跟着改。Dashboard：已经登录着的会被退出。状态页：只让入口平滑 reload。改成了才更新 Qimen 里保存的密码，然后把各节点配置文件里的也换掉（EMQX 不用重启，客户端连接不受影响）。确认继续？"
+hint = "默认改的是业务系统、设备连 MQTT 用的那个账号的密码（不重启，已经连着的不断开）。也可以改管理界面（Dashboard）和入口状态页的登录密码。新密码留空 = 自动生成"
+[command.saves]
+param = "NEW_PASSWORD"
+by = "ACCOUNT"
+after = "passwd"
+[command.saves.to]
+mqtt = "MQTT_PASSWORD"
+dashboard = "DASHBOARD_PASSWORD"
+stats = "HAPROXY_STATS_PASSWORD"
+[[command.param]]
+key = "ACCOUNT"
+label = "改谁的密码"
+type = "enum"
+options = ["mqtt", "dashboard", "stats"]
+optionLabels = ["MQTT 连接账号 ${MQTT_USER}（业务系统、设备连接用）", "管理界面 Dashboard 的登录账号 admin", "入口状态页的登录账号 admin（HAProxy）"]
+default = "mqtt"
+required = true
+[[command.param]]
+key = "NEW_PASSWORD"
+label = "新密码"
+type = "password"
+hint = "留空 = 自动生成一个强密码。改完在「连接信息」或「账号和密码」里点「复制」取用。自己填的话至少 6 位（Dashboard 要 8 位以上、字母数字符号里至少占两种）"
+
+[[command]]
 id = "upgrade"
 label = "滚动升级"
 steps = ["image-upload", "image-load", "roll-emqx"]
@@ -844,6 +941,20 @@ confirm = "会停止整个 EMQX 集群（数据保留），所有客户端都会
 # ---------------- 部署方式 ----------------
 # single = 单节点（一台服务器、一个节点）；local = 单机集群（一台服务器上起一整套集群）；cluster = 多机集群。
 # 前两种用户只挑一台服务器，角色和字段照这里的预设来；[layout.params] 里的参数在这种方式下固定，表单里不让填。
+
+[[command]]
+id = "uninstall"
+label = "卸载"
+after = "down"
+steps = ["vip-drop", "uninstall"]
+danger = true
+confirm = "会把这套 EMQX 在所有服务器上的容器停掉并移除，所有客户端都会断开。配了 VIP 的话会先让出。默认保留数据和配置（再点「安装」会接着用）；勾选「同时删除数据」后数据目录和部署目录一起删掉，不可恢复。确认继续？"
+[[command.param]]
+key = "PURGE"
+label = "同时删除数据"
+type = "bool"
+default = "false"
+hint = "连数据目录和部署目录一起删，不可恢复"
 
 [[layout]]
 id = "single"
@@ -1002,3 +1113,105 @@ when = "VIP"
 [[claim]]
 kind = "exclusive"
 value = "EMQX 容器（容器名是固定的，同一台服务器上只能装一套 EMQX 部署）"
+
+# ---------------- 装好之后怎么连 ----------------
+# 给人看的：界面把它汇总成「连接信息」（外网地址 = 连接的主机地址，内网地址 = 服务器的「集群内地址」）。不影响执行。
+# 单机集群（local）里各节点的端口只在内部网段里，从外面连得到的只有映射出来的入口端口。
+
+[[endpoint]]
+label = "MQTT"
+kind = "service"
+on = ["emqx"]
+layouts = ["single", "cluster"]
+scheme = "mqtt"
+port = "${MQTT_PORT}"
+user = "${MQTT_USER}"
+password = "MQTT_PASSWORD"
+note = "直连节点（参数里关了「节点直连」就连不到，走入口）。用这个账号连不上时，先点一次「同步 MQTT 账号」（这套部署是早先装的话，这个账号要点了才会建出来）"
+
+[[endpoint]]
+label = "MQTT over WebSocket"
+kind = "service"
+on = ["emqx"]
+layouts = ["single", "cluster"]
+scheme = "ws"
+port = "${WS_PORT}"
+path = "/mqtt"
+user = "${MQTT_USER}"
+password = "MQTT_PASSWORD"
+when = "ENABLE_WS"
+
+[[endpoint]]
+label = "MQTT（入口）"
+kind = "service"
+on = ["lb"]
+scheme = "mqtt"
+port = "${MQTT_PORT}"
+user = "${MQTT_USER}"
+password = "MQTT_PASSWORD"
+vip = "VIP"
+note = "有入口时设备连这里"
+
+[[endpoint]]
+label = "MQTT over WebSocket（入口）"
+kind = "service"
+on = ["lb"]
+scheme = "ws"
+port = "${WS_PORT}"
+path = "/mqtt"
+user = "${MQTT_USER}"
+password = "MQTT_PASSWORD"
+vip = "VIP"
+when = "ENABLE_WS"
+
+[[endpoint]]
+label = "MQTT TLS"
+kind = "service"
+on = ["emqx"]
+layouts = ["single", "cluster"]
+scheme = "mqtts"
+port = "${MQTTS_PORT}"
+user = "${MQTT_USER}"
+password = "MQTT_PASSWORD"
+when = "TLS_CERT"
+
+[[endpoint]]
+label = "MQTT TLS（入口）"
+kind = "service"
+on = ["lb"]
+scheme = "mqtts"
+port = "${MQTTS_PORT}"
+user = "${MQTT_USER}"
+password = "MQTT_PASSWORD"
+vip = "VIP"
+when = "TLS_CERT"
+
+[[endpoint]]
+label = "Dashboard"
+kind = "console"
+on = ["emqx"]
+layouts = ["single", "cluster"]
+scheme = "http"
+port = "${DASHBOARD_PORT}"
+user = "admin"
+password = "DASHBOARD_PASSWORD"
+
+[[endpoint]]
+label = "Dashboard（入口）"
+kind = "console"
+on = ["lb"]
+scheme = "http"
+port = "${DASHBOARD_PORT}"
+user = "admin"
+password = "DASHBOARD_PASSWORD"
+vip = "VIP"
+
+[[endpoint]]
+label = "HAProxy 状态页"
+kind = "console"
+on = ["lb"]
+scheme = "http"
+port = "${LB_STATS_PORT}"
+path = "/stats"
+user = "admin"
+password = "HAPROXY_STATS_PASSWORD"

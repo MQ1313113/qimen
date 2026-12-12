@@ -4,7 +4,7 @@ import { AlertTriangle, Check, ChevronRight, CircleSlash, Copy, FolderOpen, Fold
 import { useEffect, useMemo, useRef, useState } from "react";
 
 import { Button, Checkbox, ConfirmDialog, Field, FormError, Modal, PromptDialog, Select, TextInput } from "../../components/ui";
-import { deployApi, errorMessage, type DeployCommand, type DeployPack, type DeployPackEntry, type DeployParam, type DeployParamOption, type DeployPlan, type DeployProject, type DeployRunStatus, type DeployRunSummary, type Deployment } from "../../lib/ipc";
+import { deployApi, deployParamValue, errorMessage, type DeployCommand, type DeployPack, type DeployPackEntry, type DeployParam, type DeployParamOption, type DeployPlan, type DeployProject, type DeployRunStatus, type DeployRunSummary, type Deployment } from "../../lib/ipc";
 import { useConnections } from "../../stores/connections";
 import { useDeploy, type DeployRun, type FollowUpReminder, type PlanItem, type PlanRun, type RunNode, type RunStep } from "../../stores/deploy";
 import { PromptHost } from "../ssh/PromptDialogs";
@@ -38,7 +38,13 @@ export function DeployWorkspace({ sidebarWidth, switcher }: { sidebarWidth: numb
   const [folded, setFolded] = useState<Set<string>>(() => new Set());
   const [editor, setEditor] = useState<{ editing: Deployment | null; project?: string } | null>(null);
   // 正在看哪个项目的架构拓扑图（项目 ID）
-  const [topo, setTopo] = useState<string | null>(null);
+  const [topo, setTopoId] = useState<string | null>(null);
+  // 打开时先看哪一页：拓扑图，还是所有服务的连接信息
+  const [topoTab, setTopoTab] = useState<"topology" | "connections">("topology");
+  const setTopo = (id: string | null, tab: "topology" | "connections" = "topology") => {
+    setTopoTab(tab);
+    setTopoId(id);
+  };
   const connections = useConnections((s) => s.connections);
 
   useEffect(() => {
@@ -132,6 +138,7 @@ export function DeployWorkspace({ sidebarWidth, switcher }: { sidebarWidth: numb
                 </ProjItem>
                 <ProjItem onSelect={() => setProjDialog({ type: "new", parentId: p.id })}>新建子项目…</ProjItem>
                 <ProjItem onSelect={() => setTopo(p.id)}>架构拓扑图…</ProjItem>
+                <ProjItem onSelect={() => setTopo(p.id, "connections")}>连接信息…</ProjItem>
                 <ContextMenu.Separator className="my-1 h-px bg-line" />
                 <ProjItem onSelect={() => setProjDialog({ type: "rename", id: p.id, name: p.name })}>重命名…</ProjItem>
                 <ProjItem onSelect={() => void moveProject(p.id, true)}>上移</ProjItem>
@@ -283,6 +290,8 @@ export function DeployWorkspace({ sidebarWidth, switcher }: { sidebarWidth: numb
       )}
       {topoProject && (
         <ProjectTopology
+          key={`${topoProject.id}-${topoTab}`}
+          tab={topoTab}
           project={topoProject.name}
           deployments={deployments.filter((d) => subtreeNames(topoProject).includes(d.project || "默认"))}
           packs={packs}
@@ -411,11 +420,6 @@ function DeploymentDetail({ deployment: d, entry, onEdit }: { deployment: Deploy
           {pack ? `${pack.meta.name} ${pack.meta.version}` : `部署包「${d.packId}」不可用`}
           {pack?.layouts.find((l) => l.id === d.layout) && ` · ${pack.layouts.find((l) => l.id === d.layout)!.label}`} · {d.nodes.length} 台服务器
         </span>
-        {pack && pack.meta.verified.length === 0 && (
-          <span className="rounded border border-amber-500/50 px-1 text-[10px] text-amber-600" title="这个部署包还没有在真实服务器上端到端验证过。第一次使用请先在测试环境里跑一遍">
-            未经真机验证
-          </span>
-        )}
         <span className="ml-auto flex gap-1">
           {secretParams.length > 0 && (
             <button className="rounded p-1 text-muted hover:bg-hover" title="账号和密码：这套部署的地址、账号、密码（给别的服务连接时用）" aria-label="账号和密码" onClick={() => setAccounts(true)}>
@@ -612,7 +616,7 @@ function DeploymentDetail({ deployment: d, entry, onEdit }: { deployment: Deploy
         />
       )}
       {history && <HistoryDialog deployment={d} running={running} onClose={() => setHistory(false)} />}
-      {run && <PromptHost sessionPrefix={`deploy-${run.runId}`} visible={running} />}
+      {/* 执行过程中的提问（sudo 密码、主机指纹…）不在这里挂：见 App 里的 DeployPrompts——切到别处时也要弹得出来 */}
     </div>
   );
 }
@@ -1048,8 +1052,7 @@ function settingsOf(pack: DeployPack, d: Deployment, cmd: DeployCommand): Deploy
 
 /** 一项设置现在显示成什么：部署里保存的 > 清单里的默认值 > 空 */
 function shownValue(pack: DeployPack, d: Deployment, key: string): string {
-  const p = pack.params.find((x) => x.key === key);
-  return d.params[key] ?? p?.default ?? (p?.type === "bool" ? "false" : "");
+  return deployParamValue(pack.params.find((x) => x.key === key), d.params, key);
 }
 
 /** 「至少要填一项」的设置填了没有（没有这种要求的命令算填了） */
@@ -1070,6 +1073,9 @@ function CommandDialog({ deployment: d, pack, command, onClose, onRun }: { deplo
   const [shared, setShared] = useState<Record<string, string>>(() => Object.fromEntries(settings.map((p) => [p.key, shownValue(pack, d, p.key)])));
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  // 选项的名字里可以写 ${参数}（如「连接账号 ${APP_USER}」）：换成这个部署里的值，用户才知道改的是哪个账号
+  const labelled = (p: DeployParam): DeployParam =>
+    p.optionLabels?.some((l) => l.includes("${")) ? { ...p, optionLabels: p.optionLabels.map((l) => l.replace(/\$\{([A-Za-z0-9_]+)\}/g, (_, k: string) => shownValue(pack, d, k) || "（没填）")) } : p;
   const unmet = !needsMet(command, shared);
   const missing = command.params.some((p) => p.required && !values[p.key]?.trim()) || unmet;
   return (
@@ -1109,10 +1115,16 @@ function CommandDialog({ deployment: d, pack, command, onClose, onRun }: { deplo
             {p.optionsFrom ? (
               <RemoteParamInput deployId={deployId} command={command.id} param={p} value={values[p.key] ?? ""} onChange={(v) => setValues((s) => ({ ...s, [p.key]: v }))} />
             ) : (
-              <ParamInput param={p} value={values[p.key] ?? ""} onChange={(v) => setValues((s) => ({ ...s, [p.key]: v }))} />
+              // 做成之后要存下来的新密码：留空由后端现生成一个
+              <ParamInput param={command.saves?.param === p.key ? { ...p, generate: p.generate ?? "auto" } : labelled(p)} value={values[p.key] ?? ""} onChange={(v) => setValues((s) => ({ ...s, [p.key]: v }))} />
             )}
           </Field>
         ))}
+        {command.saves && (
+          <div className="mt-1 text-[11px] text-muted" data-saves-note>
+            服务里改成了，新密码才会保存到这个部署（没改成，保存的还是原来的）。之后在「账号和密码」里复制它；正在用旧密码的业务系统要跟着改。
+          </div>
+        )}
         {settings.map((p) => (
           <Field key={p.key} label={command.needs?.includes(p.key) ? `${p.label} *` : p.label} hint={p.type === "bool" ? undefined : (p.hint ?? undefined)}>
             <ParamInput param={p} value={shared[p.key] ?? ""} onChange={(v) => setShared((s) => ({ ...s, [p.key]: v }))} />

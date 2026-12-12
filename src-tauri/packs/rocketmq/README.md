@@ -73,6 +73,36 @@
 
 生成的 `tls.properties` 和各服务的启动参数，与原脚本开 TLS 时逐字节一致（`cluster/tests/pack-rocketmq-render.sh`，permissive / enforcing 都比了）。
 
+## 内存上限
+
+参数「资源」里的「内存上限（MB）」（默认 2048，0 = 不限制）说的是**每个 broker 容器**：
+
+- broker：调优用的内存 = min(原来算出来的，上限)；堆最多占上限的**一半**（手工填的堆超了也压下来），堆外直接内存最多 **20%**，
+  其余留给文件缓存（也算在容器用量里）。容器写 `mem_limit`。
+- 填了之后辅助容器固定：NameServer 768MB（堆最多 384MB + 堆外 192MB）、Proxy 1024MB（堆最多 512MB + 堆外 256MB）、
+  管理界面 768MB（堆 512MB）。
+- 0 = 和以前完全一样：按整台机器的内存算，容器不设上限。下限 1024MB（再小 broker 起不来）。
+- 「状态」里会列出每个容器现在用了多少 / 上限多少（`docker stats`；查不出来不影响别的）。
+
+## 修改账号密码
+
+命令「修改账号密码」，选**业务账号**或**管理界面账号**（新密码留空自动生成）。新密码**验证能用之后**才保存进部署，
+验证不过会改回去。
+
+- **业务账号**：账号是**每台 broker 各存一份**的，命令在第一台 namesrv 上逐台用 `mqadmin updateUser` 改（密码经环境变量
+  传进容器，不出现在服务器上 `docker` 的命令行里；容器里 `mqadmin` 那个 Java 进程自己的命令行上会带着它一两秒——受工具限制）。
+  改完在每台上都用业务账号的身份真的发一个请求核对（密码不对时 broker 回的是「check signature failed」）。
+  **马上生效，不用重启**；正在用旧密码的业务系统会被拒绝。某台 broker 没有这个账号（改过账号名？）就在那台上新建并授权；
+  旧名字的账号不删（输出里提示手工删）。
+- 各节点上的配置文件里**没有**业务账号的密码（它只存在各台 broker 的账号库里），所以不用换文件、不用重启。
+- 哪台改不了 / 验证不过：改过的会改回 Qimen 里保存的那个密码（并核对能登录），新建的删掉；哪台连恢复都失败会指名道姓说出来。
+- **管理界面账号**：重新生成配置（账号密码在 `dashboard/users.properties`，是单个文件挂进容器的）→ 同步 → 重建管理界面的容器 →
+  用新密码真的登录一次（POST `/login/login.do`，密码经标准输入交给 curl）。界面会断一下，RocketMQ 本身不受影响。
+- **管理员账号不支持改**：broker 之间、Proxy 连 broker、管理界面连集群都拿它互相认证（`broker.conf` 的
+  `initAuthenticationUser` / `innerClientAuthenticationCredentials`、`rmq-proxy.json`、`tools.yml`、管理界面的
+  `ROCKETMQ_CONFIG_ACCESSKEY/SECRETKEY`），改它要协调所有节点 + 滚动重启，中途容易起不来。需要换管理员时目前要新建一套部署。
+- **没在真实 RocketMQ 上验证过**：`updateUser -b` 逐台改、业务账号认证失败时的报错文字、管理界面登录接口的返回。
+
 ## 文件
 
 - `pack.toml`：参数、角色、探测、步骤、命令

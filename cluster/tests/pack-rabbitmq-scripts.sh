@@ -41,8 +41,50 @@ case "$1" in
     if [ "$n" -le "${FAKE_UNHEALTHY_FOR:-0}" ]; then echo starting; else echo "${FAKE_HEALTH:-healthy}"; fi
     exit 0 ;;
   exec) [ "${FAKE_CONTAINER:-1}" = 1 ] || exit 1 ;;
+  stats)
+    [ -z "${FAKE_STATS_FAIL:-}" ] || { echo "Cannot connect to the Docker daemon" >&2; exit 1; }
+    printf 'rabbitmq%s\t412.3MiB / 1GiB\t40.26%%\n' "${QIMEN_SUFFIX:-}"
+    printf 'rabbitmq-haproxy%s\t20.1MiB / 512MiB\t3.93%%\n' "${QIMEN_SUFFIX:-}"
+    printf 'kafka\t900MiB / 2GiB\t43.9%%\n'
+    exit 0 ;;
   *) exit 0 ;;
 esac
+# docker exec -i <容器> rabbitmqctl -q <子命令> …：账号库是带状态的（$STATE/users：账号<TAB>密码<TAB>角色），
+# 密码从标准输入来；真的 rabbitmqctl 会拒绝的那一面也做出来（账号不存在、密码不对、vhost 不存在）
+if [ "$2" = -i ] && [ "$4" = rabbitmqctl ]; then
+  shift 5; sub=$1; shift
+  U="$STATE/users"; touch "$U"
+  has() { awk -F'\t' -v u="$1" '$1 == u { f = 1 } END { exit !f }' "$U"; }
+  case "$sub" in
+    list_users) [ -z "${FAKE_USERS_FAIL:-}" ] || { echo "Error: unable to perform an operation on node" >&2; exit 69; }; awk -F'\t' '{ printf "%s\t[%s]\n", $1, $3 }' "$U" ;;
+    change_password)
+      IFS= read -r pw || { echo "Password is not provided via argument or stdin" >&2; exit 70; }
+      has "$1" || { echo "User \"$1\" does not exist" >&2; exit 67; }
+      [ -z "${FAKE_CHPW_FAIL:-}" ] || { echo "Error: operation change_password failed" >&2; exit 70; }
+      n=$(($(cat "$STATE/chpw" 2>/dev/null || echo 0) + 1)); echo "$n" >"$STATE/chpw"
+      # FAKE_CHPW_BROKEN=1：第一次改的时候存进去的不是给的那个（改了却登录不上）；=all：每次都这样
+      if [ "${FAKE_CHPW_BROKEN:-}" = all ] || { [ "${FAKE_CHPW_BROKEN:-}" = 1 ] && [ "$n" = 1 ]; }; then pw="broken-$n"; fi
+      awk -F'\t' -v u="$1" -v p="$pw" 'BEGIN { OFS = "\t" } $1 == u { $2 = p } { print }' "$U" >"$U.tmp" && mv "$U.tmp" "$U" ;;
+    add_user)
+      IFS= read -r pw || { echo "Password is not provided via argument or stdin" >&2; exit 70; }
+      has "$1" && { echo "User \"$1\" already exists" >&2; exit 70; }
+      [ -z "${FAKE_ADD_FAIL:-}" ] || { echo "Error: add_user failed" >&2; exit 70; }
+      [ -z "${FAKE_ADD_BROKEN:-}" ] || pw=broken
+      printf '%s\t%s\t\n' "$1" "$pw" >>"$U" ;;
+    authenticate_user)
+      IFS= read -r pw || exit 70
+      awk -F'\t' -v u="$1" -v p="$pw" '$1 == u && $2 == p { f = 1 } END { exit !f }' "$U" || { echo "Error: failed to authenticate user \"$1\"" >&2; exit 65; } ;;
+    set_user_tags) has "$1" || exit 67; [ -z "${FAKE_TAGS_FAIL:-}" ] || exit 70
+      awk -F'\t' -v u="$1" -v t="$2" 'BEGIN { OFS = "\t" } $1 == u { $3 = t } { print }' "$U" >"$U.tmp" && mv "$U.tmp" "$U" ;;
+    set_permissions)   # -p <vhost> <账号> <conf> <write> <read>
+      has "$3" || exit 67
+      case " ${FAKE_VHOSTS:-/} " in *" $2 "*) ;; *) echo "Virtual host \"$2\" does not exist" >&2; exit 68 ;; esac
+      printf '%s\t%s\t%s\t%s\t%s\n' "$3" "$2" "$4" "$5" "$6" >>"$STATE/perms" ;;
+    delete_user) has "$1" || exit 67; awk -F'\t' -v u="$1" '$1 != u' "$U" >"$U.tmp" && mv "$U.tmp" "$U" ;;
+    *) echo "假 rabbitmqctl 不认识 $sub" >&2; exit 64 ;;
+  esac
+  exit 0
+fi
 cmd="${@: -1}"   # docker exec rabbitmq bash -c "<命令>"
 case "$cmd" in
   *"cluster_status --formatter json"*)
@@ -110,7 +152,7 @@ base_env() {
   export VIP="" VIP_IFACE="" VRRP_PASS=abc12345 MEM_WATERMARK=60 QUORUM_GROUP_SIZE=3
   export QIMEN_NODES="$SPLIT" QIMEN_NODE_HOST=10.0.0.41 QIMEN_NODE_ROLES=rabbit
   unset FAKE_CONTAINER FAKE_HEALTH FAKE_UNHEALTHY_FOR FAKE_STATUS_FAIL FAKE_RUNNING FAKE_QUORUM_RC FAKE_DRAIN_RC FAKE_FLAGS_RC FAKE_USERS_FAIL \
-    FAKE_NO_APP_USER FAKE_REBALANCE_RC FAKE_ALARM FAKE_API_DOWN FAKE_DECLARE_FAIL FAKE_ROUTED FAKE_GET IMAGE SMOKE_KEEP \
+    FAKE_NO_APP_USER FAKE_STATS_FAIL FAKE_CHPW_FAIL FAKE_CHPW_BROKEN FAKE_ADD_FAIL FAKE_ADD_BROKEN FAKE_TAGS_FAIL FAKE_VHOSTS QIMEN_SUFFIX ACCOUNT NEW_PASSWORD MEM_LIMIT_MB FAKE_REBALANCE_RC FAKE_ALARM FAKE_API_DOWN FAKE_DECLARE_FAIL FAKE_ROUTED FAKE_GET IMAGE SMOKE_KEEP \
     TLS_CERT TLS_KEY TLS_CA TLS_VERIFY_PEER AMQPS_PORT PROXY_AMQPS_PORT QIMEN_LAYOUT
   rm -rf "$TMP/base" "$TMP/data"; mkdir -p "$TMP/base"; rm -f "$STATE"/*; : >"$CALLS"
 }
@@ -296,6 +338,154 @@ mkdir -p "$TMP/base/.incoming/rabbitmq/tls"; echo NEWKEY >"$TMP/base/.incoming/r
 echo "x: 1" >"$TMP/base/.incoming/docker-compose.yml"; echo "A=1" >"$TMP/base/.incoming/.env"
 expect "这次的配置带证书" 0 "配置已同步" run remote/apply.sh
 [ "$(cat "$TMP/base/rabbitmq/tls/node.key")" = NEWKEY ] && [ "$(stat -f %Lp "$TMP/base/rabbitmq/tls/node.key" 2>/dev/null || stat -c %a "$TMP/base/rabbitmq/tls/node.key")" = 600 ] && ok "证书放进部署目录，别人读不了" || bad "证书没有放好或者权限不对"
+
+echo "== 内存上限 =="
+base_env
+render_env() {
+  export TZ_NAME=Asia/Shanghai MEM_SHARE=100 RABBITMQ_IMAGE=rabbitmq:4.1-management HAPROXY_IMAGE=haproxy:3.0 DELIVERY_LIMIT=20 DISK_FREE_LIMIT=5GB \
+    MAX_MESSAGE_SIZE=16777216 PROXY_TIMEOUT_CLIENT=3h PROXY_TIMEOUT_SERVER=3h PROXY_SERVER_MAXCONN=20000 \
+    QIMEN_ALLOW_NONROOT=1 QIMEN_ASSUME_CPU=8 QIMEN_ASSUME_MEM_MB=16384
+  unset MEM_LIMIT_MB
+}
+render_env
+INC="$TMP/base/.incoming"
+wm() { sed -n 's/^vm_memory_high_watermark.absolute = //p' "$INC/rabbitmq/rabbitmq.conf"; }
+expect "没有内存上限这个参数：照常生成" 0 "已生成配置" run remote/render.sh
+cp -R "$INC" "$TMP/render-nolimit"
+[ "$(wm)" = 9830MB ] && ! grep -q mem_limit "$INC/docker-compose.yml" && ok "不设上限：告警线按整台机器算（9830MB），容器没有 mem_limit" || bad "不设上限时的结果不对：$(wm)"
+expect "内存上限填 0 = 不限制" 0 "已生成配置" with MEM_LIMIT_MB=0 'run remote/render.sh'
+diff -r "$TMP/render-nolimit" "$INC" >/dev/null && ok "填 0 和没有这个参数生成的东西一模一样" || bad "填 0 之后生成的东西变了"
+expect "上限 1024MB：说明告警线和硬上限" 0 "内存上限 1024MB：内存告警线按它算（60% = 614MB）" with MEM_LIMIT_MB=1024 'run remote/render.sh'
+[ "$(wm)" = 614MB ] && ok "告警线按上限算（614MB），没有超过上限" || bad "告警线没有按上限算：$(wm)"
+[ "$(grep -c 'mem_limit' "$INC/docker-compose.yml")" = 1 ] && awk '/^  rabbitmq:/{f=1} f && /mem_limit: 1024m/{ok=1} END{exit !ok}' "$INC/docker-compose.yml" && ok "RabbitMQ 容器有硬上限 1024m" || bad "compose 里没有 RabbitMQ 的 mem_limit"
+grep -v 'mem_limit' "$INC/docker-compose.yml" | diff - "$TMP/render-nolimit/docker-compose.yml" >/dev/null && ok "compose 里只多了 mem_limit 这一行" || bad "compose 别的地方也变了"
+expect "上限比本来可用的还大：告警线不变" 0 "内存告警线不变" with MEM_LIMIT_MB=32768 'run remote/render.sh'
+[ "$(wm)" = 9830MB ] && grep -q 'mem_limit: 32768m' "$INC/docker-compose.yml" && ok "上限很大时调优不变，硬上限照写" || bad "上限很大时结果不对：$(wm)"
+expect "可用内存百分比和上限取小的" 0 "" with MEM_LIMIT_MB=4096 MEM_SHARE=10 'run remote/render.sh'
+[ "$(wm)" = 982MB ] && ok "百分比折算后比上限小：按折算后的算（982MB）" || bad "没有取小的：$(wm)"
+expect "单机集群：先按节点数平分，再和上限取小" 0 "" with MEM_LIMIT_MB=1024 QIMEN_LAYOUT=local QIMEN_ASSUME_MEM_MB=2400 'run remote/render.sh'
+[ "$(wm)" = 480MB ] && ok "平分后（800MB）比上限小：按平分后的算（480MB）" || bad "单机集群没有先平分：$(wm)"
+expect "入口节点：HAProxy 固定 512m" 0 "" with $(as 10.0.0.51 proxy) MEM_LIMIT_MB=1024 'run remote/render.sh'
+[ "$(grep -c 'mem_limit' "$INC/docker-compose.yml")" = 1 ] && awk '/^  haproxy:/{f=1} f && /mem_limit: 512m/{ok=1} END{exit !ok}' "$INC/docker-compose.yml" && ok "HAProxy 容器上限 512m" || bad "HAProxy 没有上限"
+expect "入口节点、不设上限" 0 "" with $(as 10.0.0.51 proxy) 'run remote/render.sh'
+! grep -q mem_limit "$INC/docker-compose.yml" && ok "不设上限时 HAProxy 也没有 mem_limit" || bad "不设上限时 HAProxy 多了 mem_limit"
+expect "上限太小" 1 "至少要 256MB" with MEM_LIMIT_MB=100 'run remote/render.sh'
+expect "上限不是数字" 1 "要填数字" with MEM_LIMIT_MB=1g 'run remote/render.sh'
+if command -v ruby >/dev/null 2>&1; then
+  with "QIMEN_NODES=10.0.0.41 22 rabbit,proxy" QIMEN_NODE_ROLES=rabbit,proxy PROXY_AMQP_PORT=5673 PROXY_MGMT_PORT=15673 MEM_LIMIT_MB=1024 'run remote/render.sh' >/dev/null 2>&1
+  ruby -ryaml -e 'y = (YAML.load(File.read(ARGV[0]), aliases: true) rescue YAML.load(File.read(ARGV[0]))); exit(y["services"]["rabbitmq"]["mem_limit"] == "1024m" && y["services"]["haproxy"]["mem_limit"] == "512m" && y["services"]["rabbitmq"]["network_mode"] == "host" ? 0 : 1)' "$INC/docker-compose.yml" \
+    && ok "带上限的 compose 是合法的 YAML，两个容器的上限都读得出来" || bad "带上限的 compose 不合法"
+fi
+grep -q '^key = "MEM_LIMIT_MB"$' "$PACK/pack.toml" && awk '/^key = "MEM_LIMIT_MB"$/{f=1} f && /^default = /{print; exit}' "$PACK/pack.toml" | grep -q '"1024"' && ok "清单里有内存上限，默认 1024" || bad "清单里没有内存上限"
+base_env
+expect "状态里带每个容器的内存" 0 "内存 rabbitmq：412.3MiB / 1GiB（40.26%）" run remote/status.sh
+out=$(run remote/status.sh 2>&1); printf '%s' "$out" | grep -q 'kafka' && bad "状态里混进了别的服务的容器" || ok "只列这个包自己的容器"
+expect "单机集群：只列这个节点的容器" 0 "内存 rabbitmq-2：" with QIMEN_SUFFIX=-2 'run remote/status.sh'
+expect "查不出内存不影响状态命令" 0 "告警：" with FAKE_STATS_FAIL=1 'run remote/status.sh'
+
+echo "== 修改账号密码 =="
+NEWPW=New_Pass_998877
+users_init() { printf 'admin\tAdmin_Pass_12345\tadministrator\napp\tApp_Pass_12345\tmanagement\nmonitor\tMonitor_Pass_12345\tmonitoring\n' >"$STATE/users"; rm -f "$STATE/perms" "$STATE/chpw"; : >"$CALLS"; }
+pw_of() { awk -F'\t' -v u="$1" '$1 == u { print $2 }' "$STATE/users"; }
+pw() { with ACCOUNT="${1:-app}" NEW_PASSWORD="${2:-$NEWPW}" "${@:3}" 'run remote/passwd.sh'; }
+no_leak() { # <说明> <输出>：新旧密码都不在输出和任何命令行里
+  if printf '%s' "$2" | grep -qF -e "$NEWPW" -e App_Pass_12345 -e Admin_Pass_12345 -e Monitor_Pass_12345 || grep -qF -e "$NEWPW" -e App_Pass_12345 -e Admin_Pass_12345 -e Monitor_Pass_12345 "$CALLS"; then bad "$1"; else ok "$1"; fi
+}
+base_env; users_init
+out=$(pw app 2>&1); rc=$?
+[ "$rc" = 0 ] && printf '%s' "$out" | grep -q "业务账号 app 的密码已修改，并用新密码登录验证过" && ok "改业务账号的密码" || bad "改业务账号的密码失败（${rc}）：${out}"
+[ "$(pw_of app)" = "$NEWPW" ] && [ "$(pw_of admin)" = Admin_Pass_12345 ] && ok "集群里业务账号换成了新密码，别的账号没动" || bad "集群里的密码不对"
+grep -q 'authenticate_user app' "$CALLS" && [ "$(at 'change_password app')" -lt "$(at 'authenticate_user app')" ] && ok "改完真的用新密码登录了一次" || bad "没有用新密码验证"
+no_leak "密码不在输出里，也不在任何命令行上" "$out"
+users_init
+expect "改管理员的密码" 0 "管理员 admin 的密码已修改" pw admin
+[ "$(pw_of admin)" = "$NEWPW" ] && [ "$(pw_of app)" = App_Pass_12345 ] && ok "只动了管理员" || bad "管理员的密码不对"
+users_init
+expect "改监控账号的密码：说明入口要跟着换" 0 "逐台重建入口" pw monitor
+[ "$(pw_of monitor)" = "$NEWPW" ] && ok "监控账号换成了新密码" || bad "监控账号的密码不对"
+users_init
+expect "Qimen 里保存的旧密码不对（有人在服务器上改过）：照样能改" 0 "已修改" pw app "$NEWPW" APP_PASSWORD=Wrong_Old_Password
+[ "$(pw_of app)" = "$NEWPW" ] && ok "不依赖旧密码" || bad "旧密码不对时没改成"
+users_init
+expect "集群拒绝修改" 1 "修改业务账号 app 的密码失败：Error: operation change_password failed 。密码没有变" pw app "$NEWPW" FAKE_CHPW_FAIL=1
+[ "$(pw_of app)" = App_Pass_12345 ] && ok "拒绝之后密码还是原来的" || bad "拒绝之后密码变了"
+users_init
+out=$(pw app "$NEWPW" FAKE_CHPW_BROKEN=1 2>&1); rc=$?
+[ "$rc" = 1 ] && printf '%s' "$out" | grep -q "已经改回原来的密码。没有改成" && [ "$(pw_of app)" = App_Pass_12345 ] && ok "改了却登录不上：改回原来的密码并报失败" || bad "验证失败时没有改回去（${rc}）：${out}"
+no_leak "回滚时密码也不上命令行" "$out"
+users_init
+expect "改了登录不上、改回去也不行：如实说密码不确定" 1 "现在的密码不确定" pw app "$NEWPW" FAKE_CHPW_BROKEN=all
+users_init
+expect "容器没在运行" 1 "查不出集群里的账号" pw app "$NEWPW" FAKE_CONTAINER=0
+expect "查账号失败" 1 "没有改" pw app "$NEWPW" FAKE_USERS_FAIL=1
+[ "$(pw_of app)" = App_Pass_12345 ] && ! grep -q change_password "$CALLS" && ok "查不出账号时什么都没动" || bad "查不出账号时还是动了"
+expect "新密码里有不能用的字符" 1 "有不能用的字符" pw app 'bad pass$1'
+expect "新密码太短" 1 "至少 6 位" pw app abc
+expect "不认识的账号" 1 "不认识的账号" pw cookie
+expect "没给新密码" 1 "缺少新密码" with ACCOUNT=app 'run remote/passwd.sh'
+! grep -q change_password "$CALLS" && ok "参数不对时没有碰集群" || bad "参数不对时碰了集群"
+
+users_init
+out=$(pw app "$NEWPW" APP_USER=orders 2>&1); rc=$?
+[ "$rc" = 0 ] && printf '%s' "$out" | grep -q "业务账号 orders 已新建并用新密码登录验证过" && printf '%s' "$out" | grep -q "手工删" && ok "业务账号改过名：新建并提醒手工删原来的" || bad "账号不存在时没有新建（${rc}）：${out}"
+[ "$(pw_of orders)" = "$NEWPW" ] && [ "$(awk -F'\t' '$1 == "orders" { print $3 }' "$STATE/users")" = management ] && [ "$(pw_of app)" = App_Pass_12345 ] && ok "新账号的密码和角色对，原来的账号没动" || bad "新账号不对"
+[ "$(cat "$STATE/perms")" = "$(printf 'orders\t/\t.*\t.*\t.*')" ] && ok "新账号对业务 vhost 有全部权限" || bad "新账号的权限不对：$(cat "$STATE/perms" 2>/dev/null)"
+no_leak "新建账号时密码也不上命令行" "$out"
+users_init
+out=$(pw app "$NEWPW" APP_USER=orders APP_VHOST=biz 2>&1); rc=$?
+[ "$rc" = 1 ] && printf '%s' "$out" | grep -q "授 vhost biz 的权限失败" && [ -z "$(pw_of orders)" ] && ok "授权失败：新建的账号删掉，什么都没留下" || bad "授权失败时留下了半截账号（${rc}）：${out}"
+users_init
+expect "新建的账号登录不上：删掉并报失败" 1 "已删掉。什么都没有改" pw app "$NEWPW" APP_USER=orders FAKE_ADD_BROKEN=1
+[ -z "$(pw_of orders)" ] && ok "登录不上的新账号没留下" || bad "登录不上的新账号还在"
+users_init
+expect "监控账号改过名：新建成只读的" 0 "监控账号 mon2 已新建" pw monitor "$NEWPW" MONITOR_USER=mon2
+[ "$(cat "$STATE/perms")" = "$(printf 'mon2\t/\t^$\t^$\t.*')" ] && [ "$(awk -F'\t' '$1 == "mon2" { print $3 }' "$STATE/users")" = monitoring ] && ok "新的监控账号只读" || bad "新监控账号的权限不对"
+users_init
+expect "管理员改过名、业务 vhost 不是 /：两个 vhost 都授权" 0 "管理员 root2 已新建" pw admin "$NEWPW" ADMIN_USER=root2 APP_VHOST=biz "FAKE_VHOSTS=/ biz"
+[ "$(wc -l <"$STATE/perms" | tr -d ' ')" = 2 ] && ok "管理员在两个 vhost 上都有权限" || bad "管理员的权限不全"
+
+users_init
+expect "状态页密码：不碰 RabbitMQ" 0 "逐台重建入口（2 台）" pw stats
+! grep -q 'docker exec' "$CALLS" && ok "改状态页密码时没有碰集群里的账号" || bad "改状态页密码时碰了集群"
+expect "没有入口节点时改状态页密码" 1 "没有入口节点" pw stats "$NEWPW" "QIMEN_NODES=10.0.0.41 22 rabbit"
+expect "单机集群：用带序号的容器" 0 "已修改" pw app "$NEWPW" QIMEN_SUFFIX=-1
+grep -q 'docker exec -i rabbitmq-1 rabbitmqctl' "$CALLS" && ok "容器名带了序号" || bad "单机集群时容器名不对"
+
+# 入口那一步
+base_env; echo "A=1" >"$TMP/base/.env"
+expect "改业务账号：入口不用动" 0 "入口不用动" with $(as 10.0.0.51 proxy) ACCOUNT=app 'run remote/passwd-proxy.sh'
+! grep -q 'compose' "$CALLS" && ok "没有重建 HAProxy" || bad "改业务账号时重建了 HAProxy"
+expect "改监控账号：重建入口" 0 "入口已换上新密码" with $(as 10.0.0.51 proxy) ACCOUNT=monitor 'run remote/passwd-proxy.sh'
+grep -q 'docker compose up -d --force-recreate haproxy' "$CALLS" && ok "重建了 HAProxy" || bad "改监控账号时没有重建 HAProxy"
+: >"$CALLS"
+expect "改状态页密码：重建入口" 0 "入口已换上新密码" with $(as 10.0.0.51 proxy) ACCOUNT=stats 'run remote/passwd-proxy.sh'
+grep -q 'force-recreate haproxy' "$CALLS" && ok "状态页密码也重建 HAProxy" || bad "改状态页密码时没有重建 HAProxy"
+rm -f "$TMP/base/.env"
+expect "入口还没安装" 1 "还没有安装" with $(as 10.0.0.51 proxy) ACCOUNT=stats 'run remote/passwd-proxy.sh'
+
+# 配置文件里的也换了：改完之后引擎带着新密码接着「生成配置」「同步配置」
+base_env; render_env
+run remote/render.sh >/dev/null 2>&1 && run remote/apply.sh >/dev/null 2>&1
+DEF="$TMP/base/rabbitmq/definitions.json"
+hash_of() { sed -n "s/.*\"name\": \"$1\", \"password_hash\": \"\([^\"]*\)\".*/\1/p" "$DEF"; }
+h_app=$(hash_of app); h_admin=$(hash_of admin)
+with APP_PASSWORD="$NEWPW" 'run remote/render.sh >/dev/null 2>&1 && run remote/apply.sh >/dev/null 2>&1'
+[ -n "$h_app" ] && [ "$(hash_of app)" != "$h_app" ] && [ "$(hash_of admin)" = "$h_admin" ] && ok "definitions.json 里业务账号的哈希跟着换了，别的没变（重启不会导回旧密码）" || bad "definitions.json 没有跟着换"
+! grep -qF "$NEWPW" "$DEF" && ok "definitions.json 里没有明文密码" || bad "definitions.json 里有明文密码"
+with $(as 10.0.0.51 proxy) 'run remote/render.sh >/dev/null 2>&1 && run remote/apply.sh >/dev/null 2>&1'; c1=$(cat "$TMP/base/haproxy/haproxy.cfg")
+with $(as 10.0.0.51 proxy) MONITOR_PASSWORD="$NEWPW" STATS_PASSWORD=Stats_New_1 'run remote/render.sh >/dev/null 2>&1 && run remote/apply.sh >/dev/null 2>&1'
+grep -q 'stats auth admin:Stats_New_1' "$TMP/base/haproxy/haproxy.cfg" && [ "$c1" != "$(cat "$TMP/base/haproxy/haproxy.cfg")" ] && grep -q "Basic $(printf 'monitor:%s' "$NEWPW" | base64)" "$TMP/base/haproxy/haproxy.cfg" && ok "入口的 haproxy.cfg 里监控账号和状态页的密码跟着换了" || bad "haproxy.cfg 没有跟着换"
+
+# 清单
+cmd_line() { awk -v k="$1" '/^\[\[command\]\]/{f=0} $0 == "id = \"passwd\"" {f=1} f && index($0, k " = ") == 1 {print; exit}' "$PACK/pack.toml"; }
+cmd_line steps | grep -q '"inventory", "passwd", .*"render", "localize", "apply", "passwd-proxy"\]' && ok "清单：先改集群里的，再生成并同步配置，最后换入口" || bad "passwd 命令的步骤顺序不对：$(cmd_line steps)"
+cmd_line after | grep -q '"passwd"' && cmd_line danger | grep -q true && ok "清单：集群里改成了就保存新密码；是危险命令" || bad "passwd 命令没有 after / danger"
+for kv in 'app = "APP_PASSWORD"' 'admin = "ADMIN_PASSWORD"' 'monitor = "MONITOR_PASSWORD"' 'stats = "STATS_PASSWORD"'; do
+  grep -qx "$kv" "$PACK/pack.toml" && ok "清单：${kv%% *} 存到 ${kv##* }" || bad "清单里没有 ${kv}"
+done
+grep -q 'cookie\|COOKIE' <<EOF && bad "节点间 Cookie 不该能在这里改" || ok "节点间 Cookie 不在可改的账号里"
+$(awk '/^\[\[command\]\]/{f=0} $0 == "id = \"passwd\"" {f=1} f && /^options = /' "$PACK/pack.toml")
+EOF
 
 echo
 if [ "$failn" -eq 0 ]; then

@@ -184,7 +184,7 @@ group = "安全"
 type = "password"
 generate = "alnum:32"
 pattern = "[A-Za-z0-9_@#%+=.,:-]{6,}"
-hint = "留空会自动生成一个强密码。自己填的话至少 6 位，只能含字母、数字和 _@#%+=.,:-（别的符号写进配置文件会出问题）。集群建好后不要改"
+hint = "留空会自动生成一个强密码。自己填的话至少 6 位，只能含字母、数字和 _@#%+=.,:-（别的符号写进配置文件会出问题）。装好之后要改密码：用「修改账号密码」命令，不要在这里改"
 
 [[param]]
 key = "DISABLE_COMMANDS"
@@ -205,13 +205,22 @@ pattern = "[0-9./ ]*"
 hint = "空格分隔，如 10.0.0.0/8；留空 = 防火墙只放行集群主机（集群主机之间始终互通）"
 
 [[param]]
+key = "MEM_LIMIT_MB"
+label = "内存上限（MB）"
+group = "资源"
+type = "int"
+default = "1024"
+min = 0
+hint = "这个服务最多用多少内存：既按它算服务自己的堆 / 缓存，也是容器的硬上限（超了会被系统杀掉重启，不会拖垮整台机器）。同一台服务器上跑很多服务时不要给太大。0 = 不限制（按整台机器的内存算，容器不设上限）。Redis 这里是「每个实例」的上限：数据最多用到它 ÷「容器内存上限系数」（默认 1024 ÷ 1.5 ≈ 680MB，到了就按淘汰策略淘汰），其余留给落盘和复制。单独填了下面的「单实例内存上限」时以那个为准。改了之后点「更新配置」→「滚动重启」生效"
+
+[[param]]
 key = "MAXMEMORY_PER_NODE"
 label = "单实例内存上限"
 group = "内存与持久化"
 type = "string"
 default = ""
 pattern = "([0-9]+([gG][bB]?|[mM][bB]?))?"
-hint = "如 8gb；留空 = 主机内存 × 下面的比例 ÷ 这台主机上的实例数"
+hint = "如 8gb；留空 = 主机内存 × 下面的比例 ÷ 这台主机上的实例数，并且不超过上面「内存上限（MB）」能给的。填了就以它为准（「内存上限（MB）」不再管这个部署）"
 
 [[param]]
 key = "MEM_RATIO"
@@ -481,6 +490,38 @@ script = "remote/destroy.sh"
 timeout = 600
 
 [[step]]
+id = "smoke"
+label = "冒烟测试（写几个键、读回核对、删掉）"
+single = true
+action = "run"
+script = "remote/smoke.sh"
+timeout = 300
+
+[[step]]
+id = "passwd"
+label = "把每个实例运行中的密码改成新的（不重启）"
+single = true
+action = "run"
+script = "remote/passwd.sh"
+timeout = 600
+
+[[step]]
+id = "passwd-conf"
+label = "把各主机 redis.conf 里的密码换成新的"
+action = "run"
+script = "remote/instances.sh"
+args = ["conf", "passwd"]
+timeout = 300
+
+[[step]]
+id = "passwd-verify"
+label = "各主机用 redis.conf 里的新密码连一遍"
+action = "run"
+script = "remote/passwd.sh"
+args = ["verify"]
+timeout = 300
+
+[[step]]
 id = "info"
 label = "连接信息"
 single = true
@@ -513,13 +554,50 @@ hint = "改了内存、持久化等参数后用：重新生成各实例的 redis
 id = "status"
 label = "状态"
 steps = ["status"]
-hint = "集群概况和每个实例的角色、内存、连接数、槽位"
+hint = "集群概况和每个实例的角色、内存、连接数、槽位；第一台主机上各容器现在用了多少内存、上限是多少"
 
 [[command]]
 id = "check"
 label = "健康检查"
 steps = ["healthcheck"]
 hint = "集群状态、槽位、每个实例是否在线；从节点不够、主节点过于集中会给出告警"
+
+[[command]]
+id = "smoke"
+label = "冒烟测试"
+steps = ["smoke"]
+hint = "在第一台主机上写几个带 60 秒过期的测试键（Cluster 写 8 个，落到不同的分片上；单机版写 1 个），读回来核对，再删掉。不动业务数据"
+
+[[command]]
+id = "passwd"
+label = "修改账号密码"
+steps = ["passwd", "passwd-conf", "passwd-verify"]
+danger = true
+confirm = "会把 Redis 的密码换成新的：每个实例在线改（不重启，已经连着的客户端不断开），再把各主机 redis.conf 里的密码一起换掉。改完之后新连接要用新密码——业务系统里配的密码要跟着改，不然它重连时会连不上。要求所有实例都在线。确认继续？"
+hint = "Redis 只有一个密码（没有账号）。留空 = 自动生成一个强密码；改完在部署页面上点「复制」取用。中途失败会把已经改了的改回去；如果是第一步成功、后面换 redis.conf 时失败，点一次「更新配置」即可（新密码那时已经保存）"
+
+[command.saves]
+param = "NEW_PASSWORD"
+by = "ACCOUNT"
+after = "passwd"
+
+[command.saves.to]
+redis = "REDIS_PASSWORD"
+
+[[command.param]]
+key = "ACCOUNT"
+label = "改谁的密码"
+type = "enum"
+options = ["redis"]
+optionLabels = ["Redis 连接密码（业务系统连接用；Redis 没有账号名）"]
+default = "redis"
+required = true
+
+[[command.param]]
+key = "NEW_PASSWORD"
+label = "新密码"
+type = "password"
+hint = "留空 = 自动生成一个强密码。改完在部署页面上点「复制」取用"
 
 [[command]]
 id = "restart"
@@ -555,10 +633,11 @@ confirm = "会停止整个 Redis 集群的全部实例（数据保留），所�
 
 [[command]]
 id = "destroy"
-label = "销毁集群"
+label = "卸载"
+after = "stop"
 steps = ["destroy"]
 danger = true
-confirm = "会删除这个集群在所有主机上的全部容器。默认保留数据目录；勾选「同时删除数据」后数据不可恢复。确认继续？"
+confirm = "会把这套 Redis 在所有服务器上的容器停掉并移除，所有客户端都会断开。默认保留数据目录（再点「安装」会接着用）；勾选「同时删除数据」后数据不可恢复。确认继续？"
 [[command.param]]
 key = "PURGE_DATA"
 label = "同时删除数据"
@@ -626,3 +705,36 @@ span = 32
 [[claim]]
 kind = "dir"
 value = "${DATA_DIR}"
+
+# ---------------- 装好之后怎么连 ----------------
+# 给人看的：界面把它汇总成「连接信息」（外网地址 = 连接的主机地址，内网地址 = 服务器的「集群内地址」）。不影响执行。
+
+[[endpoint]]
+label = "Redis"
+kind = "service"
+on = ["redis"]
+layouts = ["single"]
+scheme = "redis"
+port = "${BASE_PORT}"
+password = "REDIS_PASSWORD"
+note = "单机版：一个实例。没有账号，只用密码（AUTH <密码>）"
+
+[[endpoint]]
+label = "Redis Cluster（起始端口）"
+kind = "service"
+on = ["redis"]
+layouts = ["local", "cluster"]
+scheme = "redis"
+port = "${BASE_PORT}"
+password = "REDIS_PASSWORD"
+note = "集群：客户端要用支持 Cluster 的模式，填任意一个实例的地址即可（它会自己发现其余的）。这台服务器上的实例从起始端口往上排（7000、7001…），具体有哪些点「连接信息」命令看；各实例的端口都要能从业务系统连到。没有账号，只用密码"
+
+[[endpoint]]
+label = "Redis TLS"
+kind = "service"
+on = ["redis"]
+scheme = "rediss"
+port = "${TLS_BASE_PORT}"
+password = "REDIS_PASSWORD"
+when = "TLS_CERT"
+note = "加密端口从「TLS 起始端口」往上排，和不加密的端口一一对应"

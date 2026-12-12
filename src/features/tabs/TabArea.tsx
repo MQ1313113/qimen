@@ -7,7 +7,7 @@ import type { Connection, ConnectionKind } from "../../lib/ipc";
 import { DRIVER_LABEL, ENV_CLASS, ENV_LABEL, KINDS } from "../../lib/kinds";
 import { formatShortcut } from "../../lib/shortcuts";
 import { useConnections } from "../../stores/connections";
-import { tabStatus, useTabs, type Tab } from "../../stores/tabs";
+import { closeWarning, tabStatus, useTabs, type Tab } from "../../stores/tabs";
 import { DbView } from "../db/DbView";
 import { RedisView } from "../redis/RedisView";
 import { useBroadcast } from "../ssh/broadcast";
@@ -37,6 +37,8 @@ export function TabArea() {
   const activeIsSsh = sshTabs.some((t) => t.id === activeId);
 
   if (tabs.length === 0) return <Welcome />;
+  // 要关的那个标签里有没提交的修改（数据库）：确认框里说的是这件事
+  const closeWarn = confirmCloseId ? closeWarning(confirmCloseId) : null;
 
   const titleOf = (connId: string | null, adhoc?: Tab["adhoc"]) => {
     const c = connId ? byId.get(connId) : undefined;
@@ -147,14 +149,14 @@ export function TabArea() {
           if (c.kind === "redis") {
             return (
               <div key={t.id} className="absolute inset-0 bg-bg" style={{ visibility: active ? "visible" : "hidden" }}>
-                <RedisView conn={c} active={active} />
+                <RedisView conn={c} active={active} tabId={t.id} />
               </div>
             );
           }
           if (DB_KINDS.includes(c.kind)) {
             return (
               <div key={t.id} className="absolute inset-0 bg-bg" style={{ visibility: active ? "visible" : "hidden" }}>
-                <DbView conn={c} active={active} />
+                <DbView conn={c} active={active} tabId={t.id} />
               </div>
             );
           }
@@ -169,9 +171,9 @@ export function TabArea() {
       {composeOpen && activeIsSsh && <ComposeBar />}
       <ConfirmDialog
         open={confirmCloseId !== null}
-        title="关闭会话"
-        message="该标签的 SSH 会话仍处于连接状态，关闭后会话将断开。确定关闭吗？"
-        confirmText="关闭"
+        title={closeWarn ? "关闭标签" : "关闭会话"}
+        message={closeWarn ?? "该标签的 SSH 会话仍处于连接状态，关闭后会话将断开。确定关闭吗？"}
+        confirmText={closeWarn ? "放弃修改并关闭" : "关闭"}
         onClose={cancelClose}
         onConfirm={async () => {
           if (confirmCloseId) close(confirmCloseId);
@@ -184,7 +186,9 @@ export function TabArea() {
           const ids = new Set(confirmCloseMany ?? []);
           const targets = tabs.filter((t) => ids.has(t.id));
           const live = targets.filter((t) => tabStatus(t) === "connected").length;
-          return `要关闭 ${targets.length} 个标签，其中 ${live} 个的 SSH 会话还连着，关闭后会话将断开。确定关闭吗？`;
+          const unsaved = targets.filter((t) => closeWarning(t.id)).length;
+          const parts = [live ? `${live} 个的 SSH 会话还连着，关闭后会话将断开` : "", unsaved ? `${unsaved} 个里有没提交的表格修改，关闭后这些修改会丢失` : ""].filter(Boolean);
+          return `要关闭 ${targets.length} 个标签，其中 ${parts.join("；")}。确定关闭吗？`;
         })()}
         confirmText="全部关闭"
         onClose={cancelClose}

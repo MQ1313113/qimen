@@ -303,6 +303,10 @@ EOF
     <<: *common
     image: \${RABBITMQ_IMAGE}
     container_name: rabbitmq
+EOF
+      # 内存上限：超了由系统杀掉这个容器（restart: always 会再拉起来），不拖垮整台机器
+      if [ "$MEM_LIMIT_MB" -gt 0 ]; then echo "    mem_limit: ${MEM_LIMIT_MB}m"; fi
+      cat <<EOF
     environment:
       TZ: "$TZ_NAME"
       RABBITMQ_NODENAME: "$(node_name "${N_HOST[$i]}")"
@@ -449,6 +453,10 @@ proxy_compose_service() {
     image: \${HAPROXY_IMAGE}
     container_name: ${P_PREFIX}-haproxy
     user: root
+EOF
+  # 入口只转发，给一个固定的小上限（只在设了内存上限时写）
+  if [ "$MEM_LIMIT_MB" -gt 0 ]; then echo "    mem_limit: ${PROXY_MEM_LIMIT_MB}m"; fi
+  cat <<EOF
     volumes:
       - ./haproxy:/usr/local/etc/haproxy:ro
     healthcheck:
@@ -498,6 +506,16 @@ if [ "${QIMEN_LAYOUT:-}" = local ] && [ "$(rabbit_count)" -gt 1 ]; then
   if [ "$cores" -lt 1 ]; then cores=1; fi
 fi
 
+# 内存上限（MEM_LIMIT_MB，0 / 没填 = 不限制，生成的东西和没有这个参数时一模一样）：
+# 调优按「原来算出来的可用内存」和上限里小的那个算，RabbitMQ 容器再加一个硬上限。
+MEM_LIMIT_MB=${MEM_LIMIT_MB:-0}
+PROXY_MEM_LIMIT_MB=512
+case "$MEM_LIMIT_MB" in '' | *[!0-9]*) die "「内存上限」要填数字（MB），0 = 不限制" ;; esac
+if [ "$MEM_LIMIT_MB" -gt 0 ] && [ "$MEM_LIMIT_MB" -lt 256 ]; then die "「内存上限」太小（${MEM_LIMIT_MB}MB）：RabbitMQ 至少要 256MB 才起得来。填 0 = 不限制"; fi
+avail=$((mem * MEM_SHARE / 100))
+limited=0
+if [ "$MEM_LIMIT_MB" -gt 0 ] && [ "$avail" -gt "$MEM_LIMIT_MB" ]; then avail=$MEM_LIMIT_MB; limited=1; fi
+
 # 仲裁队列副本数不超过节点数
 [ "$QUORUM_GROUP_SIZE" -le "$(rabbit_count)" ] || QUORUM_GROUP_SIZE=$(rabbit_count)
 [ -z "$VIP" ] || [ -n "$VIP_IFACE" ] || die "启用 VIP 时必须填写 VIP 网卡"
@@ -506,6 +524,13 @@ OUT="$BASE_DIR/.incoming"
 rm -rf "$OUT"
 mkdir -p "$OUT"
 # MEM_SHARE：与其他服务混部时，本产品可使用的内存百分比
-p_render "$SELF" "$OUT" "$cores" $((mem * MEM_SHARE / 100))
+p_render "$SELF" "$OUT" "$cores" "$avail"
 echo "$cores $mem" >"$OUT/.hardware"
 log "已生成配置（${cores} 核 / $((mem / 1024)) GB，可用 ${MEM_SHARE}%），暂存在 $OUT"
+if [ "$MEM_LIMIT_MB" -gt 0 ]; then
+  if [ "$limited" = 1 ]; then
+    log "内存上限 ${MEM_LIMIT_MB}MB：内存告警线按它算（${MEM_WATERMARK}% = $((avail * MEM_WATERMARK / 100))MB），容器超过 ${MEM_LIMIT_MB}MB 会被系统杀掉重启"
+  else
+    log "内存上限 ${MEM_LIMIT_MB}MB 比这个节点本来可用的（${avail}MB）还大：内存告警线不变，容器的硬上限仍是 ${MEM_LIMIT_MB}MB"
+  fi
+fi

@@ -7,12 +7,16 @@ import {
   ChevronsUpDown,
   Copy,
   Database,
+  Eraser,
   Eye,
   FileCode2,
+  FileDown,
+  FileUp,
   History,
   LayoutList,
   Loader2,
   PencilRuler,
+  PenLine,
   Play,
   Plus,
   RefreshCw,
@@ -20,6 +24,8 @@ import {
   ShieldAlert,
   Square,
   Table2,
+  Trash2,
+  Unplug,
   X,
 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
@@ -28,8 +34,10 @@ import { Button, ConfirmDialog, Modal, Select, TextInput } from "../../component
 import {
   dbApi,
   errorMessage,
+  isConnectionLost,
   type AppError,
   type Connection,
+  type ConnectionKind,
   type DbCell,
   type DbEditInfo,
   type DbFilter,
@@ -43,16 +51,26 @@ import {
   type DbTable,
   type DbTablePage,
 } from "../../lib/ipc";
+import { setCloseGuard } from "../../stores/tabs";
 import { PromptHost } from "../ssh/PromptDialogs";
 import { DataGrid, cellText, copyText, type GridEditing } from "./DataGrid";
+import { canPickSchema, qualified, selectSample, databaseOfUse } from "./dialect";
 import { Favorites } from "./Favorites";
+import { CreateDatabaseDialog, DropDatabaseDialog, TableOpDialog, namespaceLabel, type TableOpKind } from "./Manage";
 import { ObjectList } from "./ObjectList";
 import { SqlEditor, type SqlEditorHandle, type SqlSchemaHint } from "./SqlEditor";
+import { DumpDialog, RunSqlFileDialog } from "./SqlFile";
 import { StructureView } from "./StructureView";
 import { TableDesigner } from "./TableDesigner";
 import { ExportButton, ImportButton } from "./Transfer";
 
 const TREE_WIDTH_KEY = "qimen.db.treeWidth";
+/** 连接闲着的时候多久发一次保活（防火墙、SSH 隧道、服务器的空闲超时都会掐掉闲着的连接） */
+const KEEPALIVE_MS = 240_000;
+/** ClickHouse 走 HTTP、SQLite 是本地文件，用不着保活 */
+const KEEPALIVE_KINDS: ConnectionKind[] = ["mysql", "postgres", "kingbase", "sql_server"];
+/** 搜索表的时候，没读过表名的库不超过这个数就自动读进来 */
+const SEARCH_LOAD_MAX = 30;
 const menuCls = "min-w-[180px] rounded-md border border-line bg-bg p-1 text-[12px] shadow-lg";
 const itemCls = "flex cursor-default items-center gap-2 rounded px-2 py-1 outline-none data-[highlighted]:bg-accent data-[highlighted]:text-white";
 
@@ -85,10 +103,19 @@ type InnerTab =
   /** 一个库下所有表 / 视图的清单 */
   | { id: string; type: "objects"; schema: string; title: string };
 
+/** 开着的对话框（新建 / 删除库、表上的操作、转储、运行 SQL 文件） */
+type DbDialog =
+  | { type: "createDb" }
+  | { type: "dropDb"; name: string }
+  | { type: "tableOp"; schema: string; table: string; kind: "table" | "view"; op: TableOpKind }
+  /** only 有值 = 只转储这几张表 */
+  | { type: "dump"; schema: string; only?: string[] }
+  | { type: "runFile"; schema: string | null };
+
 let seq = 0;
 const nid = () => `db-${Date.now().toString(36)}-${++seq}`;
 
-export function DbView({ conn, active }: { conn: Connection; active: boolean }) {
+export function DbView({ conn, active, tabId }: { conn: Connection; active: boolean; tabId?: string }) {
   const [status, setStatus] = useState<"connecting" | "ready" | "error">("connecting");
   const [info, setInfo] = useState<DbServerInfo | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -112,7 +139,27 @@ export function DbView({ conn, active }: { conn: Connection; active: boolean }) 
   const [designer, setDesigner] = useState<{ schema: string; table: string | null } | null>(null);
   /** 表结构改过的次数：变了就让结构页和数据页重新读 */
   const [structVersion, setStructVersion] = useState(0);
+  const [dialog, setDialog] = useState<DbDialog | null>(null);
+  /** 连接这一层的错误：连不上 / 重新连接失败的原因 */
+  const [connError, setConnError] = useState<string | null>(null);
+  /** 连上之后又断了：开着的标签都留着，等用户点「重新连接」 */
+  const [lost, setLost] = useState(false);
+  const [reconnecting, setReconnecting] = useState(false);
+  const querySeq = useRef(0);
   const guard = useRef(0);
+
+  const markLost = useCallback((e?: unknown) => {
+    setLost(true);
+    if (e !== undefined) setConnError(errorMessage(e));
+  }, []);
+  /** 一般的失败显示在上面的红条里；连接断了的归到「重新连接」那条横幅 */
+  const fail = useCallback(
+    (e: unknown) => {
+      if (isConnectionLost(e)) markLost(e);
+      else setError(errorMessage(e));
+    },
+    [markLost],
+  );
 
   const loadSchemas = useCallback(async () => {
     const list = await dbApi.schemas(conn.id);
@@ -120,8 +167,9 @@ export function DbView({ conn, active }: { conn: Connection; active: boolean }) 
     return list;
   }, [conn.id]);
 
+  /** quiet：搜索时顺手读的，读不出来（比如没权限）不弹红条 */
   const loadTables = useCallback(
-    async (schema: string) => {
+    async (schema: string, quiet = false) => {
       setTables((t) => ({ ...t, [schema]: "loading" }));
       try {
         const list = await dbApi.tables(conn.id, schema);
@@ -132,37 +180,76 @@ export function DbView({ conn, active }: { conn: Connection; active: boolean }) 
           delete n[schema];
           return n;
         });
-        setError(errorMessage(e));
+        if (isConnectionLost(e)) markLost(e);
+        else if (!quiet) setError(errorMessage(e));
       }
     },
-    [conn.id],
+    [conn.id, markLost],
+  );
+
+  /** 连上（或重新连上）并读库列表。gen 对不上 = 这一次已经过时了（视图卸载了，或者又点了一次） */
+  const connectOnce = useCallback(
+    async (gen: number): Promise<boolean> => {
+      try {
+        const i = await dbApi.connect(conn.id);
+        if (guard.current !== gen) return false;
+        setInfo(i);
+        setStatus("ready");
+        setLost(false);
+        setConnError(null);
+        setError(null);
+        let list: DbSchema[];
+        try {
+          list = await loadSchemas();
+        } catch (e) {
+          if (guard.current === gen) fail(e);
+          return true;
+        }
+        if (guard.current !== gen) return false;
+        // 库默认收起；当前库的表列表先后台读好，点开立刻可见，编辑器补全也有数据
+        const first = i.currentSchema ?? (list.filter((s) => !s.isSystem).length === 1 ? list.find((s) => !s.isSystem)?.name : undefined);
+        if (first) void loadTables(first);
+        return true;
+      } catch (e) {
+        if (guard.current !== gen) return false;
+        // 从来没连上过：整个视图是「没连上」；连上过又断了的：标签都留着，原因写在横幅里
+        setStatus((st) => (st === "ready" ? st : "error"));
+        setConnError(errorMessage(e));
+        return false;
+      }
+    },
+    [conn.id, loadSchemas, loadTables, fail],
   );
 
   useEffect(() => {
     const gen = ++guard.current;
-    (async () => {
-      try {
-        const i = await dbApi.connect(conn.id);
-        if (guard.current !== gen) return;
-        setInfo(i);
-        setStatus("ready");
-        const list = await loadSchemas();
-        if (guard.current !== gen) return;
-        // 库默认收起；当前库的表列表先后台读好，点开立刻可见，编辑器补全也有数据
-        const first = i.currentSchema ?? (list.filter((s) => !s.isSystem).length === 1 ? list.find((s) => !s.isSystem)?.name : undefined);
-        if (first) loadTables(first);
-      } catch (e) {
-        if (guard.current !== gen) return;
-        setStatus("error");
-        setError(errorMessage(e));
-      }
-    })();
+    void connectOnce(gen);
     const g = guard;
     return () => {
       g.current++;
       dbApi.close(conn.id).catch(() => {});
     };
-  }, [conn.id, loadSchemas, loadTables]);
+  }, [conn.id, connectOnce]);
+
+  // 保活：连接闲着的时候每隔几分钟发一个最轻的请求，免得被防火墙 / SSH 隧道 / 服务器的空闲超时掐掉；
+  // 探到已经断了就直接提示重新连接，不用等到下一次操作才发现
+  useEffect(() => {
+    if (status !== "ready" || lost || !KEEPALIVE_KINDS.includes(conn.kind)) return;
+    let busy = false;
+    const timer = window.setInterval(() => {
+      if (busy) return;
+      busy = true;
+      dbApi
+        .ping(conn.id)
+        .catch((e) => {
+          if (isConnectionLost(e)) markLost(e);
+        })
+        .finally(() => {
+          busy = false;
+        });
+    }, KEEPALIVE_MS);
+    return () => window.clearInterval(timer);
+  }, [status, lost, conn.id, conn.kind, markLost]);
 
   const toggleSchema = (name: string) => {
     setExpanded((s) => {
@@ -198,10 +285,12 @@ export function DbView({ conn, active }: { conn: Connection; active: boolean }) 
   };
 
   const openQuery = (schema: string | null) => {
-    const n = tabs.filter((t) => t.type === "query").length + 1;
-    const t: InnerTab = { id: nid(), type: "query", schema, title: `查询 ${n}` };
+    // 编号只增不减：关掉「查询 1」再新建，不会出现两个「查询 2」
+    const t: InnerTab = { id: nid(), type: "query", schema, title: `查询 ${++querySeq.current}` };
     setTabs((ts) => [...ts, t]);
     setActiveTab(t.id);
+    // 补全要用这个库的表名
+    if (schema && !tables[schema]) void loadTables(schema, true);
   };
 
   const closeTab = (id: string, force = false) => {
@@ -222,6 +311,122 @@ export function DbView({ conn, active }: { conn: Connection; active: boolean }) 
       if (activeTab === id) setActiveTab(next[idx]?.id ?? next[idx - 1]?.id ?? null);
       return next;
     });
+  };
+
+  /** 关掉符合条件的标签（它们指的库 / 表已经没有了），不问「放弃修改」 */
+  const closeTabsWhere = (pred: (t: InnerTab) => boolean) => {
+    const doomed = tabs.filter(pred).map((t) => t.id);
+    if (doomed.length === 0) return;
+    setDirtyTabs((d) => {
+      const n = new Set(d);
+      for (const id of doomed) n.delete(id);
+      return n;
+    });
+    setTabs((ts) => ts.filter((t) => !doomed.includes(t.id)));
+    if (activeTab && doomed.includes(activeTab)) setActiveTab(tabs.find((t) => !doomed.includes(t.id))?.id ?? null);
+  };
+
+  /** 库列表和已经读过的表列表都重新读一遍（建库、删库、跑完 SQL 文件之后）；没有了的库连同它的标签一起收掉 */
+  const refreshAll = async () => {
+    try {
+      const list = await loadSchemas();
+      const alive = new Set(list.map((x) => x.name));
+      const gone = Object.keys(tables).filter((x) => !alive.has(x));
+      if (gone.length > 0) {
+        setTables((t) => {
+          const n = { ...t };
+          for (const x of gone) delete n[x];
+          return n;
+        });
+        setExpanded((e) => {
+          const n = new Set(e);
+          for (const x of gone) n.delete(x);
+          return n;
+        });
+        closeTabsWhere((t) => t.schema !== null && gone.includes(t.schema));
+      }
+      for (const x of Object.keys(tables)) if (alive.has(x)) void loadTables(x);
+      setStructVersion((v) => v + 1);
+      setColumnCache({});
+    } catch (e) {
+      fail(e);
+    }
+  };
+
+  // 有没提交的表格修改时，关整个连接标签（点叉、⌘W、右键关闭）之前要问一句
+  const dirtyCount = dirtyTabs.size;
+  useEffect(() => {
+    if (!tabId) return;
+    setCloseGuard(tabId, dirtyCount > 0 ? () => `「${conn.name}」里有 ${dirtyCount} 张表的修改还没提交，关闭后这些修改会丢失（数据库里的数据不受影响）。确定关闭吗？` : null);
+    return () => setCloseGuard(tabId, null);
+  }, [tabId, dirtyCount, conn.name]);
+
+  // ⌘W：先关里面当前的小标签（走它自己的「放弃未提交的修改？」），里面没有了才轮到整个连接标签
+  const closeInner = useRef<() => boolean>(() => false);
+  useEffect(() => {
+    closeInner.current = () => {
+      if (!activeTab) return false;
+      closeTab(activeTab);
+      return true;
+    };
+  });
+  useEffect(() => {
+    if (!active) return;
+    const on = (e: Event) => {
+      if (closeInner.current()) e.preventDefault();
+    };
+    window.addEventListener("qimen:close-inner", on);
+    return () => window.removeEventListener("qimen:close-inner", on);
+  }, [active]);
+
+  /** 对象树上那一层的叫法：数据库 / 模式 */
+  const ns = namespaceLabel(conn.kind);
+  // SQLite 一个文件就是一个库，没有「新建数据库」
+  const canManageNs = conn.kind !== "sqlite" && !info?.readOnly;
+  const openDump = (schema: string, only?: string[]) => {
+    if (!tables[schema]) void loadTables(schema);
+    setDialog({ type: "dump", schema, only });
+  };
+
+  /** 新开的查询页、运行 SQL 文件默认用哪个库：正在看的那个 > 连接的当前库 > 只有一个库时就是它 */
+  const defaultSchema = (): string | null => {
+    const cur = tabs.find((t) => t.id === activeTab);
+    if (cur?.schema) return cur.schema;
+    if (info?.currentSchema) return info.currentSchema;
+    const user = schemas.filter((x) => !x.isSystem);
+    return user.length === 1 ? user[0].name : null;
+  };
+
+  const reconnect = async () => {
+    if (reconnecting) return;
+    setReconnecting(true);
+    const gen = ++guard.current;
+    const ok = await connectOnce(gen);
+    if (guard.current !== gen) return;
+    setReconnecting(false);
+    if (ok) {
+      // 读过的表列表、开着的数据页和结构页都重新读一遍
+      for (const x of Object.keys(tables)) void loadTables(x, true);
+      setStructVersion((v) => v + 1);
+    }
+  };
+
+  /** 一次关几个标签。有未提交修改的先留着（切过去问一句），其余的直接关；keep = 关完之后停在哪个标签上 */
+  const closeTabs = (ids: string[], keep?: string) => {
+    if (ids.length === 0) return;
+    const hold = ids.filter((id) => dirtyTabs.has(id));
+    const gone = ids.filter((id) => !dirtyTabs.has(id));
+    if (gone.length > 0) {
+      const alive = (t: InnerTab) => !gone.includes(t.id);
+      const idx = tabs.findIndex((t) => t.id === activeTab);
+      setTabs((ts) => ts.filter(alive));
+      if (keep) setActiveTab(keep);
+      else if (activeTab && gone.includes(activeTab)) setActiveTab((tabs.slice(idx + 1).find(alive) ?? [...tabs.slice(0, Math.max(idx, 0))].reverse().find(alive))?.id ?? null);
+    }
+    if (hold.length > 0) {
+      setActiveTab(hold[0]);
+      setCloseAsk(hold[0]);
+    }
   };
 
   const startResize = (e: React.MouseEvent) => {
@@ -246,6 +451,9 @@ export function DbView({ conn, active }: { conn: Connection; active: boolean }) 
 
   const q = search.trim().toLowerCase();
   const visibleSchemas = schemas.filter((s) => showSystem || !s.isSystem);
+  /** 还没读过表名的库（搜索搜不到它们里面的表） */
+  const unloaded = visibleSchemas.filter((s) => !tables[s.name]);
+  const current = tabs.find((t) => t.id === activeTab) ?? null;
   const expandAll = () => {
     setExpanded(new Set(visibleSchemas.map((s) => s.name)));
     for (const s of visibleSchemas) if (!tables[s.name]) loadTables(s.name);
@@ -266,10 +474,12 @@ export function DbView({ conn, active }: { conn: Connection; active: boolean }) 
   };
 
   const renderSchema = (s: DbSchema) => {
-    const open = expanded.has(s.name);
     const list = tables[s.name];
-    const items = Array.isArray(list) ? list.filter((t) => !q || t.name.toLowerCase().includes(q)) : [];
+    // 表名或注释里带着搜的字
+    const items = Array.isArray(list) ? list.filter((t) => !q || t.name.toLowerCase().includes(q) || (t.comment ?? "").toLowerCase().includes(q)) : [];
     if (q && Array.isArray(list) && items.length === 0 && !s.name.toLowerCase().includes(q)) return null;
+    // 搜索时有命中的库自动展开：不然搜到了也看不见
+    const open = expanded.has(s.name) || (q !== "" && items.length > 0);
     return (
       <div key={s.name}>
         <ContextMenu.Root>
@@ -281,6 +491,12 @@ export function DbView({ conn, active }: { conn: Connection; active: boolean }) 
               tabIndex={0}
               className="group flex h-[24px] cursor-default items-center gap-1 px-2 text-[12px] select-none hover:bg-hover"
               onClick={() => toggleSchema(s.name)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" || e.key === " ") {
+                  e.preventDefault();
+                  toggleSchema(s.name);
+                }
+              }}
             >
               {open ? <ChevronDown size={13} className="shrink-0 text-muted" /> : <ChevronRight size={13} className="shrink-0 text-muted" />}
               <Database size={13} className={`shrink-0 ${s.isSystem ? "text-muted" : "text-accent"}`} />
@@ -320,6 +536,28 @@ export function DbView({ conn, active }: { conn: Connection; active: boolean }) 
               <MenuItem onSelect={() => copyText(s.name)}>
                 <Copy size={12} /> 复制库名
               </MenuItem>
+              <ContextMenu.Separator className="my-1 h-px bg-line" />
+              <MenuItem onSelect={() => openDump(s.name)}>
+                <FileDown size={12} /> 转储 SQL 文件…
+              </MenuItem>
+              {!info?.readOnly && (
+                <MenuItem onSelect={() => setDialog({ type: "runFile", schema: s.name })}>
+                  <FileUp size={12} /> 运行 SQL 文件…
+                </MenuItem>
+              )}
+              {canManageNs && (
+                <>
+                  <ContextMenu.Separator className="my-1 h-px bg-line" />
+                  <MenuItem onSelect={() => setDialog({ type: "createDb" })}>
+                    <Plus size={12} /> 新建{ns}…
+                  </MenuItem>
+                  {!s.isSystem && (
+                    <MenuItem danger onSelect={() => setDialog({ type: "dropDb", name: s.name })}>
+                      <Trash2 size={12} /> 删除{ns}…
+                    </MenuItem>
+                  )}
+                </>
+              )}
             </ContextMenu.Content>
           </ContextMenu.Portal>
         </ContextMenu.Root>
@@ -332,7 +570,10 @@ export function DbView({ conn, active }: { conn: Connection; active: boolean }) 
                       role="treeitem"
                       aria-label={`${s.name}.${t.name}`}
                       tabIndex={0}
-                      className="flex h-[24px] cursor-default items-center gap-1.5 pr-2 pl-7 text-[12px] select-none hover:bg-hover"
+                      aria-current={current?.type === "table" && current.schema === s.name && current.table === t.name ? "true" : undefined}
+                      className={`flex h-[24px] cursor-default items-center gap-1.5 pr-2 pl-7 text-[12px] select-none hover:bg-hover ${
+                        current?.type === "table" && current.schema === s.name && current.table === t.name ? "bg-selected" : ""
+                      }`}
                       title={[t.name, t.engine, t.comment, t.rows != null ? `${t.rows} 行` : "", fmtBytes(t.sizeBytes)].filter(Boolean).join("  ·  ")}
                       onDoubleClick={() => openTable(s.name, t.name, "data", t.kind)}
                       onKeyDown={(e) => e.key === "Enter" && openTable(s.name, t.name, "data", t.kind)}
@@ -360,7 +601,27 @@ export function DbView({ conn, active }: { conn: Connection; active: boolean }) 
                       <MenuItem onSelect={() => copyText(t.name)}>
                         <Copy size={12} /> 复制表名
                       </MenuItem>
-                      <MenuItem onSelect={() => copyText(`SELECT * FROM \`${s.name}\`.\`${t.name}\` LIMIT 100;`)}>复制 SELECT 语句</MenuItem>
+                      <MenuItem onSelect={() => copyText(selectSample(conn.kind, s.name, t.name))}>复制 SELECT 语句</MenuItem>
+                      <ContextMenu.Separator className="my-1 h-px bg-line" />
+                      <MenuItem onSelect={() => openDump(s.name, [t.name])}>
+                        <FileDown size={12} /> 转储 SQL 文件…
+                      </MenuItem>
+                      {!info?.readOnly && (
+                        <>
+                          <ContextMenu.Separator className="my-1 h-px bg-line" />
+                          <MenuItem onSelect={() => setDialog({ type: "tableOp", schema: s.name, table: t.name, kind: t.kind, op: "rename" })}>
+                            <PenLine size={12} /> 重命名…
+                          </MenuItem>
+                          {t.kind === "table" && (
+                            <MenuItem danger onSelect={() => setDialog({ type: "tableOp", schema: s.name, table: t.name, kind: t.kind, op: "truncate" })}>
+                              <Eraser size={12} /> 清空表…
+                            </MenuItem>
+                          )}
+                          <MenuItem danger onSelect={() => setDialog({ type: "tableOp", schema: s.name, table: t.name, kind: t.kind, op: "drop" })}>
+                            <Trash2 size={12} /> 删除{t.kind === "view" ? "视图" : "表"}…
+                          </MenuItem>
+                        </>
+                      )}
                     </ContextMenu.Content>
                   </ContextMenu.Portal>
                 </ContextMenu.Root>
@@ -371,13 +632,11 @@ export function DbView({ conn, active }: { conn: Connection; active: boolean }) 
     );
   };
 
-  const current = tabs.find((t) => t.id === activeTab) ?? null;
-
   return (
     <div className="flex h-full flex-col bg-bg">
       {/* 顶栏 */}
       <div className="flex h-[34px] shrink-0 items-center gap-2 border-b border-line px-2 text-[12px]">
-        <span className={`h-2 w-2 rounded-full ${status === "ready" ? "bg-green-500" : status === "connecting" ? "animate-pulse bg-amber-500" : "bg-red-500"}`} />
+        <span className={`h-2 w-2 shrink-0 rounded-full ${status === "connecting" || reconnecting ? "animate-pulse bg-amber-500" : status === "ready" && !lost ? "bg-green-500" : "bg-red-500"}`} />
         <span className="font-medium">{conn.name}</span>
         <span className="truncate text-muted">
           {conn.host}
@@ -392,7 +651,12 @@ export function DbView({ conn, active }: { conn: Connection; active: boolean }) 
         )}
         {info?.readOnly && <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[11px] text-amber-700">只读</span>}
         <span className="flex-1" />
-        <Button disabled={status !== "ready"} onClick={() => openQuery(info?.currentSchema ?? null)}>
+        {!info?.readOnly && (
+          <Button disabled={status !== "ready"} onClick={() => setDialog({ type: "runFile", schema: defaultSchema() })}>
+            <FileUp size={13} /> 运行 SQL 文件
+          </Button>
+        )}
+        <Button disabled={status !== "ready"} onClick={() => openQuery(defaultSchema())}>
           <Plus size={13} /> 新建查询
         </Button>
         <button
@@ -401,7 +665,7 @@ export function DbView({ conn, active }: { conn: Connection; active: boolean }) 
           aria-label="刷新库列表"
           disabled={status !== "ready"}
           onClick={() => {
-            loadSchemas().catch((e) => setError(errorMessage(e)));
+            loadSchemas().catch(fail);
             for (const s of expanded) loadTables(s);
           }}
         >
@@ -409,12 +673,23 @@ export function DbView({ conn, active }: { conn: Connection; active: boolean }) 
         </button>
       </div>
 
+      {lost && status === "ready" && (
+        <div className="flex items-center gap-2 border-b border-line bg-amber-400/20 px-3 py-1.5 text-[12px] text-amber-900" data-db-lost>
+          <Unplug size={13} className="shrink-0" />
+          <span className="selectable min-w-0 flex-1">
+            和服务器的连接断开了{connError ? `：${connError.replace(/[。.]\s*$/, "")}` : ""}。开着的标签和写了一半的 SQL 都还在，重新连上接着用。
+          </span>
+          <Button variant="primary" disabled={reconnecting} onClick={() => void reconnect()}>
+            {reconnecting ? "正在连接…" : "重新连接"}
+          </Button>
+        </div>
+      )}
       {error && (
-        <div className="flex items-center gap-2 border-b border-line bg-red-500/10 px-3 py-1 text-[12px] text-danger">
-          <span className="min-w-0 flex-1 truncate" title={error}>
+        <div className="flex items-start gap-2 border-b border-line bg-red-500/10 px-3 py-1 text-[12px] text-danger" data-db-error>
+          <span className="selectable line-clamp-3 min-w-0 flex-1 break-words whitespace-pre-wrap" title={error}>
             {error}
           </span>
-          <button onClick={() => setError(null)} aria-label="关闭提示">
+          <button className="mt-0.5 shrink-0" onClick={() => setError(null)} aria-label="关闭提示">
             <X size={12} />
           </button>
         </div>
@@ -428,12 +703,22 @@ export function DbView({ conn, active }: { conn: Connection; active: boolean }) 
               <Search size={13} className="pointer-events-none absolute top-1/2 left-2 -translate-y-1/2 text-muted" />
               <input
                 value={search}
-                onChange={(e) => setSearch(e.target.value)}
+                onChange={(e) => {
+                  const v = e.target.value;
+                  setSearch(v);
+                  // 没读过表名的库搜不到：开始搜的时候把它们读进来（库特别多的服务器不一次全读，列表下面有提示）
+                  if (v.trim() && unloaded.length <= SEARCH_LOAD_MAX) for (const x of unloaded) void loadTables(x.name, true);
+                }}
                 placeholder="搜索表"
                 spellCheck={false}
                 className="h-6 w-full rounded border border-line bg-bg pr-2 pl-7 text-[12px] outline-none focus:border-accent"
               />
             </div>
+            {canManageNs && (
+              <button className="rounded p-1 text-muted hover:bg-hover disabled:opacity-50" title={`新建${ns}`} aria-label={`新建${ns}`} disabled={status !== "ready"} onClick={() => setDialog({ type: "createDb" })}>
+                <Plus size={13} />
+              </button>
+            )}
             <button
               className={`rounded px-1.5 py-0.5 text-[10px] hover:bg-hover ${showSystem ? "text-accent" : "text-muted"}`}
               title="显示系统库"
@@ -451,6 +736,14 @@ export function DbView({ conn, active }: { conn: Connection; active: boolean }) 
           <div className="min-h-0 flex-1 overflow-auto py-1" role="tree" aria-label="数据库对象">
             {status === "connecting" && <div className="px-3 py-2 text-[12px] text-muted">正在连接…</div>}
             {status === "ready" && visibleSchemas.map(renderSchema)}
+            {status === "ready" && q && unloaded.length > 0 && (
+              <div className="px-3 py-1.5 text-[11px] leading-relaxed text-muted" data-search-partial>
+                还有 {unloaded.length} 个{ns}没读过表名，搜不到它们里面的表。
+                <button className="text-accent hover:underline" onClick={() => unloaded.forEach((x) => void loadTables(x.name, true))}>
+                  都读进来
+                </button>
+              </div>
+            )}
           </div>
         </div>
 
@@ -459,9 +752,10 @@ export function DbView({ conn, active }: { conn: Connection; active: boolean }) 
         {/* 右侧：内部标签 */}
         <div className="flex min-w-0 flex-1 flex-col">
           <div className="flex h-[30px] shrink-0 items-end overflow-x-auto border-b border-line bg-panel" role="tablist" aria-label="数据库标签">
-            {tabs.map((t) => (
+            {tabs.map((t, ti) => (
+              <ContextMenu.Root key={t.id}>
+                <ContextMenu.Trigger asChild>
               <div
-                key={t.id}
                 role="tab"
                 aria-selected={t.id === activeTab}
                 className={`group relative flex h-[28px] max-w-[200px] min-w-[90px] flex-[1_1_160px] items-center gap-1.5 border-r border-line pl-2 text-[12px] ${
@@ -483,15 +777,28 @@ export function DbView({ conn, active }: { conn: Connection; active: boolean }) 
                   <X size={11} />
                 </button>
               </div>
+                </ContextMenu.Trigger>
+                <ContextMenu.Portal>
+                  <ContextMenu.Content className={menuCls}>
+                    <MenuItem onSelect={() => closeTab(t.id)}>关闭</MenuItem>
+                    {tabs.length > 1 && <MenuItem onSelect={() => closeTabs(tabs.filter((x) => x.id !== t.id).map((x) => x.id), t.id)}>关闭其他</MenuItem>}
+                    {ti < tabs.length - 1 && <MenuItem onSelect={() => closeTabs(tabs.slice(ti + 1).map((x) => x.id))}>关闭右侧</MenuItem>}
+                    {tabs.length > 1 && <MenuItem onSelect={() => closeTabs(tabs.map((x) => x.id))}>关闭全部</MenuItem>}
+                  </ContextMenu.Content>
+                </ContextMenu.Portal>
+              </ContextMenu.Root>
             ))}
-            {tabs.length === 0 && <span className="px-3 pb-1.5 text-[11px] text-muted">双击左侧的表打开数据，或点「新建查询」</span>}
           </div>
           <div className="relative min-h-0 flex-1">
             {tabs.map((t) => (
-              <div key={t.id} className="absolute inset-0 flex flex-col" style={{ visibility: t.id === activeTab ? "visible" : "hidden" }}>
+              // 当前的小标签不写 visible（让它跟着外层走）：写死的话，整个连接标签藏到后面时它照样显示，
+              // 表头（粘在顶上、带 z-index）会透到别的连接的界面上来
+              <div key={t.id} className="absolute inset-0 flex flex-col" style={{ visibility: t.id === activeTab ? undefined : "hidden" }}>
                 {t.type === "table" ? (
                   <TableTab
                     connId={conn.id}
+                    kind={conn.kind}
+                    onLost={markLost}
                     tab={t}
                     protectedConn={!!info?.protected}
                     readOnly={!!info?.readOnly}
@@ -518,14 +825,40 @@ export function DbView({ conn, active }: { conn: Connection; active: boolean }) 
                     onDesign={(tb) => setDesigner({ schema: t.schema, table: tb.name })}
                     onCreate={() => setDesigner({ schema: t.schema, table: null })}
                     onRefresh={() => loadTables(t.schema)}
+                    onDump={(only) => openDump(t.schema, only ? [only] : undefined)}
+                    onRunFile={() => setDialog({ type: "runFile", schema: t.schema })}
+                    onTableOp={(tb, op) => setDialog({ type: "tableOp", schema: t.schema, table: tb.name, kind: tb.kind, op })}
                   />
                 ) : (
-                  <QueryTab conn={conn} schema={t.schema} hint={schemaHint(t.schema)} visible={t.id === activeTab && active} onError={setError} />
+                  <QueryTab
+                    conn={conn}
+                    schema={t.schema}
+                    schemas={schemas}
+                    hint={schemaHint(t.schema)}
+                    visible={t.id === activeTab && active}
+                    onError={setError}
+                    onLost={markLost}
+                    onSchema={(sc) => {
+                      setTabs((ts) => ts.map((x) => (x.id === t.id && x.type === "query" ? { ...x, schema: sc } : x)));
+                      if (sc && !tables[sc]) void loadTables(sc, true);
+                    }}
+                  />
                 )}
               </div>
             ))}
             {!current && status === "ready" && (
               <div className="flex h-full items-center justify-center text-[12px] text-muted">在左侧双击一张表，或新建查询</div>
+            )}
+            {status === "error" && (
+              <div className="flex h-full flex-col items-center justify-center gap-3 px-8 text-center text-[12px]" data-db-connect-error>
+                <Unplug size={22} className="text-danger" />
+                <div className="text-[13px] font-medium">没有连上「{conn.name}」</div>
+                {connError && <div className="selectable max-w-[560px] break-words whitespace-pre-wrap text-danger">{connError}</div>}
+                <Button variant="primary" disabled={reconnecting} onClick={() => void reconnect()}>
+                  {reconnecting ? "正在连接…" : "重新连接"}
+                </Button>
+                <div className="max-w-[560px] text-[11px] leading-relaxed text-muted">地址、账号或密码不对的话：在左边的连接上点右键 →「编辑」，改好保存，再回来点「重新连接」。</div>
+              </div>
             )}
           </div>
         </div>
@@ -556,6 +889,66 @@ export function DbView({ conn, active }: { conn: Connection; active: boolean }) 
             }
           }}
         />
+      )}
+      {dialog?.type === "createDb" && (
+        <CreateDatabaseDialog
+          connId={conn.id}
+          onClose={() => setDialog(null)}
+          onDone={() => {
+            setDialog(null);
+            void refreshAll();
+          }}
+        />
+      )}
+      {dialog?.type === "dropDb" && (
+        <DropDatabaseDialog
+          connId={conn.id}
+          name={dialog.name}
+          label={ns}
+          protectedConn={!!info?.protected}
+          onClose={() => setDialog(null)}
+          onDone={() => {
+            setDialog(null);
+            void refreshAll();
+          }}
+        />
+      )}
+      {dialog?.type === "tableOp" && (
+        <TableOpDialog
+          connId={conn.id}
+          schema={dialog.schema}
+          table={dialog.table}
+          kind={dialog.kind}
+          op={dialog.op}
+          protectedConn={!!info?.protected}
+          onClose={() => setDialog(null)}
+          onDone={() => {
+            const { schema, table, op } = dialog;
+            setDialog(null);
+            // 表没了 / 改名了：指着旧名字的标签关掉；清空的话让开着的数据页重新读
+            if (op !== "truncate") closeTabsWhere((t) => t.type === "table" && t.schema === schema && t.table === table);
+            setColumnCache((c) => {
+              const n = { ...c };
+              delete n[`${schema}.${table}`];
+              return n;
+            });
+            setStructVersion((v) => v + 1);
+            void loadTables(schema);
+          }}
+        />
+      )}
+      {dialog?.type === "dump" && (
+        <DumpDialog
+          connId={conn.id}
+          kind={conn.kind}
+          schema={dialog.schema}
+          only={dialog.only}
+          tables={Array.isArray(tables[dialog.schema]) ? (tables[dialog.schema] as DbTable[]) : undefined}
+          onClose={() => setDialog(null)}
+        />
+      )}
+      {dialog?.type === "runFile" && (
+        <RunSqlFileDialog connId={conn.id} kind={conn.kind} schema={dialog.schema} schemas={schemas} protectedConn={!!info?.protected} onClose={() => setDialog(null)} onDone={() => void refreshAll()} />
       )}
       {closeAsk && (
         <ConfirmDialog
@@ -607,6 +1000,8 @@ const PAGE_SIZES = [100, 500, 1000, 5000];
 
 function TableTab({
   connId,
+  kind,
+  onLost,
   tab,
   protectedConn,
   readOnly,
@@ -617,6 +1012,9 @@ function TableTab({
   onColumns,
 }: {
   connId: string;
+  kind: ConnectionKind;
+  /** 读数据时发现连接断了 */
+  onLost: (e?: unknown) => void;
   tab: Extract<InnerTab, { type: "table" }>;
   protectedConn: boolean;
   readOnly: boolean;
@@ -638,8 +1036,10 @@ function TableTab({
   const [res, setRes] = useState<{ key: string; page?: DbTablePage; error?: string } | null>(null);
   // 父组件每次渲染都会传新的回调；放进 ref 里，避免成为请求 effect 的依赖
   const onColumnsRef = useRef(onColumns);
+  const onLostRef = useRef(onLost);
   useEffect(() => {
     onColumnsRef.current = onColumns;
+    onLostRef.current = onLost;
   });
 
   // 行内编辑
@@ -680,7 +1080,11 @@ function TableTab({
         setRes({ key: reqKey, page: r });
         onColumnsRef.current(r.set.columns.map((c) => c.name));
       })
-      .catch((e) => alive && setRes({ key: reqKey, error: errorMessage(e) }));
+      .catch((e) => {
+        if (!alive) return;
+        if (isConnectionLost(e)) onLostRef.current(e);
+        setRes({ key: reqKey, error: errorMessage(e) });
+      });
     return () => {
       alive = false;
     };
@@ -795,6 +1199,9 @@ function TableTab({
   const from = page * pageSize + 1;
   const to = page * pageSize + baseRows.length;
   const hasNext = set?.truncated ?? false;
+  // 最后一页是第几页：用上一次读到的总数算（翻页读取中也不闪）
+  const knownTotal = res?.page?.total ?? null;
+  const lastPage = knownTotal != null ? Math.max(0, Math.ceil(knownTotal / pageSize) - 1) : null;
 
   const applyFilters = () => {
     setFilters(draftFilters.filter((f) => f.column && (OPS.find((o) => o.value === f.op)?.needsValue === false || (f.value ?? "") !== "")));
@@ -805,9 +1212,14 @@ function TableTab({
     <div
       className="flex h-full min-h-0 flex-col"
       onKeyDown={(e) => {
-        if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s" && dirty && !commit) {
+        const mod = e.metaKey || e.ctrlKey;
+        if (mod && e.key.toLowerCase() === "s" && dirty && !commit) {
           e.preventDefault();
           startCommit();
+        } else if (((mod && e.key.toLowerCase() === "r") || e.key === "F5") && tab.view === "data") {
+          // 刷新这张表（Navicat 的习惯）；有没提交的修改时不动
+          e.preventDefault();
+          if (!dirty && !loading) load();
         }
       }}
     >
@@ -941,7 +1353,7 @@ function TableTab({
               </div>
             </div>
           )}
-          {error && <div className="border-b border-line bg-red-500/10 px-3 py-1 text-[12px] text-danger">{error}</div>}
+          {error && <div className="selectable border-b border-line bg-red-500/10 px-3 py-1 text-[12px] break-words whitespace-pre-wrap text-danger">{error}</div>}
           {notice && !dirty && (
             <div className="flex items-center border-b border-line bg-green-500/10 px-3 py-1 text-[12px] text-green-700" data-edit-notice>
               <span className="flex-1">{notice}</span>
@@ -966,7 +1378,19 @@ function TableTab({
                       }
                 }
                 edit={grid}
-                insertTable={`\`${tab.schema}\`.\`${tab.table}\``}
+                dialect={kind}
+                insertTable={qualified(kind, tab.schema, tab.table)}
+                // 右键一个格子直接按它的值筛选（有未提交的修改时不让：筛选会重新读数据）
+                onFilter={
+                  dirty
+                    ? undefined
+                    : (column, op, value) => {
+                        const next = [...filters.filter((x) => !(x.column === column && x.op === op && (x.value ?? null) === value)), { column, op, value }];
+                        setDraftFilters(next);
+                        setFilters(next);
+                        setPage(0);
+                      }
+                }
                 rowOffset={page * pageSize}
                 emptyText={filters.length ? "没有符合条件的行" : "空表"}
               />
@@ -976,16 +1400,29 @@ function TableTab({
           </div>
           {/* 分页条 */}
           <div className="flex h-[28px] shrink-0 items-center gap-2 border-t border-line bg-panel px-2 text-[11px] text-muted" data-pager>
+            <Button disabled={page === 0 || loading || dirty} onClick={() => setPage(0)}>
+              首页
+            </Button>
             <Button disabled={page === 0 || loading || dirty} onClick={() => setPage((p) => Math.max(0, p - 1))}>
               上一页
             </Button>
             <Button disabled={!hasNext || loading || dirty} onClick={() => setPage((p) => p + 1)}>
               下一页
             </Button>
+            {lastPage !== null && (
+              <Button disabled={page >= lastPage || loading || dirty} onClick={() => setPage(lastPage)}>
+                末页
+              </Button>
+            )}
             <span data-range>
               {baseRows.length ? `第 ${from}–${to} 行` : "0 行"}
               {total != null ? `，共 ${total.toLocaleString()} 行` : ""}
             </span>
+            {lastPage !== null && lastPage > 0 && (
+              <span data-page>
+                第 {Math.min(page, lastPage) + 1} / {lastPage + 1} 页
+              </span>
+            )}
             <span className="flex-1" />
             <label className="flex items-center gap-1">
               <input type="checkbox" checked={withCount} disabled={dirty} onChange={(e) => setWithCount(e.target.checked)} /> 统计总数
@@ -1063,16 +1500,26 @@ function TableTab({
 function QueryTab({
   conn,
   schema,
+  schemas,
   hint,
   visible,
   onError,
+  onLost,
+  onSchema,
 }: {
   conn: Connection;
+  /** 这个查询页里的语句在哪个库 / 模式里执行 */
   schema: string | null;
+  schemas: DbSchema[];
   hint: SqlSchemaHint;
   visible: boolean;
   onError: (e: string | null) => void;
+  onLost: (e?: unknown) => void;
+  onSchema: (s: string | null) => void;
 }) {
+  // SQL Server 的默认模式跟着账号走、SQLite 只有 main：没得选
+  const pick = canPickSchema(conn.kind);
+  const nsLabel = namespaceLabel(conn.kind);
   const editor = useRef<SqlEditorHandle>(null);
   const [sets, setSets] = useState<DbResultSet[]>([]);
   const [activeSet, setActiveSet] = useState(0);
@@ -1091,14 +1538,23 @@ function QueryTab({
     setRunning(true);
     onError(null);
     try {
-      const r = await dbApi.query(conn.id, sql, limit, confirmed);
+      const r = await dbApi.query(conn.id, sql, limit, confirmed, pick ? schema : null);
       setSets(r);
       setActiveSet(Math.max(0, r.length - 1));
+      // 这一批里 USE 过别的库：这个查询页跟着换过去（和在命令行里 USE 之后一样）
+      let next = schema;
+      for (const x of r) {
+        if (x.error) break;
+        next = databaseOfUse(conn.kind, x.statement) ?? next;
+      }
+      if (next !== schema) onSchema(next);
+      if (r.some((x) => x.lost)) onLost();
     } catch (e) {
       const err = e as AppError;
       if (err?.code === "needs_confirm") {
         setConfirm({ sql, reason: err.message });
       } else {
+        if (isConnectionLost(e)) onLost(e);
         setSets([{ statement: sql, columns: [], rows: [], truncated: false, affected: null, elapsedMs: 0, error: errorMessage(e) }]);
         setActiveSet(0);
       }
@@ -1109,7 +1565,7 @@ function QueryTab({
 
   const explain = () => {
     const s = editor.current?.getRunnable() ?? "";
-    if (s.trim()) run(`EXPLAIN ${s}`);
+    if (s.trim()) run(`${conn.kind === "sqlite" ? "EXPLAIN QUERY PLAN" : "EXPLAIN"} ${s}`);
   };
 
   const loadHistory = async () => {
@@ -1145,15 +1601,32 @@ function QueryTab({
   return (
     <div className="flex h-full min-h-0 flex-col" data-query-tab>
       <div className="flex h-[30px] shrink-0 items-center gap-1 border-b border-line px-2 text-[12px]">
-        <Button variant="primary" disabled={running} onClick={() => run(editor.current?.getRunnable() ?? "")}>
+        {/* 点完按钮焦点回到编辑器：可以接着打字、接着按快捷键 */}
+        <Button
+          variant="primary"
+          disabled={running}
+          onClick={() => {
+            void run(editor.current?.getRunnable() ?? "");
+            editor.current?.focus();
+          }}
+        >
           <Play size={12} /> 执行
         </Button>
-        <Button disabled={running} onClick={() => run(editor.current?.getValue() ?? "")}>
+        <Button
+          disabled={running}
+          onClick={() => {
+            void run(editor.current?.getValue() ?? "");
+            editor.current?.focus();
+          }}
+        >
           执行全部
         </Button>
-        <Button disabled={running} onClick={explain}>
-          解释
-        </Button>
+        {/* SQL Server 的执行计划要先 SET SHOWPLAN，一句 EXPLAIN 看不了 */}
+        {conn.kind !== "sql_server" && (
+          <Button disabled={running} onClick={explain}>
+            解释
+          </Button>
+        )}
         <Button
           disabled={!running}
           onClick={() => dbApi.cancel(conn.id).catch((e) => onError(errorMessage(e)))}
@@ -1166,7 +1639,25 @@ function QueryTab({
           <Select value={String(limit)} onChange={(v) => setLimit(Number(v))} options={PAGE_SIZES.map((n) => ({ value: String(n), label: `${n} 行` }))} />
         </span>
         <span className="flex-1" />
-        {schema && <span className="font-mono text-[11px] text-muted">{schema}</span>}
+        {pick && (
+          <label className="flex items-center gap-1 text-[11px] text-muted" title={`这个查询页里的语句在哪个${nsLabel}里执行（不带${nsLabel}名的表就在它里面找）`}>
+            {nsLabel}
+            <select
+              aria-label={`执行所在的${nsLabel}`}
+              value={schema ?? ""}
+              disabled={running}
+              onChange={(e) => onSchema(e.target.value || null)}
+              className="h-6 max-w-[170px] rounded border border-line bg-bg px-1 font-mono text-[11px] text-fg outline-none focus:border-accent disabled:opacity-60"
+            >
+              {(schema === null || !schemas.some((x) => x.name === schema)) && <option value={schema ?? ""}>{schema ?? "（没选）"}</option>}
+              {[...schemas.filter((x) => !x.isSystem), ...schemas.filter((x) => x.isSystem)].map((x) => (
+                <option key={x.name} value={x.name}>
+                  {x.name}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
         <Favorites connId={conn.id} getSql={() => editor.current?.getValue() ?? ""} onLoad={(sql) => editor.current?.setValue(sql)} />
         <DropdownMenu.Root onOpenChange={(o) => o && loadHistory()}>
           <DropdownMenu.Trigger asChild>

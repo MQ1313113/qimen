@@ -96,11 +96,19 @@ pub fn map_err(e: tokio_postgres::Error) -> AppError {
     if let Some(db) = e.as_db_error() {
         let code = db.code();
         let msg = db.message().to_string();
+        // FATAL / PANIC：服务器说完这一句就把这条连接断了（服务器关机、被管理员终止、空闲超时…）。
+        // 老版本没有不随语言变的那个字段时退回看文字；08 开头的是「连接异常」那一类
+        let fatal = match db.parsed_severity() {
+            Some(sev) => matches!(sev, tokio_postgres::error::Severity::Fatal | tokio_postgres::error::Severity::Panic),
+            None => matches!(db.severity(), "FATAL" | "PANIC"),
+        };
         return match *code {
             SqlState::INVALID_PASSWORD | SqlState::INVALID_AUTHORIZATION_SPECIFICATION => AppError::AuthFailed(format!("用户名或密码错误：{msg}")),
             SqlState::INVALID_CATALOG_NAME => AppError::Sql(format!("数据库不存在：{msg}")),
             SqlState::QUERY_CANCELED => AppError::Cancelled,
             SqlState::INSUFFICIENT_PRIVILEGE => AppError::Sql(format!("权限不足：{msg}")),
+            // 归到「连接断了」这一类：界面上据此给「重新连接」
+            _ if fatal || code.code().starts_with("08") => AppError::Ssh(format!("服务器断开了这条连接：[{}] {msg}", code.code())),
             _ => {
                 let mut text = format!("[{}] {msg}", code.code());
                 if let Some(d) = db.detail() {
@@ -212,7 +220,16 @@ impl PgDriver {
 
     pub async fn ping(&self) -> AppResult<(String, String, Option<String>)> {
         self.ensure_open()?;
-        let schema = scalar_text(&self.client, "SELECT current_schema()").await.ok().filter(|s| !s.is_empty());
+        // 服务器报的错（极少见）只当成「不知道当前模式」；连接层的错要报出去——保活靠它认出连接已经断了
+        // （原来一律吞掉，连接断了这里也照样返回成功）
+        let schema = match scalar_text(&self.client, "SELECT current_schema()").await {
+            Ok(s) => Some(s).filter(|s| !s.is_empty()),
+            Err(e @ AppError::Ssh(_)) => {
+                self.closed.store(true, std::sync::atomic::Ordering::Relaxed);
+                return Err(e);
+            }
+            Err(_) => None,
+        };
         Ok((self.product.clone(), self.version.clone(), schema.or(Some("public".into()))))
     }
 
@@ -434,17 +451,8 @@ impl PgDriver {
         Ok(out)
     }
 
-    pub async fn execute(&self, sql: &str, schema: Option<&str>, limit: usize) -> AppResult<ResultSet> {
-        // 集成测试用阶段标记（只在此 crate 的测试构建里打印）
-        macro_rules! mark {
-            ($stage:expr) => {
-                #[cfg(test)]
-                eprintln!("PG-EXEC {:<12} {}", $stage, &sql[..sql.len().min(48)]);
-            };
-        }
-        mark!("start");
-        self.ensure_open()?;
-        // 前端认为的当前 schema 变了才调整 search_path（PostgreSQL 没有 USE）
+    /// 前端认为的当前 schema 变了才调整 search_path（PostgreSQL 没有 USE）
+    async fn apply_schema(&self, schema: Option<&str>) -> AppResult<()> {
         if let Some(s) = schema {
             let need = self.current_schema.lock().map(|c| c.as_deref() != Some(s)).unwrap_or(true);
             if need {
@@ -457,6 +465,111 @@ impl PgDriver {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// 忘掉「上一次设的 search_path」：会话里的 search_path 被别处改过之后调（运行 SQL 文件、转储），下次执行会重新设
+    pub fn forget_schema(&self) {
+        if let Ok(mut c) = self.current_schema.lock() {
+            *c = None;
+        }
+    }
+
+    /// 一条查询的全部结果，每个值按文本（NULL 是 None）。读系统目录这类小结果用
+    pub async fn rows_text(&self, sql: &str) -> AppResult<Vec<Vec<Option<String>>>> {
+        self.ensure_open()?;
+        let msgs = self.client.simple_query(sql).await.map_err(map_err)?;
+        Ok(msgs
+            .into_iter()
+            .filter_map(|m| match m {
+                SimpleQueryMessage::Row(r) => Some((0..r.len()).map(|i| r.get(i).map(str::to_string)).collect()),
+                _ => None,
+            })
+            .collect())
+    }
+
+    /// 把一条查询的全部行读出来，一批一批交给 `on_rows`（值都是文本；不整个放进内存，转储大表用）。
+    /// `on_rows` 返回错误（比如取消）时：请服务器中断这条查询，把剩下的读掉，再返回那个错误——
+    /// 简单查询协议不能半路丢下（见 `execute` 里的说明）
+    pub async fn stream_text(&self, sql: &str, batch: usize, on_rows: &mut (dyn FnMut(Vec<Vec<Option<String>>>) -> AppResult<()> + Send)) -> AppResult<u64> {
+        self.ensure_open()?;
+        let mut stream = std::pin::pin!(self.client.simple_query_raw(sql).await.map_err(map_err)?);
+        let mut buf: Vec<Vec<Option<String>>> = Vec::with_capacity(batch);
+        let mut total = 0u64;
+        let mut stop: Option<AppError> = None;
+        let mut failure: Option<tokio_postgres::Error> = None;
+        let mut deadline: Option<Instant> = None;
+        while let Some(msg) = stream.next().await {
+            if let Some(d) = deadline
+                && Instant::now() > d
+            {
+                self.closed.store(true, std::sync::atomic::Ordering::Relaxed);
+                return Err(AppError::Timeout("中断查询之后，连接在 30 秒内没有读完剩余数据；为避免状态错乱，该连接已作废，请重新连接".into()));
+            }
+            match msg {
+                Ok(SimpleQueryMessage::Row(row)) if stop.is_none() && failure.is_none() => {
+                    buf.push((0..row.len()).map(|i| row.get(i).map(str::to_string)).collect());
+                    total += 1;
+                    if buf.len() >= batch
+                        && let Err(e) = on_rows(std::mem::take(&mut buf))
+                    {
+                        stop = Some(e);
+                        deadline = Some(Instant::now() + std::time::Duration::from_secs(30));
+                        let _ = self.send_cancel().await;
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    // 不是服务器报的错（连接断了、被重置、协议乱了）：后面不会再有消息，见 execute 里的说明
+                    let transport = e.as_db_error().is_none();
+                    if stop.is_none() && failure.is_none() {
+                        failure = Some(e);
+                        deadline = Some(Instant::now() + std::time::Duration::from_secs(30));
+                    }
+                    if transport {
+                        self.closed.store(true, std::sync::atomic::Ordering::Relaxed);
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(e) = stop {
+            return Err(e);
+        }
+        if let Some(e) = failure {
+            return Err(map_err(e));
+        }
+        if !buf.is_empty() {
+            on_rows(buf)?;
+        }
+        Ok(total)
+    }
+
+    /// `COPY … FROM stdin`：语句发过去之后，把 `next` 给的数据一块一块送进去，直到它返回 None。返回写进去的行数。
+    /// 中途出错（数据不合格式）时这次 COPY 整个不算数
+    pub async fn copy_in(&self, sql: &str, schema: Option<&str>, next: &mut (dyn FnMut() -> AppResult<Option<String>> + Send)) -> AppResult<u64> {
+        use futures_util::SinkExt;
+        self.ensure_open()?;
+        self.apply_schema(schema).await?;
+        let sink = self.client.copy_in::<_, bytes::Bytes>(sql).await.map_err(map_err)?;
+        let mut sink = std::pin::pin!(sink);
+        while let Some(chunk) = next()? {
+            sink.send(bytes::Bytes::from(chunk)).await.map_err(map_err)?;
+        }
+        sink.as_mut().finish().await.map_err(map_err)
+    }
+
+    pub async fn execute(&self, sql: &str, schema: Option<&str>, limit: usize) -> AppResult<ResultSet> {
+        // 集成测试用阶段标记（只在此 crate 的测试构建里打印）
+        macro_rules! mark {
+            ($stage:expr) => {
+                #[cfg(test)]
+                eprintln!("PG-EXEC {:<12} {}", $stage, sql.chars().take(48).collect::<String>());
+            };
+        }
+        mark!("start");
+        self.ensure_open()?;
+        self.apply_schema(schema).await?;
         mark!("search_path ok");
         let started = Instant::now();
         // SimpleQueryStream 不是 Unpin，要先固定住才能逐条 next()
@@ -509,12 +622,20 @@ impl PgDriver {
                 Ok(SimpleQueryMessage::CommandComplete(n)) if names.is_empty() && !draining => affected = Some(n),
                 Ok(_) => {}
                 Err(e) => {
+                    // 服务器报的错（语法、约束、取消导致的 57014…）之后它还会把这一批消息发完，要接着读完。
+                    // 不是服务器报的（连接断了、被重置、协议乱了）就不会再有消息了：这时再读，
+                    // 消息流只会一遍遍立刻交回同一个「连接已关闭」——原来就这样空转满 30 秒，
+                    // 最后报的还是一句不相干的「结果被截断…」。直接把连接标成作废、跳出去
+                    let transport = e.as_db_error().is_none();
                     if !draining {
                         failure = Some(e);
                         draining = true;
                         drain_deadline = Some(Instant::now() + std::time::Duration::from_secs(30));
                     }
-                    // draining 期间的错误（例如取消导致 57014）直接忽略
+                    if transport {
+                        self.closed.store(true, std::sync::atomic::Ordering::Relaxed);
+                        break;
+                    }
                 }
             }
         }
@@ -549,6 +670,7 @@ impl PgDriver {
             .collect();
         mark!("done");
         Ok(ResultSet {
+            lost: false,
             statement: sql.to_string(),
             columns,
             rows,

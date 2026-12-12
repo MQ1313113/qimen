@@ -78,10 +78,12 @@ key = "MINIO_IMAGE"
 label = "MinIO 镜像"
 group = "镜像"
 type = "string"
-default = "minio/minio:RELEASE.2025-09-07T16-13-09Z"
+default = "pgsty/minio:RELEASE.2026-08-04T00-00-00Z"
+# 第一版的默认值：这个镜像已经拉不到了。老部署里存的是它时，自动按现在的默认值来
+retired = ["minio/minio:RELEASE.2025-09-07T16-13-09Z"]
 required = true
 pattern = "[A-Za-z0-9._/:@-]+"
-hint = "官方镜像（里面自带管理工具 mc）。2025 年 5 月之后的版本，网页管理界面只剩浏览文件，账号、策略这些要用 mc 管"
+hint = "MinIO 官方已经不再发布 Docker 镜像，Docker Hub 上的 minio/minio 也撤掉了（拉它会报 denied / 找不到）。默认用 pgsty/minio：Pigsty 维护的社区分支，接着修安全问题，里面带管理工具 mc。也可以换成别的（镜像里必须有 mc）；拉不到就用下面的离线镜像包"
 
 [[param]]
 key = "HAPROXY_IMAGE"
@@ -169,6 +171,15 @@ type = "password"
 generate = "password:24"
 pattern = "[A-Za-z0-9_@+.:-]{6,}"
 hint = "留空会自动生成。自己填的话至少 6 位，只能含字母、数字和 _ @ + . : -"
+
+[[param]]
+key = "MEM_LIMIT_MB"
+label = "内存上限（MB）"
+group = "资源"
+type = "int"
+default = "1024"
+min = 0
+hint = "这个服务最多用多少内存：既按它算服务自己的堆 / 缓存，也是容器的硬上限（超了会被系统杀掉重启，不会拖垮整台机器）。同一台服务器上跑很多服务时不要给太大。0 = 不限制（按整台机器的内存算，容器不设上限）。MinIO 至少要 512；入口（HAProxy）固定 512MB。改了之后点「更新配置」再点「滚动重启」才生效"
 
 [[param]]
 key = "API_PORT"
@@ -362,6 +373,33 @@ args = ["up", "-d", "haproxy"]
 timeout = 600
 
 [[step]]
+id = "passwd"
+label = "业务账号：改密码并验证；管理员：改之前检查"
+on = ["minio"]
+action = "run"
+script = "remote/passwd.sh"
+args = ["change"]
+timeout = 300
+
+[[step]]
+id = "passwd-root"
+label = "管理员：各台一起换密码并重建容器（业务账号跳过）"
+on = ["minio"]
+action = "run"
+script = "remote/passwd.sh"
+args = ["root"]
+timeout = 900
+
+[[step]]
+id = "passwd-verify"
+label = "管理员：用新密码登录验证（业务账号跳过）"
+on = ["minio"]
+action = "run"
+script = "remote/passwd.sh"
+args = ["verify"]
+timeout = 300
+
+[[step]]
 id = "status"
 label = "状态"
 action = "run"
@@ -430,6 +468,15 @@ timeout = 300
 
 # ---------------- 命令 ----------------
 
+[[step]]
+id = "uninstall"
+label = "卸载（移除容器）"
+action = "run"
+script = "remote/uninstall.sh"
+args = ["${DATA_DIR}"]
+mode = "serial"
+timeout = 900
+
 [[command]]
 id = "install"
 label = "安装"
@@ -447,7 +494,35 @@ hint = "改了参数后用：重新生成并分发配置。要再点「滚动重
 id = "status"
 label = "状态"
 steps = ["status"]
-hint = "容器、每台在不在响应、整个集群各台各盘在不在线、用了多少空间"
+hint = "容器、各容器现在用了多少内存 / 上限多少、每台在不在响应、整个集群各台各盘在不在线、用了多少空间"
+
+[[command]]
+id = "passwd"
+label = "修改账号密码"
+steps = ["passwd", "passwd-root", "wait-cluster", "passwd-verify"]
+danger = true
+confirm = "业务账号：到 MinIO 里把它的密码（S3 的 Secret Key）改掉并用新密码连一次验证，不重启；账号不存在就新建。正在用旧密码的应用会连不上，要跟着改。管理员：各台 MinIO 要一起换密码并重建容器（节点之间也靠它互相认证，不能一台一台来），期间服务会中断十几秒到一两分钟。改成了才更新 Qimen 里保存的密码。确认继续？"
+hint = "业务账号（不重启）/ 管理员（各台一起重建，会短暂中断）。新密码留空 = 自动生成。在「编辑部署」里改了业务账号的名字之后点这条：按新名字建出来，原来那个名字的账号不会删"
+[command.saves]
+param = "NEW_PASSWORD"
+by = "ACCOUNT"
+after = "passwd-root"
+[command.saves.to]
+app = "APP_PASSWORD"
+admin = "ROOT_PASSWORD"
+[[command.param]]
+key = "ACCOUNT"
+label = "改谁的密码"
+type = "enum"
+options = ["app", "admin"]
+optionLabels = ["连接账号 ${APP_USER}（业务系统存取文件用）", "管理员 ${ROOT_USER}（登录管理界面用；改它服务会中断一两分钟）"]
+default = "app"
+required = true
+[[command.param]]
+key = "NEW_PASSWORD"
+label = "新密码"
+type = "password"
+hint = "留空 = 自动生成一个强密码。自己填的话 8～64 位，只能含字母、数字和 _ . ~ -。改完在部署页面上点「复制」取用"
 
 [[command]]
 id = "restart"
@@ -472,7 +547,7 @@ hint = "测试完不删除"
 id = "upgrade"
 label = "滚动升级"
 steps = ["image-upload", "image-load", "roll-minio"]
-hint = "输入新镜像，如 minio/minio:RELEASE.2025-09-07T16-13-09Z"
+hint = "输入新镜像，如 pgsty/minio:RELEASE.2026-08-04T00-00-00Z"
 danger = true
 confirm = "会按新镜像逐台重建 MinIO 容器（过程和滚动重启一样）。只能往新版本升，不能降级。升级后记得把参数里的 MinIO 镜像也改成新版本，否则下次「更新配置」会回退。确认继续？"
 [[command.param]]
@@ -492,6 +567,20 @@ confirm = "会停止这套 MinIO（数据保留），所有应用都连不上，
 # ---------------- 部署方式 ----------------
 # single = 单节点（一台服务器、一个节点）；local = 单机集群（一台服务器上起一整套集群）；cluster = 多机集群。
 # 前两种用户只挑一台服务器，角色和字段照这里的预设来；[layout.params] 里的参数在这种方式下固定，表单里不让填。
+
+[[command]]
+id = "uninstall"
+label = "卸载"
+after = "down"
+steps = ["uninstall"]
+danger = true
+confirm = "会把这套 MinIO 在所有服务器上的容器停掉并移除，所有客户端都会断开。默认保留数据和配置（再点「安装」会接着用）；勾选「同时删除数据」后数据目录和部署目录一起删掉，不可恢复。确认继续？"
+[[command.param]]
+key = "PURGE"
+label = "同时删除数据"
+type = "bool"
+default = "false"
+hint = "连数据目录和部署目录一起删，不可恢复"
 
 [[layout]]
 id = "single"
@@ -589,3 +678,57 @@ layouts = ["local"]
 [[claim]]
 kind = "exclusive"
 value = "MinIO 容器（容器名是固定的，同一台服务器上只能装一套 MinIO 部署）"
+
+# ---------------- 装好之后怎么连 ----------------
+# 给人看的：界面把它汇总成「连接信息」（外网地址 = 连接的主机地址，内网地址 = 服务器的「集群内地址」）。不影响执行。
+# 单机集群（local）里各节点的端口只在内部网段里，从外面连得到的只有映射出来的入口端口。
+
+[[endpoint]]
+label = "S3 接口"
+kind = "service"
+on = ["minio"]
+layouts = ["single", "cluster"]
+scheme = "http"
+port = "${API_PORT}"
+user = "${APP_USER}"
+password = "APP_PASSWORD"
+note = "应用里填的 Endpoint。账号 / 密码就是 Access Key / Secret Key；没建业务账号时先用管理员账号"
+
+[[endpoint]]
+label = "管理界面"
+kind = "console"
+on = ["minio"]
+layouts = ["single", "cluster"]
+scheme = "http"
+port = "${CONSOLE_PORT}"
+user = "${ROOT_USER}"
+password = "ROOT_PASSWORD"
+
+[[endpoint]]
+label = "S3 接口（入口）"
+kind = "service"
+on = ["proxy"]
+scheme = "http"
+port = "${PROXY_API_PORT}"
+user = "${APP_USER}"
+password = "APP_PASSWORD"
+note = "有入口时应用连这里：坏一台节点不用改地址"
+
+[[endpoint]]
+label = "管理界面（入口）"
+kind = "console"
+on = ["proxy"]
+scheme = "http"
+port = "${PROXY_CONSOLE_PORT}"
+user = "${ROOT_USER}"
+password = "ROOT_PASSWORD"
+
+[[endpoint]]
+label = "HAProxy 状态页"
+kind = "console"
+on = ["proxy"]
+scheme = "http"
+port = "${PROXY_STATS_PORT}"
+path = "/stats"
+user = "admin"
+password = "STATS_PASSWORD"

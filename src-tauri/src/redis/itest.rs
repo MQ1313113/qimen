@@ -128,6 +128,16 @@ async fn direct_connect_and_all_types() {
     assert_eq!(page.keys, vec!["s:1".to_string()]);
     m.key_rename(id.clone(), "s:1".into(), "s:2".into()).await.unwrap();
     assert_eq!(m.key_info(id.clone(), "s:1".into()).await.unwrap().kind, "none");
+    // 改名成已经有的名字：不改，两个键都原样（原来用的 RENAME 会把 h:1 整个顶掉）
+    let err = m.key_rename(id.clone(), "s:2".into(), "h:1".into()).await.unwrap_err();
+    assert!(err.to_string().contains("已经有一个叫「h:1」的键了"), "{err}");
+    assert_eq!(m.key_info(id.clone(), "h:1".into()).await.unwrap().kind, "hash");
+    assert_eq!(m.key_info(id.clone(), "s:2".into()).await.unwrap().kind, "string");
+    // 键已经不在了：说明白，不是一句 ERR no such key
+    let err = m.key_rename(id.clone(), "s:gone".into(), "s:3".into()).await.unwrap_err();
+    assert!(err.to_string().contains("键「s:gone」已经不在了"), "{err}");
+    // 名字没变：什么都不做（RENAMENX 对同一个名字会回「已存在」）
+    m.key_rename(id.clone(), "s:2".into(), "s:2".into()).await.unwrap();
     assert_eq!(m.key_delete(id.clone(), "s:2".into()).await.unwrap(), 1);
 
     // 切库后互不可见
@@ -171,8 +181,9 @@ async fn direct_connect_and_all_types() {
     // field99, field990..field999 共 11 个
     let n = v["value"].as_array().map(|a| a.len() / 2).or_else(|| v["value"].as_object().map(|o| o.len())).unwrap();
     assert_eq!(n, 11, "{v}");
+    // 列表不在后端筛选：带着筛选词来，回来的也是原样的全部（界面按下标改 / 删，筛掉一部分之后下标就对不上了）
     let v = m.key_value(id.clone(), "l:1".into(), Some("B".into())).await.unwrap();
-    assert_eq!(v["value"], json!(["b"]));
+    assert_eq!(v["value"], json!(["A", "b", "c"]));
 
     // 批量删除：预览 + 删除；空模式 / * 拒绝
     let p = m.keys_preview(id.clone(), "n:*".into(), 100).await.unwrap();
@@ -184,6 +195,59 @@ async fn direct_connect_and_all_types() {
     let keys: Vec<String> = p["keys"].as_array().unwrap().iter().map(|k| k.as_str().unwrap().to_string()).collect();
     assert_eq!(m.keys_delete(id.clone(), keys).await.unwrap(), 5);
     assert_eq!(m.keys_preview(id.clone(), "n:*".into(), 100).await.unwrap()["keys"].as_array().unwrap().len(), 0);
+}
+
+/// 三件事：慢一点的命令不会被库里默认的 0.5 秒响应超时掐掉；只改值的时候过期时间原样留着；
+/// 列表带着筛选取回来的仍然是全部元素（界面按下标改、删，少了几个下标就对不上了）
+#[tokio::test]
+#[ignore]
+async fn slow_commands_ttl_kept_and_list_indexes() {
+    let srv = redis_server(None);
+    let (session, _) = open_session(&spec(srv.port, None), None).await.unwrap();
+    let (m, id) = manager_with(session).await;
+
+    // BLPOP 等满 1 秒才回：比 redis 库默认的响应超时（500ms）长
+    let started = std::time::Instant::now();
+    let v = m.exec(id.clone(), "BLPOP __qimen_no_such_list__ 1".into(), false).await.unwrap();
+    assert!(v.is_null(), "{v}");
+    assert!(started.elapsed() >= Duration::from_millis(900), "{:?}", started.elapsed());
+
+    // 只改值：TTL 接着原来的走（两条路都试：KEEPTTL，和老版本服务器的退路）
+    m.string_set(id.clone(), "t:1".into(), "v1".into(), Some(100)).await.unwrap();
+    m.string_set_keep_ttl(id.clone(), "t:1".into(), "v2".into()).await.unwrap();
+    let v = m.key_value(id.clone(), "t:1".into(), None).await.unwrap();
+    assert_eq!(v["value"], "v2");
+    let ttl = v["ttl"].as_i64().unwrap();
+    assert!(ttl > 90 && ttl <= 100, "{ttl}");
+    m.string_set_keep_ttl_legacy(id.clone(), "t:1".into(), "v3".into()).await.unwrap();
+    let v = m.key_value(id.clone(), "t:1".into(), None).await.unwrap();
+    assert_eq!(v["value"], "v3");
+    let ttl = v["ttl"].as_i64().unwrap();
+    assert!(ttl > 90 && ttl <= 100, "{ttl}");
+    // 原来是永久的仍然永久；原来没有这个键就建出来（永久）
+    m.string_set(id.clone(), "t:2".into(), "a".into(), None).await.unwrap();
+    m.string_set_keep_ttl(id.clone(), "t:2".into(), "b".into()).await.unwrap();
+    assert_eq!(m.key_info(id.clone(), "t:2".into()).await.unwrap().ttl, -1);
+    m.string_set_keep_ttl_legacy(id.clone(), "t:2".into(), "c".into()).await.unwrap();
+    assert_eq!(m.key_info(id.clone(), "t:2".into()).await.unwrap().ttl, -1);
+    m.string_set_keep_ttl(id.clone(), "t:3".into(), "new".into()).await.unwrap();
+    m.string_set_keep_ttl_legacy(id.clone(), "t:4".into(), "new".into()).await.unwrap();
+    assert_eq!(m.key_info(id.clone(), "t:3".into()).await.unwrap().ttl, -1);
+    assert_eq!(m.key_info(id.clone(), "t:4".into()).await.unwrap().ttl, -1);
+    // 明确给了 TTL 的老用法不变
+    m.string_set(id.clone(), "t:1".into(), "v4".into(), Some(50)).await.unwrap();
+    let ttl = m.key_info(id.clone(), "t:1".into()).await.unwrap().ttl;
+    assert!(ttl > 40 && ttl <= 50, "{ttl}");
+
+    // 列表：带筛选也是全部元素、原来的顺序
+    for x in ["a", "b1", "c", "b2"] {
+        m.list_push(id.clone(), "l:f".into(), x.into(), false).await.unwrap();
+    }
+    let v = m.key_value(id.clone(), "l:f".into(), Some("b".into())).await.unwrap();
+    assert_eq!(v["value"], json!(["a", "b1", "c", "b2"]));
+    // 所以界面上筛出来的「b2」是第 3 个：按这个下标删，删的就是它
+    m.list_remove(id.clone(), "l:f".into(), 3).await.unwrap();
+    assert_eq!(m.key_value(id.clone(), "l:f".into(), None).await.unwrap()["value"], json!(["a", "b1", "c"]));
 }
 
 #[tokio::test]
@@ -554,6 +618,10 @@ async fn cluster_routes_scans_and_survives_failover() {
     mgr.key_rename(id.clone(), "{t}a".into(), "{t}b".into()).await.unwrap_err(); // 源键不存在：报错但不崩
     mgr.string_set(id.clone(), "{t}a".into(), "1".into(), None).await.unwrap();
     mgr.key_rename(id.clone(), "{t}a".into(), "{t}b".into()).await.unwrap();
+    assert_eq!(mgr.key_value(id.clone(), "{t}b".into(), None).await.unwrap()["value"], "1");
+    // 新旧名字不在同一个槽位：集群不让改，说明原因和办法
+    let err = mgr.key_rename(id.clone(), "{t}b".into(), "{u}b".into()).await.unwrap_err();
+    assert!(err.to_string().contains("同一个槽位"), "{err}");
     assert_eq!(mgr.key_value(id.clone(), "{t}b".into(), None).await.unwrap()["value"], "1");
 
     // 扫描：翻完所有页，不重不漏，覆盖全部节点

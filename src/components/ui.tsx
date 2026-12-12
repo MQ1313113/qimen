@@ -3,7 +3,7 @@ import * as Dialog from "@radix-ui/react-dialog";
 import { X } from "lucide-react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 
-import type { ConnectionKind } from "../lib/ipc";
+import { errorMessage, type ConnectionKind } from "../lib/ipc";
 import { KINDS } from "../lib/kinds";
 
 export function Modal(props: {
@@ -22,6 +22,8 @@ export function Modal(props: {
           className="fixed top-1/2 left-1/2 flex max-h-[85vh] -translate-x-1/2 -translate-y-1/2 flex-col rounded-lg border border-line bg-bg shadow-2xl outline-none"
           style={{ width: props.width ?? 440 }}
           aria-describedby={undefined}
+          // 点对话框外面不关：手滑点到旁边的灰色区域，填了半天的表单就没了。要关用右上角的叉、「取消」或者 Esc
+          onInteractOutside={(e) => e.preventDefault()}
         >
           <div className="flex items-center justify-between border-b border-line px-4 py-2.5">
             <Dialog.Title className="text-[13px] font-semibold">{props.title}</Dialog.Title>
@@ -191,15 +193,18 @@ export function PromptDialog(props: {
 }) {
   const [value, setValue] = useState(props.initial ?? "");
   const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!value.trim()) return;
     setBusy(true);
+    setError(null);
     try {
       await props.onSubmit(value.trim());
       props.onClose();
-    } catch {
-      // 错误已由 store 显示在状态栏
+    } catch (err) {
+      // 没做成：对话框留着，原因就显示在这里（原来只有状态栏里一行字，还被对话框的遮罩盖着）
+      setError(errorMessage(err));
     } finally {
       setBusy(false);
     }
@@ -220,6 +225,7 @@ export function PromptDialog(props: {
       }
     >
       <form id="prompt-form" onSubmit={submit}>
+        {error && <FormError className="mb-3 text-[12px]">{error}</FormError>}
         <Field label={props.label}>
           <TextInput autoFocus value={value} onChange={(e) => setValue(e.target.value)} />
         </Field>
@@ -237,6 +243,7 @@ export function ConfirmDialog(props: {
   onConfirm: () => Promise<void>;
 }) {
   const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
   return (
     <Modal
       open={props.open}
@@ -251,11 +258,13 @@ export function ConfirmDialog(props: {
             disabled={busy}
             onClick={async () => {
               setBusy(true);
+              setError(null);
               try {
                 await props.onConfirm();
                 props.onClose();
-              } catch {
-                // 错误已由 store 显示在状态栏
+              } catch (err) {
+                // 没做成：对话框留着，原因就显示在这里
+                setError(errorMessage(err));
               } finally {
                 setBusy(false);
               }
@@ -267,6 +276,7 @@ export function ConfirmDialog(props: {
       }
     >
       <div className="py-1 text-[12px] leading-relaxed">{props.message}</div>
+      {error && <FormError className="mt-2 text-[12px]">{error}</FormError>}
     </Modal>
   );
 }

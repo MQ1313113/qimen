@@ -222,6 +222,7 @@ impl ChDriver {
             None
         };
         Ok(ResultSet {
+            lost: false,
             statement: sql.to_string(),
             columns,
             rows,
@@ -230,6 +231,64 @@ impl ChDriver {
             elapsed_ms: started.elapsed().as_millis() as u64,
             error: None,
         })
+    }
+
+    /// 流式读一条 `… FORMAT Values` 查询：每读出完整的一行（形如 `(1,'a',[1,2])`，原样的字节）回调一次。
+    /// 值由 ClickHouse 自己写成字面量，数组、Map、元组这些复杂类型原样存得回去。
+    /// `on_row` 返回错误（比如取消）就停下并结束服务器上的查询
+    pub async fn stream_values(&self, sql: &str, database: Option<&str>, on_row: &mut (dyn FnMut(&[u8]) -> AppResult<()> + Send)) -> AppResult<u64> {
+        let query_id = uuid::Uuid::new_v4().to_string();
+        if let Ok(mut r) = self.running.lock() {
+            *r = Some(query_id.clone());
+        }
+        let resp = self.client.post(self.url(database, Some(&query_id), &[])).headers(self.headers.clone()).body(sql.to_string()).send().await.map_err(map_reqwest)?;
+        let status = resp.status().as_u16();
+        let ch_code: Option<u16> = resp.headers().get("X-ClickHouse-Exception-Code").and_then(|v| v.to_str().ok()).and_then(|s| s.parse().ok());
+        if status >= 400 || ch_code.is_some() {
+            let body = resp.text().await.unwrap_or_default();
+            self.clear_running(&query_id);
+            return Err(map_http_error(status, ch_code, &body));
+        }
+        let mut stream = resp.bytes_stream();
+        let mut scan = ValuesScanner::default();
+        let mut total = 0u64;
+        let mut stop: Option<AppError> = None;
+        'outer: while let Some(chunk) = stream.next().await {
+            let chunk = match chunk {
+                Ok(c) => c,
+                Err(e) => {
+                    stop = Some(map_reqwest(e));
+                    break;
+                }
+            };
+            for &b in chunk.iter() {
+                if scan.push(b) {
+                    total += 1;
+                    if let Err(e) = on_row(&scan.row) {
+                        stop = Some(e);
+                        break 'outer;
+                    }
+                    scan.row.clear();
+                }
+            }
+        }
+        drop(stream);
+        if stop.is_some() {
+            // 没读完就不读了：让服务器把这条查询结束掉
+            let _ = self.cancel().await;
+        }
+        self.clear_running(&query_id);
+        if let Some(e) = stop {
+            return Err(e);
+        }
+        // 查询跑到一半出错时，服务器把报错的话直接接在数据后面
+        if let Some(text) = scan.garbage() {
+            return Err(if text.contains("Code: 394") { AppError::Cancelled } else { AppError::Sql(clean_message(&text)) });
+        }
+        if !scan.row.is_empty() {
+            return Err(AppError::Sql("ClickHouse 返回的数据不完整（连接中途断开了？）".into()));
+        }
+        Ok(total)
     }
 
     fn clear_running(&self, id: &str) {
@@ -381,6 +440,85 @@ impl ChDriver {
     pub async fn close(self) {}
 }
 
+/// 把 `FORMAT Values` 的输出（`(1,'a'),(2,'b')…`，行与行之间没有换行）按行切开。一个字节一个字节喂进来
+#[derive(Default)]
+pub struct ValuesScanner {
+    /// 正在攒的这一行（`push` 返回 true 时是完整的一行，用完要清空）
+    pub row: Vec<u8>,
+    depth: usize,
+    in_str: bool,
+    esc: bool,
+    /// 行与行之间出现了不该有的东西（服务器的报错）：从那里起全部收在这里
+    junk: Vec<u8>,
+    bad: bool,
+}
+
+impl ValuesScanner {
+    /// 喂一个字节；正好读完一行时返回 true
+    pub fn push(&mut self, b: u8) -> bool {
+        if self.bad {
+            if self.junk.len() < 4096 {
+                self.junk.push(b);
+            }
+            return false;
+        }
+        if self.in_str {
+            self.row.push(b);
+            if self.esc {
+                self.esc = false;
+            } else if b == b'\\' {
+                self.esc = true;
+            } else if b == b'\'' {
+                self.in_str = false;
+            }
+            return false;
+        }
+        match b {
+            b'(' | b'[' | b'{' if self.depth > 0 || b == b'(' => {
+                self.depth += 1;
+                self.row.push(b);
+            }
+            b')' | b']' | b'}' if self.depth > 0 => {
+                self.depth -= 1;
+                self.row.push(b);
+                return self.depth == 0;
+            }
+            b'\'' if self.depth > 0 => {
+                self.in_str = true;
+                self.row.push(b);
+            }
+            _ if self.depth > 0 => self.row.push(b),
+            b',' | b' ' | b'\n' | b'\r' | b'\t' => {}
+            _ => {
+                self.bad = true;
+                self.junk.push(b);
+            }
+        }
+        false
+    }
+
+    /// 行与行之间出现的不该有的内容（没有就是 None）
+    pub fn garbage(&self) -> Option<String> {
+        self.bad.then(|| String::from_utf8_lossy(&self.junk).trim().to_string())
+    }
+}
+
+/// 一行 Values 里不是合法 UTF-8 的字节（String 列里放的二进制）写成 `\xHH`：
+/// 转储文件才是一份干净的 UTF-8 文本，ClickHouse 读回来还是原来的字节
+pub fn values_row_text(row: &[u8]) -> std::borrow::Cow<'_, str> {
+    if let Ok(s) = std::str::from_utf8(row) {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    let mut out = String::with_capacity(row.len() + 16);
+    for chunk in row.utf8_chunks() {
+        out.push_str(chunk.valid());
+        for b in chunk.invalid() {
+            out.push_str(&format!("\\x{b:02X}"));
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -393,6 +531,35 @@ mod tests {
         );
         assert!(matches!(map_http_error(403, Some(516), "Code: 516. DB::Exception: default: Authentication failed"), AppError::AuthFailed(_)));
         assert!(matches!(map_http_error(404, Some(81), "Code: 81. DB::Exception: Database nope does not exist"), AppError::Sql(m) if m.contains("数据库不存在")));
+    }
+
+    #[test]
+    fn values_output_is_cut_into_rows() {
+        let feed = |text: &[u8]| {
+            let mut sc = ValuesScanner::default();
+            let mut rows = Vec::new();
+            for &b in text {
+                if sc.push(b) {
+                    rows.push(String::from_utf8_lossy(&sc.row).into_owned());
+                    sc.row.clear();
+                }
+            }
+            (rows, sc.garbage(), sc.row.len())
+        };
+        let (rows, junk, left) = feed(br"(1,'a),(b','it\'s',[1,2,(3,'x]')],{'k':(1,2)},NULL),(2,'\\',[],{},'\'')");
+        assert_eq!(rows, vec![r"(1,'a),(b','it\'s',[1,2,(3,'x]')],{'k':(1,2)},NULL)", r"(2,'\\',[],{},'\'')"]);
+        assert_eq!((junk, left), (None, 0));
+        // 查询跑到一半出错：报错的话接在数据后面
+        let (rows, junk, _) = feed(b"(1),(2)\nCode: 241. DB::Exception: Memory limit exceeded");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(junk.as_deref(), Some("Code: 241. DB::Exception: Memory limit exceeded"));
+        // 连接断在一行中间
+        let (rows, junk, left) = feed(b"(1),(2,'ab");
+        assert_eq!((rows.len(), junk, left > 0), (1, None, true));
+        assert_eq!(feed(b"").0.len(), 0);
+        // 不是合法 UTF-8 的字节写成 \xHH，别的不动
+        assert_eq!(values_row_text("(1,'中文')".as_bytes()), "(1,'中文')");
+        assert_eq!(values_row_text(b"(1,'a\xff\xfeb\xe4\xb8\xad')"), "(1,'a\\xFF\\xFEb中')");
     }
 
     #[test]

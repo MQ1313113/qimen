@@ -27,6 +27,7 @@ expect() {
   ok "$what"
 }
 perm() { stat -f %Lp "$1" 2>/dev/null || stat -c %a "$1"; }
+check() { local what=$1; shift; if "$@"; then ok "$what"; else bad "$what"; fi; }
 
 # ---------------- 沙箱 ----------------
 # 节点脚本读写的系统路径换到每台「服务器」自己的目录（$FAKE_ROOT）下
@@ -80,7 +81,7 @@ base_env() {
   export ROOT_PASSWORD=Root_pw_12345 CLUSTER_ADMIN_USER=clusteradmin CLUSTER_ADMIN_PASSWORD='Adm1n:~:2024' ADMIN_HOST=% ROUTER_USER=mysqlrouter ROUTER_PASSWORD=Router_pw_123
   export VRRP_PASSWORD=Vrrp1234 APP_DB="" APP_USER="" APP_PASSWORD=App_pw_12345 APP_HOST=% VIP="" VIP_IFACE="" VIP_PREFIX="" VRRP_ROUTER_ID=53
   export LOWER_CASE_TABLE_NAMES=0 DEFAULT_TIME_ZONE=+08:00 CHARACTER_SET=utf8mb4 COLLATION=utf8mb4_0900_ai_ci TRANSACTION_ISOLATION=READ-COMMITTED BINLOG_EXPIRE_DAYS=7
-  export INSTANCE_MEM_MB="" DISK_TYPE="" MAX_CONNECTIONS="" ROUTER_MAX_CONNECTIONS=20000 MYCNF_EXTRA="" MGR_CONSISTENCY=BEFORE_ON_PRIMARY_FAILOVER MGR_EXPEL_TIMEOUT=5 MGR_AUTO_REJOIN_TRIES=3
+  export INSTANCE_MEM_MB="" MEM_LIMIT_MB="" DISK_TYPE="" MAX_CONNECTIONS="" ROUTER_MAX_CONNECTIONS=20000 MYCNF_EXTRA="" MGR_CONSISTENCY=BEFORE_ON_PRIMARY_FAILOVER MGR_EXPEL_TIMEOUT=5 MGR_AUTO_REJOIN_TRIES=3
   export OS_TUNE=false FIREWALL_ACTION=skip SELINUX_ACTION=skip ALLOW_SMALL_CLUSTER=false
   export QIMEN_NODES="$THREE" QIMEN_ASSUME_CPU=16 QIMEN_ASSUME_MEM_MB=65536 QIMEN_NOW; QIMEN_NOW=$(date +%s)
   unset TLS_CERT TLS_KEY TLS_CA FAKE_RELOAD_FAIL FAKE_TLS_UNKNOWN FAKE_ROUTER_DEAD
@@ -368,6 +369,230 @@ grep -q 'mysqlrouter' "$FAKE_LOG" && bad "不是 Router 的服务器不该去停
 : >"$FAKE_LOG"
 expect "卸载旧的安装包版：清单里没有 Router 角色也照样卸 Router" 0 "卸载完成" with "QIMEN_NODES=$H1 22 db 3306" QIMEN_NODE_HOST=$H1 FAKE_HOST=$H1 "FAKE_ROOT=$TMP/roots/$H1" ALLOW_SMALL_CLUSTER=true 'run uninstall-legacy'
 grep -q "systemctl disable --now mysqld@3306$" "$FAKE_LOG" && grep -q "systemctl disable --now mysqlrouter$" "$FAKE_LOG" && ok "实例和 Router 都停了" || bad "旧的安装包版没有卸干净"
+
+echo "== 冒烟测试（集群）：成员都在线 + 主节点上写入、读回、删掉 =="
+# 假的 mysql 客户端（带状态）：成员表读 $FAKE_STATE/members；临时库在不在记在 $FAKE_STATE/smoke-db。
+# 记下每次是拿哪个配置文件（= 哪个账号、连哪台）来的，以及那个文件当时的权限。
+smoke_env() {
+  base_env
+  mkdir -p "$BASE_DIR/bin" "$FAKE_ROOT/root/.mysql-cluster"
+  : >"$FAKE_ROOT/root/.mysql-cluster/3306.cnf"
+  cat >"$BASE_DIR/bin/mysql" <<'EOS'
+#!/bin/bash
+cnf=""; for a in "$@"; do case "$a" in --defaults-extra-file=*) cnf=${a#--defaults-extra-file=} ;; esac; done
+sql=$(cat)
+who=local-root
+if grep -q '^host = ' "$cnf" 2>/dev/null; then
+  who="$(sed -n 's/^user = //p' "$cnf")@$(sed -n 's/^host = //p' "$cnf"):$(sed -n 's/^port = //p' "$cnf")"
+  { stat -f %Lp "$cnf" 2>/dev/null || stat -c %a "$cnf"; } >"$FAKE_STATE/smoke-cnf.perm"
+  cp "$cnf" "$FAKE_STATE/smoke-cnf.copy"; echo "$cnf" >"$FAKE_STATE/smoke-cnf.path"
+  [ -z "${FAKE_REMOTE_DOWN:-}" ] || { echo "ERROR 2003 (HY000): Can't connect to MySQL server on '10.0.0.12:3306' (111)" >&2; exit 1; }
+fi
+# -e 里带的 SQL
+for a in "$@"; do case "$a" in SELECT*|ALTER*|CREATE*|DROP*) sql=$a ;; esac; done
+# 记的是「命令行上有什么」：从标准输入送进来的 SQL 里的密码不算在命令行上（记的时候遮掉）；写在 -e 里的原样记
+echo "mysql[$who] $* :: $(printf '%s' "$sql" | head -1 | sed "s/IDENTIFIED BY '[^']*'/IDENTIFIED BY '<stdin>'/")" >>"$FAKE_LOG"
+printf '%s\n' "$sql" >>"$FAKE_STATE/sql-smoke"
+# 有密码状态时（改密码的用例）：和真 MySQL 一样核对登录
+if [ -f "$FAKE_STATE/rootpw" ]; then
+  ou=$(sed -n 's/^user = //p' "$cnf" 2>/dev/null); opw=$(sed -n 's/^password = "\(.*\)"$/\1/p' "$cnf" 2>/dev/null)
+  [ -n "$ou" ] || ou=root
+  [ -z "${FAKE_MYSQL_DOWN:-}" ] || { echo "ERROR 2002 (HY000): Can't connect to local MySQL server through socket" >&2; exit 1; }
+  if [ -f "$FAKE_STATE/alter-done" ] && [ ! -f "$FAKE_STATE/once" ] && [ -n "${FAKE_LOGIN_FAIL_AFTER_ALTER:-}" ]; then
+    : >"$FAKE_STATE/once"; echo "ERROR 1045 (28000): Access denied for user '$ou'@'127.0.0.1' (using password: YES)" >&2; exit 1
+  fi
+  if [ "$ou" = root ]; then
+    [ "$opw" = "$(cat "$FAKE_STATE/rootpw")" ] || { echo "ERROR 1045 (28000): Access denied for user 'root'@'localhost' (using password: YES)" >&2; exit 1; }
+  else
+    [ -f "$FAKE_STATE/acct-$ou" ] && [ "$opw" = "$(cat "$FAKE_STATE/acct-$ou")" ] || { echo "ERROR 1045 (28000): Access denied for user '$ou'@'127.0.0.1' (using password: YES)" >&2; exit 1; }
+  fi
+fi
+case "$sql" in
+  *"SELECT COUNT(*) FROM mysql.user WHERE user"*)
+    u=$(printf '%s' "$sql" | sed -n "s/^SELECT COUNT(\*) FROM mysql.user WHERE user = '\([^']*\)'.*/\1/p" | head -1)
+    if [ -f "$FAKE_STATE/acct-$u" ]; then echo 1; else echo 0; fi; exit 0 ;;
+  *authentication_string*)
+    u=$(printf '%s' "$sql" | sed -n "s/^SELECT COALESCE(authentication_string, '') FROM mysql.user WHERE user = '\([^']*\)'.*/\1/p" | head -1)
+    [ -f "$FAKE_STATE/acct-$u" ] && echo "hash-$(cat "$FAKE_STATE/acct-$u")"; exit 0 ;;
+  *"ALTER USER 'root'@'localhost' IDENTIFIED BY"*)
+    printf '%s\n' "$sql" | sed -n "s/^ALTER USER 'root'@'localhost' IDENTIFIED BY '\(.*\)';$/\1/p" | head -1 | tr -d '\n' >"$FAKE_STATE/rootpw"
+    : >"$FAKE_STATE/alter-done"; exit 0 ;;
+  *"CREATE USER"*)
+    [ -z "${FAKE_CREATE_FAIL:-}" ] || { echo "ERROR 1396 (HY000): Operation CREATE USER failed" >&2; exit 1; }
+    u=$(printf '%s' "$sql" | sed -n "s/^CREATE USER '\([^']*\)'@.*/\1/p" | head -1)
+    p=$(printf '%s' "$sql" | sed -n "s/^CREATE USER '[^']*'@'[^']*' IDENTIFIED BY '\(.*\)';$/\1/p" | head -1)
+    printf '%s' "$p" >"$FAKE_STATE/acct-$u"; : >"$FAKE_STATE/alter-done"; exit 0 ;;
+  *"ALTER USER '"*" IDENTIFIED BY"*)
+    u=$(printf '%s' "$sql" | sed -n "s/^ALTER USER '\([^']*\)'@.*/\1/p" | head -1)
+    p=$(printf '%s' "$sql" | sed -n "s/^ALTER USER '[^']*'@'[^']*' IDENTIFIED BY '\(.*\)';$/\1/p" | head -1)
+    [ -f "$FAKE_STATE/acct-$u" ] || { echo "ERROR 1396 (HY000): Operation ALTER USER failed" >&2; exit 1; }
+    printf '%s' "$p" >"$FAKE_STATE/acct-$u"; : >"$FAKE_STATE/alter-done"; exit 0 ;;
+  *"DROP USER"*)
+    u=$(printf '%s' "$sql" | sed -n "s/^DROP USER '\([^']*\)'@.*/\1/p" | head -1)
+    rm -f "$FAKE_STATE/acct-$u"; exit 0 ;;
+esac
+case "$sql" in
+  *replication_group_members*)
+    [ -z "${FAKE_MYSQL_DOWN:-}" ] || { echo "ERROR 2002 (HY000): Can't connect to local MySQL server through socket" >&2; exit 1; }
+    cat "$FAKE_STATE/members" 2>/dev/null; exit 0 ;;
+esac
+db=$(printf '%s' "$sql" | grep -o 'qimen_smoke_[0-9_]*' | head -1)
+case "$sql" in
+  *"CREATE DATABASE"*)
+    [ -z "${FAKE_SMOKE_WRITE_FAIL:-}" ] || { echo "ERROR 1290 (HY000): The MySQL server is running with the --super-read-only option so it cannot execute this statement" >&2; exit 1; }
+    echo "$db $who" >"$FAKE_STATE/smoke-db"; exit 0 ;;
+  *GROUP_CONCAT*)
+    [ -f "$FAKE_STATE/smoke-db" ] || { echo "ERROR 1146 (42S02): Table doesn't exist" >&2; exit 1; }
+    if [ -n "${FAKE_SMOKE_WRONG:-}" ]; then printf '2\t3\tqimen-smoke-a,qimen-smoke-b\n'; else printf '3\t6\tqimen-smoke-a,qimen-smoke-b,qimen-smoke-c\n'; fi; exit 0 ;;
+  *"DROP DATABASE"*)
+    [ -z "${FAKE_SMOKE_DROP_FAIL:-}" ] || { echo "ERROR 1010 (HY000): Error dropping database" >&2; exit 1; }
+    rm -f "$FAKE_STATE/smoke-db"; exit 0 ;;
+  *information_schema.schemata*) if [ -f "$FAKE_STATE/smoke-db" ]; then echo 1; else echo 0; fi; exit 0 ;;
+esac
+exit 0
+EOS
+  chmod +x "$BASE_DIR/bin/mysql"
+  unset FAKE_MYSQL_DOWN FAKE_REMOTE_DOWN FAKE_SMOKE_WRITE_FAIL FAKE_SMOKE_WRONG FAKE_SMOKE_DROP_FAIL
+  unset FAKE_CREATE_FAIL FAKE_LOGIN_FAIL_AFTER_ALTER ACCOUNT NEW_PASSWORD
+  members "$H1 3306 ONLINE PRIMARY" "$H2 3306 ONLINE SECONDARY" "$H3 3306 ONLINE SECONDARY"
+}
+members() { local m; : >"$FAKE_STATE/members"; for m in "$@"; do printf '%s\n' "$m" | tr ' ' '\t' >>"$FAKE_STATE/members"; done; }
+smoke_env
+out=$(run smoke 2>&1); rc=$?
+check "主节点在本机：成员都在线，写入、读回、删掉" [ $rc = 0 ]
+printf '%s' "$out" | grep -q "成员 3/3 在线，在本机的主节点 10.0.0.11:3306上建临时库、写入 3 行、读回一致，临时库已删除" && ok "说清在哪台上做了什么" || bad "冒烟测试的输出不对：$(printf '%s' "$out" | tail -3)"
+[ ! -e "$FAKE_STATE/smoke-db" ] && ok "临时库删掉了" || bad "临时库没删"
+grep -q '^mysql\[local-root\] .*CREATE DATABASE `qimen_smoke_[0-9]*_[0-9]*`;' "$FAKE_LOG" && ! grep -q '^mysql\[clusteradmin@' "$FAKE_LOG" && ok "主节点在本机：走本机的 root（socket），没有连别的服务器" || bad "主节点在本机时的连接方式不对"
+grep -v 'qimen_smoke_' "$FAKE_STATE/sql-smoke" | grep -qi 'drop\|delete\|truncate' && bad "冒烟测试里有不针对临时库的删除语句" || ok "只动自己建的临时库"
+no_secret_in "$FAKE_LOG" && ! printf '%s' "$out" | grep -qF -e "$ROOT_PASSWORD" -e "$CLUSTER_ADMIN_PASSWORD" && ok "密码不在命令行上，也不在输出里" || bad "密码出现在命令行或输出里"
+# 主节点切到了别的服务器上
+smoke_env; members "$H1 3306 ONLINE SECONDARY" "$H2 3306 ONLINE PRIMARY" "$H3 3306 ONLINE SECONDARY"
+out=$(run smoke 2>&1); rc=$?
+check "主节点不在本机：用集群管理账号连过去做" [ $rc = 0 ]
+printf '%s' "$out" | grep -q "主节点 10.0.0.12:3306（不在本机，用集群管理账号 clusteradmin 连过去）" && ok "如实说明主节点不在本机、是怎么连的" || bad "没有说明主节点不在本机：$(printf '%s' "$out" | tail -3)"
+grep -q '^mysql\[clusteradmin@10.0.0.12:3306\] .*CREATE DATABASE' "$FAKE_LOG" && ok "写入发到了主节点 10.0.0.12:3306" || bad "写入没有发到主节点"
+[ "$(cat "$FAKE_STATE/smoke-cnf.perm")" = 600 ] && grep -qF "password = \"$CLUSTER_ADMIN_PASSWORD\"" "$FAKE_STATE/smoke-cnf.copy" && grep -q '^protocol = tcp$' "$FAKE_STATE/smoke-cnf.copy" && ok "账号密码在一个 600 的临时配置文件里交给 mysql" || bad "临时配置文件不对（权限 $(cat "$FAKE_STATE/smoke-cnf.perm")）"
+[ ! -e "$(cat "$FAKE_STATE/smoke-cnf.path")" ] && ok "脚本结束后那个带密码的临时文件删掉了" || bad "带密码的临时文件留下了：$(cat "$FAKE_STATE/smoke-cnf.path")"
+no_secret_in "$FAKE_LOG" && ! printf '%s' "$out" | grep -qF "$CLUSTER_ADMIN_PASSWORD" && ok "集群管理账号的密码不在命令行上，也不在输出里" || bad "集群管理账号的密码漏出来了"
+expect "主节点不在本机又连不过去：失败并说明" 1 "写不进去（在主节点 10.0.0.12:3306" with FAKE_REMOTE_DOWN=1 'run smoke'
+# 各种不该做写入的情况
+smoke_env; members "$H1 3306 ONLINE PRIMARY" "$H2 3306 RECOVERING SECONDARY" "$H3 3306 ONLINE SECONDARY"
+: >"$FAKE_LOG"
+expect "有成员不在线：不做写入测试，指出是哪个" 1 "有成员不在线：10.0.0.12:3306（RECOVERING）" run smoke
+grep -q 'CREATE DATABASE' "$FAKE_LOG" && bad "有成员不在线还是做了写入" || ok "没有写入"
+smoke_env; members "$H1 3306 ONLINE SECONDARY" "$H2 3306 ONLINE SECONDARY"
+expect "没有主节点" 1 "集群现在没有主节点" run smoke
+smoke_env; : >"$FAKE_STATE/members"
+expect "实例还没加入集群（成员表是空的）" 1 "还没有加入集群" run smoke
+smoke_env
+expect "本机的实例连不上" 1 "连不上本机的实例 3306" with FAKE_MYSQL_DOWN=1 'run smoke'
+expect "写不进去：说清原因" 1 "写不进去（在本机的主节点 10.0.0.11:3306上建临时库 / 建表 / 插入失败）" with FAKE_SMOKE_WRITE_FAIL=1 'run smoke'
+expect "读回来的不一样：失败" 1 "读回来的和写进去的不一样" with FAKE_SMOKE_WRONG=1 'run smoke'
+[ ! -e "$FAKE_STATE/smoke-db" ] && ok "读回来不一样时也把临时库删掉了" || bad "失败时留下了临时库"
+expect "临时库删不掉：算通过，但让用户手工删" 0 "请手工删：DROP DATABASE qimen_smoke_" with FAKE_SMOKE_DROP_FAIL=1 'run smoke'
+smoke_env; members "$H1 3306 ONLINE PRIMARY" "$H2 3306 ONLINE SECONDARY"
+expect "成员数和清单对不上：提醒，照常测" 0 "集群里有 2 个成员，这个部署的清单里是 3 个实例" run smoke
+smoke_env; rm -f "$BASE_DIR/bin/mysql"
+expect "还没安装 MySQL" 1 "本机没有安装 MySQL" run smoke
+smoke_env; rm -f "$FAKE_ROOT/root/.mysql-cluster/3306.cnf"
+expect "实例还没安装" 1 "实例 3306 还没有安装" run smoke
+smk=$(awk '/^\[\[step\]\]/{on=0} /^id = "smoke"/{on=1} on' "$PACK/pack.toml" | awk '/^\[\[command\]\]/{exit} {print}')
+printf '%s' "$smk" | grep -q '^single = true$' && printf '%s' "$smk" | grep -q '^on = \["db"\]$' && printf '%s' "$smk" | grep -q '^layouts = \["local", "cluster"\]$' && ok "清单：只在第一台数据库服务器上做，单节点不走这一步" || bad "清单里的 smoke 步骤不对"
+
+echo "== 内存上限（MEM_LIMIT_MB）：集群只用它算 my.cnf，没有容器上限 =="
+base_env
+out=$(run preview 2>&1)
+printf '%s' "$out" | grep -q '^innodb_buffer_pool_size = 45056M$' && ok "没填：照旧按服务器内存算（64GB 的 75% 左右）" || bad "没填时的缓冲池不对：$(printf '%s' "$out" | grep innodb_buffer_pool_size)"
+expect "填 2048（没填「每个实例可用内存」）：按它算" 0 "innodb_buffer_pool_size = 1024M" with MEM_LIMIT_MB=2048 'run preview'
+expect "填了「每个实例可用内存」：以它为准" 0 "innodb_buffer_pool_size = 1024M" with MEM_LIMIT_MB=4096 INSTANCE_MEM_MB=2048 'run preview'
+expect "给得太小（MySQL 本身都不够）：拒绝并说明" 1 "至少要 512" with MEM_LIMIT_MB=300 'run preview'
+expect "不是数字：拒绝" 1 "「内存上限（MB）」要填数字" with MEM_LIMIT_MB=1g 'run preview'
+expect "填 0：不限制" 0 "innodb_buffer_pool_size = 45056M" with MEM_LIMIT_MB=0 'run preview'
+check "集群不设容器上限：脚本里没有往 docker 加内存上限、也没有 mem_limit" /bin/bash -c '! grep -q -e "mem_limit" -e "docker update --memory" "$1"' _ "$PACK/remote/agent.sh"
+
+echo "== 修改账号密码（集群）：在主节点上改，别的服务器跳过；之后各台核对 =="
+NROOT=Npw_Root_24680
+pw_env() {
+  smoke_env
+  export APP_USER=app APP_DB=shop APP_PASSWORD=App_pw_12345 APP_HOST=%
+  echo "$ROOT_PASSWORD" >"$FAKE_STATE/rootpw"
+  # 本机 root 的登录配置（真实安装时由 write_client_cnf 写，里面有密码）
+  ( umask 077; printf '[client]\nuser = root\npassword = "%s"\n' "$ROOT_PASSWORD" >"$FAKE_ROOT/root/.mysql-cluster/3306.cnf" )
+  echo "$CLUSTER_ADMIN_PASSWORD" >"$FAKE_STATE/acct-clusteradmin"
+  echo "$APP_PASSWORD" >"$FAKE_STATE/acct-app"
+  : >"$FAKE_LOG"
+}
+pw_env
+out=$(with ACCOUNT=root NEW_PASSWORD=$NROOT 'run passwd' 2>&1); rc=$?
+check "root：在主节点上改" [ $rc = 0 ]
+printf '%s' "$out" | grep -q "root 的密码已改（主节点 10.0.0.11:3306）" && ok "说清在主节点上改的、验证过" || bad "输出不对：$(printf '%s' "$out" | tail -2)"
+[ "$(cat "$FAKE_STATE/rootpw")" = "$NROOT" ] && ok "运行中的 root 密码是新的" || bad "root 密码没改"
+C1="$FAKE_ROOT/root/.mysql-cluster/3306.cnf"
+[ "$(perm "$C1")" = 600 ] && grep -qF "password = \"$NROOT\"" "$C1" && ok "本机的 root 登录配置换成了新密码（600）" || bad "root 登录配置没有更新：$(cat "$C1" 2>/dev/null)"
+no_secret_in "$FAKE_LOG" && ! grep -qF "$NROOT" "$FAKE_LOG" && ok "新旧密码都不在命令行上（root 走 socket，验证用 600 的临时配置文件）" || bad "密码出现在命令行上"
+printf '%s' "$out" | grep -qF -e "$NROOT" -e "$ROOT_PASSWORD" && bad "输出里有密码" || ok "输出里没有密码"
+# 不是主节点的那台：跳过
+pw_env; as $H2; mkdir -p "$FAKE_ROOT/root/.mysql-cluster"; ( umask 077; printf '[client]\nuser = root\npassword = "%s"\n' "$ROOT_PASSWORD" >"$FAKE_ROOT/root/.mysql-cluster/3306.cnf" )
+expect "不是主节点的服务器：跳过，什么都不改" 0 "本机的实例不是主节点" with ACCOUNT=root NEW_PASSWORD=$NROOT 'run passwd'
+[ "$(cat "$FAKE_STATE/rootpw")" = "$ROOT_PASSWORD" ] && ok "密码没动" || bad "不是主节点的那台改了密码"
+# 主节点先改完、复制已经把新密码带到这台（这台的登录配置还是旧密码）：不能因此整条命令失败
+echo "$NROOT" >"$FAKE_STATE/rootpw"
+expect "复制先到了（本机登录配置还是旧密码）：认出已经改完，跳过" 0 "已经是新的了" with ACCOUNT=root NEW_PASSWORD=$NROOT 'run passwd'
+pw_env; as $H2; mkdir -p "$FAKE_ROOT/root/.mysql-cluster"; ( umask 077; printf '[client]\nuser = root\npassword = "%s"\n' "$ROOT_PASSWORD" >"$FAKE_ROOT/root/.mysql-cluster/3306.cnf" ); echo "Someone_else_9" >"$FAKE_STATE/rootpw"
+expect "本机的 root 密码既不是保存的也不是新的：如实失败" 1 "连不上本机的实例 3306" with ACCOUNT=root NEW_PASSWORD=$NROOT 'run passwd'
+pw_env; as $H2; mkdir -p "$FAKE_ROOT/root/.mysql-cluster"; ( umask 077; printf '[client]\nuser = root\npassword = "%s"\n' "$ROOT_PASSWORD" >"$FAKE_ROOT/root/.mysql-cluster/3306.cnf" ); echo "$NROOT" >"$FAKE_STATE/acct-app"
+expect "改的不是 root 时，登不进本机就是登不进（不拿新密码去试）" 1 "连不上本机的实例 3306" with FAKE_MYSQL_DOWN=1 ACCOUNT=app NEW_PASSWORD=$NROOT 'run passwd'
+as $H1
+# 业务账号 / 集群管理账号
+pw_env
+expect "业务账号：改密码并验证" 0 "app账号 app@'%' 的密码已改" with ACCOUNT=app NEW_PASSWORD=$NROOT 'run passwd'
+[ "$(cat "$FAKE_STATE/acct-app")" = "$NROOT" ] && ok "业务账号运行中的密码是新的" || bad "业务账号密码没改"
+grep -qF "$NROOT" "$FAKE_LOG" && bad "业务账号的新密码出现在 mysql 的命令行上" || ok "业务账号的新密码不在命令行上（SQL 从标准输入送）"
+pw_env
+expect "集群管理账号：改密码并验证" 0 "admin账号 clusteradmin@'%' 的密码已改" with ACCOUNT=admin NEW_PASSWORD=$NROOT 'run passwd'
+[ "$(cat "$FAKE_STATE/acct-clusteradmin")" = "$NROOT" ] && ok "集群管理账号运行中的密码是新的" || bad "管理账号密码没改"
+pw_env; export APP_USER=shop2
+out=$(with APP_USER=shop2 ACCOUNT=app NEW_PASSWORD=$NROOT 'run passwd' 2>&1); rc=$?
+check "改了账号名（新名字的账号不存在）：新建它" [ $rc = 0 ]
+[ "$(cat "$FAKE_STATE/acct-shop2" 2>/dev/null)" = "$NROOT" ] && ok "新名字的账号建好、密码是新的" || bad "新账号没建"
+printf '%s' "$out" | grep -q "原来还不存在（部署里改过账号名？）" && ok "说清是新建的、旧账号没删" || bad "没有说清旧账号的事"
+[ "$(cat "$FAKE_STATE/acct-app")" = "$APP_PASSWORD" ] && ok "旧名字的账号没动" || bad "旧账号被改了"
+pw_env
+expect "账号只允许从别处连过来：核对密码字段确实变了" 0 "没法在本机试登录" with ACCOUNT=admin ADMIN_HOST=10.0.0.% NEW_PASSWORD=$NROOT 'run passwd'
+[ "$(cat "$FAKE_STATE/acct-clusteradmin")" = "$NROOT" ] && ok "密码确实改了" || bad "密码没改"
+# 各种不改的情况
+pw_env; members "$H1 3306 ONLINE PRIMARY" "$H2 3306 RECOVERING SECONDARY" "$H3 3306 ONLINE SECONDARY"
+expect "有成员不在线：一个都不改" 1 "有成员不在线：10.0.0.12:3306（RECOVERING）" with ACCOUNT=root NEW_PASSWORD=$NROOT 'run passwd'
+[ "$(cat "$FAKE_STATE/rootpw")" = "$ROOT_PASSWORD" ] && ok "密码没变" || bad "不该改的改了"
+pw_env; members "$H1 3306 ONLINE SECONDARY" "$H2 3306 ONLINE SECONDARY" "$H3 3306 ONLINE SECONDARY"
+expect "没有主节点：一个都不改" 1 "集群现在没有主节点" with ACCOUNT=root NEW_PASSWORD=$NROOT 'run passwd'
+pw_env
+expect "本机的实例连不上：一个都不改" 1 "连不上本机的实例 3306" with FAKE_MYSQL_DOWN=1 ACCOUNT=root NEW_PASSWORD=$NROOT 'run passwd'
+pw_env; rm -f "$FAKE_ROOT/root/.mysql-cluster/3306.cnf"
+expect "实例还没安装" 1 "实例 3306 还没有安装" with ACCOUNT=root NEW_PASSWORD=$NROOT 'run passwd'
+pw_env
+expect "新建账号失败：如实报错，没有改" 1 "新建app账号失败" with APP_USER=shop2 ACCOUNT=app NEW_PASSWORD=$NROOT FAKE_CREATE_FAIL=1 'run passwd'
+[ ! -e "$FAKE_STATE/acct-shop2" ] && ok "没有留下半个账号" || bad "失败时账号被建了"
+pw_env
+expect "改完验证不过：把原来的密码改回去" 1 "已经改回原来的密码" with ACCOUNT=root NEW_PASSWORD=$NROOT FAKE_LOGIN_FAIL_AFTER_ALTER=1 'run passwd'
+[ "$(cat "$FAKE_STATE/rootpw")" = "$ROOT_PASSWORD" ] && ok "确实改回去了" || bad "没有改回去：$(cat "$FAKE_STATE/rootpw")"
+pw_env
+expect "不支持 Router 账号：说明是哪几个能改" 1 "不认识的账号" with ACCOUNT=router NEW_PASSWORD=$NROOT 'run passwd'
+expect "没有拿到新密码：不改" 1 "没有拿到新密码" with ACCOUNT=root NEW_PASSWORD= 'run passwd'
+expect "新密码里有引号（会拼进 SQL）：不改" 1 "长度需 6-64" with ACCOUNT=root "NEW_PASSWORD=a'b12345" 'run passwd'
+expect "新密码太短：不改" 1 "长度需 6-64" with ACCOUNT=root NEW_PASSWORD=abc 'run passwd'
+# passwd-files：每台服务器上核对并更新本机 root 登录配置
+pw_env; echo "$NROOT" >"$FAKE_STATE/rootpw"
+expect "passwd-files：用新密码在本机验证，更新 root 登录配置" 0 "1 个实例用新密码登录验证通过；本机的 root 登录配置已更新" with ACCOUNT=root NEW_PASSWORD=$NROOT 'run passwd-files'
+grep -qF "password = \"$NROOT\"" "$FAKE_ROOT/root/.mysql-cluster/3306.cnf" && ok "本机 root 登录配置换成了新的" || bad "root 登录配置没有换"
+pw_env
+expect "复制还没跟上：等一会儿后失败，说清怎么办" 1 "复制还没跟上" with ACCOUNT=root NEW_PASSWORD=$NROOT QIMEN_PASSWD_WAIT_SECS=2 QIMEN_PASSWD_STEP=1 'run passwd-files'
+pw_env; echo "$NROOT" >"$FAKE_STATE/acct-app"
+expect "passwd-files：业务账号也能在各台核对" 0 "1 个实例用新密码登录验证通过" with ACCOUNT=app NEW_PASSWORD=$NROOT 'run passwd-files'
+as 10.0.0.21
+expect "不是数据库服务器的服务器：跳过" 0 "本机没有数据库实例" with "QIMEN_NODES=$THREE
+10.0.0.21 22 router -" ACCOUNT=root NEW_PASSWORD=$NROOT 'run passwd-files'
+as $H1
 
 echo "== 临时目录 =="
 [ "$(tmp_left)" = "$TMP_BEFORE" ] && ok "跑了这么多次，/tmp 下没有留下任何 mysql-cluster.* 临时目录" || bad "留下了临时目录：$(ls -d /tmp/mysql-cluster.* | head -3)"

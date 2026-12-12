@@ -92,6 +92,12 @@
           { id: "status", label: "状态", steps: ["status"], hint: "每台节点的容器和复制状态", danger: false, confirm: null, params: [] },
           // 只在某几种部署方式下有的命令（真实的包里：MySQL 的「切换主节点」单节点没有）
           { id: "rebalance", label: "副本再均衡", steps: ["status"], hint: "只有多台服务器时才有意义", danger: false, confirm: null, layouts: ["local", "cluster"], params: [] },
+          // 修改账号密码：服务里改成了，新密码才存进部署（主机名里带 pwfail 的服务器上改不成）
+          {
+            id: "passwd", label: "修改账号密码", steps: ["status"], hint: "到服务里把密码改掉，改成了才更新这里保存的", danger: true, confirm: "会到 ClickHouse 里把这个账号的密码改掉，正在用旧密码的业务系统要跟着改。确认继续？",
+            saves: { param: "NEW_PASSWORD", by: "ACCOUNT", to: { admin: "DEFAULT_PASSWORD", app: "APP_PASSWORD" }, after: null },
+            params: [dp("ACCOUNT", "哪个账号", "enum", { default: "app", options: ["admin", "app"], optionLabels: ["管理员（default）", "连接账号 ${APP_USER}（业务系统用）"] }), dp("NEW_PASSWORD", "新密码", "password", { hint: "留空 = 自动生成" })],
+          },
           { id: "restart", label: "滚动重启", steps: ["restart-keeper", "restart-ch"], hint: null, danger: true, confirm: "会逐台重启 Keeper 和 ClickHouse，每台恢复后才动下一台。确认继续？", params: [] },
           { id: "smoke", label: "冒烟测试", steps: ["smoke"], hint: "建表、写 10 万行、核对各副本一致", danger: false, confirm: null, params: [dp("SMOKE_KEEP", "保留测试库", "bool", { default: "false", hint: "测试完不清理" })] },
           { id: "upgrade-ch", label: "滚动升级 ClickHouse", steps: ["set-image-ch", "restart-ch"], hint: "输入新镜像", danger: true, confirm: "会按新镜像逐台重建 ClickHouse 容器。", params: [dp("IMAGE", "新镜像", "string", { required: true })] },
@@ -129,6 +135,13 @@
             ],
           },
           { id: "cluster", label: "多机集群", hint: "自己挑服务器、指派角色。生产建议 3 台 Keeper、每个分片 2 个副本", params: {}, nodes: [] },
+        ],
+        // 装好之后怎么连：界面汇总成「连接信息」
+        endpoints: [
+          { label: "HTTP 接口", kind: "service", scheme: "http", port: "${CH_HTTP_PORT}", path: null, on: ["ch"], layouts: [], user: "${APP_USER}", password: "APP_PASSWORD", vip: null, when: null, unless: null, note: "JDBC / HTTP 客户端用" },
+          { label: "HTTP 接口（入口）", kind: "service", scheme: "http", port: "${CH_HTTP_PORT}", path: null, on: ["proxy"], layouts: [], user: "${APP_USER}", password: "APP_PASSWORD", vip: "VIP", when: null, unless: null, note: null },
+          { label: "网页查询界面", kind: "console", scheme: "http", port: "${CH_HTTP_PORT}", path: "/play", on: ["ch"], layouts: [], user: "default", password: "DEFAULT_PASSWORD", vip: null, when: null, unless: null, note: null },
+          { label: "只有集群才有的", kind: "service", scheme: null, port: "9999", path: null, on: ["ch"], layouts: ["local"], user: null, password: null, vip: null, when: null, unless: null, note: null },
         ],
       },
     },
@@ -197,6 +210,26 @@
   } catch {}
   const persist = () => localStorage.setItem(DB_KEY, JSON.stringify({ groups: db.groups, connections: db.connections, secrets: db.secrets, n }));
   const err = (code, message) => Promise.reject({ code, message });
+  // 数据库：新建 / 删除库、表上的操作要执行的语句（真实程序在后端按各库的语法生成，这里只模拟 MySQL）
+  const SYSTEM_DBS = ["mysql", "information_schema", "performance_schema", "sys"];
+  const createDbSql = (def) => {
+    const name = (def.name ?? "").trim();
+    const label = def.kind === "schema" ? "模式" : "数据库";
+    if (!name) return err("invalid", `参数无效：${label}名称不能为空`);
+    if (def.kind === "schema") return [`CREATE SCHEMA "${name}"`];
+    return [`CREATE DATABASE \`${name}\`${def.charset ? ` CHARACTER SET ${def.charset}` : ""}${def.collation ? ` COLLATE ${def.collation}` : ""}`];
+  };
+  const dropDbSql = (name) => (SYSTEM_DBS.includes(name) ? err("invalid", `参数无效：${name} 是系统自带的数据库，不能在这里删除`) : [`DROP DATABASE \`${name}\``]);
+  const tableOpSql = (schema, table, op) => {
+    const t = db.sql[schema]?.[table];
+    if (!t) return err("not_found", `未找到：表 ${schema}.${table} 不存在（可能刚被删掉，刷新一下再试）`);
+    const q = (n) => `\`${schema}\`.\`${n}\``;
+    if (op.type === "drop") return [`DROP ${t.kind === "view" ? "VIEW" : "TABLE"} ${q(table)}`];
+    if (op.type === "truncate") return t.kind === "view" ? err("invalid", "参数无效：视图里没有自己的数据，不能清空") : [`TRUNCATE TABLE ${q(table)}`];
+    const to = (op.to ?? "").trim();
+    if (!to) return err("invalid", "参数无效：新的名称不能为空");
+    return [`RENAME TABLE ${q(table)} TO ${q(to)}`];
+  };
   // 表设计的 SQL（只为让界面测试能核对「预览里出现了什么」，不追求和后端逐字一致）
   const colSql = (c) => `\`${c.name}\` ${c.typeName}${c.nullable && !c.primary ? " NULL" : " NOT NULL"}${c.default ? ` DEFAULT ${c.default}` : ""}${c.autoIncrement ? " AUTO_INCREMENT" : ""}${c.comment ? ` COMMENT '${c.comment}'` : ""}`;
   const designSql = (schema, table, ops) => {
@@ -520,24 +553,32 @@
       db.fs[dir].push(entry(name, "dir"));
       db.fs[path] = [];
     },
+    // db.sftpDeny：这几个名字的文件服务器不让动（测试「没做成」时界面怎么说）
     sftp_rename: ({ from, to }) => {
       const dir = from.slice(0, from.lastIndexOf("/")) || "/";
-      const e = db.fs[dir].find((x) => x.name === from.slice(from.lastIndexOf("/") + 1));
-      e.name = to.slice(to.lastIndexOf("/") + 1);
+      const [a, b] = [from.slice(from.lastIndexOf("/") + 1), to.slice(to.lastIndexOf("/") + 1)];
+      if ((db.sftpDeny ?? []).includes(a)) return err("ssh", "没有权限");
+      if (a !== b && db.fs[dir].some((x) => x.name === b)) return err("ssh", `这里已经有一个叫「${b}」的了，没有改名。要用这个名字，先把原来那个删掉或者改成别的名字`);
+      const e = db.fs[dir].find((x) => x.name === a);
+      e.name = b;
     },
     sftp_remove: ({ path }) => {
+      if ((db.sftpDeny ?? []).includes(path.slice(path.lastIndexOf("/") + 1))) return err("ssh", "没有权限");
       const dir = path.slice(0, path.lastIndexOf("/")) || "/";
       db.fs[dir] = db.fs[dir].filter((x) => x.name !== path.slice(path.lastIndexOf("/") + 1));
       delete db.fs[path];
     },
     sftp_chmod: ({ path, mode }) => {
+      if ((db.sftpDeny ?? []).includes(path.slice(path.lastIndexOf("/") + 1))) return err("ssh", "没有权限");
       const dir = path.slice(0, path.lastIndexOf("/")) || "/";
       db.fs[dir].find((x) => x.name === path.slice(path.lastIndexOf("/") + 1)).mode = mode;
     },
-    sftp_transfer: ({ transferId, direction, local, remote, progress }) => {
-      db.transfers.push({ transferId, direction, local, remote });
+    sftp_transfer: ({ transferId, direction, local, remote, onExists, progress }) => {
+      db.transfers.push({ transferId, direction, local, remote, onExists });
       const total = 3 * 1024 * 1024;
       pushChannel(progress, { type: "start", totalBytes: total, totalFiles: 1 });
+      // 测试里把 db.sftpSkip 打开：模拟「目标已存在，按设置跳过了」
+      if (db.sftpSkip) return void setTimeout(() => pushChannel(progress, { type: "done", transferred: 0, filesDone: 0, filesSkipped: 1 }), 40);
       let sent = 0;
       const tick = () => {
         if (db.cancelledTransfers.has(transferId)) return pushChannel(progress, { type: "cancelled", transferred: sent });
@@ -700,7 +741,8 @@
       if (!k) return { type: "none", ttl: -2, total: null, truncated: false, value: null };
       const total = k.type === "string" ? null : k.type === "hash" || k.type === "zset" ? k.value.length / 2 : k.value.length;
       let value = k.value;
-      if (filter && k.type !== "string") {
+      // 列表不在后端筛选（界面按下标改、删，筛掉一部分下标就对不上了）
+      if (filter && k.type !== "string" && k.type !== "list") {
         const f = filter.toLowerCase().replace(/\*/g, "");
         if (k.type === "hash" || k.type === "zset") {
           const out = [];
@@ -731,10 +773,24 @@
       for (const k of keys) if (k in d) { delete d[k]; n++; }
       return n;
     },
-    redis_key_delete: ({ key }) => { const d = db.redisDb[db.redisCur]; const had = key in d; delete d[key]; return had ? 1 : 0; },
-    redis_key_rename: ({ key, newKey }) => { const d = db.redisDb[db.redisCur]; d[newKey] = d[key]; delete d[key]; },
+    // db.redisDeny：这几个键服务器不让删（测试「没删成」时界面怎么说）
+    redis_key_delete: ({ key }) => {
+      if ((db.redisDeny ?? []).includes(key)) return err("redis", "没有权限执行这条命令");
+      const d = db.redisDb[db.redisCur]; const had = key in d; delete d[key]; return had ? 1 : 0;
+    },
+    redis_key_rename: ({ key, newKey }) => {
+      const d = db.redisDb[db.redisCur];
+      if (key === newKey) return;
+      if (!(key in d)) return err("redis", `键「${key}」已经不在了（可能过期了，或者被别的程序删掉了），没有改名`);
+      if (newKey in d) return err("redis", `已经有一个叫「${newKey}」的键了，没有改名。要用这个名字，先把原来那个键删掉或者改成别的名字`);
+      d[newKey] = d[key]; delete d[key];
+    },
     redis_key_expire: ({ key, ttl }) => void (db.redisDb[db.redisCur][key].ttl = ttl == null ? -1 : ttl),
-    redis_string_set: ({ key, value, ttl }) => void (db.redisDb[db.redisCur][key] = { type: "string", value, ttl: ttl ?? -1 }),
+    redis_string_set: ({ key, value, ttl, keepTtl }) => {
+      const d = db.redisDb[db.redisCur];
+      db.redisSets = [...(db.redisSets ?? []), { key, value, ttl: ttl ?? null, keepTtl: !!keepTtl }];
+      d[key] = { type: "string", value, ttl: keepTtl ? (d[key]?.ttl ?? -1) : (ttl ?? -1) };
+    },
     redis_hash_set: ({ key, field, value }) => {
       const k = db.redisDb[db.redisCur][key] ??= { type: "hash", value: [], ttl: -1 };
       const i = k.value.findIndex((v, j) => j % 2 === 0 && v === field);
@@ -844,7 +900,8 @@
     db_connect: ({ connId }) => {
       const c = db.connections.find((x) => x.id === connId);
       if (!c) return err("not_found", "连接不存在");
-      if (c.host.includes("fail")) return err("ssh", "连接被拒绝（端口未开放或被防火墙拦截）");
+      if (c.host.includes("fail") || db.dbDown) return err("ssh", "连接被拒绝（端口未开放或被防火墙拦截）");
+      db.dbLost = false;
       db.dbConnected = [...(db.dbConnected ?? []), connId];
       db.dbHistory ??= {};
       if (!db.sql) {
@@ -922,10 +979,14 @@
         sql: `SELECT * FROM \`${schema}\`.\`${table}\`${where ? " WHERE " + where : ""}${sort ? ` ORDER BY \`${sort.column}\` ${sort.desc ? "DESC" : "ASC"}` : ""} LIMIT ${limit + 1} OFFSET ${offset}`,
       };
     },
-    db_query: ({ connId, sql, limit, confirmed }) => {
+    db_query: ({ connId, sql, schema, limit, confirmed }) => {
       const conn = db.connections.find((x) => x.id === connId);
       const stmts = sql.split(";").map((s) => s.trim()).filter(Boolean);
       db.dbQueries = [...(db.dbQueries ?? []), sql];
+      // 每次执行带的是哪个库（查询页上选的那个）
+      db.dbQueryIn = [...(db.dbQueryIn ?? []), { sql, schema: schema ?? null }];
+      // 这一批语句所在的库：查询页选的 > 连接的默认库；批里 USE 过就跟着换
+      let cur = schema ?? conn?.options?.database ?? null;
       const DANGER = /^(DROP|TRUNCATE)\b|^(DELETE|UPDATE)\b(?![\s\S]*\bWHERE\b)/i;
       for (const st of stmts) {
         if (conn?.options?.readOnly && !/^(SELECT|SHOW|EXPLAIN|DESC|WITH)/i.test(st)) return err("invalid", "参数无效：该连接是只读模式，不能执行写操作（可在连接设置里关闭只读）");
@@ -933,11 +994,18 @@
       }
       const out = [];
       for (const st of stmts) {
+        const use = st.match(/^USE\s+\`?([^\`\s;]+)\`?$/i);
+        if (use) {
+          if (!db.sql[use[1]]) { out.push({ statement: st, columns: [], rows: [], truncated: false, affected: null, elapsedMs: 1, error: `数据库不存在：Unknown database '${use[1]}'` }); break; }
+          cur = use[1];
+          out.push({ statement: st, columns: [], rows: [], truncated: false, affected: 0, elapsedMs: 1, error: null });
+          continue;
+        }
         const m = st.match(/^SELECT\s+\*\s+FROM\s+(?:\`?(\w+)\`?\.)?\`?(\w+)\`?/i);
         if (/^SELECT\s+1\b/i.test(st)) { out.push({ statement: st, columns: [{ name: "1", typeName: "bigint", numeric: true }], rows: [[1]], truncated: false, affected: null, elapsedMs: 1, error: null }); continue; }
         if (/^SELECT\s+SLEEP/i.test(st)) { out.push({ statement: st, columns: [{ name: "SLEEP(5)", typeName: "int", numeric: true }], rows: [[0]], truncated: false, affected: null, elapsedMs: 5000, error: null }); continue; }
         if (m) {
-          const t = db.sql[m[1] ?? "shop"]?.[m[2]];
+          const t = db.sql[m[1] ?? cur ?? "shop"]?.[m[2]];
           if (!t) { out.push({ statement: st, columns: [], rows: [], truncated: false, affected: null, elapsedMs: 1, error: `[1146] Table '${m[2]}' doesn't exist` }); break; }
           const lim = limit ?? 500;
           out.push({ statement: st, columns: t.columns.map(({ name, typeName, numeric }) => ({ name, typeName, numeric })), rows: t.rows.slice(0, lim), truncated: t.rows.length > lim, affected: null, elapsedMs: 7, error: null });
@@ -1102,12 +1170,142 @@
       t.rows.push(...added);
       return { rows: added.length, elapsedMs: 321 };
     },
+    // ---- 新建 / 删除数据库、表上的操作 ----
+    db_database_options: ({ connId }) => {
+      const c = db.connections.find((x) => x.id === connId);
+      if (c?.kind === "sqlite") return { kinds: [], charsets: [], collations: [], defaultCharset: null, defaultCollation: null };
+      if (["postgres", "kingbase", "sql_server"].includes(c?.kind)) return { kinds: ["schema", "database"], charsets: [], collations: [], defaultCharset: null, defaultCollation: null };
+      return {
+        kinds: ["database"],
+        charsets: [
+          { name: "latin1", description: "cp1252 West European", defaultCollation: "latin1_swedish_ci" },
+          { name: "utf8mb4", description: "UTF-8 Unicode", defaultCollation: "utf8mb4_0900_ai_ci" },
+        ],
+        collations: [
+          { name: "latin1_swedish_ci", charset: "latin1" },
+          { name: "utf8mb4_0900_ai_ci", charset: "utf8mb4" },
+          { name: "utf8mb4_bin", charset: "utf8mb4" },
+          { name: "utf8mb4_general_ci", charset: "utf8mb4" },
+        ],
+        defaultCharset: "latin1",
+        defaultCollation: "latin1_swedish_ci",
+      };
+    },
+    db_database_create_preview: ({ def }) => createDbSql(def),
+    db_database_create: ({ connId, def }) => {
+      const c = db.connections.find((x) => x.id === connId);
+      if (c?.options?.readOnly) return err("invalid", "参数无效：该连接是只读模式，不能新建（可在连接设置里关闭只读）");
+      const name = (def.name ?? "").trim();
+      if (!name) return createDbSql(def);
+      if (db.sql[name]) return err("sql", `[1007] Can't create database '${name}'; database exists`);
+      // PostgreSQL / SQL Server 的连接只连着一个数据库，树里列的是模式：新建的「数据库」不会出现在树里
+      const elsewhere = def.kind === "database" && ["postgres", "kingbase", "sql_server"].includes(c?.kind);
+      if (!elsewhere) db.sql[name] = {};
+      db.dbCreated = [...(db.dbCreated ?? []), { ...def, name }];
+      return createDbSql(def);
+    },
+    db_database_drop_preview: ({ name }) => dropDbSql(name),
+    db_database_drop: ({ connId, name, typed }) => {
+      const c = db.connections.find((x) => x.id === connId);
+      if (c?.options?.readOnly) return err("invalid", "参数无效：该连接是只读模式，不能删除（可在连接设置里关闭只读）");
+      if (SYSTEM_DBS.includes(name)) return dropDbSql(name);
+      if (typed !== name) return err("invalid", "参数无效：输入的名称和要删除的不一致，没有删除");
+      delete db.sql[name];
+      db.dbDropped = [...(db.dbDropped ?? []), name];
+      return dropDbSql(name);
+    },
+    db_table_op_preview: ({ schema, table, op }) => tableOpSql(schema, table, op),
+    db_table_op: ({ connId, schema, table, op, confirmed }) => {
+      const c = db.connections.find((x) => x.id === connId);
+      if (c?.options?.readOnly) return err("invalid", "参数无效：该连接是只读模式，不能修改（可在连接设置里关闭只读）");
+      const t = db.sql[schema]?.[table];
+      if (!t || (op.type === "truncate" && t.kind === "view") || (op.type === "rename" && !(op.to ?? "").trim())) return tableOpSql(schema, table, op);
+      if (c?.env === "prod" && !confirmed) return err("needs_confirm", `生产环境：${op.type} ${schema}.${table}`);
+      // 语句要在动手之前拼好：删掉之后这张表就查不到了
+      const sql = tableOpSql(schema, table, op);
+      if (op.type === "rename") {
+        const to = op.to.trim();
+        if (db.sql[schema][to]) return err("sql", `[1050] Table '${to}' already exists`);
+        db.sql[schema][to] = t;
+        delete db.sql[schema][table];
+      } else if (op.type === "truncate") t.rows = [];
+      else delete db.sql[schema][table];
+      db.tableOps = [...(db.tableOps ?? []), { schema, table, op, confirmed: !!confirmed }];
+      return sql;
+    },
+    // ---- 转储 SQL 文件 / 运行 SQL 文件：不真的读写文件 ----
+    db_dump: async ({ jobId, schema, path, options }) => {
+      const all = Object.entries(db.sql[schema] ?? {});
+      const missing = (options?.tables ?? []).find((n) => !db.sql[schema]?.[n]);
+      if (missing) return err("not_found", `未找到：表 ${schema}.${missing} 不存在（可能刚被删掉，刷新一下再试）`);
+      const want = options?.tables ? all.filter(([n]) => options.tables.includes(n)) : all;
+      const tables = want.filter(([, t]) => t.kind === "table");
+      const views = want.filter(([, t]) => t.kind === "view");
+      const withData = options?.content !== "structure";
+      db.transferJobs ??= {};
+      db.transferJobs[jobId] = { cancelled: false };
+      let rows = 0;
+      for (const [i, [name, t]] of tables.entries()) {
+        // 测试里把 db.dumpSlow 打开时，名字含 slow 的表放慢：留出点「取消」的时间
+        const slow = db.dumpSlow && name.includes("slow");
+        const steps = slow ? 40 : 1;
+        for (let k = 1; k <= steps; k++) {
+          await new Promise((r) => setTimeout(r, slow ? 100 : 15));
+          if (db.transferJobs[jobId].cancelled) return err("cancelled", "已取消");
+          emit("db://transfer", { jobId, rows: rows + (withData ? Math.floor((t.rows.length * k) / steps) : 0), done: i, total: tables.length, label: name });
+        }
+        if (withData) rows += t.rows.length;
+      }
+      db.dumps = [...(db.dumps ?? []), { schema, path, options }];
+      const structure = options?.content !== "data";
+      return { path, tables: tables.length, views: structure ? views.length : 0, routines: structure && !options?.tables ? 2 : 0, rows, bytes: rows * 60 + 2048, elapsedMs: 1500, notes: db.dumpNotes ?? [] };
+    },
+    // 文件的内容放在 db.sqlFiles[路径] 里：{ statements: 一共几条, failAt: 第几条出错（可没有）, slow: 每条多少毫秒, creates: 跑完后目标库里多出来的表, encoding, notes,
+    //   inTx: 文件把语句包在一个事务里——停在半路（出错 / 取消）时这个事务回滚 }
+    db_run_sql_file: async ({ jobId, connId, path, options, confirmed }) => {
+      const c = db.connections.find((x) => x.id === connId);
+      if (c?.options?.readOnly) return err("invalid", "参数无效：该连接是只读模式，不能运行 SQL 文件（可在连接设置里关闭只读）");
+      const f = db.sqlFiles?.[path];
+      if (!f) return err("invalid", `参数无效：打不开 ${path}：No such file or directory (os error 2)`);
+      if (c?.env === "prod" && !confirmed) return err("needs_confirm", `生产环境：要运行 SQL 文件「${path.split("/").pop()}」`);
+      db.sqlFileRuns = [...(db.sqlFileRuns ?? []), { path, options, confirmed: !!confirmed }];
+      db.transferJobs ??= {};
+      db.transferJobs[jobId] = { cancelled: false };
+      const total = f.statements * 100;
+      const errors = [];
+      let [ok, failed, stopped, cancelled] = [0, 0, false, false];
+      for (let i = 1; i <= f.statements; i++) {
+        await new Promise((r) => setTimeout(r, f.slow ?? 5));
+        if (db.transferJobs[jobId].cancelled) {
+          cancelled = true;
+          break;
+        }
+        if (f.failAt === i) {
+          failed++;
+          errors.push({ line: i * 2, statement: `INSERT INTO t VALUES (${i})`, message: "[1062] Duplicate entry '1' for key 'PRIMARY'" });
+          if (!options?.continueOnError) {
+            stopped = true;
+            break;
+          }
+        } else ok++;
+        emit("db://transfer", { jobId, rows: ok, done: i * 100, total });
+      }
+      const schema = options?.schema ?? "shop";
+      if (ok > 0 && f.creates && !(f.inTx && (stopped || cancelled))) {
+        db.sql[schema] ??= {};
+        db.sql[schema][f.creates] = { kind: "table", engine: "InnoDB", comment: null, columns: [{ name: "id", typeName: "int", nullable: false, default: null, key: "PRI", extra: null, comment: null, numeric: true }], indexes: [], rows: [] };
+      }
+      const rolledBack = !!f.inTx && (stopped || cancelled);
+      const notes = [...(f.notes ?? []), ...(rolledBack ? ["文件里开的事务到结束时还没有提交（中途停下了，或者文件里少了 COMMIT）：这个事务里已经执行的语句撤销了，没有生效"] : [])];
+      return { path, statements: ok, failed, affected: ok, bytes: total, elapsedMs: 800, encoding: f.encoding ?? "UTF-8", errors, stopped, cancelled, rolledBack, notes };
+    },
     db_transfer_cancel: ({ jobId }) => {
       const j = db.transferJobs?.[jobId];
       if (j) j.cancelled = true;
       return !!j;
     },
     db_cancel: () => { db.dbCancelled = (db.dbCancelled ?? 0) + 1; return true; },
+    db_ping: () => { db.dbPings = (db.dbPings ?? 0) + 1; },
     db_history: ({ connId, limit }) => (db.dbHistory?.[connId] ?? []).slice(0, limit ?? 100),
     db_history_clear: ({ connId }) => void (db.dbHistory[connId] = []),
     db_favorites: ({ connId }) => [...(db.favorites?.[connId] ?? [])].sort((a, b) => a.name.localeCompare(b.name)),
@@ -1331,6 +1529,8 @@
             };
             db.sudoRemembered ??= {};
             let ok = db.sudoRemembered[conn(node).id] === db.sudoPassword;
+            // 测试里设了 db.sudoDelay：提问晚一点出来（留出时间切到别的界面）
+            if (!ok && db.sudoDelay) await tick(db.sudoDelay);
             for (let tries = 0, retry = false; !ok; retry = true) {
               const a = await ask(`deploy-${req.runId}`, { type: "sudo", host: conn(node).host, username: conn(node).username, retry });
               db.answers.push(a);
@@ -1363,6 +1563,12 @@
             send({ type: "line", step: sid, node: x.connId, stream: "out", text: `[${sid}] 在 ${x.address || conn(x).host} 上执行` });
             if (sid === "render") send({ type: "line", step: sid, node: x.connId, stream: "out", text: "管理员密码 ******" });
             if (req.params.IMAGE) send({ type: "line", step: sid, node: x.connId, stream: "out", text: `镜像改为 ${req.params.IMAGE}` });
+            if (cmd.saves && conn(x).host.includes("pwfail")) {
+              send({ type: "node", step: sid, node: x.connId, state: "failed", message: "旧密码登录不了" });
+              const message = "脚本失败：用保存的旧密码登录不了，密码没有改";
+              send({ type: "stepEnd", step: sid, ok: false, message });
+              return fail("ssh", message);
+            }
             if (conn(x).host.includes("warn")) send({ type: "line", step: sid, node: x.connId, stream: "err", text: "[WARN] 内存不足 8GB" });
             // slow：这台节点一直做不完，直到被取消
             for (let t = 0; conn(x).host.includes("slow") && t < 1500; t++) {
@@ -1377,6 +1583,14 @@
             send({ type: "node", step: sid, node: x.connId, state: "ok", message: null });
           }
           send({ type: "stepEnd", step: sid, ok: true, message: null });
+        }
+        // 改成了才存：存到「哪个账号」对应的那个密码；留空就现生成一个
+        if (cmd.saves) {
+          const by = req.params[cmd.saves.by] || cmd.params.find((p) => p.key === cmd.saves.by)?.default;
+          const target = cmd.saves.to[by];
+          send({ type: "stepStart", step: "save-secret", label: "把新密码保存到这个部署", nodes: [] });
+          ((db.deploySecrets ??= {})[d.id] ??= {})[target] = req.params[cmd.saves.param] || `generated-${Date.now()}`;
+          send({ type: "stepEnd", step: "save-secret", ok: true, message: null });
         }
       } finally {
         delete db.deployRunning[d.id];
@@ -1426,6 +1640,11 @@
     invoke: async (cmd, args) => {
       const h = handlers[cmd];
       if (!h) return err("internal", `mock 未实现命令 ${cmd}`);
+      if (db.dbLost && /^db_/.test(cmd) && !["db_connect", "db_close", "db_cancel", "db_transfer_cancel", "db_history", "db_history_clear", "db_favorites", "db_favorite_save", "db_favorite_delete"].includes(cmd)) {
+        // 用户的 SQL：错误在结果里（带「连接断了」的记号）；其余命令直接报错
+        if (cmd === "db_query") return [{ statement: args?.sql ?? "", columns: [], rows: [], truncated: false, affected: null, elapsedMs: 0, error: "连接被对方中断", lost: true }];
+        return err("ssh", "连接被对方中断");
+      }
       // Channel 参数按 Tauri 的序列化方式转成 "__CHANNEL__:id"
       const a = { ...(args || {}) };
       for (const [k, v] of Object.entries(a)) if (v && typeof v === "object" && "toJSON" in v && v.id) a[k] = v.toJSON();

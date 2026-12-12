@@ -1,10 +1,11 @@
 // 对象列表页：一个库（schema）下所有表和视图的清单——名称、行数、大小、引擎、注释。可筛选、可按列排序。
 import * as ContextMenu from "@radix-ui/react-context-menu";
-import { ArrowDown, ArrowUp, Eye, FileCode2, PencilRuler, Plus, RefreshCw, Search, Table2 } from "lucide-react";
+import { ArrowDown, ArrowUp, Eraser, Eye, FileCode2, FileDown, FileUp, PencilRuler, PenLine, Plus, RefreshCw, Search, Table2, Trash2 } from "lucide-react";
 import { useMemo, useState } from "react";
 
 import { Button } from "../../components/ui";
 import type { DbTable } from "../../lib/ipc";
+import type { TableOpKind } from "./Manage";
 
 const menuCls = "min-w-[180px] rounded-md border border-line bg-bg p-1 text-[12px] shadow-lg";
 const itemCls = "flex cursor-default items-center gap-2 rounded px-2 py-1 outline-none data-[highlighted]:bg-accent data-[highlighted]:text-white";
@@ -35,6 +36,9 @@ export function ObjectList({
   onDesign,
   onCreate,
   onRefresh,
+  onDump,
+  onRunFile,
+  onTableOp,
 }: {
   schema: string;
   tables: DbTable[] | "loading" | undefined;
@@ -43,6 +47,10 @@ export function ObjectList({
   onDesign: (table: DbTable) => void;
   onCreate: () => void;
   onRefresh: () => void;
+  /** 转储 SQL 文件：给了表名就是只转储那一张，否则是整个库 */
+  onDump: (only?: string) => void;
+  onRunFile: () => void;
+  onTableOp: (table: DbTable, op: TableOpKind) => void;
 }) {
   const [q, setQ] = useState("");
   const [sort, setSort] = useState<{ key: SortKey; desc: boolean }>({ key: "name", desc: false });
@@ -68,22 +76,30 @@ export function ObjectList({
   const nTables = list?.filter((t) => t.kind === "table").length ?? 0;
   const nViews = (list?.length ?? 0) - nTables;
   const totalBytes = list?.reduce((a, t) => a + (t.sizeBytes ?? 0), 0) ?? 0;
+  const summary = `${nTables} 张表${nViews ? `，${nViews} 个视图` : ""}${totalBytes ? `，共 ${fmtBytes(totalBytes)}` : ""}`;
 
   return (
     <div className="flex h-full min-h-0 flex-col text-[12px]" data-object-list>
       <div className="flex h-[30px] shrink-0 items-center gap-2 border-b border-line px-2">
-        <span className="font-mono">{schema}</span>
+        <span className="shrink-0 font-mono">{schema}</span>
         {list && (
-          <span className="text-[11px] text-muted" data-object-summary>
-            {nTables} 张表{nViews ? `，${nViews} 个视图` : ""}
-            {totalBytes ? `，共 ${fmtBytes(totalBytes)}` : ""}
+          <span className="min-w-0 truncate text-[11px] text-muted" data-object-summary title={summary}>
+            {summary}
           </span>
         )}
         <span className="flex-1" />
-        <div className="relative w-52">
+        <div className="relative w-44 min-w-[110px] shrink-[100]">
           <Search size={13} className="pointer-events-none absolute top-1/2 left-2 -translate-y-1/2 text-muted" />
           <input value={q} onChange={(e) => setQ(e.target.value)} placeholder="按名称或注释筛选" spellCheck={false} className="h-6 w-full rounded border border-line bg-bg pr-2 pl-7 text-[12px] outline-none focus:border-accent" />
         </div>
+        <Button onClick={() => onDump()}>
+          <FileDown size={12} /> 转储 SQL 文件
+        </Button>
+        {!readOnly && (
+          <Button onClick={onRunFile}>
+            <FileUp size={12} /> 运行 SQL 文件
+          </Button>
+        )}
         {!readOnly && (
           <Button onClick={onCreate}>
             <Plus size={12} /> 新建表
@@ -147,6 +163,26 @@ export function ObjectList({
                         <ContextMenu.Item className={itemCls} onSelect={() => onDesign(t)}>
                           <PencilRuler size={12} /> 设计表…
                         </ContextMenu.Item>
+                      )}
+                      <ContextMenu.Separator className="my-1 h-px bg-line" />
+                      <ContextMenu.Item className={itemCls} onSelect={() => onDump(t.name)}>
+                        <FileDown size={12} /> 转储 SQL 文件…
+                      </ContextMenu.Item>
+                      {!readOnly && (
+                        <>
+                          <ContextMenu.Separator className="my-1 h-px bg-line" />
+                          <ContextMenu.Item className={itemCls} onSelect={() => onTableOp(t, "rename")}>
+                            <PenLine size={12} /> 重命名…
+                          </ContextMenu.Item>
+                          {t.kind === "table" && (
+                            <ContextMenu.Item className={`${itemCls} text-danger`} onSelect={() => onTableOp(t, "truncate")}>
+                              <Eraser size={12} /> 清空表…
+                            </ContextMenu.Item>
+                          )}
+                          <ContextMenu.Item className={`${itemCls} text-danger`} onSelect={() => onTableOp(t, "drop")}>
+                            <Trash2 size={12} /> 删除{t.kind === "view" ? "视图" : "表"}…
+                          </ContextMenu.Item>
+                        </>
                       )}
                     </ContextMenu.Content>
                   </ContextMenu.Portal>

@@ -917,3 +917,814 @@ test("数据库：对象列表页（汇总 / 排序 / 筛选 / 打开表）与�
   const stored = await page.evaluate(() => Object.values((window as unknown as { __QIMEN_MOCK__: { favorites: Record<string, { name: string; sql: string }[]> } }).__QIMEN_MOCK__.favorites)[0].map((f) => [f.name, f.sql]));
   expect(stored).toEqual([["全部用户", "SELECT 1"]]);
 });
+
+const setMock = (page: Page, patch: Record<string, unknown>) => page.evaluate((p) => Object.assign((window as unknown as { __QIMEN_MOCK__: Record<string, unknown> }).__QIMEN_MOCK__, p), patch);
+
+test("数据库：新建数据库（字符集 / 排序规则 / 预览 SQL）、删除数据库（要把名称输一遍）、表的重命名 / 清空 / 删除", async ({ page }) => {
+  type M = { dbCreated?: { name: string; kind: string | null; charset: string | null; collation: string | null }[]; dbDropped?: string[]; tableOps?: { schema: string; table: string; op: { type: string; to?: string }; confirmed: boolean }[]; sql: Record<string, Record<string, { rows: unknown[] }>> };
+  const m = () => page.evaluate(() => (window as unknown as { __QIMEN_MOCK__: M }).__QIMEN_MOCK__);
+  await openMysql(page, { database: "shop" });
+  const tree = page.getByRole("tree", { name: "数据库对象" });
+  const item = (name: string) => tree.getByRole("treeitem", { name, exact: true });
+
+  // ---- 新建数据库：对象树上面的加号 ----
+  await page.getByRole("button", { name: "新建数据库" }).click();
+  const create = page.getByRole("dialog", { name: "新建数据库" });
+  await expect(create.getByRole("button", { name: "创建" })).toBeDisabled();
+  // 有 utf8mb4 就默认选它，不跟着服务器的默认（latin1）走
+  await expect(create.getByLabel(/^字符集/)).toHaveValue("utf8mb4");
+  await create.getByLabel("数据库名称").fill("新库");
+  await expect(create.locator("[data-sql-preview]")).toHaveText("CREATE DATABASE `新库` CHARACTER SET utf8mb4;");
+  // 排序规则只列这个字符集的
+  await expect(create.getByLabel(/^排序规则/).locator("option")).toHaveText(["字符集的默认（utf8mb4_0900_ai_ci）", "utf8mb4_0900_ai_ci", "utf8mb4_bin", "utf8mb4_general_ci"]);
+  await create.getByLabel(/^排序规则/).selectOption("utf8mb4_bin");
+  await expect(create.locator("[data-sql-preview]")).toHaveText("CREATE DATABASE `新库` CHARACTER SET utf8mb4 COLLATE utf8mb4_bin;");
+  await create.getByRole("button", { name: "创建" }).click();
+  await expect(create).toBeHidden();
+  await expect(item("新库")).toBeVisible();
+  expect((await m()).dbCreated!.at(-1)).toMatchObject({ name: "新库", kind: "database", charset: "utf8mb4", collation: "utf8mb4_bin" });
+
+  // 同名的建不了第二次：原因显示在对话框里，对话框不关
+  await item("shop").click({ button: "right" });
+  await page.getByRole("menuitem", { name: "新建数据库…" }).click();
+  await create.getByLabel("数据库名称").fill("新库");
+  await create.getByLabel(/^字符集/).selectOption("");
+  await expect(create.locator("[data-sql-preview]")).toHaveText("CREATE DATABASE `新库`;");
+  await create.getByRole("button", { name: "创建" }).click();
+  await expect(create.getByRole("alert")).toContainText("database exists");
+  await create.getByRole("button", { name: "取消" }).click();
+
+  // ---- 删除数据库：要把名称原样输一遍 ----
+  await item("新库").click({ button: "right" });
+  await page.getByRole("menuitem", { name: "删除数据库…" }).click();
+  const drop = page.getByRole("dialog", { name: "删除数据库" });
+  await expect(drop).toContainText("删了就找不回来");
+  await expect(drop.locator("[data-sql-preview]")).toHaveText("DROP DATABASE `新库`;");
+  const dropBtn = drop.getByRole("button", { name: "删除数据库" });
+  await expect(dropBtn).toBeDisabled();
+  await drop.getByLabel("输入数据库名称确认").fill("新");
+  await expect(dropBtn).toBeDisabled();
+  await drop.getByLabel("输入数据库名称确认").fill("新库");
+  await dropBtn.click();
+  await expect(drop).toBeHidden();
+  await expect(item("新库")).toHaveCount(0);
+  expect((await m()).dbDropped).toEqual(["新库"]);
+  // 系统库的菜单里没有「删除」
+  await page.getByTitle("显示系统库").click();
+  await item("mysql").click({ button: "right" });
+  await expect(page.getByRole("menuitem", { name: "新建数据库…" })).toBeVisible();
+  await expect(page.getByRole("menuitem", { name: "删除数据库…" })).toHaveCount(0);
+  await page.keyboard.press("Escape");
+
+  // ---- 表：重命名 ----
+  await item("shop").click();
+  await item("shop.logs").click({ button: "right" });
+  await page.getByRole("menuitem", { name: "重命名…" }).click();
+  const rename = page.getByRole("dialog", { name: "重命名表" });
+  // 名字没变之前不能点
+  await expect(rename.getByRole("button", { name: "重命名" })).toBeDisabled();
+  await rename.getByLabel("新名称").fill("users");
+  await expect(rename.locator("[data-sql-preview]")).toHaveText("RENAME TABLE `shop`.`logs` TO `shop`.`users`;");
+  await rename.getByRole("button", { name: "重命名" }).click();
+  await expect(rename.getByRole("alert")).toContainText("already exists");
+  await rename.getByLabel("新名称").fill("logs2");
+  await rename.getByRole("button", { name: "重命名" }).click();
+  await expect(rename).toBeHidden();
+  await expect(item("shop.logs2")).toBeVisible();
+  await expect(item("shop.logs")).toHaveCount(0);
+
+  // ---- 表：清空（开着的数据页跟着变空）、删除（开着的标签关掉）----
+  await item("shop.logs2").dblclick();
+  const grid = page.locator("[data-grid]");
+  await expect(grid.getByRole("gridcell", { name: "boot", exact: true })).toBeVisible();
+  await item("shop.logs2").click({ button: "right" });
+  await page.getByRole("menuitem", { name: "清空表…" }).click();
+  const truncate = page.getByRole("dialog", { name: "清空表" });
+  await expect(truncate).toContainText("全部的行");
+  await expect(truncate.locator("[data-sql-preview]")).toHaveText("TRUNCATE TABLE `shop`.`logs2`;");
+  await truncate.getByRole("button", { name: "清空" }).click();
+  await expect(truncate).toBeHidden();
+  await expect(grid.getByRole("gridcell", { name: "boot", exact: true })).toHaveCount(0);
+  expect((await m()).sql.shop.logs2.rows).toEqual([]);
+  await item("shop.logs2").click({ button: "right" });
+  await page.getByRole("menuitem", { name: "删除表…" }).click();
+  const del = page.getByRole("dialog", { name: "删除表" });
+  await expect(del.locator("[data-sql-preview]")).toHaveText("DROP TABLE `shop`.`logs2`;");
+  await del.getByRole("button", { name: "删除表" }).click();
+  await expect(del).toBeHidden();
+  await expect(item("shop.logs2")).toHaveCount(0);
+  await expect(page.getByRole("tab", { name: /logs2/ })).toHaveCount(0);
+  expect((await m()).tableOps!.map((o) => o.op.type)).toEqual(["rename", "truncate", "drop"]);
+
+  // 视图：能删、能改名，不能清空
+  await item("shop.v_users").click({ button: "right" });
+  await expect(page.getByRole("menuitem", { name: "删除视图…" })).toBeVisible();
+  await expect(page.getByRole("menuitem", { name: "清空表…" })).toHaveCount(0);
+  await page.keyboard.press("Escape");
+});
+
+test("数据库：转储 SQL 文件（整库 / 仅结构 / 只挑几张表 / 取消）与运行 SQL 文件（进度 / 出错停下 / 继续 / 跑完刷新对象树）", async ({ page }) => {
+  type Dump = { schema: string; path: string; options: { content: string; tables: string[] | null; dropFirst: boolean; stripDefiner: boolean } };
+  type Run = { path: string; options: { schema: string | null; continueOnError: boolean }; confirmed: boolean };
+  const m = () => page.evaluate(() => (window as unknown as { __QIMEN_MOCK__: { dumps?: Dump[]; sqlFileRuns?: Run[]; revealed?: string } }).__QIMEN_MOCK__);
+  await openMysql(page, { database: "shop" });
+  const tree = page.getByRole("tree", { name: "数据库对象" });
+  const item = (name: string) => tree.getByRole("treeitem", { name, exact: true });
+  await item("shop").click();
+  await expect(item("shop.users")).toBeVisible();
+  const dump = page.getByRole("dialog", { name: "转储 SQL 文件" });
+  const phase = dump.locator("[data-dump]");
+
+  // ---- 整库、仅结构、不删旧表 ----
+  await item("shop").click({ button: "right" });
+  await page.getByRole("menuitem", { name: "转储 SQL 文件…" }).click();
+  await expect(dump).toContainText("转储整个数据库「shop」：表、视图、存储过程、函数、触发器");
+  await expect(dump.getByRole("radio", { name: "结构和数据" })).toHaveAttribute("aria-checked", "true");
+  await dump.getByRole("radio", { name: "仅结构" }).click();
+  await dump.getByLabel("建之前先删掉同名的表（导回去时覆盖旧的）").uncheck();
+  await dump.getByRole("button", { name: "选择保存位置并开始" }).click();
+  await expect(phase).toHaveAttribute("data-dump", "done");
+  await expect(dump).toContainText("转储完成：4 张表、1 个视图、2 个其他对象，0 行数据");
+  await expect(dump).toContainText("/Users/test/Downloads/shop.sql");
+  expect((await m()).dumps!.at(-1)).toEqual({ schema: "shop", path: "/Users/test/Downloads/shop.sql", options: { content: "structure", tables: null, dropFirst: false, stripDefiner: true } });
+  await dump.getByRole("button", { name: "在文件夹中显示" }).click();
+  await expect.poll(async () => (await m()).revealed).toBe("/Users/test/Downloads/shop.sql");
+  await dump.getByText("关闭", { exact: true }).click();
+  await expect(dump).toBeHidden();
+
+  // ---- 只挑其中几张：一张都没选时不能开始 ----
+  await item("shop").click({ button: "right" });
+  await page.getByRole("menuitem", { name: "转储 SQL 文件…" }).click();
+  await dump.getByLabel("只转储其中几张表（不勾 = 整个库，存储过程、函数也带上）").check();
+  const pick = dump.locator("[data-dump-pick]");
+  await expect(pick).toContainText("已选 5 / 5");
+  await pick.getByRole("button", { name: "全不选" }).click();
+  await expect(dump.getByRole("button", { name: "选择保存位置并开始" })).toBeDisabled();
+  await pick.getByLabel("users", { exact: true }).check();
+  await pick.getByLabel(/^v_users/).check();
+  await expect(dump).toContainText("里选中的 2 张表 / 视图");
+  await dump.getByRole("button", { name: "选择保存位置并开始" }).click();
+  await expect(phase).toHaveAttribute("data-dump", "done");
+  await expect(dump).toContainText("转储完成：1 张表、1 个视图，1,234 行数据");
+  expect((await m()).dumps!.at(-1)!.options).toEqual({ content: "all", tables: ["users", "v_users"], dropFirst: true, stripDefiner: true });
+  await dump.getByText("关闭", { exact: true }).click();
+
+  // ---- 从表的右键菜单进来：只转储这一张，文件名默认是表名 ----
+  await item("shop.orders").click({ button: "right" });
+  await page.getByRole("menuitem", { name: "转储 SQL 文件…" }).click();
+  await expect(dump).toContainText("只转储数据库「shop」里的 orders");
+  await expect(dump.getByLabel(/只转储其中几张表/)).toHaveCount(0);
+  await dump.getByRole("button", { name: "选择保存位置并开始" }).click();
+  await expect(phase).toHaveAttribute("data-dump", "done");
+  expect((await m()).dumps!.at(-1)).toMatchObject({ path: "/Users/test/Downloads/orders.sql", options: { tables: ["orders"] } });
+  await dump.getByText("关闭", { exact: true }).click();
+
+  // ---- 取消：回到选项那一步，没有生成文件；后端提醒的事（哪些没导出）显示出来 ----
+  await setMock(page, { dumpSlow: true, dumpNotes: ["函数 f_secret 没有导出：当前账号看不到它的定义"] });
+  await item("shop").click({ button: "right" });
+  await page.getByRole("menuitem", { name: "转储 SQL 文件…" }).click();
+  await dump.getByRole("button", { name: "选择保存位置并开始" }).click();
+  await expect(dump).toContainText("slow_big");
+  await expect(dump).toContainText(/第 \d \/ 4 张/);
+  await dump.getByRole("button", { name: "取消转储" }).click();
+  await expect(phase).toHaveAttribute("data-dump", "options");
+  expect((await m()).dumps).toHaveLength(3);
+  await setMock(page, { dumpSlow: false });
+  await dump.getByRole("button", { name: "选择保存位置并开始" }).click();
+  await expect(phase).toHaveAttribute("data-dump", "done");
+  await expect(dump.locator("[data-job-notes]")).toContainText("函数 f_secret 没有导出");
+  await dump.getByText("关闭", { exact: true }).click();
+
+  // ---- 运行 SQL 文件：选文件 → 开始 → 进度 → 结果；关掉后对象树里多出文件建的表 ----
+  await setMock(page, {
+    nextOpenPath: "/tmp/ok.sql",
+    sqlFiles: { "/tmp/ok.sql": { statements: 40, creates: "imported", encoding: "GBK / GB18030", notes: ["跳过了文件里的 SET @@GLOBAL.GTID_PURGED"] }, "/tmp/bad.sql": { statements: 10, failAt: 4 }, "/tmp/slow.sql": { statements: 500, slow: 50 }, "/tmp/tx.sql": { statements: 10, failAt: 4, inTx: true, creates: "half_done" } },
+  });
+  await item("shop").click({ button: "right" });
+  await page.getByRole("menuitem", { name: "运行 SQL 文件…" }).click();
+  const run = page.getByRole("dialog", { name: "运行 SQL 文件" });
+  await expect(run).toContainText("文件在另开的一条连接上运行，不影响你正在用的查询页");
+  const state = run.locator("[data-run-file]");
+  await expect(run.getByLabel("在哪个数据库里执行")).toHaveValue("shop");
+  await expect(run.getByRole("button", { name: "开始" })).toBeDisabled();
+  await run.getByRole("button", { name: "浏览…" }).click();
+  await expect(run.getByLabel("SQL 文件")).toHaveValue("/tmp/ok.sql");
+  await run.getByRole("button", { name: "开始" }).click();
+  await expect(state).toHaveAttribute("data-run-file", "done");
+  await expect(run.locator("[data-run-result]")).toHaveText("运行完成：成功 40 条");
+  await expect(run).toContainText("按 GBK / GB18030 读取");
+  await expect(run.locator("[data-job-notes]")).toContainText("GTID_PURGED");
+  expect((await m()).sqlFileRuns!.at(-1)).toEqual({ path: "/tmp/ok.sql", options: { schema: "shop", continueOnError: false }, confirmed: false });
+  await run.getByText("关闭", { exact: true }).click();
+  await expect(item("shop.imported")).toBeVisible();
+
+  // 出错就停下：说清停在哪一行、哪条语句、为什么
+  await page.getByRole("button", { name: "运行 SQL 文件", exact: true }).click();
+  await run.getByLabel("SQL 文件").fill("/tmp/bad.sql");
+  await run.getByRole("button", { name: "开始" }).click();
+  await expect(run.locator("[data-run-result]")).toHaveText("出错后停下了：成功 3 条，失败 1 条");
+  await expect(run.locator("[data-run-errors]")).toContainText("第 8 行：[1062] Duplicate entry");
+  await expect(run.locator("[data-run-errors]")).toContainText("INSERT INTO t VALUES (4)");
+  await expect(run).toContainText("前面执行成功的语句已经生效，后面的没有执行");
+  await run.getByText("关闭", { exact: true }).click();
+  // 文件把语句包在事务里、停在了半路：那个事务撤销了，不能再说「前面的已经生效」
+  await page.getByRole("button", { name: "运行 SQL 文件", exact: true }).click();
+  await run.getByLabel("SQL 文件").fill("/tmp/tx.sql");
+  await run.getByRole("button", { name: "开始" }).click();
+  await expect(run.locator("[data-run-result]")).toHaveText("出错后停下了：成功 3 条，失败 1 条");
+  await expect(run).toContainText("后面的语句没有执行");
+  await expect(run).not.toContainText("前面执行成功的语句已经生效");
+  await expect(run.locator("[data-job-notes]")).toContainText("这个事务里已经执行的语句撤销了，没有生效");
+  await run.getByText("关闭", { exact: true }).click();
+  await expect(item("shop.half_done")).toHaveCount(0);
+  // 勾了「遇到错误继续」：后面的照样执行
+  await page.getByRole("button", { name: "运行 SQL 文件", exact: true }).click();
+  await run.getByLabel("SQL 文件").fill("/tmp/bad.sql");
+  await run.getByLabel("遇到错误继续执行后面的语句（不勾 = 出错就停下）").check();
+  await run.getByRole("button", { name: "开始" }).click();
+  await expect(run.locator("[data-run-result]")).toHaveText("运行完了，但有语句失败：成功 9 条，失败 1 条");
+  expect((await m()).sqlFileRuns!.at(-1)!.options).toEqual({ schema: "shop", continueOnError: true });
+  await run.getByText("关闭", { exact: true }).click();
+  // 文件打不开：没有运行，可以返回重选
+  await page.getByRole("button", { name: "运行 SQL 文件", exact: true }).click();
+  await run.getByLabel("SQL 文件").fill("/tmp/none.sql");
+  await run.getByRole("button", { name: "开始" }).click();
+  await expect(state).toHaveAttribute("data-run-file", "error");
+  await expect(run).toContainText("没有运行：参数无效：打不开 /tmp/none.sql");
+  await run.getByRole("button", { name: "返回" }).click();
+  // 大文件可以中途停止
+  await run.getByLabel("SQL 文件").fill("/tmp/slow.sql");
+  await run.getByRole("button", { name: "开始" }).click();
+  await expect(run.getByRole("progressbar")).toBeVisible();
+  await expect(run).toContainText(/已执行 \d+ 条语句/);
+  await run.getByRole("button", { name: "停止" }).click();
+  await expect(run.locator("[data-run-result]")).toContainText("已停止：成功");
+  await run.getByText("关闭", { exact: true }).click();
+  await expect(run).toBeHidden();
+});
+
+test("数据库：只读连接能转储，但没有新建 / 删除 / 运行 SQL 文件的入口", async ({ page }) => {
+  await openMysql(page, { name: "ro-db", database: "shop", readOnly: true });
+  const tree = page.getByRole("tree", { name: "数据库对象" });
+  const item = (name: string) => tree.getByRole("treeitem", { name, exact: true });
+  await expect(page.getByRole("button", { name: "新建数据库" })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "运行 SQL 文件", exact: true })).toHaveCount(0);
+  await item("shop").click({ button: "right" });
+  await expect(page.getByRole("menuitem", { name: "转储 SQL 文件…" })).toBeVisible();
+  for (const name of ["运行 SQL 文件…", "新建数据库…", "删除数据库…"]) await expect(page.getByRole("menuitem", { name })).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  await item("shop").click();
+  await item("shop.users").click({ button: "right" });
+  await expect(page.getByRole("menuitem", { name: "转储 SQL 文件…" })).toBeVisible();
+  for (const name of ["重命名…", "清空表…", "删除表…"]) await expect(page.getByRole("menuitem", { name })).toHaveCount(0);
+  await page.keyboard.press("Escape");
+});
+
+test("数据库：生产连接运行 SQL 文件要先勾确认，删表的对话框里有生产环境的提示", async ({ page }) => {
+  type M = { sqlFileRuns?: { confirmed: boolean }[]; tableOps?: { confirmed: boolean; op: { type: string } }[] };
+  const m = () => page.evaluate(() => (window as unknown as { __QIMEN_MOCK__: M }).__QIMEN_MOCK__);
+  await openMysql(page, { name: "prod-db", database: "shop", env: "prod" });
+  const tree = page.getByRole("tree", { name: "数据库对象" });
+  const item = (name: string) => tree.getByRole("treeitem", { name, exact: true });
+  await setMock(page, { sqlFiles: { "/tmp/p.sql": { statements: 3 } } });
+  await page.getByRole("button", { name: "运行 SQL 文件", exact: true }).click();
+  const run = page.getByRole("dialog", { name: "运行 SQL 文件" });
+  await expect(run).toContainText("这是生产环境的连接：文件里的语句会直接执行，不会逐条确认");
+  await run.getByLabel("SQL 文件").fill("/tmp/p.sql");
+  await expect(run.getByRole("button", { name: "开始" })).toBeDisabled();
+  await run.getByLabel("我确认要在这个生产环境的连接上运行这个文件").check();
+  await run.getByRole("button", { name: "开始" }).click();
+  await expect(run.locator("[data-run-result]")).toHaveText("运行完成：成功 3 条");
+  expect((await m()).sqlFileRuns!.at(-1)!.confirmed).toBe(true);
+  await run.getByText("关闭", { exact: true }).click();
+
+  await item("shop").click();
+  await item("shop.logs").click({ button: "right" });
+  await page.getByRole("menuitem", { name: "删除表…" }).click();
+  const del = page.getByRole("dialog", { name: "删除表" });
+  await expect(del).toContainText("这是生产环境的连接，请确认没有选错");
+  await del.getByRole("button", { name: "删除表" }).click();
+  await expect(del).toBeHidden();
+  await expect(item("shop.logs")).toHaveCount(0);
+  expect((await m()).tableOps!.at(-1)).toMatchObject({ confirmed: true, op: { type: "drop" } });
+  // 删库的对话框同样有提示
+  await item("empty_db").click({ button: "right" });
+  await page.getByRole("menuitem", { name: "删除数据库…" }).click();
+  await expect(page.getByRole("dialog", { name: "删除数据库" })).toContainText("这是生产环境的连接，请确认没有选错");
+});
+
+test("数据库：PostgreSQL 的树里一层是「模式」，新建时可以选模式或数据库；SQLite 没有新建 / 删除库的入口", async ({ page }) => {
+  type M = { dbCreated?: { name: string; kind: string | null }[] };
+  const m = () => page.evaluate(() => (window as unknown as { __QIMEN_MOCK__: M }).__QIMEN_MOCK__);
+  const open = async (kind: "postgres" | "sqlite", name: string) => {
+    await page.getByTitle("新建连接").click();
+    const dlg = page.getByRole("dialog");
+    await dlg.locator("select").first().selectOption(kind);
+    await dlg.getByPlaceholder("例如：生产-订单库").fill(name);
+    if (kind === "sqlite") await dlg.getByPlaceholder("/path/to/data.db").fill("/tmp/app.db");
+    else await dlg.getByPlaceholder("IP 或域名").fill("pg.local");
+    await dlg.getByRole("button", { name: "保存" }).click();
+    await expect(dlg).toBeHidden();
+    await page.getByRole("treeitem", { name: new RegExp(name) }).dblclick();
+    await expect(page.getByRole("tree", { name: "数据库对象" }).last().getByRole("treeitem", { name: "shop", exact: true })).toBeVisible();
+  };
+
+  // ---- PostgreSQL：默认建的是模式（左边树里那一层）----
+  await open("postgres", "pg-db");
+  const tree = page.getByRole("tree", { name: "数据库对象" }).last();
+  const item = (name: string) => tree.getByRole("treeitem", { name, exact: true });
+  await page.getByRole("button", { name: "新建模式" }).click();
+  const schemaDlg = page.getByRole("dialog", { name: "新建模式" });
+  await expect(schemaDlg.getByRole("radio", { name: "模式" })).toHaveAttribute("aria-checked", "true");
+  // 字符集、排序规则是 MySQL 才有的
+  await expect(schemaDlg.getByLabel(/^字符集/)).toHaveCount(0);
+  await expect(schemaDlg.locator("[data-create-elsewhere]")).toHaveCount(0);
+  await schemaDlg.getByLabel("模式名称").fill("报表");
+  await expect(schemaDlg.locator("[data-sql-preview]")).toHaveText('CREATE SCHEMA "报表";');
+  await schemaDlg.getByRole("button", { name: "创建" }).click();
+  await expect(schemaDlg).toBeHidden();
+  await expect(item("报表")).toBeVisible();
+
+  // 改成建数据库：标题跟着变，并说明新库不会出现在左边
+  await item("shop").click({ button: "right" });
+  await page.getByRole("menuitem", { name: "新建模式…" }).click();
+  await schemaDlg.getByRole("radio", { name: "数据库" }).click();
+  const dbDlg = page.getByRole("dialog", { name: "新建数据库" });
+  await expect(dbDlg.locator("[data-create-elsewhere]")).toContainText("新建的数据库不会出现在左边");
+  await dbDlg.getByLabel("数据库名称").fill("warehouse");
+  await dbDlg.getByRole("button", { name: "创建" }).click();
+  await expect(dbDlg).toBeHidden();
+  await expect(item("warehouse")).toHaveCount(0);
+  expect((await m()).dbCreated).toMatchObject([{ name: "报表", kind: "schema" }, { name: "warehouse", kind: "database" }]);
+
+  // 右键菜单、删除确认里说的也是「模式」；转储时说明导回去建在同名的模式里
+  await item("报表").click({ button: "right" });
+  await page.getByRole("menuitem", { name: "删除模式…" }).click();
+  const drop = page.getByRole("dialog", { name: "删除模式" });
+  await expect(drop.getByRole("button", { name: "删除模式" })).toBeDisabled();
+  await drop.getByLabel("输入模式名称确认").fill("报表");
+  await drop.getByRole("button", { name: "删除模式" }).click();
+  await expect(drop).toBeHidden();
+  await expect(item("报表")).toHaveCount(0);
+  await item("shop").click({ button: "right" });
+  await page.getByRole("menuitem", { name: "转储 SQL 文件…" }).click();
+  const dump = page.getByRole("dialog", { name: "转储 SQL 文件" });
+  await expect(dump).toContainText("转储整个模式「shop」");
+  await expect(dump).toContainText("导回去时会建在同名的模式「shop」里");
+  // DEFINER 是 MySQL 才有的选项
+  await expect(dump.getByLabel(/DEFINER/)).toHaveCount(0);
+  await dump.getByRole("button", { name: "取消" }).click();
+
+  // ---- SQLite：一个文件就是一个库，没有新建 / 删除；转储和运行 SQL 文件照常有 ----
+  await open("sqlite", "lite-db");
+  const lite = page.getByRole("tree", { name: "数据库对象" }).last();
+  await expect(page.getByRole("button", { name: /^新建(数据库|模式)$/ }).last()).toBeHidden();
+  await lite.getByRole("treeitem", { name: "shop", exact: true }).click({ button: "right" });
+  await expect(page.getByRole("menuitem", { name: "转储 SQL 文件…" })).toBeVisible();
+  await expect(page.getByRole("menuitem", { name: "运行 SQL 文件…" })).toBeVisible();
+  await expect(page.getByRole("menuitem", { name: /^(新建|删除)(数据库|模式)…$/ })).toHaveCount(0);
+  await page.keyboard.press("Escape");
+});
+
+test("数据库：对象列表页上的转储 / 运行 SQL 文件按钮，行的右键菜单能改名、删除，列表跟着刷新", async ({ page }) => {
+  await openMysql(page, { database: "shop" });
+  const tree = page.getByRole("tree", { name: "数据库对象" });
+  await tree.getByRole("treeitem", { name: "shop", exact: true }).click({ button: "right" });
+  await page.getByRole("menuitem", { name: "对象列表" }).click();
+  const ol = page.locator("[data-object-list]");
+  const names = () => ol.locator("tbody tr").evaluateAll((rows) => rows.map((r) => r.getAttribute("data-object")));
+  await expect(ol.locator('[data-object="users"]')).toBeVisible();
+
+  // 工具条：转储的是这个库整个；运行文件默认在这个库里执行
+  await ol.getByRole("button", { name: "转储 SQL 文件" }).click();
+  const dump = page.getByRole("dialog", { name: "转储 SQL 文件" });
+  await expect(dump).toContainText("转储整个数据库「shop」");
+  await dump.getByRole("button", { name: "取消" }).click();
+  await ol.getByRole("button", { name: "运行 SQL 文件" }).click();
+  const run = page.getByRole("dialog", { name: "运行 SQL 文件" });
+  await expect(run.getByLabel("在哪个数据库里执行")).toHaveValue("shop");
+  await run.getByRole("button", { name: "取消" }).click();
+
+  // 行的右键菜单：只转储这一张
+  await ol.locator('[data-object="orders"]').click({ button: "right" });
+  await page.getByRole("menuitem", { name: "转储 SQL 文件…" }).click();
+  await expect(dump).toContainText("只转储数据库「shop」里的 orders");
+  await dump.getByRole("button", { name: "取消" }).click();
+
+  // 改名、删除：列表和左边的树一起变
+  await ol.locator('[data-object="logs"]').click({ button: "right" });
+  await page.getByRole("menuitem", { name: "重命名…" }).click();
+  const rename = page.getByRole("dialog", { name: "重命名表" });
+  await rename.getByLabel("新名称").fill("audit");
+  await rename.getByRole("button", { name: "重命名" }).click();
+  await expect(rename).toBeHidden();
+  await expect(ol.locator('[data-object="audit"]')).toBeVisible();
+  await ol.locator('[data-object="v_users"]').click({ button: "right" });
+  await expect(page.getByRole("menuitem", { name: "清空表…" })).toHaveCount(0);
+  await page.getByRole("menuitem", { name: "删除视图…" }).click();
+  const del = page.getByRole("dialog", { name: "删除视图" });
+  await expect(del.locator("[data-sql-preview]")).toHaveText("DROP VIEW `shop`.`v_users`;");
+  await del.getByRole("button", { name: "删除视图" }).click();
+  await expect(del).toBeHidden();
+  await expect(ol.locator('[data-object="v_users"]')).toHaveCount(0);
+  expect(await names()).toEqual(["audit", "orders", "slow_big", "users"]);
+  await tree.getByRole("treeitem", { name: "shop", exact: true }).click();
+  await expect(tree.getByRole("treeitem", { name: "shop.audit", exact: true })).toBeVisible();
+  await expect(tree.getByRole("treeitem", { name: "shop.v_users", exact: true })).toHaveCount(0);
+});
+
+test("数据库：查询页在自己选的库里执行，可以换库，USE 之后跟着走；运行 SQL 文件可以改目标库", async ({ page }) => {
+  type M = { dbQueryIn?: { sql: string; schema: string | null }[]; sqlFileRuns?: { options: { schema: string | null } }[] };
+  const m = () => page.evaluate(() => (window as unknown as { __QIMEN_MOCK__: M }).__QIMEN_MOCK__);
+  // 这个连接没有设默认库
+  await openMysql(page);
+  const tree = page.getByRole("tree", { name: "数据库对象" });
+  const queries = page.locator("[data-query-tab]");
+  const picker = (i: number) => queries.nth(i).getByLabel("执行所在的数据库");
+
+  // 没有默认库、库又不止一个：新开的查询页没选库，写明「没选」而不是悄悄用某一个
+  await page.getByRole("button", { name: /新建查询/ }).click();
+  await expect(picker(0)).toHaveValue("");
+  await expect(picker(0).locator("option:checked")).toHaveText("（没选）");
+
+  // 在 shop 上点「在此库新建查询」：语句真的在 shop 里执行（原来只是把库名显示出来）
+  await tree.getByRole("treeitem", { name: "shop", exact: true }).click({ button: "right" });
+  await page.getByRole("menuitem", { name: "在此库新建查询" }).click();
+  const q = queries.nth(1);
+  await expect(picker(1)).toHaveValue("shop");
+  await q.locator(".cm-content").click();
+  await page.keyboard.type("SELECT * FROM users");
+  await q.getByRole("button", { name: "执行", exact: true }).click();
+  await expect(q.locator("[data-result-status]")).toContainText("500 行");
+  expect((await m()).dbQueryIn!.at(-1)).toEqual({ sql: "SELECT * FROM users", schema: "shop" });
+
+  // 换一个库：同一条语句就到那个库里找表
+  await picker(1).selectOption("empty_db");
+  await q.getByRole("button", { name: "执行", exact: true }).click();
+  await expect(q.locator("[data-result-error]")).toContainText("1146");
+  expect((await m()).dbQueryIn!.at(-1)!.schema).toBe("empty_db");
+
+  // 批里 USE 了别的库：执行完这个查询页跟着换过去；另一个查询页不受影响
+  await q.locator(".cm-content").click();
+  await page.keyboard.press("ControlOrMeta+a");
+  await page.keyboard.type("USE shop; SELECT * FROM users");
+  await q.getByRole("button", { name: "执行全部" }).click();
+  await expect(q.locator("[data-result-status]")).toContainText("500 行");
+  await expect(picker(1)).toHaveValue("shop");
+  await expect(picker(0)).toHaveValue("");
+
+  // 再新建查询：默认用正在看的这个库
+  await page.getByRole("button", { name: /新建查询/ }).click();
+  await expect(picker(2)).toHaveValue("shop");
+
+  // 运行 SQL 文件：默认也是正在看的这个库，可以在对话框里改；不指定时说清后果
+  await setMock(page, { sqlFiles: { "/tmp/a.sql": { statements: 2 } } });
+  await page.getByRole("button", { name: "运行 SQL 文件", exact: true }).click();
+  const run = page.getByRole("dialog", { name: "运行 SQL 文件" });
+  const target = run.getByLabel("在哪个数据库里执行");
+  await expect(target).toHaveValue("shop");
+  // 系统库不在候选里
+  await expect(target.locator("option")).toHaveText(["（不指定）", "shop", "empty_db"]);
+  await expect(run.locator("[data-run-unpicked]")).toHaveCount(0);
+  await target.selectOption("");
+  await expect(run.locator("[data-run-unpicked]")).toContainText("没有选择数据库");
+  await target.selectOption("empty_db");
+  await run.getByLabel("SQL 文件").fill("/tmp/a.sql");
+  await run.getByRole("button", { name: "开始" }).click();
+  await expect(run.locator("[data-run-result]")).toHaveText("运行完成：成功 2 条");
+  expect((await m()).sqlFileRuns!.at(-1)!.options.schema).toBe("empty_db");
+  await run.getByText("关闭", { exact: true }).click();
+});
+
+test("数据库：连接断了有「重新连接」，开着的标签和写了一半的 SQL 都留着；一开始连不上也能重试", async ({ page }) => {
+  await openMysql(page, { database: "shop" });
+  const tree = page.getByRole("tree", { name: "数据库对象" });
+  await tree.getByRole("treeitem", { name: "shop", exact: true }).click();
+  await tree.getByRole("treeitem", { name: "shop.users", exact: true }).dblclick();
+  const grid = page.locator("[data-grid]").first();
+  await expect(grid.getByRole("gridcell", { name: "user1", exact: true })).toBeVisible();
+  await page.getByRole("button", { name: /新建查询/ }).click();
+  const q = page.locator("[data-query-tab]");
+  await q.locator(".cm-content").click();
+  await page.keyboard.type("SELECT * FROM users WHERE id = 7");
+  const lost = page.locator("[data-db-lost]");
+  const inner = page.getByRole("tablist", { name: "数据库标签" }).getByRole("tab");
+  await expect(lost).toHaveCount(0);
+
+  // ---- 服务器那头断了，执行查询才发现 ----
+  await setMock(page, { dbLost: true });
+  await q.getByRole("button", { name: "执行", exact: true }).click();
+  await expect(q.locator("[data-result-error]")).toContainText("连接被对方中断");
+  await expect(lost).toContainText("和服务器的连接断开了");
+  // 服务器还没起来：重新连接失败，原因写在横幅里，标签一个不少
+  await setMock(page, { dbDown: true });
+  await lost.getByRole("button", { name: "重新连接" }).click();
+  await expect(lost).toContainText("连接被拒绝");
+  await expect(inner).toHaveCount(2);
+  // 服务器好了：重新连接，横幅消失，写了一半的 SQL 还在
+  await setMock(page, { dbDown: false });
+  await lost.getByRole("button", { name: "重新连接" }).click();
+  await expect(lost).toHaveCount(0);
+  await expect(q.locator(".cm-content")).toContainText("SELECT * FROM users WHERE id = 7");
+  await q.getByRole("button", { name: "执行", exact: true }).click();
+  await expect(q.locator("[data-result-status]")).toContainText("500 行");
+
+  // ---- 断在读表数据的时候：横幅里带着原因；重新连上之后这张表自己重新读 ----
+  await inner.nth(0).click();
+  await setMock(page, { dbLost: true });
+  await page.getByRole("button", { name: "刷新数据" }).click();
+  await expect(lost).toContainText("连接被对方中断");
+  await lost.getByRole("button", { name: "重新连接" }).click();
+  await expect(lost).toHaveCount(0);
+  await expect(grid.getByRole("gridcell", { name: "user1", exact: true })).toBeVisible();
+  await expect(page.locator("[data-range]")).toHaveText("第 1–500 行，共 1,234 行");
+
+  // ---- 一开始就连不上：说清是哪个连接、什么原因，给一个「重新连接」----
+  await setMock(page, { dbDown: true });
+  await page.getByTitle("新建连接").click();
+  const dlg = page.getByRole("dialog");
+  await dlg.locator("select").first().selectOption("mysql");
+  await dlg.getByPlaceholder("例如：生产-订单库").fill("down-db");
+  await dlg.getByPlaceholder("IP 或域名").fill("down.local");
+  await dlg.getByRole("button", { name: "保存" }).click();
+  await expect(dlg).toBeHidden();
+  await page.getByRole("treeitem", { name: /down-db/ }).dblclick();
+  const failed = page.locator("[data-db-connect-error]");
+  await expect(failed).toContainText("没有连上「down-db」");
+  await expect(failed).toContainText("连接被拒绝");
+  await setMock(page, { dbDown: false });
+  await failed.getByRole("button", { name: "重新连接" }).click();
+  await expect(failed).toHaveCount(0);
+  await expect(page.getByRole("tree", { name: "数据库对象" }).last().getByRole("treeitem", { name: "shop", exact: true })).toBeVisible();
+});
+
+test("数据库：闲着的连接定时保活；探到已经断了就直接提示重新连接", async ({ page }) => {
+  const pings = () => page.evaluate(() => (window as unknown as { __QIMEN_MOCK__: { dbPings?: number } }).__QIMEN_MOCK__.dbPings ?? 0);
+  // 用假的时钟：保活是每 4 分钟一次
+  await page.clock.install();
+  await openMysql(page, { database: "shop" });
+  expect(await pings()).toBe(0);
+  await page.clock.fastForward(241_000);
+  await expect.poll(pings).toBe(1);
+  await expect(page.locator("[data-db-lost]")).toHaveCount(0);
+  // 连接被掐掉了：下一次保活就发现，不用等用户点了什么才报错
+  await setMock(page, { dbLost: true });
+  await page.clock.fastForward(241_000);
+  await expect(page.locator("[data-db-lost]")).toContainText("连接被对方中断");
+  await page.locator("[data-db-lost]").getByRole("button", { name: "重新连接" }).click();
+  await expect(page.locator("[data-db-lost]")).toHaveCount(0);
+});
+
+test("数据表格：列名不被类型挤掉，双击列边自动调宽，直接打字修改，右键按值筛选，首页 / 末页，翻页键", async ({ page }) => {
+  await openMysql(page, { database: "shop" });
+  const tree = page.getByRole("tree", { name: "数据库对象" });
+  await tree.getByRole("treeitem", { name: "shop", exact: true }).click();
+  await tree.getByRole("treeitem", { name: "shop.users", exact: true }).dblclick();
+  const grid = page.locator("[data-grid]");
+  await expect(grid.getByRole("gridcell", { name: "user1", exact: true })).toBeVisible();
+  const range = page.locator("[data-range]");
+
+  // 表头：每一列的列名都是完整的（原来 id、name 被类型挤成「i…」「n…」）
+  expect(await grid.locator("[data-col-name]").evaluateAll((els) => els.map((e) => [e.textContent, e.scrollWidth <= e.clientWidth]))).toEqual([
+    ["id", true],
+    ["name", true],
+    ["email", true],
+    ["score", true],
+    ["created_at", true],
+  ]);
+
+  // 把 email 列拖窄，内容被截断；双击列边，按内容自动调回放得下的宽度
+  const head = grid.getByRole("columnheader", { name: /^email/ });
+  const sep = grid.getByRole("separator", { name: "调整「email」列宽" });
+  const emailCells = grid.locator('[role="row"] [role="gridcell"]:nth-child(4) span.truncate');
+  const cut = () => emailCells.evaluateAll((els) => els.filter((e) => e.scrollWidth > e.clientWidth).length);
+  expect(await cut()).toBe(0);
+  const before = (await head.boundingBox())!.width;
+  const sb = (await sep.boundingBox())!;
+  await page.mouse.move(sb.x + sb.width / 2, sb.y + sb.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(sb.x - 80, sb.y + sb.height / 2, { steps: 4 });
+  await page.mouse.up();
+  expect((await head.boundingBox())!.width).toBeLessThan(before - 60);
+  expect(await cut()).toBeGreaterThan(0);
+  await sep.dblclick();
+  expect(await cut()).toBe(0);
+  expect(await grid.locator("[data-col-name]").nth(2).evaluate((e) => e.scrollWidth <= e.clientWidth)).toBe(true);
+
+  // 选中一个格子直接打字 = 开始修改，打的字换掉原来的内容；Esc 放弃这一格
+  await grid.getByRole("gridcell", { name: "user2", exact: true }).click();
+  await page.keyboard.type("Zed");
+  await expect(grid.getByLabel("编辑 name")).toHaveValue("Zed");
+  await page.keyboard.press("Enter");
+  await expect(grid.getByRole("gridcell", { name: "Zed", exact: true })).toBeVisible();
+  await expect(page.locator("[data-pending]")).toContainText("1 处修改未提交");
+  await grid.getByRole("gridcell", { name: "user3", exact: true }).click();
+  await page.keyboard.type("x");
+  await expect(grid.getByLabel("编辑 name")).toHaveValue("x");
+  await page.keyboard.press("Escape");
+  await expect(grid.getByRole("gridcell", { name: "user3", exact: true })).toBeVisible();
+  await expect(page.locator("[data-pending]")).toContainText("1 处修改未提交");
+  await page.locator("[data-pending]").getByRole("button", { name: "放弃" }).click();
+  await expect(grid.getByRole("gridcell", { name: "user2", exact: true })).toBeVisible();
+
+  // 右键一个格子，按它的值筛选（user2 的 score 是 37；1234 行里有 13 行）
+  await grid.getByRole("row").nth(2).getByRole("gridcell").nth(3).click({ button: "right" });
+  await page.getByRole("menuitem", { name: "筛选：score = 37" }).click();
+  await expect(range).toHaveText("第 1–13 行，共 13 行");
+  await expect(page.getByRole("button", { name: "筛选（1）" })).toBeVisible();
+  const bar = page.locator("[data-filter-bar]");
+  await bar.getByRole("button", { name: "清除" }).click();
+  await expect(range).toHaveText("第 1–500 行，共 1,234 行");
+  // NULL 的格子：是 / 不是 NULL
+  await grid.getByRole("row").nth(1).getByRole("gridcell").nth(2).click({ button: "right" });
+  await page.getByRole("menuitem", { name: "筛选：email 是 NULL" }).click();
+  await expect(range).toHaveText("第 1–412 行，共 412 行");
+  await bar.getByRole("button", { name: "清除" }).click();
+  await expect(range).toHaveText("第 1–500 行，共 1,234 行");
+
+  // 首页 / 末页
+  const pager = page.locator("[data-pager]");
+  await expect(pager.locator("[data-page]")).toHaveText("第 1 / 3 页");
+  await expect(pager.getByRole("button", { name: "首页" })).toBeDisabled();
+  await pager.getByRole("button", { name: "末页" }).click();
+  await expect(range).toHaveText("第 1001–1234 行，共 1,234 行");
+  await expect(pager.locator("[data-page]")).toHaveText("第 3 / 3 页");
+  await expect(pager.getByRole("button", { name: "末页" })).toBeDisabled();
+  await pager.getByRole("button", { name: "首页" }).click();
+  await expect(range).toHaveText("第 1–500 行，共 1,234 行");
+
+  // 翻页键：PageDown 往下翻一屏；⌘End 到最后一行最后一列；⌘Home 回到第一格
+  const selected = () =>
+    grid.locator('[role="gridcell"][aria-selected="true"]').evaluate((el) => [Number(el.parentElement!.getAttribute("aria-rowindex")), [...el.parentElement!.querySelectorAll('[role="gridcell"]')].indexOf(el)]);
+  await grid.getByRole("gridcell", { name: "user1", exact: true }).click();
+  expect(await selected()).toEqual([1, 1]);
+  await page.keyboard.press("PageDown");
+  expect((await selected())[0]).toBeGreaterThan(10);
+  await page.keyboard.press("ControlOrMeta+End");
+  expect(await selected()).toEqual([500, 4]);
+  await page.keyboard.press("ControlOrMeta+Home");
+  expect(await selected()).toEqual([1, 0]);
+});
+
+test("数据库：搜索表时没展开的库也搜得到并自动展开，正在看的表在树里高亮；查询编号不重复，里面的标签有右键菜单，⌘W 先关里面的", async ({ page }) => {
+  // 没有默认库：一开始哪个库的表都没读过
+  await openMysql(page);
+  const tree = page.getByRole("tree", { name: "数据库对象" });
+  const item = (name: string) => tree.getByRole("treeitem", { name, exact: true });
+  await expect(item("shop.orders")).toHaveCount(0);
+
+  // 搜索：没展开过的库里的表也搜得到，命中的库自动展开；清掉搜索词回到原来收起的样子
+  await page.getByPlaceholder("搜索表").fill("ord");
+  await expect(item("shop.orders")).toBeVisible();
+  await expect(item("shop.users")).toHaveCount(0);
+  await expect(item("empty_db")).toHaveCount(0);
+  // 注释里带着搜的字也算（users 的注释是「用户表」）
+  await page.getByPlaceholder("搜索表").fill("用户");
+  await expect(item("shop.users")).toBeVisible();
+  await page.getByPlaceholder("搜索表").fill("");
+  await expect(item("shop.orders")).toHaveCount(0);
+  await expect(item("empty_db")).toBeVisible();
+
+  // 正在看哪张表，树里那一行是高亮的
+  await item("shop").click();
+  await item("shop.users").dblclick();
+  await expect(item("shop.users")).toHaveAttribute("aria-current", "true");
+  await item("shop.orders").dblclick();
+  await expect(item("shop.orders")).toHaveAttribute("aria-current", "true");
+  await expect(item("shop.users")).not.toHaveAttribute("aria-current", "true");
+
+  // 查询的编号只增不减：关掉「查询 1」再新建，不会出现两个「查询 2」
+  const inner = page.getByRole("tablist", { name: "数据库标签" }).getByRole("tab");
+  const titles = () => inner.evaluateAll((els) => els.map((e) => e.textContent?.trim()));
+  await page.getByRole("button", { name: /新建查询/ }).click();
+  await page.getByRole("button", { name: /新建查询/ }).click();
+  expect(await titles()).toEqual(["users", "orders", "查询 1", "查询 2"]);
+  await inner.nth(2).click();
+  await inner.nth(2).getByLabel("关闭").click();
+  await page.getByRole("button", { name: /新建查询/ }).click();
+  expect(await titles()).toEqual(["users", "orders", "查询 2", "查询 3"]);
+
+  // 里面的标签：右键 → 关闭右侧 / 关闭其他
+  await inner.nth(1).click({ button: "right" });
+  await page.getByRole("menuitem", { name: "关闭右侧" }).click();
+  expect(await titles()).toEqual(["users", "orders"]);
+  await page.getByRole("button", { name: /新建查询/ }).click();
+  await inner.nth(0).click({ button: "right" });
+  await page.getByRole("menuitem", { name: "关闭其他" }).click();
+  expect(await titles()).toEqual(["users"]);
+  await expect(inner.nth(0)).toHaveAttribute("aria-selected", "true");
+
+  // ⌘W：先关里面当前的小标签；里面没有了，才关整个连接标签
+  await item("shop.orders").dblclick();
+  expect(await titles()).toEqual(["users", "orders"]);
+  const outer = page.getByRole("tab", { name: /shop-db/ });
+  await page.keyboard.press("Meta+w");
+  expect(await titles()).toEqual(["users"]);
+  await expect(outer).toHaveCount(1);
+  await page.keyboard.press("Meta+w");
+  await expect(inner).toHaveCount(0);
+  await expect(outer).toHaveCount(1);
+  await page.keyboard.press("Meta+w");
+  await expect(outer).toHaveCount(0);
+});
+
+test("数据库：同一个连接不开第二个标签；有没提交的修改时关连接标签要先问", async ({ page }) => {
+  await openMysql(page, { database: "shop" });
+  const outer = page.getByRole("tab", { name: /shop-db/ });
+  await expect(outer).toHaveCount(1);
+  // 再双击一次、或者从 ⌘K 里再选一次：切到已经开着的那个，不开第二个
+  // （开两个的话它们共用后端的同一个会话，关掉一个另一个就断了）
+  await page.getByRole("treeitem", { name: /shop-db/ }).dblclick();
+  await expect(outer).toHaveCount(1);
+  await page.keyboard.press("Meta+k");
+  await page.keyboard.type("shop-db");
+  await page.keyboard.press("Enter");
+  await expect(outer).toHaveCount(1);
+  expect((await mock(page)).dbConnected).toHaveLength(1);
+
+  // 改一个格子，不提交
+  const tree = page.getByRole("tree", { name: "数据库对象" });
+  await tree.getByRole("treeitem", { name: "shop", exact: true }).click();
+  await tree.getByRole("treeitem", { name: "shop.users", exact: true }).dblclick();
+  const grid = page.locator("[data-grid]");
+  await grid.getByRole("gridcell", { name: "user1", exact: true }).dblclick();
+  await page.keyboard.type("renamed");
+  await page.keyboard.press("Enter");
+  await expect(page.locator("[data-pending]")).toContainText("1 处修改未提交");
+
+  // 点连接标签的叉：先问，取消就什么都不丢
+  await outer.getByLabel("关闭标签").click();
+  const ask = page.getByRole("dialog", { name: "关闭标签" });
+  await expect(ask).toContainText("「shop-db」里有 1 张表的修改还没提交");
+  // 对话框开着的时候按 ⌘W 不响应（不然会去关对话框后面的东西，再叠出一个确认框）
+  await page.keyboard.press("Meta+w");
+  await expect(page.getByRole("dialog")).toHaveCount(1);
+  await ask.getByRole("button", { name: "取消" }).click();
+  await expect(outer).toHaveCount(1);
+  await expect(page.locator("[data-pending]")).toContainText("1 处修改未提交");
+  // ⌘W：轮到里面那个小标签，它自己会问
+  await page.keyboard.press("Meta+w");
+  const askInner = page.getByRole("dialog", { name: "放弃未提交的修改？" });
+  await expect(askInner).toBeVisible();
+  await askInner.getByRole("button", { name: "取消" }).click();
+  await expect(outer).toHaveCount(1);
+  await expect(page.locator("[data-pending]")).toContainText("1 处修改未提交");
+  // 确认之后才关
+  await outer.getByLabel("关闭标签").click();
+  await ask.getByRole("button", { name: "放弃修改并关闭" }).click();
+  await expect(outer).toHaveCount(0);
+});
+
+test("数据库：复制出来的 SQL 按这种数据库的写法来（PostgreSQL 用双引号）；SQL 编辑器里 ⌘F 是编辑器自己的查找", async ({ page }) => {
+  const clipboard = () => page.evaluate(() => (window as unknown as { __QIMEN_MOCK__: { clipboard?: string } }).__QIMEN_MOCK__.clipboard);
+  await page.getByTitle("新建连接").click();
+  const dlg = page.getByRole("dialog");
+  await dlg.locator("select").first().selectOption("postgres");
+  await dlg.getByPlaceholder("例如：生产-订单库").fill("pg-db");
+  await dlg.getByPlaceholder("IP 或域名").fill("pg.local");
+  await dlg.getByRole("button", { name: "保存" }).click();
+  await expect(dlg).toBeHidden();
+  await page.getByRole("treeitem", { name: /pg-db/ }).dblclick();
+  const tree = page.getByRole("tree", { name: "数据库对象" });
+  await tree.getByRole("treeitem", { name: "shop", exact: true }).click();
+  await tree.getByRole("treeitem", { name: "shop.users", exact: true }).click({ button: "right" });
+  await page.getByRole("menuitem", { name: "复制 SELECT 语句" }).click();
+  await expect.poll(clipboard).toBe('SELECT * FROM "shop"."users" LIMIT 100;');
+  await tree.getByRole("treeitem", { name: "shop.orders", exact: true }).dblclick();
+  const grid = page.locator("[data-grid]");
+  await grid.getByRole("gridcell", { name: "0xdeadbeef" }).click({ button: "right" });
+  await page.getByRole("menuitem", { name: "复制整行为 INSERT" }).click();
+  await expect.poll(clipboard).toBe(`INSERT INTO "shop"."orders" ("id", "payload", "blob") VALUES (1, '{"items":[1,2],"total":9.5}', '\\xdeadbeef');`);
+
+  // 查询页里选的是「模式」；焦点在编辑器里时 ⌘F 打开编辑器自己的查找，不跳到左边的「搜索连接」
+  await page.getByRole("button", { name: /新建查询/ }).click();
+  const q = page.locator("[data-query-tab]");
+  await expect(q.getByLabel("执行所在的模式")).toHaveValue("shop");
+  await q.locator(".cm-content").click();
+  await page.keyboard.type("SELECT 1");
+  await page.keyboard.press("Meta+f");
+  await expect(q.locator(".cm-search")).toBeVisible();
+  await expect(q.locator(".cm-search").getByPlaceholder("查找")).toBeFocused();
+  await expect(page.getByPlaceholder("搜索连接")).not.toBeFocused();
+  // 焦点不在编辑器里时，⌘F 还是去「搜索连接」
+  await page.keyboard.press("Escape");
+  await tree.getByRole("treeitem", { name: "shop", exact: true }).focus();
+  await page.keyboard.press("Meta+f");
+  await expect(page.getByPlaceholder("搜索连接")).toBeFocused();
+});
+
+test("数据库：开着两个连接时，藏在后面的那个连接的表头不会透到当前连接的界面上", async ({ page }) => {
+  await openMysql(page, { database: "shop" });
+  const tree = page.getByRole("tree", { name: "数据库对象" });
+  await tree.getByRole("treeitem", { name: "shop", exact: true }).click();
+  await tree.getByRole("treeitem", { name: "shop.users", exact: true }).dblclick();
+  await expect(page.getByRole("columnheader", { name: /^email/ })).toBeVisible();
+  // 第二个连接还没打开任何表：右边是空的。第一个连接的表格（连同粘在顶上的表头）不该还显示着
+  await openMysql(page, { name: "other-db", database: "shop" });
+  await expect(page.getByText("在左侧双击一张表，或新建查询").last()).toBeVisible();
+  await expect(page.getByRole("columnheader", { name: /^email/ })).toBeHidden();
+  await expect(page.locator("[data-grid]")).toBeHidden();
+  // 切回去，表格原样还在
+  await page.getByRole("tab", { name: /shop-db/ }).click();
+  await expect(page.getByRole("columnheader", { name: /^email/ })).toBeVisible();
+});

@@ -38,8 +38,26 @@ case "$1" in
   compose | pull | kill) exit 0 ;;
   image) exit 0 ;;
   exec) ;;
+  stats)
+    [ -z "${FAKE_STATS_FAIL:-}" ] || { echo "Cannot connect to the Docker daemon" >&2; exit 1; }
+    printf 'emqx%s\t612.3MiB / 1GiB\t59.79%%\n' "${QIMEN_SUFFIX:-}"
+    printf 'emqx-haproxy%s\t80.1MiB / 1GiB\t7.82%%\n' "${QIMEN_SUFFIX:-}"
+    printf 'rabbitmq\t400MiB / 1GiB\t39%%\n'
+    exit 0 ;;
   *) exit 0 ;;
 esac
+# Dashboard 的 admin 密码是带状态的（$STATE/dash-pw；没有这个文件 = 安装时的 Dash_12345678）
+dash_pw() { if [ -f "$STATE/dash-pw" ]; then cat "$STATE/dash-pw"; else printf 'Dash_12345678'; fi; }
+# docker exec -e QIMEN_PW <容器> sh -c 'emqx ctl admins passwd admin "$QIMEN_PW"'：密码在环境变量里。
+# 和真的一样：不合规 / 失败时打印 Error、退出码仍是 0
+if [ "$2" = -e ]; then
+  [ "${FAKE_CONTAINER:-1}" = 1 ] || { echo "Error response from daemon: No such container" >&2; exit 1; }
+  echo "CTL admins passwd" >>"$CALLS"
+  [ -z "${FAKE_CTL_FAIL:-}" ] || { echo "Error: username_not_found"; exit 0; }
+  n=$(($(cat "$STATE/ctl-n" 2>/dev/null || echo 0) + 1)); echo "$n" >"$STATE/ctl-n"
+  if [ "${FAKE_CTL_BROKEN:-}" = "$n" ] || [ "${FAKE_CTL_BROKEN:-}" = all ]; then printf 'broken' >"$STATE/dash-pw"; else printf '%s' "$QIMEN_PW" >"$STATE/dash-pw"; fi
+  echo ok; exit 0
+fi
 shift; [ "$1" = -i ] && shift; shift   # exec [-i] emqx
 case "$*" in
   "curl -sf -m 3 "*"/status") [ "${FAKE_UP:-1}" = 1 ]; exit $? ;;
@@ -51,6 +69,26 @@ method="" url=""
 while [ $# -gt 0 ]; do case "$1" in -X) method=$2; shift ;; http*) url=$1 ;; esac; shift; done
 path=${url#*/api/v5}
 body=$(printf '%s\n' "$cfg" | sed -n 's/^data-binary = "\(.*\)"$/\1/p' | sed 's/\\"/"/g; s/\\\\/\\/g')
+jf() { printf '%s' "$body" | sed -n "s/.*\"$1\":\"\([^\"]*\)\".*/\1/p"; }
+case "$method $path" in
+  "POST /login")
+    # 登录不要 API Key；账号密码在请求体里
+    [ "${FAKE_CONTAINER:-1}" = 1 ] || { echo "Error response from daemon: No such container" >&2; exit 1; }
+    echo "DASH POST /login" >>"$CALLS"
+    [ -z "${FAKE_LOGIN_CODE:-}" ] || { printf '{"code":"INTERNAL_ERROR"}\n%s\n' "$FAKE_LOGIN_CODE"; exit 0; }
+    if [ "$(jf username)" = admin ] && [ "$(jf password)" = "$(dash_pw)" ]; then echo tok-$$ >"$STATE/token"; printf '{"role":"administrator","token":"%s","version":"5.8.9"}\n200\n' "$(cat "$STATE/token")"
+    else printf '{"code":"BAD_USERNAME_OR_PWD","message":"Auth failed"}\n401\n'; fi
+    exit 0 ;;
+  "POST /users/admin/change_pwd")
+    echo "DASH POST /users/admin/change_pwd" >>"$CALLS"
+    # 和真的一样：API Key 不让碰 /users，要登录拿到的令牌
+    printf '%s\n' "$cfg" | grep -qx "header = \"Authorization: Bearer $(cat "$STATE/token" 2>/dev/null)\"" || { printf '{"code":"TOKEN_TIME_OUT"}\n401\n'; exit 0; }
+    [ -z "${FAKE_CHPWD_CODE:-}" ] || { printf '{"code":"BAD_REQUEST","message":"rejected"}\n%s\n' "$FAKE_CHPWD_CODE"; exit 0; }
+    [ "$(jf old_pwd)" = "$(dash_pw)" ] || { printf '{"code":"ERROR_PWD_NOT_MATCH","message":"Old password not match"}\n400\n'; exit 0; }
+    if [ -n "${FAKE_CHPWD_BROKEN:-}" ]; then printf 'broken' >"$STATE/dash-pw"; else printf '%s' "$(jf new_pwd)" >"$STATE/dash-pw"; fi
+    rm -f "$STATE/token"   # 改完密码，已有的令牌都作废
+    printf '\n204\n'; exit 0 ;;
+esac
 printf '%s\n' "$cfg" | grep -q '^user = "' || { printf 'no credentials\n401\n'; exit 0; }
 echo "API $method $path $body" >>"$CALLS"
 reply() { printf '%s\n%s\n' "$1" "$2"; exit 0; }
@@ -66,7 +104,12 @@ case "$method $path" in
     u=$(printf '%s' "$body" | sed -n 's/.*"user_id":"\([^"]*\)".*/\1/p')
     if [ -f "$STATE/user-$u" ]; then reply '{"code":"ALREADY_EXISTS"}' 409; fi
     printf '%s' "$body" >"$STATE/user-$u"; reply "{\"user_id\":\"$u\"}" 201 ;;
-  "PUT /authentication/password_based:built_in_database/users/"*) u=${path##*/}; printf '%s' "$body" >"$STATE/user-$u"; reply "{\"user_id\":\"$u\"}" 200 ;;
+  "GET /authentication/password_based:built_in_database/users/"*)
+    [ -f "$STATE/authn" ] || reply '{"code":"NOT_FOUND","message":"Authenticator not found"}' 400
+    u=${path##*/}; if [ -f "$STATE/user-$u" ]; then reply "{\"user_id\":\"$u\",\"is_superuser\":$(grep -q '"is_superuser":true' "$STATE/user-$u" && echo true || echo false)}" 200; else reply '{"code":"NOT_FOUND"}' 404; fi ;;
+  "PUT /authentication/password_based:built_in_database/users/"*)
+    [ -z "${FAKE_PUT_FAIL:-}" ] || reply '{"code":"BAD_REQUEST"}' 400
+    u=${path##*/}; printf '%s' "$body" >"$STATE/user-$u"; reply "{\"user_id\":\"$u\"}" 200 ;;
   "DELETE /authentication/password_based:built_in_database/users/"*) rm -f "$STATE/user-${path##*/}"; reply '' 204 ;;
   "POST /publish")
     p=$(printf '%s' "$body" | sed -n 's/.*"payload":"\([^"]*\)".*/\1/p')
@@ -93,6 +136,8 @@ if [ "$flags" = 02 ]; then
   [ "${FAKE_MQTT_OPEN:-0}" = 1 ] && echo " 20 02 00 00"
   exit 0
 fi
+# FAKE_MQTT_REJECT：带账号密码的连接一律回「账号或密码不对」；FAKE_MQTT_REJECT_ONCE：只拒绝第一次
+if [ -n "${FAKE_MQTT_REJECT:-}" ]; then echo " 20 02 00 04"; exit 0; fi
 if grep -q wrong_password "$pkt"; then
   if [ "${FAKE_MQTT_OPEN:-0}" = 1 ]; then echo " 20 02 00 00"; else echo " 20 02 00 04"; fi
 else
@@ -138,7 +183,8 @@ base_env() {
 10.0.0.21 22 lb -
 10.0.0.22 22 lb -"
   export QIMEN_NODE_HOST=10.0.0.11 QIMEN_NODE_ROLES=emqx
-  unset FAKE_CONTAINER FAKE_UP FAKE_RUNNING FAKE_API_CODE FAKE_NO_SYNC FAKE_MQTT_OPEN FAKE_MQTT_DOWN FAKE_STATS IMAGE
+  unset FAKE_STATS_FAIL FAKE_CTL_FAIL FAKE_CTL_BROKEN FAKE_LOGIN_CODE FAKE_CHPWD_CODE FAKE_CHPWD_BROKEN ACCOUNT NEW_PASSWORD MEM_LIMIT_MB QIMEN_SUFFIX QIMEN_LAYOUT
+  unset FAKE_CONTAINER FAKE_UP FAKE_RUNNING FAKE_API_CODE FAKE_NO_SYNC FAKE_MQTT_OPEN FAKE_MQTT_DOWN FAKE_STATS IMAGE FAKE_MQTT_REJECT FAKE_PUT_FAIL MQTT_USER MQTT_PASSWORD
   unset TLS_CERT TLS_KEY TLS_CA TLS_VERIFY_PEER
   rm -f "$STATE"/*; : >"$CALLS"
 }
@@ -367,6 +413,196 @@ expect "这次的配置不带证书（TLS 关了）" 0 "配置已同步" run rem
 mkdir -p "$TMP/base/.incoming/emqx/certs"; echo NEWKEY >"$TMP/base/.incoming/emqx/certs/key.pem"; : >"$TMP/base/.incoming/docker-compose.yml"; : >"$TMP/base/.incoming/.env"
 expect "这次的配置带证书" 0 "配置已同步" run remote/apply.sh
 [ "$(cat "$TMP/base/emqx/certs/key.pem")" = NEWKEY ] && [ "$(stat -f %Lp "$TMP/base/emqx/certs/key.pem" 2>/dev/null || stat -c %a "$TMP/base/emqx/certs/key.pem")" = 600 ] && ok "证书放进部署目录，别人读不了" || bad "证书没有放好或者权限不对"
+
+echo "== 内存上限 =="
+base_env
+HW3="10.0.0.13 8 16384
+10.0.0.11 8 16384
+10.0.0.12 8 16384
+10.0.0.21 4 8192
+10.0.0.22 4 8192"
+render_env() {
+  export HAPROXY_IMAGE=haproxy:2.8-alpine LB_IDLE_TIMEOUT=5m MAX_PACKET_SIZE=1MB SESSION_EXPIRY=2h MAX_MQUEUE_LEN=1000 MAX_INFLIGHT=32 \
+    QIMEN_COLLECT_HW="$HW3" QIMEN_ALLOW_NONROOT=1 VIP="" VIP_IFACE=""
+  rm -rf "$TMP/base"; mkdir -p "$TMP/base"
+  unset MEM_LIMIT_MB
+}
+render_env
+INC="$TMP/base/.incoming"
+cap() { sed -n 's/.*单节点连接上限 \([0-9]*\).*/\1/p' "$INC/emqx/emqx.conf"; }
+lbmax() { awk '/^    maxconn/{print $2; exit}' "$INC/haproxy/haproxy.cfg"; }
+as_lb() { echo "QIMEN_NODE_HOST=10.0.0.21 QIMEN_NODE_ROLES=lb"; }
+expect "没有内存上限这个参数：照常生成" 0 "已生成配置" run remote/render.sh
+cp -R "$INC" "$TMP/r-nolimit"; cap0=$(cap)
+[ "$cap0" = 419000 ] && [ $((cap0 * 28 / 1024)) -le 16384 ] && ! grep -q mem_limit "$INC/docker-compose.yml" && ok "不设上限：连接上限按整台机器算（${cap0}），容器没有 mem_limit" || bad "不设上限时的结果不对：${cap0}"
+with $(as_lb) 'run remote/render.sh' >/dev/null 2>&1; cp -R "$INC" "$TMP/r-lb-nolimit"; lb0=$(lbmax)
+! grep -q mem_limit "$INC/docker-compose.yml" && ok "不设上限：入口也没有 mem_limit（最大并发 ${lb0}）" || bad "不设上限时入口多了 mem_limit"
+expect "内存上限填 0 = 不限制" 0 "已生成配置" with MEM_LIMIT_MB=0 'run remote/render.sh'
+diff -r "$TMP/r-nolimit" "$INC" >/dev/null && ok "填 0 和没有这个参数生成的东西一模一样" || bad "填 0 之后生成的东西变了"
+expect "上限 1024MB" 0 "内存上限 1024MB：连接上限按 1024MB 内存算" with MEM_LIMIT_MB=1024 'run remote/render.sh'
+c=$(cap)
+[ "$c" = 26000 ] && [ $((c * 28 / 1024)) -le 1024 ] && ok "连接上限按上限算（${c} 条，约 $((c * 28 / 1024))MB，没有超过上限）" || bad "连接上限没有按内存上限算：${c}"
+[ "$(grep -c mem_limit "$INC/docker-compose.yml")" = 1 ] && awk '/^  emqx:/{f=1} f && /mem_limit: 1024m/{ok=1} END{exit !ok}' "$INC/docker-compose.yml" && ok "EMQX 容器有硬上限 1024m" || bad "compose 里没有 EMQX 的 mem_limit"
+grep -v mem_limit "$INC/docker-compose.yml" | diff - "$TMP/r-nolimit/docker-compose.yml" >/dev/null && ok "compose 里只多了 mem_limit 这一行" || bad "compose 别的地方也变了"
+expect "入口：上限和 EMQX 一样大，最大并发按它算" 0 "HAProxy 的最大并发按 1024MB 内存算，容器的硬上限 1024MB" with $(as_lb) MEM_LIMIT_MB=1024 'run remote/render.sh'
+m=$(lbmax)
+[ "$m" = 61000 ] && [ "$m" -lt "$lb0" ] && [ $((m * 12 / 1024)) -le 1024 ] && grep -q 'mem_limit: 1024m' "$INC/docker-compose.yml" && ok "入口的最大并发变小了（${lb0} → ${m}），放得进它的上限" || bad "入口没有按上限算：${m}"
+diff "$TMP/r-lb-nolimit/haproxy/haproxy.cfg" "$INC/haproxy/haproxy.cfg" | grep '^[<>]' | grep -v 'maxconn' | grep -qv '^[<>] *# 由' && bad "入口的配置除了 maxconn 还变了别的" || ok "入口的配置只改了最大并发这一行"
+expect "入口：上限不低于 512MB" 0 "容器的硬上限 512MB" with $(as_lb) MEM_LIMIT_MB=512 "QIMEN_COLLECT_HW=$HW3" 'run remote/render.sh'
+expect "上限比机器内存还大：调优不变" 0 "连接上限按 16384MB 内存算" with MEM_LIMIT_MB=65536 'run remote/render.sh'
+[ "$(cap)" = "$cap0" ] && grep -q 'mem_limit: 65536m' "$INC/docker-compose.yml" && ok "上限很大时连接上限不变，硬上限照写" || bad "上限很大时结果不对：$(cap)"
+expect "上限太小" 1 "至少要 512MB" with MEM_LIMIT_MB=200 'run remote/render.sh'
+expect "上限不是数字" 1 "要填数字" with MEM_LIMIT_MB=2g 'run remote/render.sh'
+if command -v ruby >/dev/null 2>&1; then
+  with "QIMEN_NODES=10.0.0.11 22 emqx,lb core" "QIMEN_COLLECT_HW=10.0.0.11 8 16384" QIMEN_NODE_ROLES=emqx,lb MEM_LIMIT_MB=2048 'run remote/render.sh' >/dev/null 2>&1
+  ruby -ryaml -e 'y = (YAML.load(File.read(ARGV[0]), aliases: true) rescue YAML.load(File.read(ARGV[0]))); exit(y["services"]["emqx"]["mem_limit"] == "2048m" && y["services"]["haproxy"]["mem_limit"] == "2048m" && y["services"]["emqx"]["network_mode"] == "host" ? 0 : 1)' "$INC/docker-compose.yml" \
+    && ok "带上限的 compose 是合法的 YAML，两个容器的上限都读得出来" || bad "带上限的 compose 不合法"
+fi
+awk '/^key = "MEM_LIMIT_MB"$/{f=1} f && /^default = /{print; exit}' "$PACK/pack.toml" | grep -q '"1024"' && ok "清单里有内存上限，默认 1024" || bad "清单里没有内存上限"
+base_env
+expect "状态里带每个容器的内存" 0 "内存 emqx：612.3MiB / 1GiB（59.79%）" run remote/status.sh
+out=$(run remote/status.sh 2>&1); printf '%s' "$out" | grep -q 'rabbitmq' && bad "状态里混进了别的服务的容器" || ok "只列这个包自己的容器"
+expect "单机集群：只列这个节点的容器" 0 "内存 emqx-2：" with QIMEN_SUFFIX=-2 'run remote/status.sh'
+expect "查不出内存不影响状态命令" 0 "EMQX：" with FAKE_STATS_FAIL=1 'run remote/status.sh'
+
+echo "== 修改账号密码 =="
+NEWPW=New_Dash_998877
+dpw() { if [ -f "$STATE/dash-pw" ]; then cat "$STATE/dash-pw"; else printf 'Dash_12345678'; fi; }
+pw() { with ACCOUNT="${1:-dashboard}" NEW_PASSWORD="${2:-$NEWPW}" "${@:3}" 'run remote/passwd.sh'; }
+no_leak() { if printf '%s' "$2" | grep -qF -e "$NEWPW" -e Dash_12345678 || grep -qF -e "$NEWPW" -e Dash_12345678 "$CALLS"; then bad "$1"; else ok "$1"; fi; }
+base_env
+out=$(pw dashboard 2>&1); rc=$?
+[ "$rc" = 0 ] && printf '%s' "$out" | grep -q "Dashboard 的 admin 密码已修改，并用新密码登录验证过" && ok "改 Dashboard 密码" || bad "改 Dashboard 密码失败（${rc}）：${out}"
+[ "$(dpw)" = "$NEWPW" ] && ok "集群里换成了新密码" || bad "集群里的密码不对"
+[ "$(grep -c '^DASH POST /login' "$CALLS")" = 2 ] && tail -n 1 "$CALLS" | grep -q '^DASH POST /login' && ok "改完真的用新密码登录了一次" || bad "没有用新密码验证"
+! grep -q '^CTL ' "$CALLS" && ok "旧密码对的时候走管理接口，不用 emqx ctl" || bad "旧密码对的时候不该用 emqx ctl"
+no_leak "密码不在输出里，也不在任何命令行上" "$out"
+base_env
+expect "别的节点跳过" 0 "不是种子节点" pw dashboard "$NEWPW" QIMEN_NODE_HOST=10.0.0.12
+! grep -q '^DASH \|^CTL ' "$CALLS" && ok "别的节点没有碰集群" || bad "不是种子节点却动了"
+base_env
+out=$(pw dashboard "$NEWPW" DASHBOARD_PASSWORD=Wrong_Old_1234 2>&1); rc=$?
+[ "$rc" = 0 ] && printf '%s' "$out" | grep -q "旧密码登录不上" && printf '%s' "$out" | grep -q "已重设，并用新密码登录验证过" && [ "$(dpw)" = "$NEWPW" ] && ok "旧密码不对（在 Dashboard 里改过）：改用 emqx ctl 重设并验证" || bad "旧密码不对时没有重设（${rc}）：${out}"
+if grep -qF -e "$NEWPW" -e Wrong_Old_1234 "$CALLS"; then bad "重设时密码上了命令行"; else ok "重设时密码经环境变量进容器，不在命令行上"; fi
+base_env
+expect "旧密码不对、重设也失败" 1 "重设 Dashboard 密码失败：Error: username_not_found。密码没有变" pw dashboard "$NEWPW" DASHBOARD_PASSWORD=Wrong_Old_1234 FAKE_CTL_FAIL=1
+[ "$(dpw)" = Dash_12345678 ] && ok "失败之后密码还是原来的" || bad "失败之后密码变了"
+base_env
+expect "EMQX 拒绝修改" 1 "修改 Dashboard 密码失败（HTTP 400）" pw dashboard "$NEWPW" FAKE_CHPWD_CODE=400
+[ "$(dpw)" = Dash_12345678 ] && ok "拒绝之后密码还是原来的" || bad "拒绝之后密码变了"
+base_env
+out=$(pw dashboard "$NEWPW" FAKE_CHPWD_BROKEN=1 2>&1); rc=$?
+[ "$rc" = 1 ] && printf '%s' "$out" | grep -q "已经改回原来的密码。没有改成" && [ "$(dpw)" = Dash_12345678 ] && ok "改了却登录不上：改回原来的密码并报失败" || bad "验证失败时没有改回去（${rc}）：${out}"
+no_leak "回滚时密码也不上命令行" "$out"
+base_env
+expect "改了登录不上、改回去也不行：如实说密码不确定" 1 "现在的密码不确定" pw dashboard "$NEWPW" FAKE_CHPWD_BROKEN=1 FAKE_CTL_BROKEN=all
+base_env
+expect "管理接口不通" 1 "连不上管理接口" pw dashboard "$NEWPW" FAKE_CONTAINER=0
+expect "管理接口出错" 1 "管理接口回了 HTTP 500" pw dashboard "$NEWPW" FAKE_LOGIN_CODE=500
+[ "$(dpw)" = Dash_12345678 ] && ! grep -q 'change_pwd\|^CTL ' "$CALLS" && ok "接口不通 / 出错时什么都没动（不会误当成旧密码不对去重设）" || bad "接口出错时还是动了"
+: >"$CALLS"
+expect "新密码太短" 1 "8～64 位" pw dashboard Ab1_x
+expect "新密码只有一种字符" 1 "至少占两种" pw dashboard abcdefghijk
+expect "新密码里有不能用的字符" 1 "有不能用的字符" pw dashboard 'bad pass$123'
+expect "不认识的账号" 1 "不认识的账号" pw cookie
+expect "没给新密码" 1 "缺少新密码" with ACCOUNT=dashboard 'run remote/passwd.sh'
+! grep -q '^DASH \|^CTL ' "$CALLS" && ok "参数不对时没有碰集群" || bad "参数不对时碰了集群"
+base_env
+expect "状态页密码：不碰 EMQX" 0 "让入口平滑 reload" pw stats Stats_New_1
+! grep -q '^DASH \|^CTL \|^docker exec' "$CALLS" && ok "改状态页密码时没有碰 EMQX" || bad "改状态页密码时碰了 EMQX"
+expect "没有入口节点时改状态页密码" 1 "没有入口节点" pw stats Stats_New_1 "QIMEN_NODES=10.0.0.11 22 emqx core"
+expect "单机集群：用带序号的容器" 0 "已修改" pw dashboard "$NEWPW" QIMEN_SUFFIX=-1
+grep -q '^docker exec -i emqx-1 curl' "$CALLS" && ok "容器名带了序号" || bad "单机集群时容器名不对"
+
+# 入口那一步
+base_env; echo "A=1" >"$TMP/base/.env"
+expect "改 Dashboard 密码：入口不用动" 0 "入口不用动" with $(as_lb) ACCOUNT=dashboard 'run remote/passwd-lb.sh'
+! grep -q 'docker kill\|docker compose' "$CALLS" && ok "没有 reload HAProxy" || bad "改 Dashboard 密码时动了 HAProxy"
+expect "改状态页密码：平滑 reload" 0 "状态页换上了新密码" with $(as_lb) ACCOUNT=stats 'run remote/passwd-lb.sh'
+grep -q 'docker kill -s HUP emqx-haproxy' "$CALLS" && ok "给 HAProxy 发了 HUP（已有连接不断开）" || bad "没有 reload HAProxy"
+rm -f "$TMP/base/.env"
+expect "入口还没安装" 1 "还没有安装" with $(as_lb) ACCOUNT=stats 'run remote/passwd-lb.sh'
+
+# 配置文件里的也换了：改完之后引擎带着新密码接着「生成配置」「同步配置」
+base_env; render_env
+run remote/render.sh >/dev/null 2>&1 && run remote/apply.sh >/dev/null 2>&1
+grep -q 'default_password = "Dash_12345678"' "$TMP/base/emqx/emqx.conf" || bad "准备：emqx.conf 里没有初始密码"
+with DASHBOARD_PASSWORD="$NEWPW" 'run remote/render.sh >/dev/null 2>&1 && run remote/apply.sh >/dev/null 2>&1'
+grep -q "default_password = \"$NEWPW\"" "$TMP/base/emqx/emqx.conf" && ok "emqx.conf 里的初始密码跟着换了" || bad "emqx.conf 没有跟着换"
+with $(as_lb) HAPROXY_STATS_PASSWORD=Stats_New_1 'run remote/render.sh >/dev/null 2>&1 && run remote/apply.sh >/dev/null 2>&1'
+grep -q 'Stats_New_1' "$TMP/base/haproxy/haproxy.cfg" && ! grep -q 'Stats_12345678' "$TMP/base/haproxy/haproxy.cfg" && ok "入口的 haproxy.cfg 里状态页密码跟着换了" || bad "haproxy.cfg 没有跟着换"
+
+# 清单
+cmd_line() { awk -v c="$1" -v k="$2" '/^\[\[command\]\]/{f=0} $0 == "id = \"" c "\"" {f=1} f && index($0, k " = ") == 1 {print; exit}' "$PACK/pack.toml"; }
+cmd_line passwd steps | grep -q '"inventory", "passwd", "hw", .*"render", "localize", "apply", "passwd-lb"\]' && ok "清单：先改集群里的，再生成并同步配置，最后换入口" || bad "passwd 命令的步骤顺序不对：$(cmd_line passwd steps)"
+cmd_line passwd after | grep -q '"passwd"' && cmd_line passwd danger | grep -q true && ok "清单：集群里改成了就保存新密码；是危险命令" || bad "passwd 命令没有 after / danger"
+for kv in 'dashboard = "DASHBOARD_PASSWORD"' 'stats = "HAPROXY_STATS_PASSWORD"'; do
+  grep -qx "$kv" "$PACK/pack.toml" && ok "清单：${kv%% *} 存到 ${kv##* }" || bad "清单里没有 ${kv}"
+done
+cmd_line passwd options | grep -qi 'cookie\|api' && bad "Cookie / API Key 不该在这里改" || ok "Cookie、API Key 不在可改的账号里"
+cmd_line mqtt-users steps | grep -q '\["inventory", "setup-auth"\]' && ok "清单：有「同步 MQTT 账号」，把参数里的账号写进运行中的集群" || bad "没有同步 MQTT 账号的命令"
+cmd_line reconfigure steps | grep -q 'setup-auth' && bad "「更新配置」不该去碰运行中的账号" || ok "「更新配置」不碰账号（集群没起来时也能用）"
+base_env; run remote/setup-auth.sh >/dev/null 2>&1; : >"$CALLS"
+expect "同步 MQTT 账号：改了密码的更新、新加的新建" 0 "MQTT 账号 device 已就绪" with 'MQTT_USERS=app:Changed_Pass_9 device:Dev_Pass_123' 'run remote/setup-auth.sh'
+grep -q Changed_Pass_9 "$STATE/user-app" && grep -q Dev_Pass_123 "$STATE/user-device" && [ -f "$STATE/user-backend" ] && ok "运行中的集群里：app 换了密码、device 新建、参数里删掉的 backend 还在（不删）" || bad "MQTT 账号没有同步对"
+
+echo "== MQTT 连接账号：安装时建好；「修改账号密码」默认改的就是它 =="
+MQ_OLD=Mq_Old_112233; MQ_NEW=Mq_New_445566
+mq_env() { base_env; export MQTT_USER=app MQTT_PASSWORD=$MQ_OLD MQTT_USERS="backend:Bk_Pass_123:super"; touch "$STATE/authn"; printf '{"user_id":"app","password":"%s","is_superuser":false}' "$MQ_OLD" >"$STATE/user-app"; : >"$CALLS"; }
+upw() { sed -n 's/.*"password":"\([^"]*\)".*/\1/p' "$STATE/user-$1" 2>/dev/null; }
+base_env; export MQTT_USER=app MQTT_PASSWORD=$MQ_OLD MQTT_USERS="backend:Bk_Pass_123:super"
+expect "安装时建好连接账号" 0 "MQTT 连接账号 app 已就绪" run remote/setup-auth.sh
+[ "$(upw app)" = "$MQ_OLD" ] && [ "$(upw backend)" = Bk_Pass_123 ] && ok "连接账号和更多账号都建了，密码各是各的" || bad "账号没建对"
+grep -q '"is_superuser":false' "$STATE/user-app" && ok "连接账号不是超级用户" || bad "连接账号成了超级用户"
+expect "更多账号里也写了连接账号：按那里的来，并提醒" 0 "这次按那里的密码来" with 'MQTT_USERS=app:From_List_999' 'run remote/setup-auth.sh'
+[ "$(upw app)" = From_List_999 ] && ok "没有悄悄换成另一个密码" || bad "同名时密码不对：$(upw app)"
+ONE="QIMEN_NODES=10.0.0.11 22 emqx -"
+expect "检查参数时也提醒同名" 0 "「更多 MQTT 账号」里也写了连接账号 app" with "$ONE" VIP= 'MQTT_USERS=app:From_List_999' 'run remote/check-inventory.sh'
+expect "连接密码太短" 1 "至少 6 位" with "$ONE" VIP= MQTT_PASSWORD=abc 'run remote/check-inventory.sh'
+mq_env
+out=$(pw mqtt "$MQ_NEW" 2>&1); rc=$?
+[ "$rc" = 0 ] && printf '%s' "$out" | grep -q "MQTT 连接账号 app 的密码已修改，并用新密码连接验证过" && ok "改连接账号的密码" || bad "改连接账号密码失败（${rc}）：${out}"
+[ "$(upw app)" = "$MQ_NEW" ] && ok "集群里换成了新密码" || bad "集群里的密码不对：$(upw app)"
+grep -q '^MQTT 10.0.0.11:1883 ' "$CALLS" && ok "改完真的用新密码连了一次 MQTT" || bad "没有用新密码试连"
+[ "$(upw backend)" = "" ] || [ "$(upw backend)" = Bk_Pass_123 ] && ok "别的账号没动" || bad "动了别的账号"
+if printf '%s' "$out" | grep -qF -e "$MQ_NEW" -e "$MQ_OLD" || grep -v '^API ' "$CALLS" | grep -qF -e "$MQ_NEW" -e "$MQ_OLD"; then bad "新旧密码出现在输出或命令行上"; else ok "新旧密码都不在输出里，也不在任何命令行上"; fi
+! grep -q '^DASH \|^CTL ' "$CALLS" && ok "没有碰 Dashboard 的账号" || bad "改 MQTT 账号却动了 Dashboard"
+mq_env; printf '{"user_id":"app","password":"%s","is_superuser":true}' "$MQ_OLD" >"$STATE/user-app"
+pw mqtt "$MQ_NEW" >/dev/null 2>&1; grep -q '"is_superuser":true' "$STATE/user-app" && ok "原来是超级用户的，改完还是" || bad "改密码把超级用户弄丢了"
+mq_env
+expect "别的节点跳过" 0 "不是种子节点" pw mqtt "$MQ_NEW" QIMEN_NODE_HOST=10.0.0.12
+[ "$(upw app)" = "$MQ_OLD" ] && ok "别的节点没有改" || bad "不是种子节点却改了"
+mq_env; rm -f "$STATE/user-app"
+expect "账号还不存在（改过账号名）：新建" 0 "原来还不存在，已经新建" pw mqtt "$MQ_NEW"
+[ "$(upw app)" = "$MQ_NEW" ] && ok "新账号的密码是新的" || bad "新账号没建对"
+mq_env
+expect "新密码连不上：改回原来的" 1 "已经改回原来的密码" pw mqtt "$MQ_NEW" FAKE_MQTT_REJECT=1
+[ "$(upw app)" = "$MQ_OLD" ] && ok "确实改回去了" || bad "没有改回去：$(upw app)"
+mq_env; rm -f "$STATE/user-app"
+expect "新建的账号连不上：删掉刚建的" 1 "已经把刚建的账号删掉" pw mqtt "$MQ_NEW" FAKE_MQTT_REJECT=1
+[ ! -e "$STATE/user-app" ] && ok "没有留下半个账号" || bad "失败了账号还在"
+mq_env
+expect "MQTT 端口连不上：密码已改，如实提醒没法试连" 0 "没法用新密码试连一次" pw mqtt "$MQ_NEW" FAKE_MQTT_DOWN=10.0.0.11
+mq_env
+expect "EMQX 不让改：密码没有变" 1 "密码没有变" pw mqtt "$MQ_NEW" FAKE_PUT_FAIL=1
+[ "$(upw app)" = "$MQ_OLD" ] && ok "原密码还在" || bad "失败了密码却变了"
+mq_env
+expect "更多账号里有同名的：先让用户去掉" 1 "先在「编辑部署」里把它从「更多 MQTT 账号」里去掉" pw mqtt "$MQ_NEW" 'MQTT_USERS=app:From_List_999'
+[ "$(upw app)" = "$MQ_OLD" ] && ok "没有改" || bad "不该改的改了"
+mq_env
+expect "开着匿名接入：没有密码可改" 1 "允许匿名接入" pw mqtt "$MQ_NEW" ALLOW_ANONYMOUS=true
+mq_env; rm -f "$STATE/authn"
+expect "还没装好（认证没启用）：说清先安装" 1 "先点「安装」" pw mqtt "$MQ_NEW"
+mq_env
+expect "新密码太短" 1 "至少 6 位" pw mqtt abc
+expect "新密码里有引号" 1 "不能用的字符" pw mqtt 'a"b12345'
+mq_env
+expect "关了节点直连：经入口试连" 0 "并用新密码连接验证过" pw mqtt "$MQ_NEW" DIRECT_LISTENER=false
+grep -q '^MQTT 10.0.0.100:1883 \|^MQTT 10.0.0.21:1883 ' "$CALLS" && ok "试连走的是入口" || bad "没有经入口：$(grep '^MQTT' "$CALLS")"
+T2="$PACK/pack.toml"
+awk '/^\[\[command\]\]/{c=0} /^id = "passwd"$/{c=1} c && /^options = /{print; exit}' "$T2" | grep -q '^options = \["mqtt", "dashboard", "stats"\]' && awk '/^\[\[command\]\]/{c=0} /^id = "passwd"$/{c=1} c && /^key = "ACCOUNT"/{k=1} c && k && /^default = /{print; exit}' "$T2" | grep -q '"mqtt"' && ok "「修改账号密码」第一个、默认的就是 MQTT 连接账号" || bad "默认改的不是连接账号"
+grep -q '^mqtt = "MQTT_PASSWORD"$' "$T2" && ok "改成了之后存到「MQTT 连接密码」" || bad "saves.to 里没有 mqtt"
+[ "$(grep -c '^password = "MQTT_PASSWORD"$' "$T2")" = 6 ] && ! grep -q '^password = "MQTT_USERS"$' "$T2" && ok "连接信息里 MQTT 的账号密码指到连接账号" || bad "连接信息里 MQTT 的密码没有指到连接账号"
 
 echo
 if [ "$failn" -eq 0 ]; then

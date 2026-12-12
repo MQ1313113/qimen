@@ -48,6 +48,17 @@ tls_node() {
 }
 done
 
+# 内存上限（MB）：0 / 留空 = 不限制，生成的东西和没有这个参数时一模一样。
+# 大于 0：调优按 min(本机内存, 上限) 算；ClickHouse 自己的总内存上限写成绝对值（上限的 80%）；容器写硬上限（mem_limit）。
+: "${MEM_LIMIT_MB:=0}"
+case "$MEM_LIMIT_MB" in *[!0-9]*) die "「内存上限」要填数字（MB），0 = 不限制" ;; esac
+MEM_LIMIT_MB=$((10#$MEM_LIMIT_MB))
+if [ "$MEM_LIMIT_MB" -gt 0 ] && [ "$MEM_LIMIT_MB" -lt 1024 ]; then die "ClickHouse 的「内存上限」至少要 1024（MB）：再小它连启动和后台合并都不够用。0 = 不限制"; fi
+mem_limited() { [ "$MEM_LIMIT_MB" -gt 0 ]; }
+# 辅助容器的固定上限（只在设了内存上限时写）
+KEEPER_MEM_LIMIT_MB=1024
+HAPROXY_MEM_LIMIT_MB=512
+
 # ---------- 节点清单（与原来 cluster.conf 的 NODES 同一格式） ----------
 N_HOST=(); N_PORT=(); N_ROLES=(); N_SHARD=(); N_REPLICA=(); N_KID=()
 NODE_COUNT=0
@@ -170,6 +181,15 @@ tune_ch() {
   T_MAX_MEMORY_USAGE=$((mem_b * 40 / 100))
   T_EXTERNAL_SPILL=$((mem_b * 20 / 100))
   T_MAX_THREADS=$(max $((cores / 2)) 4)
+
+  # 设了内存上限：缓存不再有「至少 512MiB」的下限（上限小的时候光缓存就能把容器撑爆），
+  # 服务器总内存上限写成绝对值 = 上限的 80%，剩下 20% 留给没被统计到的内存（线程栈、分配器的碎片、页缓存里算在容器头上的那部分）
+  T_SERVER_MAX=""
+  if mem_limited; then
+    T_MARK_CACHE=$(clamp $((mem_b * 8 / 100)) $((64 * 1024 * 1024)) $((10 * gib)))
+    T_UNCOMPRESSED_CACHE=$(clamp $((mem_b / 8)) $((64 * 1024 * 1024)) $((2 * gib)))
+    T_SERVER_MAX=$((mem_b * 80 / 100))
+  fi
 }
 
 # ---------- ClickHouse ----------
@@ -275,6 +295,12 @@ EOF
 <!-- 由 deploy.sh 按本机 ${cores} 核 / ${mem_mb} MB 内存计算生成 -->
 <clickhouse>
     <max_server_memory_usage_to_ram_ratio>$T_MEM_RATIO</max_server_memory_usage_to_ram_ratio>
+EOF
+  if [ -n "$T_SERVER_MAX" ]; then
+    echo "    <!-- 内存上限 ${MEM_LIMIT_MB} MB：两项同时写时 ClickHouse 取小的那个 -->" >>"$cd/performance.xml"
+    echo "    <max_server_memory_usage>$T_SERVER_MAX</max_server_memory_usage>" >>"$cd/performance.xml"
+  fi
+  cat >>"$cd/performance.xml" <<EOF
     <max_concurrent_queries>$T_MAX_CONCURRENT_QUERIES</max_concurrent_queries>
     <mark_cache_size>$T_MARK_CACHE</mark_cache_size>
     <uncompressed_cache_size>$T_UNCOMPRESSED_CACHE</uncompressed_cache_size>
@@ -692,8 +718,9 @@ EOF
       - ${KEEPER_DIR}/data:/var/lib/clickhouse-keeper
       - ${KEEPER_DIR}/logs:/var/log/clickhouse-keeper
     stop_grace_period: 30s
-
 EOF
+      if mem_limited; then echo "    mem_limit: ${KEEPER_MEM_LIMIT_MB}m"; fi
+      echo
     fi
     if has_role ch; then
       cat <<'EOF'
@@ -721,8 +748,9 @@ EOF
       timeout: 5s
       retries: 6
       start_period: 120s
-
 EOF
+      if mem_limited; then echo "    mem_limit: ${MEM_LIMIT_MB}m"; fi
+      echo
     fi
     if has_role proxy; then
       cat <<'EOF'
@@ -733,8 +761,9 @@ EOF
     user: root
     volumes:
       - ./haproxy/haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
-
 EOF
+      if mem_limited; then echo "    mem_limit: ${HAPROXY_MEM_LIMIT_MB}m"; fi
+      echo
     fi
   } >"$out/docker-compose.yml"
 }
@@ -766,6 +795,13 @@ if [ "${QIMEN_LAYOUT:-}" = local ]; then
   fi
 fi
 
+# 内存上限：先照旧算（本机内存、单机集群按节点数平分），再和上限取小
+mem_note=""
+if mem_limited; then
+  if [ "$mem" -gt "$MEM_LIMIT_MB" ]; then mem=$MEM_LIMIT_MB; fi
+  mem_note="；内存上限 ${MEM_LIMIT_MB} MB：ClickHouse 按 ${mem} MB 调优，容器超过上限会被系统杀掉重启"
+fi
+
 has_role ch && render_clickhouse "$OUT" "$cores" "$mem"
 has_role keeper && render_keeper "$OUT"
 if has_role proxy; then
@@ -774,4 +810,4 @@ if has_role proxy; then
 fi
 render_compose "$OUT"
 echo "$cores $mem" >"$OUT/.hardware"
-log "已生成 $(find "$OUT" -type f | wc -l | tr -d ' ') 个文件（${cores} 核 / $((mem / 1024)) GB 内存），暂存在 $OUT"
+log "已生成 $(find "$OUT" -type f | wc -l | tr -d ' ') 个文件（${cores} 核 / $((mem / 1024)) GB 内存），暂存在 ${OUT}${mem_note}"

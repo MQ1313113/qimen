@@ -65,6 +65,16 @@ export function errorMessage(e: unknown): string {
   return String(e);
 }
 
+/**
+ * 这个错误是不是「和数据库服务器的连接断了」：后端把传输层的错误（被对方中断、连接已断开…）
+ * 都归在 ssh 这个 code 下；会话已经不在了是 not_found
+ */
+export function isConnectionLost(e: unknown): boolean {
+  if (!e || typeof e !== "object") return false;
+  const { code, message } = e as Partial<AppError>;
+  return code === "ssh" || (code === "not_found" && String(message ?? "").includes("尚未建立"));
+}
+
 export const api = {
   listTree: () => invoke<Tree>("list_tree"),
   createGroup: (name: string, parentId: string | null) => invoke<Group>("create_group", { name, parentId }),
@@ -478,8 +488,9 @@ export const redisApi = {
   keyDelete: (connId: string, key: string) => invoke<number>("redis_key_delete", { connId, key }),
   keyRename: (connId: string, key: string, newKey: string) => invoke<void>("redis_key_rename", { connId, key, newKey }),
   keyExpire: (connId: string, key: string, ttl: number | null) => invoke<void>("redis_key_expire", { connId, key, ttl }),
-  stringSet: (connId: string, key: string, value: string, ttl: number | null) =>
-    invoke<void>("redis_string_set", { connId, key, value, ttl }),
+  /** keepTtl：过期时间原样留着（只改了值）；否则按 ttl 重设（null = 永久） */
+  stringSet: (connId: string, key: string, value: string, ttl: number | null, keepTtl = false) =>
+    invoke<void>("redis_string_set", { connId, key, value, ttl, keepTtl }),
   hashSet: (connId: string, key: string, field: string, value: string) =>
     invoke<void>("redis_hash_set", { connId, key, field, value }),
   hashDel: (connId: string, key: string, field: string) => invoke<void>("redis_hash_del", { connId, key, field }),
@@ -566,6 +577,8 @@ export interface DbResultSet {
   affected: number | null;
   elapsedMs: number;
   error: string | null;
+  /** 出错的原因是和服务器的连接断了 */
+  lost?: boolean;
 }
 
 export interface DbTablePage {
@@ -673,6 +686,85 @@ export interface DbExportSummary {
   note: string | null;
 }
 
+/** 转储 SQL 文件的选项 */
+export interface DbDumpOptions {
+  /** all 结构和数据 / structure 仅结构 / data 仅数据 */
+  content: "all" | "structure" | "data";
+  /** 只转储这几张表 / 视图；不给 = 整个库（连同视图、存储过程、函数、触发器） */
+  tables?: string[] | null;
+  /** 建之前先写 DROP … IF EXISTS（默认 true） */
+  dropFirst?: boolean;
+  /** MySQL：去掉定义里的 DEFINER（默认 true） */
+  stripDefiner?: boolean;
+}
+
+export interface DbDumpSummary {
+  path: string;
+  tables: number;
+  views: number;
+  /** 存储过程、函数、触发器、事件、序列、类型这些别的对象 */
+  routines: number;
+  rows: number;
+  bytes: number;
+  elapsedMs: number;
+  /** 要让用户知道的事：哪些东西没有导出、为什么 */
+  notes: string[];
+}
+
+export interface DbRunFileSummary {
+  path: string;
+  /** 执行成功的语句数 */
+  statements: number;
+  failed: number;
+  affected: number;
+  bytes: number;
+  elapsedMs: number;
+  /** 文件按什么编码读的 */
+  encoding: string;
+  /** 前若干条错误（最多 50 条，failed 是总数） */
+  errors: { line: number; statement: string; message: string }[];
+  /** 出错之后停下了，后面的语句没有执行 */
+  stopped: boolean;
+  cancelled: boolean;
+  /** 结束时文件里开的事务还没提交：已经回滚，那个事务里的语句没有生效 */
+  rolledBack: boolean;
+  notes: string[];
+}
+
+/** 转储 / 运行 SQL 文件的进度（事件 `db://transfer`） */
+export interface DbJobProgress {
+  jobId: string;
+  /** 转储：已经写出的行数；运行文件：已经执行成功的语句数 */
+  rows: number;
+  /** 转储：做完了几张表；运行文件：读到了文件的第几个字节 */
+  done?: number;
+  total?: number;
+  /** 转储：正在处理的表 */
+  label?: string | null;
+}
+
+export type DbNamespaceKind = "database" | "schema";
+
+/** 「新建数据库」对话框要用的东西 */
+export interface DbDatabaseOptions {
+  /** 这个连接上能建什么（第一个是对象树上显示的那一层）；空 = 不能建（SQLite） */
+  kinds: DbNamespaceKind[];
+  charsets: { name: string; description: string; defaultCollation: string }[];
+  collations: { name: string; charset: string }[];
+  defaultCharset: string | null;
+  defaultCollation: string | null;
+}
+
+export interface DbDatabaseDef {
+  name: string;
+  kind?: DbNamespaceKind | null;
+  charset?: string | null;
+  collation?: string | null;
+}
+
+/** 对一张表 / 视图做什么 */
+export type DbTableOp = { type: "drop" } | { type: "truncate" } | { type: "rename"; to: string };
+
 export interface DbCsvPreview {
   delimiter: string;
   encoding: string;
@@ -698,8 +790,11 @@ export const dbApi = {
   columns: (connId: string, schema: string, table: string) => invoke<DbColumnInfo[]>("db_columns", { connId, schema, table }),
   indexes: (connId: string, schema: string, table: string) => invoke<DbIndex[]>("db_indexes", { connId, schema, table }),
   ddl: (connId: string, schema: string, table: string) => invoke<string>("db_ddl", { connId, schema, table }),
-  query: (connId: string, sql: string, limit: number | null = null, confirmed = false) =>
-    invoke<DbResultSet[]>("db_query", { connId, sql, limit, confirmed }),
+  /** schema：这个查询页选的库 / 模式，语句就在它里面执行；不给 = 会话的当前库 */
+  query: (connId: string, sql: string, limit: number | null = null, confirmed = false, schema: string | null = null) =>
+    invoke<DbResultSet[]>("db_query", { connId, sql, schema, limit, confirmed }),
+  /** 保活 / 探测：最轻的一次请求。失败且 isConnectionLost = 连接已经断了 */
+  ping: (connId: string) => invoke<void>("db_ping", { connId }),
   tableRows: (
     connId: string,
     schema: string,
@@ -736,6 +831,20 @@ export const dbApi = {
   importCsv: (jobId: string, connId: string, schema: string, table: string, path: string, options: DbImportOptions, confirmed = false) =>
     invoke<{ rows: number; elapsedMs: number }>("db_import_csv", { jobId, connId, schema, table, path, options, confirmed }),
   transferCancel: (jobId: string) => invoke<boolean>("db_transfer_cancel", { jobId }),
+  /** 转储 SQL 文件：整个库，或 options.tables 点名的几张表；进度经事件 `db://transfer` 推送 */
+  dump: (jobId: string, connId: string, schema: string, path: string, options: DbDumpOptions) => invoke<DbDumpSummary>("db_dump", { jobId, connId, schema, path, options }),
+  /** 运行 SQL 文件。语句出错不抛异常：看返回的 errors / stopped */
+  runSqlFile: (jobId: string, connId: string, path: string, options: { schema?: string | null; continueOnError?: boolean }, confirmed = false) =>
+    invoke<DbRunFileSummary>("db_run_sql_file", { jobId, connId, path, options, confirmed }),
+  databaseOptions: (connId: string) => invoke<DbDatabaseOptions>("db_database_options", { connId }),
+  /** 只生成 SQL，不执行 */
+  databaseCreatePreview: (connId: string, def: DbDatabaseDef) => invoke<string[]>("db_database_create_preview", { connId, def }),
+  databaseCreate: (connId: string, def: DbDatabaseDef) => invoke<string[]>("db_database_create", { connId, def }),
+  databaseDropPreview: (connId: string, name: string) => invoke<string[]>("db_database_drop_preview", { connId, name }),
+  /** typed：用户照着名字又输了一遍的内容，和 name 不一样后端不删 */
+  databaseDrop: (connId: string, name: string, typed: string) => invoke<string[]>("db_database_drop", { connId, name, typed }),
+  tableOpPreview: (connId: string, schema: string, table: string, op: DbTableOp) => invoke<string[]>("db_table_op_preview", { connId, schema, table, op }),
+  tableOp: (connId: string, schema: string, table: string, op: DbTableOp, confirmed = false) => invoke<string[]>("db_table_op", { connId, schema, table, op, confirmed }),
   cancel: (connId: string) => invoke<boolean>("db_cancel", { connId }),
   history: (connId: string, limit = 100) => invoke<DbHistoryItem[]>("db_history", { connId, limit }),
   historyClear: (connId: string) => invoke<void>("db_history_clear", { connId }),
@@ -750,6 +859,13 @@ export const dbApi = {
 /** file：这台电脑上的一个文件（保存的是路径），执行时由引擎传到服务器上 */
 export type DeployParamKind = "string" | "int" | "bool" | "password" | "enum" | "text" | "file";
 
+/** 部署里这项参数现在算什么值：保存的（作废的旧默认值不算）> 清单里的默认值 > 空。和后端 `resolve_params_without` 是同一套规则 */
+export function deployParamValue(p: DeployParam | undefined, saved: Record<string, string>, key: string): string {
+  const v = saved[key];
+  if (v !== undefined && !(p?.retired ?? []).includes(v)) return v;
+  return p?.default ?? (p?.type === "bool" ? "false" : "");
+}
+
 export interface DeployParam {
   key: string;
   label: string;
@@ -760,6 +876,8 @@ export interface DeployParam {
   min: number | null;
   max: number | null;
   options: string[];
+  /** 每个选项给人看的名字（和 options 一一对应；没写就直接显示选项的值） */
+  optionLabels?: string[];
   group: string | null;
   hint: string | null;
   /** 留空时自动生成一次（如 password:24） */
@@ -768,6 +886,8 @@ export interface DeployParam {
   layouts: string[];
   /** 可选的值到服务器上去问（只有命令自己的参数会有）：界面用 `deployApi.paramOptions` 取 */
   optionsFrom?: string | null;
+  /** 作废的旧默认值：部署里存的正好是其中一个时，当作没填、用现在的默认值 */
+  retired?: string[];
 }
 
 /** 服务器上问来的一个可选值 */
@@ -832,6 +952,8 @@ export interface DeployCommand {
   needs?: string[];
   /** 只在这几种部署方式下有这条命令（不写 = 都有） */
   layouts?: string[];
+  /** 「修改账号密码」这类命令：服务里改成了之后，后端把新密码（命令的参数 `param`）存成部署的密码 `to[<参数 by 的值>]` */
+  saves?: { param: string; by: string; to: Record<string, string>; after?: string | null } | null;
   params: DeployParam[];
 }
 
@@ -876,6 +998,29 @@ export interface DeployPack {
   /** 这个包支持的部署方式；空 = 只有多机集群 */
   layouts: DeployLayout[];
   plans?: DeployPlan[];
+  /** 装好之后别的系统怎么连它（界面汇总成「连接信息」） */
+  endpoints?: DeployEndpoint[];
+}
+
+/** 一个对外的连接点：担任 `on` 里某个角色的节点上的 `port`。地址由界面按部署里的服务器算 */
+export interface DeployEndpoint {
+  label: string;
+  kind: "service" | "console";
+  /** 端口，可写 `${参数名}`；几个端口用逗号隔开 */
+  port: string;
+  scheme?: string | null;
+  path?: string | null;
+  on: string[];
+  layouts: string[];
+  /** 账号，可写 `${参数名}` */
+  user?: string | null;
+  /** 密码是哪个密码类参数 */
+  password?: string | null;
+  /** 存 VIP 的那个参数 */
+  vip?: string | null;
+  when?: string | null;
+  unless?: string | null;
+  note?: string | null;
 }
 
 /** 部署包列表里的一项；清单有问题的包 `pack` 为 null、`error` 是原因 */

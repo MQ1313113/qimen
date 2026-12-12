@@ -1,17 +1,37 @@
 import { ShieldAlert, ShieldQuestion } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { createContext, useContext, useEffect, useRef, useState } from "react";
 
 import { Button, Checkbox, Field, Modal, TextInput } from "../../components/ui";
 import type { Answer, PromptEvent } from "../../lib/ipc";
 import { usePrompts } from "../../stores/prompts";
 
-/** 显示属于某个标签（会话 ID 以 tabId: 开头）的第一个待回答提问。标签不可见时不显示。 */
-export function PromptHost({ sessionPrefix, visible }: { sessionPrefix: string; visible: boolean }) {
+/** 这个提问是谁发起的（不是当前正看着的东西发起的时候要说明，比如后台在执行的部署命令） */
+const PromptOrigin = createContext<string | null>(null);
+
+function OriginLine() {
+  const text = useContext(PromptOrigin);
+  if (!text) return null;
+  return (
+    <div className="mb-2 rounded bg-panel px-2 py-1 text-[11px] leading-relaxed text-muted" data-prompt-origin>
+      {text}
+    </div>
+  );
+}
+
+/**
+ * 显示属于某个标签（会话 ID 以 tabId: 开头）的第一个待回答提问。标签不可见时不显示。
+ * context：对话框顶上多一行说明是谁在问
+ */
+export function PromptHost({ sessionPrefix, visible, context }: { sessionPrefix: string; visible: boolean; context?: string }) {
   const current = usePrompts((s) => s.queue.find((p) => p.sessionId.startsWith(sessionPrefix)));
   const answer = usePrompts((s) => s.answer);
   if (!current || !visible) return null;
   // key 保证切换到下一个提问时表单状态重置
-  return <PromptDialog key={current.id} event={current} onAnswer={(a) => answer(current.id, a)} />;
+  return (
+    <PromptOrigin.Provider value={context ?? null}>
+      <PromptDialog key={current.id} event={current} onAnswer={(a) => answer(current.id, a)} />
+    </PromptOrigin.Provider>
+  );
 }
 
 function PromptDialog({ event, onAnswer }: { event: PromptEvent; onAnswer: (a: Answer) => void }) {
@@ -150,6 +170,7 @@ function HostKeyDialog({
         )
       }
     >
+      <OriginLine />
       <div className="flex gap-3 text-[12px] leading-relaxed">
         {changed ? (
           <ShieldAlert className="mt-0.5 shrink-0 text-danger" size={28} />
@@ -226,6 +247,7 @@ function SecretDialog(props: {
           props.onSubmit(value, remember);
         }}
       >
+        <OriginLine />
         <div className={`mb-3 text-[12px] break-all ${props.error ? "text-danger" : "text-muted"}`}>{props.subtitle}</div>
         <Field label={props.label}>
           <TextInput type="password" autoFocus autoComplete="off" value={value} onChange={(e) => setValue(e.target.value)} />
@@ -266,6 +288,7 @@ function InteractiveDialog({
           onAnswer({ type: "texts", values });
         }}
       >
+        <OriginLine />
         <div className="mb-3 text-[12px] text-muted">
           {p.username}@{p.host}
         </div>

@@ -19,6 +19,16 @@ done
 if [ "$(id -u)" != 0 ] && [ -z "${QIMEN_ALLOW_NONROOT:-}" ]; then die "需要 root 权限"; fi   # QIMEN_ALLOW_NONROOT 只给离线测试用
 case "$DRIVES_PER_NODE" in '' | *[!0-9]*) die "「每台的硬盘数」要填数字" ;; esac
 if [ "$DRIVES_PER_NODE" -lt 1 ] || [ "$DRIVES_PER_NODE" -gt 16 ]; then die "「每台的硬盘数」要在 1～16 之间"; fi
+# 内存上限（MB）：0 / 留空 = 不限制，生成的东西和没有这个参数时一模一样。
+# 大于 0：MinIO 的容器写硬上限（mem_limit），并用 GOMEMLIMIT 告诉它的运行时「到上限的 85% 就抓紧回收内存」，
+# 这样它平时会自己压在上限以内，而不是一路涨到被系统杀掉。入口（HAProxy）固定 512MB。
+: "${MEM_LIMIT_MB:=0}"
+case "$MEM_LIMIT_MB" in *[!0-9]*) die "「内存上限」要填数字（MB），0 = 不限制" ;; esac
+MEM_LIMIT_MB=$((10#$MEM_LIMIT_MB))
+if [ "$MEM_LIMIT_MB" -gt 0 ] && [ "$MEM_LIMIT_MB" -lt 512 ]; then die "MinIO 的「内存上限」至少要 512（MB）：再小它一有并发请求就会被杀。0 = 不限制"; fi
+mem_limited() { [ "$MEM_LIMIT_MB" -gt 0 ]; }
+GO_MEM_MB=$((MEM_LIMIT_MB * 85 / 100))
+HAPROXY_MEM_LIMIT_MB=512
 
 # ---- 节点清单（每行「地址 SSH端口 角色」）----
 N_HOST=(); N_ROLES=(); NODE_COUNT=0
@@ -85,13 +95,14 @@ EOF
   cat <<EOF
     stop_grace_period: 1m
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "-m", "3", "-o", "/dev/null", "http://127.0.0.1:$API_PORT/minio/health/live"]
+      test: ["CMD-SHELL", "curl -fsS -m 3 -o /dev/null http://127.0.0.1:$API_PORT/minio/health/live 2>/dev/null || bash -c 'exec 3<>/dev/tcp/127.0.0.1/$API_PORT'"]
       interval: 10s
       timeout: 5s
       retries: 6
       start_period: 60s
-
 EOF
+  if mem_limited; then echo "    mem_limit: ${MEM_LIMIT_MB}m"; fi
+  echo
 }
 
 haproxy_service() {
@@ -108,8 +119,9 @@ haproxy_service() {
       interval: 30s
       timeout: 5s
       retries: 3
-
 EOF
+  if mem_limited; then echo "    mem_limit: ${HAPROXY_MEM_LIMIT_MB}m"; fi
+  echo
 }
 
 # 入口：S3 和管理界面各一个端口，原样转发（不拆 HTTP：大文件上传、签名都不受影响），只分给健康检查通过的节点
@@ -207,6 +219,7 @@ MINIO_ROOT_USER=$ROOT_USER
 MINIO_ROOT_PASSWORD=$ROOT_PASSWORD
 TZ=$TZ_NAME
 EOF
+    if mem_limited; then echo "GOMEMLIMIT=${GO_MEM_MB}MiB" >>"$OUT/minio/minio.env"; fi
   )
   endpoints >"$OUT/minio/endpoints.txt"
 fi
@@ -216,6 +229,7 @@ if my_role proxy; then
 fi
 
 n=$(endpoints | wc -l | tr -d ' ')
+if mem_limited && my_role minio; then log "内存上限 ${MEM_LIMIT_MB} MB：容器超过它会被系统杀掉重启；MinIO 到 ${GO_MEM_MB} MB 就开始抓紧回收内存"; fi
 if my_role minio; then
   if [ "$(count_role minio)" -le 1 ]; then
     log "已生成配置（单机，${n} 块盘），暂存在 ${OUT}"

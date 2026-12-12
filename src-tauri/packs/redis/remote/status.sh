@@ -309,6 +309,20 @@ cluster_status() {
   done
 }
 
+# 本机各实例容器现在用了多少内存 / 容器的上限是多少。查不出来就不显示，不影响状态
+container_mem() {
+  local lp names="" out
+  for lp in $(host_ports "$QIMEN_NODE_HOST"); do names="$names $(cname "$lp")"; done
+  [ -n "$names" ] || return 0
+  # shellcheck disable=SC2086
+  out=$(docker stats --no-stream --format '{{.Name}}\t{{.MemUsage}}\t{{.MemPerc}}' $names 2>/dev/null) || return 0
+  [ -n "$out" ] || return 0
+  echo
+  echo "  这台主机（${QIMEN_NODE_HOST}）上各实例容器的内存（已用 / 容器上限）："
+  printf '%s\n' "$out" | awk -F '\t' '{ printf "    %-24s %s（%s）\n", $1, $2, $3 }' || true
+  return 0
+}
+
 require_topology
 if [ "$SA" = 1 ]; then
   h=${T_HOST[0]}; p=${T_PORT[0]}
@@ -320,6 +334,8 @@ if [ "$SA" = 1 ]; then
     if [ -n "$v" ]; then printf '  %-28s %s\n' "$k" "$v"; fi
   done
   printf '%s\n' "$out" | grep '^db[0-9]*:' | sed 's/^/  /' || true
+  container_mem
   exit 0
 fi
 cluster_status
+container_mem

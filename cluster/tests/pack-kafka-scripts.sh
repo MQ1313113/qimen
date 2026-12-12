@@ -36,10 +36,42 @@ echo "docker $*" >>"$CALLS"
 case "$1" in
   inspect) [ "${FAKE_CONTAINER:-1}" = 1 ] || exit 1; echo "${FAKE_HEALTH:-healthy}"; exit 0 ;;
   exec) ;;
+  ps) case " $* " in *" -a "*) exit 0 ;; esac; for n in ${FAKE_PS:-}; do echo "$n"; done; exit 0 ;;
+  stats)
+    [ -z "${FAKE_STATS_FAIL:-}" ] || { echo "Cannot connect to the Docker daemon" >&2; exit 1; }
+    for n in "$@"; do case "$n" in kafka*) echo "    ${n}：812MiB / 2GiB（39.65%）" ;; esac; done; exit 0 ;;
+  compose)
+    [ -z "${FAKE_COMPOSE_FAIL:-}" ] || exit 1
+    # 重建管理界面：它从这一刻的 docker-compose.yml 里拿登录密码（和真的一样，不重建就还是旧的）
+    case "$*" in *"--force-recreate kafka-ui"*) sed -n 's/^ *SPRING_SECURITY_USER_PASSWORD: "\(.*\)"$/\1/p' docker-compose.yml >"$STATE/ui-pass" ;; esac
+    exit 0 ;;
   *) exit 0 ;;
 esac
 cmd="${@: -1}"   # docker exec kafka bash -c "<命令>"
+# 带状态的账号：$STATE/scram-<账号> 里是它现在的密码。新密码只从标准输入进来（和真的一样），命令行上没有
+user_of() { printf '%s' "$cmd" | sed -n 's/.*--entity-name \([A-Za-z0-9_.-]*\).*/\1/p'; }
 case "$cmd" in
+  *kafka-configs.sh*--describe*)
+    [ -z "${FAKE_ADMIN_BAD:-}" ] || { echo "org.apache.kafka.common.errors.SaslAuthenticationException: Authentication failed during authentication due to invalid credentials with SASL mechanism SCRAM-SHA-512" >&2; exit 1; }
+    u=$(user_of); [ ! -f "$STATE/scram-$u" ] || echo "SCRAM credential configs for user-principal '$u' are SCRAM-SHA-512=iterations=4096"
+    exit 0 ;;
+  *kafka-configs.sh*--add-config-file*)
+    line=$(cat)
+    n=$(cat "$STATE/alter-count" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" >"$STATE/alter-count"
+    [ -z "${FAKE_ADMIN_BAD:-}" ] || { echo "SaslAuthenticationException: Authentication failed" >&2; exit 1; }
+    [ "${FAKE_ALTER_FAIL_NTH:-0}" != "$n" ] || { echo "org.apache.kafka.common.errors.TimeoutException: Timed out waiting for a node assignment" >&2; exit 1; }
+    case "$line" in SCRAM-SHA-512=password=?*) ;; *) echo "Invalid credential property" >&2; exit 1 ;; esac
+    u=$(user_of); printf '%s' "${line#SCRAM-SHA-512=password=}" >"$STATE/scram-$u"
+    echo "Completed updating config for user $u."; exit 0 ;;
+  *kafka-configs.sh*--delete-config*)
+    [ -z "${FAKE_DELETE_FAIL:-}" ] || exit 1
+    rm -f "$STATE/scram-$(user_of)"; exit 0 ;;
+  *kafka-topics.sh*--list*)
+    line=$(cat)
+    [ -z "${FAKE_LOGIN_FAIL:-}" ] || exit 1
+    u=$(printf '%s' "$line" | sed -n 's/.*username="\([^"]*\)".*/\1/p'); p=$(printf '%s' "$line" | sed -n 's/.*password="\([^"]*\)".*/\1/p')
+    [ -f "$STATE/scram-$u" ] && [ "$(cat "$STATE/scram-$u")" = "$p" ] || exit 1
+    exit 0 ;;
   *kafka-topics.sh*--under-replicated-partitions*)
     [ -z "${FAKE_URP_FAIL:-}" ] || exit 1
     i=0; while [ $i -lt "${FAKE_URP:-0}" ]; do echo "	Topic: t	Partition: $i	Leader: 101	Replicas: 101,102	Isr: 101"; i=$((i + 1)); done ;;
@@ -68,6 +100,14 @@ EOS
 cat >"$BIN/curl" <<'EOS'
 #!/bin/bash
 echo "curl $*" >>"$CALLS"
+case " $* " in *" -K - "*)
+  # 登录管理界面：账号密码从标准输入来。界面的密码是它上次重建时从配置里拿的那个
+  cfg=$(cat)
+  [ -z "${FAKE_UI_DOWN:-}" ] && [ -f "$STATE/ui-pass" ] || exit 7
+  p=$(printf '%s\n' "$cfg" | sed -n 's/^data-urlencode = "password=\(.*\)"$/\1/p')
+  if [ "$p" = "$(cat "$STATE/ui-pass")" ]; then printf 'HTTP/1.1 302 Found\r\nLocation: /\r\n\r\n'; else printf 'HTTP/1.1 302 Found\r\nLocation: /login?error\r\n\r\n'; fi
+  exit 0 ;;
+esac
 out=""; while [ $# -gt 0 ]; do [ "$1" = -o ] && out=$2; shift; done
 [ -z "${FAKE_CURL_FAIL:-}" ] || { echo partial >"$out"; exit 22; }
 echo "jar-bytes" >"$out"
@@ -104,6 +144,8 @@ base_env() {
   export QIMEN_NODES="$SPLIT" QIMEN_NODE_HOST=10.0.0.21 QIMEN_NODE_ROLES=broker
   unset FAKE_CONTAINER FAKE_HEALTH FAKE_URP FAKE_URP_FAIL FAKE_QUORUM_FAIL FAKE_QUORUM_SHORT FAKE_LAG FAKE_LEADER FAKE_LEADER_FAIL \
     FAKE_API_FAIL FAKE_REGISTERED FAKE_ACL_RC FAKE_CONSUMED FAKE_CURL_FAIL IMAGE SMOKE_KEEP \
+    FAKE_PS FAKE_STATS_FAIL FAKE_COMPOSE_FAIL FAKE_ADMIN_BAD FAKE_ALTER_FAIL_NTH FAKE_DELETE_FAIL FAKE_LOGIN_FAIL FAKE_UI_DOWN \
+    ACCOUNT NEW_PASSWORD MEM_LIMIT_MB BROKER_HEAP_MB CONTROLLER_HEAP_MB QIMEN_LAYOUT \
     TLS_CERT TLS_KEY TLS_CA TLS_VERIFY_HOSTNAME
   rm -rf "$TMP/base"; mkdir -p "$TMP/base"; rm -f "$STATE"/*; : >"$CALLS"
 }
@@ -298,6 +340,146 @@ echo "x: 1" >"$TMP/base/.incoming/docker-compose.yml"; echo "A=1" >"$TMP/base/.i
 expect "这次的配置带证书" 0 "配置已同步" run remote/apply.sh
 [ "$(cat "$TMP/base/kafka/tls/node.key")" = NEWKEY ] && [ "$(stat -f %Lp "$TMP/base/kafka/tls/node.key" 2>/dev/null || stat -c %a "$TMP/base/kafka/tls/node.key")" = 600 ] && ok "证书放进部署目录，别人读不了" || bad "证书没有放好或者权限不对"
 [ "$(cat "$TMP/base/public/ca.crt")" = NEWCA ] && [ "$(stat -f %Lp "$TMP/base/public/ca.crt" 2>/dev/null || stat -c %a "$TMP/base/public/ca.crt")" = 644 ] && ok "公开的 CA 谁都能读（管理界面要用）" || bad "公开的 CA 不对"
+
+echo "== 内存上限 =="
+# 真的跑一遍生成配置（不带监控，省得准备 jar）
+render_env() {
+  export CLUSTER_NAME=kafka_prod TZ_NAME=Asia/Shanghai MEM_SHARE=100 KAFKA_IMAGE=apache/kafka:4.1.0 KAFKA_UI_IMAGE=kafbat/kafka-ui:v1.3.0 \
+    KAFKA_EXPORTER_IMAGE=danielqsj/kafka-exporter:v1.9.0 UI_USER=uiadmin LOG_RETENTION_HOURS=168 LOG_RETENTION_BYTES=-1 MESSAGE_MAX_BYTES=10485760 \
+    AUTO_CREATE_TOPICS=false METRICS_ENABLE=false QIMEN_ALLOW_NONROOT=1 QIMEN_ASSUME_CPU=8 QIMEN_ASSUME_MEM_MB=65536 \
+    QIMEN_NODES="$COMBINED3" QIMEN_NODE_HOST=10.0.0.13 QIMEN_NODE_ROLES=controller,broker,ui
+}
+COMBINED3="10.0.0.11 22 controller,broker 1 az1
+10.0.0.12 22 controller,broker 2 az2
+10.0.0.13 22 controller,broker,ui 3 az3"
+Y="$TMP/base/.incoming/docker-compose.yml"
+heap_of() { sed -n 's/.*KAFKA_HEAP_OPTS: "-Xms\([0-9]*\)m -Xmx\([0-9]*\)m"/\1 \2/p' "$Y"; }
+base_env; render_env
+expect "不设上限：照常生成" 0 "已生成配置" run remote/render.sh
+cp "$Y" "$TMP/compose-nolimit.yml"; cp "$TMP/base/.incoming/kafka/server.properties" "$TMP/sp-nolimit"
+if grep -q 'mem_limit\|MaxDirectMemorySize' "$Y"; then bad "没设上限却写了 mem_limit / 堆外上限"; else ok "不设上限：容器没有 mem_limit，JVM 参数没有多东西"; fi
+[ "$(heap_of)" = "10240 10240" ] && grep -q 'JAVA_OPTS: "-Xms512m -Xmx1g"' "$Y" && ok "不设上限：堆照旧按整台机器算（64G → 8G + 2G），管理界面的堆照旧" || bad "不设上限时的调优变了：$(heap_of)"
+expect "上限填 0 = 不限制" 0 "" with MEM_LIMIT_MB=0 'run remote/render.sh'
+cmp -s "$Y" "$TMP/compose-nolimit.yml" && cmp -s "$TMP/base/.incoming/kafka/server.properties" "$TMP/sp-nolimit" && ok "填 0 和不填生成的文件一模一样" || bad "填 0 和不填不一样"
+expect "上限 2048：说明里带上限" 0 "内存上限 2048MB" with MEM_LIMIT_MB=2048 'run remote/render.sh'
+[ "$(grep -c '^    mem_limit: ' "$Y")" = 3 ] && awk '/container_name: kafka$/{getline; print}' "$Y" | grep -qx '    mem_limit: 2048m' && ok "Kafka 容器的硬上限 = 2048m" || bad "Kafka 容器的 mem_limit 不对：$(grep -n mem_limit "$Y")"
+[ "$(heap_of)" = "1024 1024" ] && ok "堆压到上限的一半（1024MB；broker 和 controller 两个下限加起来本来是 2048）" || bad "堆没有压下来：$(heap_of)"
+grep -q -- '-Djava.awt.headless=true -XX:MaxDirectMemorySize=409m"' "$Y" && ok "堆外直接内存也有上限（上限的 20%）：堆 + 堆外 ≤ 上限的 70%" || bad "没有限制堆外内存"
+grep -q '堆 1024MB' "$TMP/base/.incoming/kafka/server.properties" && ok "配置文件里记的堆大小跟着变" || bad "server.properties 里的堆大小没跟着变"
+awk '/container_name: kafka-ui$/{getline; print}' "$Y" | grep -qx '    mem_limit: 768m' && grep -q 'JAVA_OPTS: "-Xms256m -Xmx512m"' "$Y" && ok "管理界面：上限 768m，堆降到 512m" || bad "管理界面的上限 / 堆不对"
+awk '/container_name: kafka-exporter$/{getline; print}' "$Y" | grep -qx '    mem_limit: 256m' && ok "消费延迟指标：上限 256m" || bad "kafka-exporter 的上限不对"
+if command -v ruby >/dev/null 2>&1; then
+  ruby -ryaml -e 's = File.read(ARGV[0]); begin; YAML.load(s, aliases: true); rescue ArgumentError; YAML.load(s); end' "$Y" 2>/dev/null && ok "带上限的 docker-compose.yml 是合法的 YAML" || bad "带上限的 docker-compose.yml 不是合法的 YAML"
+fi
+expect "手工填的堆超过上限的一半也压下来" 0 "堆 1024MB" with MEM_LIMIT_MB=2048 BROKER_HEAP_MB=6000 'run remote/render.sh'
+expect "机器比上限小：按机器算，上限照写" 0 "堆 2048MB" with MEM_LIMIT_MB=8192 QIMEN_ASSUME_MEM_MB=4096 'run remote/render.sh'
+grep -qx '    mem_limit: 8192m' "$Y" && ok "容器上限仍是填的那个数" || bad "机器小时 mem_limit 不对"
+expect "只跑管理界面的节点：只有辅助容器的上限" 0 "" with MEM_LIMIT_MB=2048 QIMEN_NODE_HOST=10.0.0.31 QIMEN_NODE_ROLES=ui "QIMEN_NODES=$COMBINED" 'run remote/render.sh'
+[ "$(grep -c '^    mem_limit: ' "$Y")" = 2 ] && ! grep -q 'mem_limit: 2048m' "$Y" && ok "管理界面节点上没有 Kafka 的上限" || bad "管理界面节点的上限不对"
+expect "上限太小直接拒绝" 1 "至少 512" with MEM_LIMIT_MB=256 'run remote/render.sh'
+expect "上限不是数字" 1 "要填数字" with MEM_LIMIT_MB=2g 'run remote/render.sh'
+awk '/^key = "MEM_LIMIT_MB"$/{f=1} f && /^default = /{print; exit}' "$PACK/pack.toml" | grep -qx 'default = "2048"' && ok "清单里内存上限默认 2048" || bad "清单里没有 MEM_LIMIT_MB 或默认值不对"
+
+echo "== 状态里的内存用量 =="
+base_env
+out=$(with "FAKE_PS=kafka kafka-ui" 'run remote/status.sh' 2>&1)
+printf '%s' "$out" | grep -q 'kafka：812MiB / 2GiB（39.65%）' && printf '%s' "$out" | grep -q 'kafka-ui：812MiB' && printf '%s' "$out" | grep -q '== KRaft 仲裁 ==' && ok "列出每个容器用了多少 / 上限多少，别的照常" || bad "状态里没有内存用量：${out}"
+expect "docker stats 失败不影响状态" 0 "== KRaft 仲裁 ==" with "FAKE_PS=kafka" FAKE_STATS_FAIL=1 'run remote/status.sh'
+out=$(with "FAKE_PS=kafka" FAKE_STATS_FAIL=1 'run remote/status.sh' 2>&1)
+printf '%s' "$out" | grep -q '查不出来（docker stats 失败）' && ok "查不出来时说一声" || bad "docker stats 失败时没有说明"
+
+echo "== 修改账号密码：业务账号 =="
+NEWPW=New_Pass_67890
+pw_env() { base_env; export ACCOUNT=app NEW_PASSWORD=$NEWPW QIMEN_PASSWD_TRIES=2 QIMEN_PASSWD_STEP=0 QIMEN_UI_WAIT_SECS=0; printf '%s' "$APP_PASSWORD" >"$STATE/scram-app"; }
+pw_env
+out=$(run remote/passwd.sh change 2>&1); rc=$?
+[ "$rc" = 0 ] && printf '%s' "$out" | grep -q "用新密码登录验证通过" && [ "$(cat "$STATE/scram-app")" = "$NEWPW" ] && ok "改成功：Kafka 里已经是新密码，并用新密码登录过" || bad "改密码没有成功（退出码 ${rc}）：${out}"
+grep -q 'kafka-topics.sh.*--list' "$CALLS" && ok "真的用新密码连了一次集群" || bad "没有用新密码验证"
+if grep -qF "$NEWPW" "$CALLS" || grep -qF "App_Pass_12345" "$CALLS" || grep -qF "Admin_Pass_12345" "$CALLS"; then bad "密码出现在了命令行上"; else ok "新旧密码都没有出现在任何命令行上（从标准输入进容器）"; fi
+if printf '%s' "$out" | grep -qF "$NEWPW"; then bad "新密码出现在了输出里"; else ok "新密码没有出现在输出里"; fi
+grep -q 'kafka-acls.sh' "$CALLS" && bad "账号本来就在，不该重新授权" || ok "账号本来就在：不动它的权限"
+grep 'kafka-configs.sh' "$CALLS" | grep -q -- '--add-config-file' && ! grep 'kafka-configs.sh' "$CALLS" | grep -q -- '--add-config ' && ok "用的是 --add-config-file（密码在容器里的临时文件里）" || bad "kafka-configs 的调用方式不对"
+
+pw_env
+expect "管理员登录不了（旧凭据不对）：什么都不改" 1 "没有改任何东西" with FAKE_ADMIN_BAD=1 'run remote/passwd.sh change'
+[ "$(cat "$STATE/scram-app")" = App_Pass_12345 ] && ok "Kafka 里还是原来的密码" || bad "管理员登录不了时密码却变了"
+pw_env
+expect "改的那一下失败：明说密码还是原来的" 1 "密码还是原来的" with FAKE_ALTER_FAIL_NTH=1 'run remote/passwd.sh change'
+[ "$(cat "$STATE/scram-app")" = App_Pass_12345 ] && ok "确实没变" || bad "失败了密码却变了"
+pw_env
+# 只让「新密码」登录不了：假 docker 里把新密码存成别的（模拟设进去的和要的不一样）
+cat >"$BIN/docker-wrap" <<EOS
+#!/bin/bash
+"$BIN/docker.real" "\$@"; rc=\$?
+case "\${@: -1}" in *--add-config-file*) [ "\$(cat "$STATE/scram-app" 2>/dev/null)" != "$NEWPW" ] || printf 'garbled' >"$STATE/scram-app" ;; esac
+exit \$rc
+EOS
+chmod +x "$BIN/docker-wrap"; mv "$BIN/docker" "$BIN/docker.real"; mv "$BIN/docker-wrap" "$BIN/docker"
+out=$(run remote/passwd.sh change 2>&1); rc=$?
+[ "$rc" = 1 ] && printf '%s' "$out" | grep -q "已经改回 Qimen 里保存的那个密码" && [ "$(cat "$STATE/scram-app")" = App_Pass_12345 ] && ok "新密码验证不过：真的改回了旧密码（旧密码又登录验证了一遍），退出码非 0 所以 Qimen 不保存新密码" || bad "验证失败后没有回滚（退出码 ${rc}，Kafka 里是 $(cat "$STATE/scram-app")）：${out}"
+pw_env
+out=$(with FAKE_ALTER_FAIL_NTH=2 'run remote/passwd.sh change' 2>&1); rc=$?
+[ "$rc" = 1 ] && printf '%s' "$out" | grep -q "改回原来的密码也没有成功" && printf '%s' "$out" | grep -q "把两边对齐" && ok "改回去也失败：如实说现在两边可能不一致、该怎么办" || bad "回滚失败时说得不清楚（退出码 ${rc}）：${out}"
+mv "$BIN/docker.real" "$BIN/docker"
+
+pw_env; rm -f "$STATE/scram-app"; export APP_USER=orders
+out=$(run remote/passwd.sh change 2>&1); rc=$?
+[ "$rc" = 0 ] && printf '%s' "$out" | grep -q "已新建业务账号 orders 并授权" && printf '%s' "$out" | grep -q "要手工删" && [ "$(cat "$STATE/scram-orders")" = "$NEWPW" ] && ok "账号不存在（改过账号名）：新建并设密码，提醒旧账号要手工删" || bad "账号不存在时没有新建（退出码 ${rc}）：${out}"
+[ "$(grep -c 'kafka-acls.sh' "$CALLS")" = 2 ] && grep -q -- "--allow-principal User:orders --operation All" "$CALLS" && ok "新账号授了和安装时一样的两条权限" || bad "新账号的授权不对"
+pw_env; rm -f "$STATE/scram-app"; export APP_USER=orders
+expect "新建后授权失败：把刚建的账号删掉" 1 "已经把它删掉，等于没有改" with FAKE_ACL_RC=1 'run remote/passwd.sh change'
+[ ! -f "$STATE/scram-orders" ] && ok "没有留下一个没权限的账号" || bad "授权失败后账号还留着"
+pw_env
+expect "容器没在运行：不改" 1 "没有改任何东西" with FAKE_CONTAINER=0 'run remote/passwd.sh change'
+expect "新密码里有不能用的字符（引擎已经拦过，这里再拦一遍）" 1 "不能用的字符" with 'NEW_PASSWORD=bad"pw 123' 'run remote/passwd.sh change'
+expect "不认识的账号" 1 "只支持 app / ui" with ACCOUNT=admin 'run remote/passwd.sh change'
+[ "$(cat "$STATE/scram-app")" = App_Pass_12345 ] && ok "这几种情况都没有碰 Kafka 里的密码" || bad "被拒绝的请求却改了密码"
+
+echo "== 修改账号密码：节点上的配置文件跟着换 =="
+# 引擎在「修改密码」那一步成功之后保存新密码，后面的步骤拿到的 APP_PASSWORD 已经是新的：生成配置 → 同步
+pw_env; render_env; export APP_PASSWORD=$NEWPW
+mkdir -p "$TMP/base/kafka"; echo 'sasl.jaas.config=... password="App_Pass_12345";' >"$TMP/base/kafka/app.properties"
+expect "重新生成配置" 0 "已生成配置" run remote/render.sh
+expect "同步进部署目录" 0 "配置已同步" run remote/apply.sh
+grep -qF "username=\"app\" password=\"$NEWPW\";" "$TMP/base/kafka/app.properties" && ! grep -qF App_Pass_12345 "$TMP/base/kafka/app.properties" && ok "app.properties（冒烟测试用的业务账号凭据）换成了新密码" || bad "app.properties 里还是旧密码"
+grep -qF "name=app,password=$NEWPW" "$TMP/base/kafka/start.sh" && ok "start.sh 里的也一起换了" || bad "start.sh 里还是旧密码"
+grep -qF 'username="admin" password="Admin_Pass_12345";' "$TMP/base/kafka/admin.properties" && ok "管理员的凭据没有动" || bad "管理员的凭据被改了"
+
+echo "== 修改账号密码：管理界面账号 =="
+pw_env; export ACCOUNT=ui
+expect "第一步只做检查，不碰 Kafka 里的账号" 0 "后面的步骤重新生成配置" run remote/passwd.sh change
+grep -q 'kafka-configs.sh' "$CALLS" && bad "改管理界面账号时不该动 Kafka 里的账号" || ok "没有动 Kafka 里的账号"
+expect "部署里没有管理界面节点：拒绝" 1 "没有「管理界面」节点" with "QIMEN_NODES=10.0.0.11 22 controller,broker 1 -" 'run remote/passwd.sh change'
+# 界面现在跑的是旧密码；保存后重新生成配置、同步，再到管理界面节点上重建
+pw_env; render_env; export ACCOUNT=ui
+run remote/render.sh >/dev/null 2>&1; run remote/apply.sh >/dev/null 2>&1
+( cd "$TMP/base" && docker compose up -d --force-recreate kafka-ui )
+[ "$(cat "$STATE/ui-pass")" = Ui_Pass_12345 ] || bad "测试准备：假的管理界面没有拿到旧密码"
+export UI_PASSWORD=$NEWPW
+run remote/render.sh >/dev/null 2>&1; run remote/apply.sh >/dev/null 2>&1
+: >"$CALLS"
+out=$(run remote/passwd.sh ui 2>&1); rc=$?
+[ "$rc" = 0 ] && printf '%s' "$out" | grep -q "用新密码登录验证通过" && [ "$(cat "$STATE/ui-pass")" = "$NEWPW" ] && ok "管理界面：重建容器后用新密码登录验证通过" || bad "管理界面改密码没有成功（退出码 ${rc}）：${out}"
+grep -q '^docker compose up -d --force-recreate kafka-ui$' "$CALLS" && ! grep -q 'force-recreate kafka$' "$CALLS" && ok "只重建了管理界面，Kafka 本身没有动" || bad "重建的范围不对：$(grep compose "$CALLS")"
+if grep -qF "$NEWPW" "$CALLS" || printf '%s' "$out" | grep -qF "$NEWPW"; then bad "管理界面的新密码出现在了命令行或输出里"; else ok "新密码没有出现在命令行和输出里（经标准输入交给 curl）"; fi
+: >"$CALLS"
+expect "改的是业务账号时，这一步什么都不做" 0 "这一步不用做" with ACCOUNT=app 'run remote/passwd.sh ui'
+[ ! -s "$CALLS" ] && ok "没有重建管理界面" || bad "改业务账号时不该重建管理界面"
+# 配置没有换上新密码（「生成配置」「同步」没做对）时，验证要抓得到
+export UI_PASSWORD=Ui_Pass_12345; run remote/render.sh >/dev/null 2>&1; run remote/apply.sh >/dev/null 2>&1; export UI_PASSWORD=$NEWPW
+expect "配置里不是新密码：登录验证失败，如实报" 1 "用新密码登录不了" run remote/passwd.sh ui
+expect "界面一直起不来：说明没法验证、配置里已经是新密码" 1 "还连不上" with FAKE_UI_DOWN=1 'run remote/passwd.sh ui'
+expect "重建容器失败" 1 "重建管理界面的容器没有成功" with FAKE_COMPOSE_FAIL=1 'run remote/passwd.sh ui'
+
+echo "== 修改账号密码：清单 =="
+toml_cmd() { awk '/^id = "passwd"$/ && !f {seen++} seen == 2 {f=1} f && /^\[\[command\]\]$/{exit} f{print}' "$PACK/pack.toml"; }
+toml_cmd | grep -qx 'steps = \["passwd", "fetch-jmx", "render", "localize", "apply", "passwd-ui"\]' && ok "步骤：改密码 → 生成配置 → 同步 → 管理界面换上（监控组件先下好，生成配置才不会因为缺 jar 失败）" || bad "passwd 命令的步骤不对"
+toml_cmd | grep -qx 'after = "passwd"' && ok "改成之后当场保存，后面的步骤拿到的是新密码" || bad "saves.after 不对"
+opts=$(toml_cmd | sed -n 's/^options = \[\(.*\)\]$/\1/p' | tr -d '" ' | tr ',' '\n')
+miss=""; for o in $opts; do if ! toml_cmd | grep -q "^$o = \"[A-Z_]*_PASSWORD\"$"; then miss="$miss $o"; fi; done
+[ -n "$opts" ] && [ -z "$miss" ] && ok "每个可选的账号都对应一个保存的密码（$(echo $opts)）" || bad "saves.to 没有覆盖：${miss}"
+if printf '%s\n' "$opts" | grep -qx admin; then bad "管理员不该出现在可改的账号里"; else ok "管理员不在可改的账号里（它同时是节点之间认证用的）"; fi
+awk '/^id = "passwd"$/{f=1} f && /^single = /{print; exit} f && /^\[\[/{exit}' "$PACK/pack.toml" | grep -qx 'single = true' && ok "业务账号只在一台 broker 上改（账号是整个集群共用的）" || bad "passwd 步骤应该只在一台上做"
 
 echo
 if [ "$failn" -eq 0 ]; then

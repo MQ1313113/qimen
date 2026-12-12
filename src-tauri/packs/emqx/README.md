@@ -49,6 +49,36 @@
 - 冒烟测试里的 MQTT 登录从种子节点发起（原来从第一台入口节点），测的目标不变：入口地址 + 各节点直连。
 - 滚动升级：镜像在每台节点重建之前才换（和原来一样）。中途失败时，还没轮到的节点镜像和容器都没有动。
 
+## 内存上限
+
+参数「资源」里的**内存上限（MB）**（默认 1024）。和别的服务挤在一台服务器上时用它把内存卡住。
+
+- 打开之后：EMQX 的连接上限（每个节点的最大连接数、端口上限、nofile）按「本机内存」和上限里**小的那个**算——
+  1024MB 大约 2.6 万条连接 / 节点（每条约 28KB）；EMQX 容器加一个 `mem_limit`，超了会被系统杀掉重启，不会拖垮整台机器。
+- 入口（HAProxy）用**同样大**的上限（不低于 512MB）：每条客户端连接都从它过，给它太小会把整个集群的连接数卡住；
+  它的最大并发也按这个上限算。
+- 填 0（或留空）= 不限制：生成出来的配置和不设这个参数时一模一样。
+- 改完「更新配置」再「滚动重启」才生效。「状态」里会列出每个容器现在用了多少 / 上限多少（`docker stats`，查不出来不影响别的项）。
+- 上限小于 512MB 直接拒绝。
+
+## 修改账号密码
+
+「修改账号密码」这条命令可以改 **Dashboard（admin）** 和 **HAProxy 状态页**的密码。新密码留空 = 自动生成。
+
+- Dashboard：先用 Qimen 里保存的旧密码登录管理接口、调「修改密码」（凭据和请求体都走标准输入），再用新密码真的登录一次；
+  登录不上就改回原来的并报失败。**旧密码登录不上**（在 Dashboard 里改过）时退回 `emqx ctl admins passwd`（重设，不要旧密码）——
+  这时新密码经环境变量进容器、由容器里的 shell 展开，不上这台服务器上 docker 的命令行，但容器里那条 `emqx ctl` 命令自己带着它一两秒。
+- 管理接口的 API Key **不能**用来改 Dashboard 账号：EMQX 对 `/users` 一律拒绝 API Key。
+- EMQX 对 Dashboard 密码的要求照它自己的来：8～64 位，字母、数字、符号里至少占两种（生成的都是合规的）。
+- 改成了之后才更新 Qimen 里保存的密码；接着重新生成并分发配置，把各节点 `emqx.conf` 里的初始密码也换掉
+  （不用重启：它只在全新的数据目录第一次启动时用）。客户端连接不受影响；已经登录着 Dashboard 的会被退出。
+- 状态页密码只写在入口的 `haproxy.cfg` 里：改它时入口**平滑 reload**（已有连接不断开）。
+- **MQTT 账号不在这里改**（参数里不止一个账号）：在「编辑部署」里改「MQTT 账号」（加账号、改密码、改超级用户），
+  再点**「同步 MQTT 账号」**——它把参数里的账号写进运行中的集群：已有的改密码、没有的新建，不用重启。
+  「更新配置」不碰运行中的账号（集群没起来时也能用）。参数里删掉的账号**不会**从集群里删，要删请在 Dashboard 里删。
+  只改 MQTT 账号、不改别的参数时不需要「滚动重启」。
+- **节点间 Cookie（ERLANG_COOKIE）不在这里改**：改了等于换掉整套集群的握手凭据，要停整个集群重建。
+
 ## 这一版还不支持
 
 - **证书由 Qimen 自动签**：只支持你自己提供证书（见下面「TLS 加密接入」）。
@@ -80,7 +110,8 @@
 - `remote/render.sh`：本机渲染（原 `lib/render.sh` + `lib/tune.sh` 合并）
 - `remote/node-prepare.sh`：装 Docker、内核调优、目录、防火墙（原样复用，参数改为从环境变量算）
 - `remote/vip.sh`：keepalived 归属检查、安装、启停（**和 ClickHouse 包里的一字不差，改动时几处一起改**）
-- `remote/hw.sh`、`apply.sh`、`up-seed.sh`、`setup-auth.sh`、`recreate-emqx.sh`、`reload-lb.sh`、`lb-backends.sh`、`status.sh`、`smoke.sh`、`check-*.sh`、`compose.sh`、`pull.sh`
+- `remote/passwd.sh`、`passwd-lb.sh`：修改账号密码（管理接口 / `emqx ctl` 重设并验证；入口平滑 reload）
+- `remote/hw.sh`、`apply.sh`、`up-seed.sh`、`setup-auth.sh`（安装时和「同步 MQTT 账号」都用它）、`recreate-emqx.sh`、`reload-lb.sh`、`lb-backends.sh`、`status.sh`、`smoke.sh`、`check-*.sh`、`compose.sh`、`pull.sh`
 - `probe/seed-up.sh`、`emqx-up.sh`、`cluster-formed.sh`、`identity.sh`
 
 ## 部署方式

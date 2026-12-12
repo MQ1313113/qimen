@@ -41,6 +41,9 @@ pub fn map_err(e: mysql_async::Error) -> AppError {
                 1130 => AppError::AuthFailed("服务器不允许从本机地址连接（MySQL 账号按来源主机授权，请检查 user@host）".into()),
                 1317 => AppError::Cancelled,
                 2013 | 2006 => AppError::Ssh("与 MySQL 服务器的连接已断开".into()),
+                // 服务器先发一个错误包、再断开连接的几种情况：闲太久（4031，8.0.24 起）、服务器正在关机（1053）、
+                // 连接被管理员杀掉（1152 / 1184 / 3169，MariaDB 是 1927）。都归到「连接断了」，界面上据此给「重新连接」
+                4031 | 1053 | 1152 | 1184 | 1927 | 3169 => AppError::Ssh(format!("与 MySQL 服务器的连接已断开（{msg}）")),
                 _ => AppError::Sql(msg),
             }
         }
@@ -293,6 +296,7 @@ impl MysqlDriver {
         }
         drop(result);
         Ok(ResultSet {
+            lost: false,
             statement: sql.to_string(),
             columns,
             rows,
@@ -301,6 +305,77 @@ impl MysqlDriver {
             elapsed_ms: started.elapsed().as_millis() as u64,
             error: None,
         })
+    }
+
+    /// 一条查询的全部结果，每个值按文本（NULL 是 None）。SHOW CREATE … 这类小结果用
+    pub async fn rows_text(&self, sql: &str) -> AppResult<Vec<Vec<Option<String>>>> {
+        let mut c = self.conn.lock().await;
+        let rows: Vec<Row> = c.query(sql).await.map_err(map_err)?;
+        Ok(rows
+            .into_iter()
+            .map(|r| {
+                r.unwrap()
+                    .iter()
+                    .map(|v| match v {
+                        Value::NULL => None,
+                        Value::Bytes(b) => Some(String::from_utf8_lossy(b).into_owned()),
+                        Value::Int(i) => Some(i.to_string()),
+                        Value::UInt(u) => Some(u.to_string()),
+                        Value::Float(x) => Some(x.to_string()),
+                        Value::Double(x) => Some(x.to_string()),
+                        other => Some(value_text(other)),
+                    })
+                    .collect()
+            })
+            .collect())
+    }
+
+    /// 把一条查询的全部行读出来，一批一批交给 `on_rows`（不整个放进内存；转储大表用）。
+    /// `on_rows` 返回错误（比如取消）时：请服务器中断这条查询，把已经在路上的读掉，再返回那个错误
+    pub async fn stream(&self, sql: &str, schema: Option<&str>, batch: usize, on_rows: super::RowSink<'_>) -> AppResult<u64> {
+        let mut c = self.conn.lock().await;
+        if let Some(s) = schema {
+            let cur: Option<Option<String>> = c.query_first("SELECT DATABASE()").await.map_err(map_err)?;
+            if cur.flatten().as_deref() != Some(s) {
+                c.query_drop(format!("USE {}", DIALECT.quote_ident(s))).await.map_err(map_err)?;
+            }
+        }
+        let mut result = c.query_iter(sql).await.map_err(map_err)?;
+        let meta: Vec<MyColumn> = result.columns_ref().to_vec();
+        let columns: Vec<Column> = meta.iter().map(column_meta).collect();
+        let mut buf: Vec<Vec<J>> = Vec::with_capacity(batch);
+        let mut total = 0u64;
+        let mut stop: Option<AppError> = None;
+        loop {
+            match result.next().await {
+                Ok(Some(row)) => {
+                    buf.push(row_json(row, &meta));
+                    total += 1;
+                    if buf.len() >= batch
+                        && let Err(e) = on_rows(&columns, std::mem::take(&mut buf))
+                    {
+                        stop = Some(e);
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                Err(e) => return Err(map_err(e)),
+            }
+        }
+        if let Some(e) = stop {
+            // 文本协议不能半路丢下：先让服务器停，再把剩下的读掉
+            let _ = self.cancel().await;
+            while let Ok(Some(_)) = result.next().await {}
+            return Err(e);
+        }
+        while !result.is_empty() {
+            while result.next().await.map_err(map_err)?.is_some() {}
+        }
+        drop(result);
+        if !buf.is_empty() {
+            on_rows(&columns, buf)?;
+        }
+        Ok(total)
     }
 
     pub async fn cancel(&self) -> AppResult<bool> {

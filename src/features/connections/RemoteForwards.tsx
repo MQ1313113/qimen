@@ -7,7 +7,9 @@ import type { RemoteForwardSpec, SocksSpec } from "../../lib/ipc";
 const cell = "h-7 w-full rounded border border-line bg-bg px-2 text-[12px] outline-none focus:border-accent";
 
 const portValue = (v: string) => {
-  const n = Number(v.replace(/\\D/g, "").slice(0, 5));
+  // 只留数字。原来这里的正则多写了一个反斜杠（/\\D/ 找的是「反斜杠 + D」），什么都去不掉：
+  // 多打一个字母、或者粘贴进来带着冒号，整个端口就被清空了
+  const n = Number(v.replace(/\D/g, "").slice(0, 5));
   return Number.isFinite(n) ? Math.min(n, 65535) : 0;
 };
 

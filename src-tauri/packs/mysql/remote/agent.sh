@@ -19,7 +19,15 @@ OS_TUNE=$(yes01 "${OS_TUNE:-true}")
 ALLOW_SMALL_CLUSTER=$(yes01 "${ALLOW_SMALL_CLUSTER:-false}")
 SSH_PORT=22
 : "${VIP:=}" "${VIP_IFACE:=}" "${VIP_PREFIX:=}" "${VRRP_PASSWORD:=}" "${APP_DB:=}" "${APP_USER:=}" "${APP_PASSWORD:=}"
-: "${INSTANCE_MEM_MB:=}" "${DISK_TYPE:=}" "${MAX_CONNECTIONS:=}" "${MYCNF_EXTRA:=}" "${TARGET:=}"
+: "${INSTANCE_MEM_MB:=}" "${MEM_LIMIT_MB:=}" "${DISK_TYPE:=}" "${MAX_CONNECTIONS:=}" "${MYCNF_EXTRA:=}" "${TARGET:=}"
+# 「内存上限（MB）」（Qimen 新加的）：单节点时是容器的硬上限；集群是安装包 + systemd，没有容器上限可设，
+# 这里只用来算 my.cnf。没单独填「每个实例可用内存」时把它当成每实例可用内存（原样的库读的是 INSTANCE_MEM_MB，在这里兜一下）
+case "${MEM_LIMIT_MB:-}" in
+  '') ;;
+  *[!0-9]*) echo "「内存上限（MB）」要填数字" >&2; exit 1 ;;
+  *) if [ "$MEM_LIMIT_MB" -gt 0 ] && [ "$MEM_LIMIT_MB" -lt 512 ]; then echo "「内存上限（MB）」至少要 512（MySQL 本身就要这么多内存）；要是不限制就填 0" >&2; exit 1; fi ;;
+esac
+if [ -z "$INSTANCE_MEM_MB" ] && [ -n "${MEM_LIMIT_MB:-}" ] && [ "$MEM_LIMIT_MB" -gt 0 ]; then INSTANCE_MEM_MB=$MEM_LIMIT_MB; fi
 # 只给离线测试用（部署时不会设置）：假定的硬件
 if [ -n "${QIMEN_ASSUME_CPU:-}" ]; then FACT_CPU=$QIMEN_ASSUME_CPU; fi
 if [ -n "${QIMEN_ASSUME_MEM_MB:-}" ]; then FACT_MEM_MB=$QIMEN_ASSUME_MEM_MB; fi
@@ -2175,6 +2183,321 @@ act_preview() {
   fi
 }
 
+# ---- 修改账号密码（「修改账号密码」命令的集群部分）----
+# ACCOUNT：app（业务账号）/ admin（集群管理账号）/ root（每个实例的 root，只能在服务器本机登录）。
+# 改动只在主节点上做（组复制把用户表的改动带到所有实例）；没有主节点就不改。
+# 密码不上命令行：主节点上用本机 socket 的 root 执行 SQL，验证时用临时配置文件（600）。
+# 改完立刻验证：账号允许的来源包括本机就用新密码真登一次；否则核对密码字段确实变了。
+# 验证不过就把原来的密码改回去（新建的账号删掉），并说清楚现在是什么状况。
+# 「passwd-files」在每台服务器上跑：等复制跟上后用新密码在本机验证 root 并更新本机的 root 登录配置。
+pw_cnf() { # pw_cnf <文件> <账号> <密码> <主机；空 = root 走 socket> <端口>
+  local f=$1 u=$2 pw=$3 h=${4:-} port=$5
+  if [ -n "$h" ]; then
+    ( umask 077; printf '[client]\nuser = %s\npassword = "%s"\nhost = %s\nport = %s\nprotocol = tcp\nconnect-timeout = 10\n' "$u" "$pw" "$h" "$port" >"$f" )
+  else
+    ( umask 077; printf '[client]\nuser = root\npassword = "%s"\nsocket = %s\n' "$pw" "$(inst_sock "$port")" >"$f" )
+  fi
+  chmod 600 "$f"
+}
+pw_login() { # pw_login <端口> <账号> <密码> <主机；空 = root 走 socket>：用这组账号密码连一次本机实例
+  local port=$1 u=$2 pw=$3 h=${4:-} f rc
+  f="$AGENT_DIR/pwtest-$port-$$.cnf"
+  pw_cnf "$f" "$u" "$pw" "$h" "$port"
+  echo "SELECT 1;" | "$BASE_DIR/bin/mysql" --defaults-extra-file="$f" -N -B >/dev/null 2>&1
+  rc=$?
+  rm -f "$f"
+  return $rc
+}
+mysql_pw() { # mysql_pw <端口> <密码> <SQL>：以 root、用指定密码在本机实例上执行（验证 / 改回去用）
+  local port=$1 pw=$2 sql=$3 f rc
+  f="$AGENT_DIR/pw-$port-$$.cnf"
+  pw_cnf "$f" root "$pw" "" "$port"
+  printf '%s\n' "$sql" | "$BASE_DIR/bin/mysql" --defaults-extra-file="$f" -N -B
+  rc=$?
+  rm -f "$f"
+  return $rc
+}
+pw_auth_string() { # 账号现在的密码字段（用来核对确实变了；查不出来输出空）
+  local port=$1 u=$2 h=$3 out
+  out=$(mysql_root "$port" -e "SELECT COALESCE(authentication_string, '') FROM mysql.user WHERE user = '$u' AND host = '$h';" 2>/dev/null | tr -d '\r[:space:]') || out=""
+  echo "$out"
+}
+# 把本机实例的 root 登录配置换成新的密码（和 write_client_cnf 生成的一样；那个在「原样取自」的库里，不能改）
+rewrite_root_cnf() {
+  local port=$1 pw=$2
+  mkdir -p "$CRED_DIR"; chmod 700 "$CRED_DIR"
+  ( umask 077; printf '[client]\nuser = root\npassword = "%s"\nsocket = %s\n' "$pw" "$(inst_sock "$port")" >"$CRED_DIR/$port.cnf" )
+  chmod 600 "$CRED_DIR/$port.cnf"
+  if [ ! -f "/usr/local/bin/mysql-$port" ]; then
+    printf '#!/bin/sh\n# 由 Qimen 生成：以 root 登录本机 %s 实例\nexec %s/bin/mysql --defaults-extra-file=%s/%s.cnf "$@"\n' "$port" "$BASE_DIR" "$CRED_DIR" "$port" >"/usr/local/bin/mysql-$port"
+    chmod 700 "/usr/local/bin/mysql-$port"
+  fi
+}
+pw_members() { # 组复制的成员表；MYSQL_ROOT 用的是第一个实例
+  local port=$1
+  mysql_root "$port" -e "SELECT MEMBER_HOST, MEMBER_PORT, MEMBER_STATE, MEMBER_ROLE FROM performance_schema.replication_group_members ORDER BY MEMBER_HOST, MEMBER_PORT;" 2>&1 | tr -d '\r'
+}
+act_passwd() {
+  need_root
+  [ "$IS_DB" = 1 ] || die "本机不是数据库服务器"
+  local port user host old="" logmsg="" made=0 before after out members bad primary ph pp want=0
+  case "$ACCOUNT" in app | admin | root) ;; *) die "不认识的账号：${ACCOUNT}（能改的是 app / admin / root）" ;; esac
+  [ -n "$NEW_PASSWORD" ] || die "没有拿到新密码。没有改"
+  is_ok_password "$NEW_PASSWORD" || die "新密码长度需 6-64，且只能包含字母数字和 _@#%^*+=.,:~!-。没有改"
+  for port in $MY_PORTS; do port=$port; break; done
+  [ -n "${port:-}" ] || die "本机没有数据库实例"
+  [ -f "$CRED_DIR/$port.cnf" ] || die "实例 ${port} 还没有安装（先执行「安装 / 扩容」）"
+  if ! out=$(mysql_root "$port" -e "SELECT 1;" 2>&1); then
+    # 改 root 时：主节点一改完，组复制马上把新密码带到别的实例，而那几台手里的登录配置还是旧密码。
+    # 用新密码登得进去 = 已经改完了（或者上次改到一半）：本机不用再改，登录配置由下一步（passwd-files）换
+    if [ "$ACCOUNT" = root ] && pw_login "$port" root "$NEW_PASSWORD" ""; then
+      log_info "本机实例 ${port} 上 root 的密码已经是新的了（主节点改完、复制已经带过来）：本机跳过，登录配置由下一步更新"
+      exit 0
+    fi
+    die "连不上本机的实例 ${port}：$(printf '%s' "$out" | tail -n 2 | tr '\n' ' ')。没有改"
+  fi
+  members=$(pw_members "$port") || die "查不了集群成员：$(printf '%s' "$members" | tail -n 2 | tr '\n' ' ')。没有改"
+  [ -n "$members" ] || die "本机的实例 ${port} 还没有加入集群。没有改"
+  bad=$(printf '%s\n' "$members" | awk '$3 != "ONLINE" { printf "%s:%s（%s） ", $1, $2, $3 }')
+  [ -z "$bad" ] || die "有成员不在线：${bad}。要所有实例都正常才能改密码（不然复制跟不上，各实例的密码会对不上）。没有改"
+  primary=$(printf '%s\n' "$members" | awk '$4 == "PRIMARY" && $3 == "ONLINE" { print $1 ":" $2; exit }')
+  [ -n "$primary" ] || die "集群现在没有主节点：改密码要把改动经组复制带到所有实例，没有主节点做不了。没有改"
+  ph=$(hp_host "$primary"); pp=$(hp_port "$primary")
+  if [ "$ph" != "$NODE_HOST" ] || ! in_list "$pp" $MY_PORTS; then
+    log_info "本机的实例不是主节点（主节点是 ${primary}）：这一步由主节点那台来做，本机跳过"
+    exit 0
+  fi
+
+  case "$ACCOUNT" in
+    app)
+      [ -n "$APP_USER" ] || die "这个部署没有配置业务账号：先在「编辑部署」里填「业务账号」「业务库」，点一次「安装」，再来改密码。没有改"
+      user=$APP_USER; host=$APP_HOST; old=$APP_PASSWORD
+      ;;
+    admin)
+      user=$CLUSTER_ADMIN_USER; host=$ADMIN_HOST; old=$CLUSTER_ADMIN_PASSWORD
+      ;;
+    root)
+      user=root; host=localhost; old=$ROOT_PASSWORD
+      ;;
+  esac
+  out=$(mysql_root "$pp" -e "SELECT COUNT(*) FROM mysql.user WHERE user = '$user' AND host = '$host';" 2>&1) || die "查不了账号在不在：$(printf '%s' "$out" | tail -n 1)。没有改"
+  if [ "$(printf '%s' "$out" | tr -d '[:space:]')" = 0 ]; then made=1; else before=$(pw_auth_string "$pp" "$user" "$host"); fi
+
+  # ---- 改 ----
+  if [ "$made" = 1 ]; then
+    case "$ACCOUNT" in
+      app)
+        [ -n "$APP_DB" ] || die "业务账号没有对应的库（「业务库」是空的）。没有改"
+        if ! out=$(printf '%s\n' "CREATE USER '$user'@'$host' IDENTIFIED BY '$NEW_PASSWORD';" "GRANT ALL PRIVILEGES ON \`$APP_DB\`.* TO '$user'@'$host';" | mysql_root "$pp" 2>&1); then
+          die "新建${ACCOUNT}账号失败：$(printf '%s' "$out" | tail -n 2 | tr '\n' ' ')。没有改"
+        fi
+        ;;
+      admin)
+        if ! out=$(printf '%s\n' "CREATE USER '$user'@'$host' IDENTIFIED BY '$NEW_PASSWORD';" "GRANT ALL PRIVILEGES ON *.* TO '$user'@'$host' WITH GRANT OPTION;" | mysql_root "$pp" 2>&1); then
+          die "新建集群管理账号失败：$(printf '%s' "$out" | tail -n 2 | tr '\n' ' ')。没有改"
+        fi
+        ;;
+      root)
+        if ! out=$(printf '%s\n' "ALTER USER 'root'@'localhost' IDENTIFIED BY '$NEW_PASSWORD';" | mysql_root "$pp" 2>&1); then
+          die "改 root 密码失败：$(printf '%s' "$out" | tail -n 2 | tr '\n' ' ')。原来的密码没变"
+        fi
+        ;;
+    esac
+  else
+    # 带密码的 SQL 一律从标准输入送给 mysql：写在 -e 里会出现在进程列表上
+    if ! out=$(printf '%s\n' "ALTER USER '$user'@'$host' IDENTIFIED BY '$NEW_PASSWORD';" | mysql_root "$pp" 2>&1); then
+      die "改${ACCOUNT}账号密码失败：$(printf '%s' "$out" | tail -n 2 | tr '\n' ' ')。原来的密码没变"
+    fi
+  fi
+
+  # ---- 验证 ----
+  case "$ACCOUNT" in
+    root)
+      if ! pw_login "$pp" root "$NEW_PASSWORD" ""; then
+        if mysql_pw "$pp" "$NEW_PASSWORD" "ALTER USER 'root'@'localhost' IDENTIFIED BY '$old';" >/dev/null 2>&1; then
+          die "改完之后用新密码登不进去，已经改回原来的密码。没有改"
+        fi
+        die "改完之后用新密码登不进去，也没能改回去：用新密码在本机 ${BASE_DIR}/bin/mysql 登进去检查（Qimen 里先不要改保存的密码）"
+      fi
+      rewrite_root_cnf "$pp" "$NEW_PASSWORD"
+      log_ok "root 的密码已改（主节点 ${primary}），并用新密码在本机验证过，本机的 root 登录配置已更新；别的服务器由下一步核对并更新"
+      ;;
+    *)
+      case "$host" in
+        % | 127.0.0.1 | ::1)
+          if ! pw_login "$pp" "$user" "$NEW_PASSWORD" 127.0.0.1; then
+            if [ "$made" = 1 ]; then
+              mysql_root "$pp" -e "DROP USER '$user'@'$host';" >/dev/null 2>&1 || true
+              die "新建的账号用新密码登不进去，已经删掉刚建的账号。没有改"
+            fi
+            if [ -n "$old" ] && printf '%s\n' "ALTER USER '$user'@'$host' IDENTIFIED BY '$old';" | mysql_root "$pp" >/dev/null 2>&1; then
+              die "改完之后用新密码登不进去，已经改回原来的密码。没有改"
+            fi
+            die "改完之后用新密码登不进去，也没能改回去：先不要关这个页面，用新密码登进去检查"
+          fi
+          ;;
+        *)
+          after=$(pw_auth_string "$pp" "$user" "$host")
+          if [ "$made" = 0 ] && { [ -z "$after" ] || [ "$after" = "$before" ]; }; then
+            die "改完之后核对，账号的密码字段没有变化。没有改"
+          fi
+          log_warn "${ACCOUNT}账号只允许从 ${host} 连过来，没法在本机试登录：核对过密码字段确实变了"
+          ;;
+      esac
+      if [ "$made" = 1 ]; then
+        log_info "账号 ${user}@'${host}' 原来还不存在（部署里改过账号名？），已经按原来的权限新建，旧名字的账号没有动（要删的话手工 DROP USER）"
+      fi
+      log_ok "${ACCOUNT}账号 ${user}@'${host}' 的密码已改（在主节点 ${primary} 上改，组复制会带到所有实例）"
+      ;;
+  esac
+}
+
+# passwd-files：在每台数据库服务器上跑（第 4 步「改密码」之后）。等复制跟上，用新密码在本机验证 root，
+# 并把本机的 root 登录配置（$CRED_DIR）换成新的——管理脚本（状态、冒烟测试、切主）都靠它。
+act_passwd_files() {
+  need_root
+  [ "$IS_DB" = 1 ] || { echo "本机没有数据库实例，跳过"; return 0; }
+  case "$ACCOUNT" in root | app | admin) ;; *) die "不认识的账号：${ACCOUNT}" ;; esac
+  local port i=0 okn=0 user host wait_secs step
+  wait_secs=${QIMEN_PASSWD_WAIT_SECS:-60}; step=${QIMEN_PASSWD_STEP:-3}   # 只给离线测试用：等多久、每次等几秒
+  for port in $MY_PORTS; do
+    [ -f "$CRED_DIR/$port.cnf" ] || { log_info "实例 ${port} 还没有安装，跳过"; continue; }
+    case "$ACCOUNT" in
+      root)
+        while :; do
+          if pw_login "$port" root "$NEW_PASSWORD" ""; then okn=$((okn + 1)); break; fi
+          i=$((i + step))
+          if [ "$i" -ge "$wait_secs" ]; then
+            die "本机实例 ${port} 用新密码还登不进去（等了 ${wait_secs} 秒）。数据库里的密码已经换了：Qimen 里保存的也是新的；这台是复制还没跟上，稍后再点一次「状态」看看"
+          fi
+          sleep "$step"
+        done
+        rewrite_root_cnf "$port" "$NEW_PASSWORD"
+        ;;
+      *)
+        # 业务 / 管理账号：来源包括本机就等复制跟上后真登一次；否则只说明（已在主节点上核对过）
+        case "$ACCOUNT" in
+          app) user=$APP_USER; host=$APP_HOST ;;
+          *) user=$CLUSTER_ADMIN_USER; host=$ADMIN_HOST ;;
+        esac
+        [ -n "$user" ] || continue
+        case "$host" in
+          % | 127.0.0.1 | ::1)
+            while :; do
+              if pw_login "$port" "$user" "$NEW_PASSWORD" 127.0.0.1; then okn=$((okn + 1)); break; fi
+              i=$((i + step))
+              if [ "$i" -ge "$wait_secs" ]; then
+                die "本机实例 ${port} 上用新密码还登不进去（等了 ${wait_secs} 秒）：数据库里的密码已经换了（主节点上验证过），这台多半是复制还没跟上；稍后再点一次「状态」看看"
+              fi
+              sleep "$step"
+            done
+            ;;
+          *) okn=$((okn + 1)) ;;
+        esac
+        ;;
+    esac
+  done
+  if [ "$ACCOUNT" = root ]; then
+    log_ok "本机 ${NODE_HOST}：${okn} 个实例用新密码登录验证通过；本机的 root 登录配置已更新"
+  else
+    log_ok "本机 ${NODE_HOST}：${okn} 个实例用新密码登录验证通过"
+  fi
+}
+
+# 冒烟测试（在清单里第一台数据库服务器上做）：
+#   1. 用本机 socket 上的 root 问组复制的成员表：成员都在线吗、主节点是谁；
+#   2. 在主节点上建一个临时库（qimen_smoke_<时间戳>_<进程号>）→ 建表 → 插 3 行 → 读回核对 → 删库。
+#      主节点就在本机：还是走本机 socket 的 root；
+#      主节点在别的服务器上：用集群管理账号连过去——账号密码写在临时目录（700）里一个 600 的配置文件里交给 mysql，
+#      不上命令行，脚本退出时连同临时目录一起删掉。
+# 只动自己建的那个临时库。哪一步失败都先把临时库删掉再报错。
+act_smoke() {
+  [ "$IS_DB" = 1 ] || die "本机不是数据库服务器"
+  [ -x "$BASE_DIR/bin/mysql" ] || die "本机没有安装 MySQL（先执行「安装 / 扩容」）"
+  local port="" p members total online bad primary ph pp db out want left where cnf
+  # shellcheck disable=SC2086
+  for p in $MY_PORTS; do port=$p; break; done
+  [ -n "$port" ] || die "本机没有数据库实例"
+  [ -f "$CRED_DIR/$port.cnf" ] || die "实例 ${port} 还没有安装（先执行「安装 / 扩容」）"
+
+  # ---- 1. 成员和主节点 ----
+  if ! members=$(mysql_root "$port" 2>&1 <<'QIMEN_SQL_EOF'
+SELECT MEMBER_HOST, MEMBER_PORT, MEMBER_STATE, MEMBER_ROLE FROM performance_schema.replication_group_members ORDER BY MEMBER_HOST, MEMBER_PORT;
+QIMEN_SQL_EOF
+  ); then
+    die "连不上本机的实例 ${port}：$(printf '%s' "$members" | tail -n 2 | tr '\n' ' ')"
+  fi
+  members=$(printf '%s\n' "$members" | tr -d '\r' | awk 'NF >= 3')
+  [ -n "$members" ] || die "本机的实例 ${port} 还没有加入集群（组复制的成员表是空的）。先执行「安装 / 扩容」，或者点「状态」看看"
+  total=$(printf '%s\n' "$members" | awk 'END { print NR }')
+  online=$(printf '%s\n' "$members" | awk '$3 == "ONLINE" { n++ } END { print n + 0 }')
+  bad=$(printf '%s\n' "$members" | awk '$3 != "ONLINE" { printf "%s:%s（%s） ", $1, $2, $3 }')
+  primary=$(printf '%s\n' "$members" | awk '$4 == "PRIMARY" && $3 == "ONLINE" { print $1 ":" $2; exit }')
+  log_info "集群成员 ${total} 个，在线 ${online} 个；主节点 ${primary:-（没有）}"
+  [ -z "$bad" ] || die "有成员不在线：${bad}。没有做写入测试；先点「状态」看是哪台有问题"
+  [ -n "$primary" ] || die "集群现在没有主节点（没有成员是 PRIMARY），写不了。没有做写入测试"
+  # shellcheck disable=SC2086
+  if [ "$total" != "$(count_words $DB_NODES)" ]; then
+    # shellcheck disable=SC2086
+    log_warn "集群里有 ${total} 个成员，这个部署的清单里是 $(count_words $DB_NODES) 个实例：有实例还没加进来，或者清单里多了已经移除的"
+  fi
+  ph=$(hp_host "$primary"); pp=$(hp_port "$primary")
+  is_uint "$pp" || die "认不出主节点的端口：${primary}"
+
+  # ---- 2. 在主节点上写入、读回、删掉 ----
+  # shellcheck disable=SC2086
+  if [ "$ph" = "$NODE_HOST" ] && in_list "$pp" $MY_PORTS && [ -f "$CRED_DIR/$pp.cnf" ]; then
+    where="本机的主节点 ${primary}"
+    smoke_sql() { mysql_root "$pp"; }
+  else
+    case "$ph" in *[!A-Za-z0-9.:_-]* | '') die "认不出主节点的地址：${primary}" ;; esac
+    where="主节点 ${primary}（不在本机，用集群管理账号 ${CLUSTER_ADMIN_USER} 连过去）"
+    cnf="$AGENT_DIR/smoke.cnf"
+    (umask 077 && cat >"$cnf" <<EOF
+[client]
+user = $CLUSTER_ADMIN_USER
+password = "$CLUSTER_ADMIN_PASSWORD"
+host = $ph
+port = $pp
+protocol = tcp
+connect-timeout = 10
+EOF
+    )
+    smoke_sql() { "$BASE_DIR/bin/mysql" --defaults-extra-file="$cnf" -N -B; }
+  fi
+  db="qimen_smoke_$(date +%s)_$$"
+  case "$db" in *[!A-Za-z0-9_]*) die "临时库的名字不对：${db}" ;; esac
+  smoke_drop() { echo "DROP DATABASE IF EXISTS \`$db\`;" | smoke_sql >/dev/null 2>&1 || true; }
+  log_info "在${where}上做写入测试"
+  if ! out=$(smoke_sql 2>&1 <<EOF
+CREATE DATABASE \`$db\`;
+CREATE TABLE \`$db\`.t (id INT PRIMARY KEY, v VARCHAR(64) NOT NULL) ENGINE=InnoDB;
+INSERT INTO \`$db\`.t (id, v) VALUES (1, 'qimen-smoke-a'), (2, 'qimen-smoke-b'), (3, 'qimen-smoke-c');
+EOF
+  ); then
+    smoke_drop
+    die "写不进去（在${where}上建临时库 / 建表 / 插入失败）：$(printf '%s' "$out" | tail -n 2 | tr '\n' ' ')"
+  fi
+  want=$(printf '3\t6\tqimen-smoke-a,qimen-smoke-b,qimen-smoke-c')
+  if ! out=$(echo "SELECT COUNT(*), COALESCE(SUM(id), 0), GROUP_CONCAT(v ORDER BY id SEPARATOR ',') FROM \`$db\`.t;" | smoke_sql 2>&1); then
+    smoke_drop
+    die "读不回来：$(printf '%s' "$out" | tail -n 2 | tr '\n' ' ')"
+  fi
+  out=$(printf '%s' "$out" | tr -d '\r')
+  if [ "$out" != "$want" ]; then
+    smoke_drop
+    die "读回来的和写进去的不一样：应该是 3 行（qimen-smoke-a,b,c），读到「$(printf '%s' "$out" | tr '\t' ' ' | head -n 2 | tr '\n' ' ')」"
+  fi
+  if ! out=$(echo "DROP DATABASE \`$db\`;" | smoke_sql 2>&1); then
+    log_warn "临时库 ${db} 没删掉（$(printf '%s' "$out" | tail -n 1)），请手工删：DROP DATABASE ${db};"
+    log_ok "冒烟测试通过：成员 ${online}/${total} 在线，在${where}上写入 3 行、读回一致"
+    return 0
+  fi
+  left=$(echo "SELECT COUNT(*) FROM information_schema.schemata WHERE schema_name = '$db';" | smoke_sql 2>/dev/null | tr -d '[:space:]') || left=""
+  if [ "$left" != 0 ]; then log_warn "临时库 ${db} 好像还在，请手工删：DROP DATABASE ${db};"; fi
+  log_ok "冒烟测试通过：成员 ${online}/${total} 在线，在${where}上建临时库、写入 3 行、读回一致，临时库已删除"
+}
+
 act_uninstall() {
   need_root
   # shellcheck disable=SC2086
@@ -2202,6 +2525,9 @@ case $action in
   status) act_status ;;                # 集群状态
   router-status) act_router_status ;;  # 本机 Router 和 VIP
   access) act_access ;;                # 怎么连
+  smoke) act_smoke ;;                  # 冒烟测试：成员都在线 + 主节点上写入、读回、删掉
+  passwd) act_passwd ;;                # 修改账号密码（app / admin / root；在主节点上改）
+  passwd-files) act_passwd_files ;;    # 改密码之后：各服务器等复制跟上、验证并更新本机 root 登录配置
   switchover) act_switchover ;;        # 切主到 TARGET
   recover) act_recover ;;              # 全部宕机后重新拉起
   remove) act_remove ;;                # 把 TARGET 移出集群

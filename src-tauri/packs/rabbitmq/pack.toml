@@ -63,6 +63,15 @@ max = 100
 hint = "和别的服务放在同一台机器上时调低，调优参数按这个比例折算"
 
 [[param]]
+key = "MEM_LIMIT_MB"
+label = "内存上限（MB）"
+group = "资源"
+type = "int"
+default = "1024"
+min = 0
+hint = "这个服务最多用多少内存：既按它算服务自己的堆 / 缓存，也是容器的硬上限（超了会被系统杀掉重启，不会拖垮整台机器）。同一台服务器上跑很多服务时不要给太大。0 = 不限制（按整台机器的内存算，容器不设上限）"
+
+[[param]]
 key = "RABBITMQ_IMAGE"
 label = "RabbitMQ 镜像"
 group = "镜像"
@@ -708,6 +717,25 @@ timeout = 600
 settle = 5
 
 [[step]]
+id = "passwd"
+label = "在集群里修改账号密码，并用新密码登录验证"
+on = ["rabbit"]
+single = true
+action = "run"
+script = "remote/passwd.sh"
+timeout = 300
+
+[[step]]
+id = "passwd-proxy"
+label = "入口换上新密码（只有监控账号、状态页密码要）"
+on = ["proxy"]
+mode = "rolling"
+action = "run"
+script = "remote/passwd-proxy.sh"
+timeout = 600
+settle = 5
+
+[[step]]
 id = "smoke"
 label = "冒烟测试（声明仲裁队列、发 50 条、读回核对）"
 on = ["rabbit"]
@@ -743,6 +771,24 @@ args = ["down"]
 timeout = 300
 
 # ---------------- 命令 ----------------
+
+[[step]]
+id = "vip-drop"
+label = "让出 VIP（卸载）"
+on = ["proxy"]
+action = "run"
+script = "remote/vip.sh"
+args = ["release", "--owner", "mq-cluster/rabbitmq/${CLUSTER_NAME}"]
+timeout = 120
+
+[[step]]
+id = "uninstall"
+label = "卸载（移除容器）"
+action = "run"
+script = "remote/uninstall.sh"
+args = ["${DATA_DIR}"]
+mode = "serial"
+timeout = 900
 
 [[command]]
 id = "install"
@@ -783,6 +829,36 @@ default = "false"
 hint = "测试完不删除"
 
 [[command]]
+id = "passwd"
+label = "修改账号密码"
+steps = ["inventory", "passwd", "cert-upload", "key-upload", "ca-upload", "certs", "render", "localize", "apply", "passwd-proxy"]
+danger = true
+confirm = "会到运行中的 RabbitMQ 集群里把这个账号的密码改掉（改的是状态页密码时只重建入口）：正在用旧密码的业务系统会连不上，要跟着改。改成了才更新 Qimen 里保存的密码，然后把各节点配置文件里的也换掉（RabbitMQ 不用重启）。改监控账号、状态页密码时入口（HAProxy）会逐台重建，经入口的连接会断开重连。确认继续？"
+hint = "改业务账号、管理员、监控账号或 HAProxy 状态页的密码。不需要旧密码（忘了也能改）；新密码留空 = 自动生成。在部署里改了业务账号名之后点它 = 新建那个账号（原来的不删）"
+[command.saves]
+param = "NEW_PASSWORD"
+by = "ACCOUNT"
+after = "passwd"
+[command.saves.to]
+app = "APP_PASSWORD"
+admin = "ADMIN_PASSWORD"
+monitor = "MONITOR_PASSWORD"
+stats = "STATS_PASSWORD"
+[[command.param]]
+key = "ACCOUNT"
+label = "改谁的密码"
+type = "enum"
+options = ["app", "admin", "monitor", "stats"]
+optionLabels = ["连接账号 ${APP_USER}（业务系统收发消息用）", "管理员 ${ADMIN_USER}（登录管理界面用）", "监控账号 ${MONITOR_USER}（入口做健康检查用，业务系统不用它）", "入口状态页的登录账号 admin（HAProxy）"]
+default = "app"
+required = true
+[[command.param]]
+key = "NEW_PASSWORD"
+label = "新密码"
+type = "password"
+hint = "留空 = 自动生成一个强密码。改完在部署页面上点「复制」取用"
+
+[[command]]
 id = "upgrade"
 label = "滚动升级"
 steps = ["image-upload", "image-load", "roll-rabbit", "enable-flags", "rebalance", "roll-proxy", "vip-restart", "vip-release"]
@@ -806,6 +882,20 @@ confirm = "会停止整个 RabbitMQ 集群（数据保留），所有客户端�
 # ---------------- 部署方式 ----------------
 # single = 单节点（一台服务器、一个节点）；local = 单机集群（一台服务器上起一整套集群）；cluster = 多机集群。
 # 前两种用户只挑一台服务器，角色和字段照这里的预设来；[layout.params] 里的参数在这种方式下固定，表单里不让填。
+
+[[command]]
+id = "uninstall"
+label = "卸载"
+after = "down"
+steps = ["vip-drop", "uninstall"]
+danger = true
+confirm = "会把这套 RabbitMQ 在所有服务器上的容器停掉并移除，所有客户端都会断开。配了 VIP 的话会先让出。默认保留数据和配置（再点「安装」会接着用）；勾选「同时删除数据」后数据目录和部署目录一起删掉，不可恢复。确认继续？"
+[[command.param]]
+key = "PURGE"
+label = "同时删除数据"
+type = "bool"
+default = "false"
+hint = "连数据目录和部署目录一起删，不可恢复"
 
 [[layout]]
 id = "single"
@@ -940,3 +1030,81 @@ when = "VIP"
 [[claim]]
 kind = "exclusive"
 value = "RabbitMQ 容器（容器名是固定的，同一台服务器上只能装一套 RabbitMQ 部署）"
+
+# ---------------- 装好之后怎么连 ----------------
+# 给人看的：界面把它汇总成「连接信息」（外网地址 = 连接的主机地址，内网地址 = 服务器的「集群内地址」）。不影响执行。
+# 单机集群（local）里各节点的端口只在内部网段里，从外面连得到的只有映射出来的入口端口。
+
+[[endpoint]]
+label = "AMQP"
+kind = "service"
+on = ["rabbit"]
+layouts = ["single", "cluster"]
+scheme = "amqp"
+port = "${AMQP_PORT}"
+user = "${APP_USER}"
+password = "APP_PASSWORD"
+note = "直连某一台节点"
+
+[[endpoint]]
+label = "AMQP（入口）"
+kind = "service"
+on = ["proxy"]
+scheme = "amqp"
+port = "${PROXY_AMQP_PORT}"
+user = "${APP_USER}"
+password = "APP_PASSWORD"
+vip = "VIP"
+note = "有入口时应用连这里"
+
+[[endpoint]]
+label = "AMQPS（TLS）"
+kind = "service"
+on = ["rabbit"]
+layouts = ["single", "cluster"]
+scheme = "amqps"
+port = "${AMQPS_PORT}"
+user = "${APP_USER}"
+password = "APP_PASSWORD"
+when = "TLS_CERT"
+
+[[endpoint]]
+label = "AMQPS（TLS，入口）"
+kind = "service"
+on = ["proxy"]
+scheme = "amqps"
+port = "${PROXY_AMQPS_PORT}"
+user = "${APP_USER}"
+password = "APP_PASSWORD"
+vip = "VIP"
+when = "TLS_CERT"
+
+[[endpoint]]
+label = "管理界面"
+kind = "console"
+on = ["rabbit"]
+layouts = ["single", "cluster"]
+scheme = "http"
+port = "${MGMT_PORT}"
+user = "${ADMIN_USER}"
+password = "ADMIN_PASSWORD"
+
+[[endpoint]]
+label = "管理界面（入口）"
+kind = "console"
+on = ["proxy"]
+scheme = "http"
+port = "${PROXY_MGMT_PORT}"
+user = "${ADMIN_USER}"
+password = "ADMIN_PASSWORD"
+vip = "VIP"
+
+[[endpoint]]
+label = "HAProxy 状态页"
+kind = "console"
+on = ["proxy"]
+scheme = "http"
+port = "${PROXY_STATS_PORT}"
+path = "/stats"
+user = "admin"
+password = "STATS_PASSWORD"

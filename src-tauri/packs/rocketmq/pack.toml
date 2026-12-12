@@ -63,6 +63,15 @@ max = 100
 hint = "和别的服务放在同一台机器上时调低，调优参数按这个比例折算"
 
 [[param]]
+key = "MEM_LIMIT_MB"
+label = "内存上限（MB）"
+group = "资源"
+type = "int"
+default = "2048"
+min = 0
+hint = "这个服务最多用多少内存：既按它算服务自己的堆 / 缓存，也是容器的硬上限（超了会被系统杀掉重启，不会拖垮整台机器）。同一台服务器上跑很多服务时不要给太大。0 = 不限制（按整台机器的内存算，容器不设上限）。说的是每个 broker 容器（堆最多占一半，其余留给堆外内存和文件缓存；填了至少 1024）；填了之后 NameServer 固定 768MB、Proxy 固定 1024MB、管理界面固定 768MB"
+
+[[param]]
 key = "ROCKETMQ_IMAGE"
 label = "RocketMQ 镜像"
 group = "镜像"
@@ -161,7 +170,7 @@ group = "账号"
 type = "password"
 generate = "password:24"
 pattern = "[A-Za-z0-9_@+.:-]{6,}"
-hint = "留空会自动生成。自己填的话至少 6 位，只能含字母、数字和 _ @ + . : -。集群建好后在这里改不会生效"
+hint = "留空会自动生成。自己填的话至少 6 位，只能含字母、数字和 _ @ + . : -。集群建好后在这里改不会生效，也不支持用「修改账号密码」改（broker 之间、Proxy、管理界面都拿它互相认证）"
 
 [[param]]
 key = "APP_USER"
@@ -171,7 +180,7 @@ type = "string"
 default = "app"
 required = true
 pattern = "[A-Za-z0-9_.-]+"
-hint = "全部 Topic 收发、全部消费组"
+hint = "全部 Topic 收发、全部消费组。集群建好后改了这个名字：点「修改账号密码」（选业务账号）会按新名字新建账号并授权，旧名字的账号不会删"
 
 [[param]]
 key = "APP_PASSWORD"
@@ -180,7 +189,7 @@ group = "账号"
 type = "password"
 generate = "password:24"
 pattern = "[A-Za-z0-9_@+.:-]{6,}"
-hint = "留空会自动生成。自己填的话至少 6 位，只能含字母、数字和 _ @ + . : -"
+hint = "留空会自动生成。自己填的话至少 6 位，只能含字母、数字和 _ @ + . : -。集群建好后要改密码：用「修改账号密码」这条命令"
 
 [[param]]
 key = "UI_USER"
@@ -198,7 +207,7 @@ group = "账号"
 type = "password"
 generate = "password:24"
 pattern = "[A-Za-z0-9_@+.:-]{6,}"
-hint = "留空会自动生成。自己填的话至少 6 位，只能含字母、数字和 _ @ + . : -"
+hint = "留空会自动生成。自己填的话至少 6 位，只能含字母、数字和 _ @ + . : -。装好之后要改密码：用「修改账号密码」这条命令"
 
 [[param]]
 key = "NAMESRV_PORT"
@@ -344,7 +353,7 @@ group = "调优"
 type = "string"
 default = ""
 pattern = "([0-9]+)?"
-hint = "留空 = 内存的 25%，2G～16G"
+hint = "留空 = 内存的 25%，2G～16G。设了「内存上限」时最多占上限的一半"
 
 [[param]]
 key = "NAMESRV_HEAP_MB"
@@ -353,7 +362,7 @@ group = "调优"
 type = "string"
 default = ""
 pattern = "([0-9]+)?"
-hint = "留空 = 内存的 4%，1G～2G"
+hint = "留空 = 内存的 4%，1G～2G。设了「内存上限」时最多 384（NameServer 的容器固定 768MB）"
 
 [[param]]
 key = "PROXY_HEAP_MB"
@@ -362,7 +371,7 @@ group = "调优"
 type = "string"
 default = ""
 pattern = "([0-9]+)?"
-hint = "留空 = 内存的 10%，1G～4G"
+hint = "留空 = 内存的 10%，1G～4G。设了「内存上限」时最多 512（Proxy 的容器固定 1024MB）"
 
 [[param]]
 key = "METRICS_ENABLE"
@@ -726,6 +735,25 @@ args = ["dashboard"]
 timeout = 600
 
 [[step]]
+id = "passwd"
+label = "修改密码并用新密码验证"
+on = ["namesrv"]
+single = true
+action = "run"
+script = "remote/passwd.sh"
+args = ["change"]
+timeout = 900
+
+[[step]]
+id = "passwd-ui"
+label = "管理界面换上新密码并验证（只在改管理界面账号时）"
+on = ["dashboard"]
+action = "run"
+script = "remote/passwd.sh"
+args = ["ui"]
+timeout = 900
+
+[[step]]
 id = "smoke"
 label = "冒烟测试（建 topic、发 10 条、读回核对）"
 on = ["broker"]
@@ -780,6 +808,15 @@ timeout = 300
 
 # ---------------- 命令 ----------------
 
+[[step]]
+id = "uninstall"
+label = "卸载（移除容器）"
+action = "run"
+script = "remote/uninstall.sh"
+args = ["${DATA_DIR}"]
+mode = "serial"
+timeout = 900
+
 [[command]]
 id = "install"
 label = "安装"
@@ -797,7 +834,35 @@ hint = "改了参数或节点后用：重新生成并分发配置。要再点「
 id = "status"
 label = "状态"
 steps = ["status"]
-hint = "容器、Controller、各 broker 组的主和同步副本数、clusterList"
+hint = "容器、每个容器的内存用量和上限、Controller、各 broker 组的主和同步副本数、clusterList"
+
+[[command]]
+id = "passwd"
+label = "修改账号密码"
+steps = ["passwd", "render", "localize", "apply", "passwd-ui"]
+danger = true
+confirm = "会把选的那个账号的密码改掉。业务账号：到每台 broker 上改（要求 broker 都在线），马上生效、不用重启——正在用旧密码的业务系统会被拒绝，要跟着改成新密码。管理界面账号：重新生成配置并重建管理界面的容器（界面会断一下，RocketMQ 本身不受影响）。新密码验证能用之后才更新 Qimen 里保存的密码；随后会重新生成并同步各节点的配置（等于顺带做了一次「更新配置」）。确认继续？"
+hint = "业务账号（RocketMQ 里的账号）或管理界面的登录账号。改完在部署页面上点「复制」取新密码。在「编辑部署」里改过业务账号名的话，这里会按新名字新建账号。管理员账号不支持改（broker 之间、Proxy、管理界面都拿它互相认证）"
+[command.saves]
+param = "NEW_PASSWORD"
+by = "ACCOUNT"
+after = "passwd"
+[command.saves.to]
+app = "APP_PASSWORD"
+ui = "UI_PASSWORD"
+[[command.param]]
+key = "ACCOUNT"
+label = "改谁的密码"
+type = "enum"
+options = ["app", "ui"]
+optionLabels = ["连接账号 ${APP_USER}（业务系统收发消息用）", "管理界面的登录账号 ${UI_USER}（Dashboard）"]
+default = "app"
+required = true
+[[command.param]]
+key = "NEW_PASSWORD"
+label = "新密码"
+type = "password"
+hint = "留空 = 自动生成一个强密码。改完在部署页面上点「复制」取用"
 
 [[command]]
 id = "restart"
@@ -842,6 +907,20 @@ confirm = "会停止整个 RocketMQ 集群（数据保留），所有生产者�
 # ---------------- 部署方式 ----------------
 # single = 单节点（一台服务器、一个节点）；local = 单机集群（一台服务器上起一整套集群）；cluster = 多机集群。
 # 前两种用户只挑一台服务器，角色和字段照这里的预设来；[layout.params] 里的参数在这种方式下固定，表单里不让填。
+
+[[command]]
+id = "uninstall"
+label = "卸载"
+after = "down"
+steps = ["uninstall"]
+danger = true
+confirm = "会把这套 RocketMQ 在所有服务器上的容器停掉并移除，所有客户端都会断开。默认保留数据和配置（再点「安装」会接着用）；勾选「同时删除数据」后数据目录和部署目录一起删掉，不可恢复。确认继续？"
+[[command.param]]
+key = "PURGE"
+label = "同时删除数据"
+type = "bool"
+default = "false"
+hint = "连数据目录和部署目录一起删，不可恢复"
 
 [[layout]]
 id = "single"
@@ -965,3 +1044,45 @@ layouts = ["local"]
 [[claim]]
 kind = "exclusive"
 value = "RocketMQ 容器（容器名是固定的，同一台服务器上只能装一套 RocketMQ 部署）"
+
+# ---------------- 装好之后怎么连 ----------------
+# 给人看的：界面把它汇总成「连接信息」（外网地址 = 连接的主机地址，内网地址 = 服务器的「集群内地址」）。不影响执行。
+# 单机集群（local）里各节点的端口只在内部网段里，从外面连得到的只有映射出来的入口端口。
+
+[[endpoint]]
+label = "Proxy（gRPC，5.x 客户端）"
+kind = "service"
+on = ["grpc"]
+scheme = "grpc"
+port = "${GRPC_PORT}"
+user = "${APP_USER}"
+password = "APP_PASSWORD"
+note = "新版客户端（rocketmq-client-java 5.x）的 endpoints。账号 / 密码是 AccessKey / SecretKey"
+
+[[endpoint]]
+label = "Proxy（Remoting，4.x 客户端）"
+kind = "service"
+on = ["grpc"]
+port = "${PROXY_REMOTING_PORT}"
+user = "${APP_USER}"
+password = "APP_PASSWORD"
+note = "老版客户端把它当 NameServer 地址填"
+
+[[endpoint]]
+label = "NameServer"
+kind = "service"
+on = ["namesrv"]
+layouts = ["single", "cluster"]
+port = "${NAMESRV_PORT}"
+user = "${APP_USER}"
+password = "APP_PASSWORD"
+note = "直连的老式客户端用；多台时用分号隔开都写上"
+
+[[endpoint]]
+label = "管理界面（Dashboard）"
+kind = "console"
+on = ["dashboard"]
+scheme = "http"
+port = "${DASHBOARD_PORT}"
+user = "${UI_USER}"
+password = "UI_PASSWORD"

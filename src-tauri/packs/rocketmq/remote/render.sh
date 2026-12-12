@@ -17,6 +17,24 @@ for v in CLUSTER_NAME BASE_DIR DATA_DIR TZ_NAME MEM_SHARE ROCKETMQ_IMAGE DASHBOA
   need "$v"
 done
 : "${BROKER_HEAP_MB:=}" "${NAMESRV_HEAP_MB:=}" "${PROXY_HEAP_MB:=}" "${METRICS_ENABLE:=true}"
+# 内存上限（MB，说的是 broker）：空 / 0 = 不限制，生成的文件和没有这个参数时一模一样。大于 0 时：
+#   broker：调优用的内存 = min(原来算出来的, 上限)；堆最多占上限的一半、堆外直接内存最多 20%（其余留给文件缓存，
+#           它也算在容器的用量里）；容器 mem_limit = 上限。
+#   NameServer 固定 768m（堆最多 384m）、Proxy 固定 1024m（堆最多 512m、堆外 256m）、管理界面固定 768m（堆 512m）。
+: "${MEM_LIMIT_MB:=0}"
+case "$MEM_LIMIT_MB" in *[!0-9]*) die "「内存上限」要填数字（MB）" ;; esac
+LIMIT=$((10#$MEM_LIMIT_MB))
+if [ "$LIMIT" -gt 0 ] && [ "$LIMIT" -lt 1024 ]; then die "「内存上限」至少 1024（MB）：再小 broker 起不来。不想限制就填 0"; fi
+NS_LIMIT=768 PROXY_LIMIT=1024 DASH_LIMIT=768
+NS_EXTRA="" PROXY_EXTRA=""
+DASH_JAVA_OPTS="-Xms512m -Xmx1g"
+if [ "$LIMIT" -gt 0 ]; then
+  NS_EXTRA=" -XX:MaxDirectMemorySize=$((NS_LIMIT / 4))m"
+  PROXY_EXTRA=" -XX:MaxDirectMemorySize=$((PROXY_LIMIT / 4))m"
+  DASH_JAVA_OPTS="-Xms256m -Xmx512m"
+fi
+# mem_limit_line <MB>：设了内存上限才输出这一行
+mem_limit_line() { if [ "$LIMIT" -gt 0 ]; then echo "    mem_limit: ${1}m"; fi; }
 # TLS：用户自己提供证书，引擎把它们传到 <部署目录>/.certs/{cert,key,ca}/ 下（文件名不变）。
 # 选了证书 = 打开 TLS；`certs.sh` 那一步已经检查过它们能用。
 # （原脚本是在控制机上给每台节点各签一张证书；现在所有节点用同一张用户给的证书。）
@@ -296,11 +314,11 @@ set -e
 cd "\$ROCKETMQ_HOME/bin"
 cp -f $RMQ_CONF_IN/tools.yml "\$ROCKETMQ_HOME/conf/tools.yml"
 case \$1 in
-  namesrv) export HEAP_OPTS="-Xms${T_NS_HEAP}m -Xmx${T_NS_HEAP}m"
+  namesrv) export HEAP_OPTS="-Xms${T_NS_HEAP}m -Xmx${T_NS_HEAP}m$NS_EXTRA"
            exec ./mqnamesrv -c $RMQ_CONF_IN/namesrv.conf ;;
   broker)  export HEAP_OPTS="-Xms${T_BROKER_HEAP}m -Xmx${T_BROKER_HEAP}m -XX:MaxDirectMemorySize=${T_DIRECT}m"
            exec ./mqbroker -c $RMQ_CONF_IN/broker.conf ;;
-  proxy)   export HEAP_OPTS="-Xms${T_PROXY_HEAP}m -Xmx${T_PROXY_HEAP}m"
+  proxy)   export HEAP_OPTS="-Xms${T_PROXY_HEAP}m -Xmx${T_PROXY_HEAP}m$PROXY_EXTRA"
            exec ./mqproxy -pc $RMQ_CONF_IN/rmq-proxy.json ;;
 esac
 EOF
@@ -316,6 +334,13 @@ rmq_service() {
     <<: *common
     image: \${ROCKETMQ_IMAGE}
     container_name: rmq-$name
+EOF
+  case $name in
+    namesrv) mem_limit_line "$NS_LIMIT" ;;
+    broker) mem_limit_line "$LIMIT" ;;
+    proxy) mem_limit_line "$PROXY_LIMIT" ;;
+  esac
+  cat <<EOF
     entrypoint: ["bash", "$RMQ_CONF_IN/start.sh", "$arg"]
     environment:
       TZ: "$TZ_NAME"
@@ -358,9 +383,12 @@ EOF
     <<: *common
     image: \${DASHBOARD_IMAGE}
     container_name: rmq-dashboard
+EOF
+      mem_limit_line "$DASH_LIMIT"
+      cat <<EOF
     environment:
       TZ: "$TZ_NAME"
-      JAVA_OPTS: "-Xms512m -Xmx1g"
+      JAVA_OPTS: "$DASH_JAVA_OPTS"
       SERVER_PORT: "$DASHBOARD_PORT"
       ROCKETMQ_CONFIG_LOGINREQUIRED: "true"
       ROCKETMQ_CONFIG_DATAPATH: /rocketmq-console/data
@@ -426,7 +454,16 @@ mkdir -p "$OUT"
 i=$SELF out=$OUT
 CORES=$cores
 # MEM_SHARE：与其他服务混部时，本产品可使用的内存百分比
-tune_rmq "$cores" $((mem * MEM_SHARE / 100)) "$i"
+avail=$((mem * MEM_SHARE / 100))
+if [ "$LIMIT" -gt 0 ] && [ "$avail" -gt "$LIMIT" ]; then avail=$LIMIT; fi
+tune_rmq "$cores" "$avail" "$i"
+if [ "$LIMIT" -gt 0 ]; then
+  # 各个下限（broker 堆 2G、堆外 1G、NameServer / Proxy 堆 1G）和手工填的堆都按各自容器的上限再压一遍
+  if [ "$T_BROKER_HEAP" -gt $((LIMIT / 2)) ]; then T_BROKER_HEAP=$((LIMIT / 2)); fi
+  if [ "$T_DIRECT" -gt $((LIMIT / 5)) ]; then T_DIRECT=$((LIMIT / 5)); fi
+  if [ "$T_NS_HEAP" -gt $((NS_LIMIT / 2)) ]; then T_NS_HEAP=$((NS_LIMIT / 2)); fi
+  if [ "$T_PROXY_HEAP" -gt $((PROXY_LIMIT / 2)) ]; then T_PROXY_HEAP=$((PROXY_LIMIT / 2)); fi
+fi
 if has_role "$i" namesrv || has_role "$i" broker || has_role "$i" grpc; then
   mkdir -p "$out/rocketmq"
   if has_role "$i" namesrv; then render_namesrv "$i" "$out"; fi
@@ -442,4 +479,4 @@ if has_role "$i" dashboard; then
 fi
 render_compose_rmq "$i" "$out"
 echo "$cores $mem" >"$OUT/.hardware"
-log "已生成配置（${cores} 核 / $((mem / 1024)) GB，可用 ${MEM_SHARE}%；堆：namesrv ${T_NS_HEAP}MB、broker ${T_BROKER_HEAP}MB、proxy ${T_PROXY_HEAP}MB），暂存在 $OUT"
+log "已生成配置（${cores} 核 / $((mem / 1024)) GB，可用 ${MEM_SHARE}%；堆：namesrv ${T_NS_HEAP}MB、broker ${T_BROKER_HEAP}MB、proxy ${T_PROXY_HEAP}MB$(if [ "$LIMIT" -gt 0 ]; then echo "；内存上限：broker ${LIMIT}MB、NameServer ${NS_LIMIT}MB、Proxy ${PROXY_LIMIT}MB、管理界面 ${DASH_LIMIT}MB，容器超过会被系统杀掉重启"; fi)），暂存在 $OUT"

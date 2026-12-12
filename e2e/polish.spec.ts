@@ -659,7 +659,9 @@ test("Redis 进阶：JSON 格式化、新建键、大 key 提示与筛选、右�
   await expect(page.getByTitle("MEMORY USAGE")).toBeVisible();
 
   // TTL 倒计时：user:2 为 120s，等 1 秒多应变小
+  // （上面把 user:1 的值改坏了没保存：切到别的键之前会先问一句）
   await item("user:2").click();
+  await page.getByRole("dialog", { name: "放弃修改？" }).getByRole("button", { name: "放弃修改" }).click();
   const live = page.locator("[data-ttl-live]");
   await expect(live).toHaveText("2m 0s");
   await expect(live).toHaveText("1m 59s", { timeout: 3000 });
@@ -1471,4 +1473,198 @@ test("标签右键菜单：没有连着的会话时关多个不用确认", async
   await expect(page.getByRole("dialog")).toHaveCount(0);
   await expect(page.getByRole("tab")).toHaveCount(1);
   await expect(page.getByRole("tab", { name: /r2/ })).toHaveAttribute("aria-selected", "true");
+});
+
+test("Redis：保存 String 不改写大数字、不动过期时间，按原来的一行写回去；有没保存的修改时切键 / 关标签先问；列表筛选后改、删的是点的那一行", async ({ page }) => {
+  type R = { redisSets?: { key: string; value: string; ttl: number | null; keepTtl: boolean }[]; redisDb: Record<number, Record<string, { type: string; value: unknown; ttl: number }>> };
+  const m = () => page.evaluate(() => (window as unknown as { __QIMEN_MOCK__: R }).__QIMEN_MOCK__);
+  await page.getByTitle("新建连接").click();
+  const dlg = page.getByRole("dialog");
+  await dlg.locator("select").first().selectOption("redis");
+  await dlg.getByPlaceholder("例如：生产-订单库").fill("cache");
+  await dlg.getByPlaceholder("IP 或域名").fill("r.local");
+  await dlg.getByRole("button", { name: "保存" }).click();
+  await expect(dlg).toBeHidden();
+  await page.getByRole("treeitem", { name: /cache/ }).dblclick();
+  await expect(page.getByText("Redis 7.2.4")).toBeVisible();
+  // 一行的 JSON：超过 2^53 的整数、0.10、空数组、字符串里带逗号冒号和转义的引号
+  const RAW = '{"orderId":1234567890123456789,"price":0.10,"tags":[],"note":"a\\"b, c: d"}';
+  await page.evaluate((raw) => {
+    const d = (window as unknown as { __QIMEN_MOCK__: R }).__QIMEN_MOCK__.redisDb[0];
+    d["orderjson"] = { type: "string", value: raw, ttl: 120 };
+    d["qlist"] = { type: "list", value: ["a", "b1", "c", "b2"], ttl: -1 };
+  }, RAW);
+  await page.getByRole("button", { name: "刷新" }).first().click();
+  const tree = page.getByRole("tree", { name: "Redis 键" });
+  const item = (name: string) => tree.getByRole("treeitem", { name, exact: true });
+  await item("orderjson").click();
+  const ta = page.locator("textarea");
+  const SHOWN = '{\n  "orderId": 1234567890123456789,\n  "price": 0.10,\n  "tags": [],\n  "note": "a\\"b, c: d"\n}';
+  // 排了版方便看，但数字一个字符都没变（原来 orderId 会变成 …6800、0.10 变成 0.1）
+  await expect(ta).toHaveValue(SHOWN);
+  await expect(page.locator("[data-json-oneline]")).toBeVisible();
+  await expect(page.locator("[data-redis-dirty]")).toHaveCount(0);
+  const save = page.getByRole("button", { name: /保存/ }).last();
+
+  // 什么都没改就保存：写回去的和原来一字不差，过期时间不动
+  await save.click();
+  await expect.poll(async () => (await m()).redisSets?.length).toBe(1);
+  expect((await m()).redisSets!.at(-1)).toEqual({ key: "orderjson", value: RAW, ttl: null, keepTtl: true });
+  expect((await m()).redisDb[0].orderjson.ttl).toBe(120);
+
+  // 改一个字段：其余的原样，仍然是一行
+  await ta.fill(SHOWN.replace("0.10", "0.25"));
+  await expect(page.locator("[data-redis-dirty]")).toBeVisible();
+  await save.click();
+  await expect(page.locator("[data-redis-dirty]")).toHaveCount(0);
+  expect((await m()).redisSets!.at(-1)).toEqual({ key: "orderjson", value: RAW.replace("0.10", "0.25"), ttl: null, keepTtl: true });
+  // 「压缩成一行」「格式化」也不改写数字；用户自己压成一行的，就照他看到的存
+  await page.getByRole("button", { name: "压缩成一行" }).click();
+  await expect(ta).toHaveValue(RAW.replace("0.10", "0.25"));
+  await page.getByRole("button", { name: "格式化" }).click();
+  await expect(ta).toHaveValue(SHOWN.replace("0.10", "0.25"));
+
+  // 动了 TTL 那一格再保存值：按新的 TTL 来
+  await page.getByLabel("TTL 秒").fill("300");
+  await ta.fill(SHOWN.replace("0.10", "0.5"));
+  await save.click();
+  await expect.poll(async () => (await m()).redisSets?.length).toBe(3);
+  expect((await m()).redisSets!.at(-1)).toEqual({ key: "orderjson", value: RAW.replace("0.10", "0.5"), ttl: 300, keepTtl: false });
+
+  // 改了没保存，点别的键：先问；取消就什么都不丢
+  await ta.fill(SHOWN.replace("0.10", "0.75"));
+  await page.getByRole("button", { name: "展开全部键" }).click();
+  await item("user:2").click();
+  const ask = page.getByRole("dialog", { name: "放弃修改？" });
+  await expect(ask).toContainText("orderjson");
+  await ask.getByRole("button", { name: "取消" }).click();
+  await expect(ta).toHaveValue(SHOWN.replace("0.10", "0.75"));
+  // 只设 TTL（值没保存）：文本框里改的内容还在（原来会被服务器上的值冲掉）
+  await page.getByLabel("TTL 秒").fill("600");
+  await page.getByRole("button", { name: "保存", exact: true }).first().click();
+  await expect.poll(async () => (await m()).redisDb[0].orderjson.ttl).toBe(600);
+  await expect(ta).toHaveValue(SHOWN.replace("0.10", "0.75"));
+  await expect(page.locator("[data-redis-dirty]")).toBeVisible();
+  // 关标签也先问
+  await page.getByRole("tab", { name: /cache/ }).getByLabel("关闭标签").click();
+  const askClose = page.getByRole("dialog", { name: "关闭标签" });
+  await expect(askClose).toContainText("键「orderjson」的值改了还没保存");
+  await askClose.getByRole("button", { name: "取消" }).click();
+  // 确认放弃才切过去
+  await item("user:2").click();
+  await ask.getByRole("button", { name: "放弃修改" }).click();
+  await expect(ta).toHaveValue("b");
+  expect((await m()).redisSets).toHaveLength(3);
+
+  // ---- 列表：筛选之后行号还是原来的下标，改、删的就是点的那一行 ----
+  await item("qlist").click();
+  await expect(page.getByText("List", { exact: true })).toBeVisible();
+  await page.getByPlaceholder("按内容筛选（本地）").fill("b");
+  const rows = page.locator("tbody tr");
+  await expect(rows).toHaveCount(2);
+  await expect(rows.nth(0).getByRole("cell").first()).toHaveText("1");
+  await expect(rows.nth(1).getByRole("cell").first()).toHaveText("3");
+  await rows.nth(1).getByTitle("修改此项").click();
+  const edit = page.getByRole("dialog", { name: "修改列表元素" });
+  await expect(edit).toContainText("第 3 项");
+  await edit.getByRole("textbox").fill("B2");
+  await edit.getByRole("button", { name: "确定" }).click();
+  await expect.poll(async () => (await m()).redisDb[0].qlist.value).toEqual(["a", "b1", "c", "B2"]);
+  await expect(rows).toHaveCount(2);
+  await rows.nth(0).getByTitle("删除此项").click();
+  await expect.poll(async () => (await m()).redisDb[0].qlist.value).toEqual(["a", "c", "B2"]);
+  await expect(rows).toHaveCount(1);
+  await expect(rows.nth(0).getByRole("cell").first()).toHaveText("2");
+});
+
+test("分屏的快捷键：只有一个标签时直接再开一个会话；开着两个以上标签时打开「把哪个标签并进来」的菜单（原来按了没反应）", async ({ page }) => {
+  await quickConnect(page, "a.local");
+  // 一个标签：⌘D 直接左右分屏，同一连接再开一个
+  await page.locator(".xterm").first().click();
+  await page.keyboard.press("Meta+d");
+  await expect(page.locator("[data-pane-id]:visible")).toHaveCount(2);
+
+  await quickConnect(page, "b.local");
+  await expect(page.getByRole("tab")).toHaveCount(2);
+  await page.locator("[data-pane-id]:visible .xterm").first().click();
+  const menu = page.getByRole("menu");
+  // 两个标签：⌘D 打开的是当前窗格上「左右分屏」那个菜单
+  await page.keyboard.press("Meta+d");
+  await expect(menu.getByText("左右分屏：把哪个标签并进来")).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(menu).toBeHidden();
+  // ⌘⇧D 是「上下分屏」的；从菜单里把 a 并进来
+  await page.keyboard.press("Meta+Shift+d");
+  await expect(menu.getByText("上下分屏：把哪个标签并进来")).toBeVisible();
+  await menu.getByRole("menuitem", { name: /a\.local/ }).click();
+  await expect(page.getByRole("tab")).toHaveCount(1);
+  await expect(page.locator("[data-pane-id]:visible")).toHaveCount(3);
+});
+
+test("Redis：改名不顶掉已有的键；改完右边还是这个键、没保存的修改也在；删不掉时原因在对话框里，右边不收起", async ({ page }) => {
+  type R = { redisDeny?: string[]; redisDb: Record<number, Record<string, { type: string; value: unknown; ttl: number }>> };
+  const m = () => page.evaluate(() => (window as unknown as { __QIMEN_MOCK__: R }).__QIMEN_MOCK__);
+  await page.getByTitle("新建连接").click();
+  const dlg = page.getByRole("dialog");
+  await dlg.locator("select").first().selectOption("redis");
+  await dlg.getByPlaceholder("例如：生产-订单库").fill("cache");
+  await dlg.getByPlaceholder("IP 或域名").fill("r.local");
+  await dlg.getByRole("button", { name: "保存" }).click();
+  await expect(dlg).toBeHidden();
+  await page.getByRole("treeitem", { name: /cache/ }).dblclick();
+  await expect(page.getByText("Redis 7.2.4")).toBeVisible();
+  await page.getByRole("button", { name: "展开全部键" }).click();
+  const tree = page.getByRole("tree", { name: "Redis 键" });
+  const item = (name: string) => tree.getByRole("treeitem", { name, exact: true });
+  await item("user:2").click();
+  const ta = page.locator("textarea");
+  await expect(ta).toHaveValue("b");
+  // 改了值先不保存
+  await ta.fill("b-draft");
+
+  // 改名成已经有的 user:1：不改，原因在对话框里，填的名字还在；两个键都原样（原来 user:1 会被整个顶掉）
+  await page.getByRole("button", { name: "重命名", exact: true }).click();
+  const rename = page.getByRole("dialog", { name: "重命名键" });
+  await rename.getByRole("textbox").fill("user:1");
+  await rename.getByRole("button", { name: "确定" }).click();
+  await expect(rename.getByRole("alert")).toContainText("已经有一个叫「user:1」的键了");
+  await expect(rename.getByRole("textbox")).toHaveValue("user:1");
+  expect((await m()).redisDb[0]["user:1"].value).toBe('{"name":"张三"}');
+  expect((await m()).redisDb[0]["user:2"].value).toBe("b");
+
+  // 换个没用过的名字：改成了；右边还是这个键（原来停在「键不存在」上），没保存的修改也还在
+  await rename.getByRole("textbox").fill("user:9");
+  await rename.getByRole("button", { name: "确定" }).click();
+  await expect(rename).toBeHidden();
+  await expect(item("user:9")).toBeVisible();
+  await expect(item("user:2")).toHaveCount(0);
+  await expect(page.getByText("键不存在")).toHaveCount(0);
+  await expect(ta).toHaveValue("b-draft");
+  await expect(page.locator("[data-redis-dirty]")).toBeVisible();
+  expect(Object.keys((await m()).redisDb[0])).toContain("user:9");
+  // 保存：写到新名字上
+  await page.getByRole("button", { name: /保存/ }).last().click();
+  await expect.poll(async () => (await m()).redisDb[0]["user:9"].value).toBe("b-draft");
+  await expect(page.locator("[data-redis-dirty]")).toHaveCount(0);
+
+  // 删不掉：原因在对话框里，右边开着的键不动
+  await page.evaluate(() => {
+    (window as unknown as { __QIMEN_MOCK__: R }).__QIMEN_MOCK__.redisDeny = ["user:9"];
+  });
+  await page.getByRole("button", { name: "删除", exact: true }).click();
+  const del = page.getByRole("dialog", { name: "删除键" });
+  await del.getByRole("button", { name: "删除" }).click();
+  await expect(del.getByRole("alert")).toContainText("没有权限");
+  await del.getByRole("button", { name: "取消" }).click();
+  await expect(ta).toHaveValue("b-draft");
+  await expect(item("user:9")).toBeVisible();
+  // 能删的时候：删掉，右边收起，树里没有了
+  await page.evaluate(() => {
+    (window as unknown as { __QIMEN_MOCK__: R }).__QIMEN_MOCK__.redisDeny = [];
+  });
+  await page.getByRole("button", { name: "删除", exact: true }).click();
+  await del.getByRole("button", { name: "删除" }).click();
+  await expect(del).toBeHidden();
+  await expect(item("user:9")).toHaveCount(0);
+  await expect(ta).toHaveCount(0);
 });

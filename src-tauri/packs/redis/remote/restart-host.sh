@@ -303,6 +303,33 @@ _wait_synced() { # 从节点重启后等待复制链路恢复且数据加载完�
   return 1
 }
 
+# ---- 重启前把容器的内存上限对齐成参数里的（docker update，不用重建容器）----
+# 该是多少：redis.conf 里的 maxmemory × 容器内存上限系数；设了「内存上限（MB）」又没单独填「单实例内存上限」时不超过它。
+# 和 instances.sh 里新建容器时的算法一样（改一边要看另一边）。换不上只告警，不耽误重启。
+: "${MEM_LIMIT_MB:=}" "${MEM_LIMIT_FACTOR:=1.5}" "${MAXMEMORY_PER_NODE:=}"
+sync_mem_limit() {
+  local p=$1 name mm lim cur out
+  name=$(cname "$p")
+  case "$MEM_LIMIT_MB" in *[!0-9]*) return 0 ;; esac
+  mm=$(sed -n 's/^maxmemory \([0-9]*\)mb$/\1/p' "$DATA_DIR/$p/conf/redis.conf" 2>/dev/null | head -n 1) || mm=""
+  case "$mm" in '' | *[!0-9]*) return 0 ;; esac
+  lim=$(awk -v m="$mm" -v f="$MEM_LIMIT_FACTOR" 'BEGIN{ printf "%d", m * f }')
+  if [ -n "$MEM_LIMIT_MB" ] && [ "$MEM_LIMIT_MB" -gt 0 ] && [ -z "$MAXMEMORY_PER_NODE" ]; then
+    if [ "$lim" -le 0 ] || [ "$lim" -gt "$MEM_LIMIT_MB" ]; then lim=$MEM_LIMIT_MB; fi
+  fi
+  if [ "$lim" -le 0 ]; then return 0; fi   # 不限制：已有的上限不去动（要去掉得重建实例）
+  out=$(docker inspect -f '{{.HostConfig.Memory}}' "$name" 2>/dev/null) || return 0
+  out=$(printf '%s' "$out" | tr -d '[:space:]')
+  case "$out" in '' | *[!0-9]*) return 0 ;; esac
+  cur=$((out / 1048576))
+  if [ "$cur" = "$lim" ]; then return 0; fi
+  if out=$(docker update --memory "${lim}m" --memory-swap "${lim}m" "$name" 2>&1); then
+    if [ "$cur" = 0 ]; then info "${h}:${p} 容器的内存上限：原来没有 → ${lim}MB"; else info "${h}:${p} 容器的内存上限：${cur}MB → ${lim}MB"; fi
+  else
+    warn "${h}:${p} 容器的内存上限没换上（docker update 说：$(printf '%s' "$out" | tail -n 1)），还是原来的。照常重启"
+  fi
+}
+
 require_topology
 h=$QIMEN_NODE_HOST
 ports=$(host_ports "$h")
@@ -312,6 +339,7 @@ if [ "$SA" = 1 ]; then
   # 单机版：没有从节点可以接管，重启期间服务中断
   for p in $ports; do
     warn "${h}:${p} 是单机版，重启期间服务中断"
+    sync_mem_limit "$p"
     docker restart "$(cname "$p")" >/dev/null
     wait_ping "$h" "$p" 60 || die "${h}:${p} 重启后未就绪"
     _wait_synced "$h" "$p" 600 || die "${h}:${p} 重启后数据一直没有加载完"
@@ -344,6 +372,7 @@ for p in $order; do
     fi
   fi
   info "重启 $h:$p ..."
+  sync_mem_limit "$p"
   docker restart "$(cname "$p")" >/dev/null
   # 用别的实例的容器去问它（它自己的容器刚重启）；这台主机只有它一个实例时就用它自己
   wait_ping "$h" "$p" 60 || die "$h:$p 重启后未就绪，已停止滚动重启"

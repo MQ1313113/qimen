@@ -556,7 +556,12 @@ impl Run {
     /// 跑一条命令：按顺序执行它的步骤，一步失败就停
     pub async fn run_command(&self, command_id: &str) -> AppResult<()> {
         let command = self.pack.command(command_id).ok_or_else(|| AppError::NotFound(format!("这个包没有命令 {command_id}")))?;
-        for sid in &command.steps {
+        self.run_steps(&command.steps).await
+    }
+
+    /// 按顺序执行这几个步骤，一步失败就停
+    pub async fn run_steps(&self, steps: &[String]) -> AppResult<()> {
+        for sid in steps {
             self.check_cancel()?;
             let step = self.pack.step(sid).ok_or_else(|| AppError::Internal(format!("步骤 {sid} 不存在")))?;
             if !self.applies(step) {
@@ -589,7 +594,7 @@ mod tests {
 
     #[test]
     fn when_skips_steps_with_empty_or_false_params() {
-        let pack = Arc::new(Pack { meta: super::super::pack::Meta { id: "t".into(), name: "t".into(), version: "0".into(), description: String::new(), verified: vec![] }, params: vec![], roles: vec![], probes: vec![], steps: vec![], commands: vec![], layouts: vec![], plans: vec![], claims: vec![], dir: Default::default() });
+        let pack = Arc::new(Pack { meta: super::super::pack::Meta { id: "t".into(), name: "t".into(), version: "0".into(), description: String::new(), verified: vec![] }, params: vec![], roles: vec![], probes: vec![], steps: vec![], commands: vec![], layouts: vec![], plans: vec![], claims: vec![], endpoints: vec![], dir: Default::default() });
         let run = |pairs: &[(&str, &str)]| Run {
             pack: pack.clone(),
             nodes: vec![],

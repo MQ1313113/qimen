@@ -379,6 +379,25 @@ pub fn tunnel_forwarder(
 
 // ---------------- 辅助 ----------------
 
+/// `SET` 一个新值，过期时间不动。Redis 6.0 起有 `KEEPTTL`，一步到位；更老的服务器不认这个选项
+/// （回 syntax error），退回「先记下还剩多久，写完再设回去」——两步之间键刚好过期的话，新值就是永久的，
+/// 老版本只能做到这样
+async fn set_keeping_ttl(c: &mut Conn, key: &str, value: &str, keepttl: bool) -> AppResult<()> {
+    if keepttl {
+        match cmd("SET").arg(key).arg(value).arg("KEEPTTL").query_async::<()>(c).await {
+            Ok(()) => return Ok(()),
+            Err(e) if e.to_string().to_ascii_lowercase().contains("syntax error") => {}
+            Err(e) => return Err(redis_err(e)),
+        }
+    }
+    let left: i64 = cmd("PTTL").arg(key).query_async(c).await.map_err(redis_err)?;
+    cmd("SET").arg(key).arg(value).query_async::<()>(c).await.map_err(redis_err)?;
+    if left > 0 {
+        cmd("PEXPIRE").arg(key).arg(left).query_async::<()>(c).await.map_err(redis_err)?;
+    }
+    Ok(())
+}
+
 async fn with_conn<T, F>(mgr: &RedisManager, conn_id: &str, f: F) -> AppResult<T>
 where
     T: Send,
@@ -528,7 +547,7 @@ impl RedisManager {
 
 
     /// 按类型读取完整值（大 key 只取前 VALUE_LIMIT 条）
-    /// 读取值。`filter` 非空时对 Hash / Set / ZSet 用 *SCAN MATCH 只取匹配的成员（List 在本地按子串过滤）。
+    /// 读取值。`filter` 非空时对 Hash / Set / ZSet 用 *SCAN MATCH 只取匹配的成员（List 不在这里筛选，由界面在编好下标之后做）。
     /// 返回 `total`（元素总数）和 `truncated`（是否只取了前 VALUE_LIMIT 条）。
     pub async fn key_value(&self, conn_id: String, key: String, filter: Option<String>) -> AppResult<J> {
         let filter = filter.map(|f| f.trim().to_string()).filter(|f| !f.is_empty());
@@ -584,16 +603,10 @@ impl RedisManager {
                         (Value::Array(flat), tr)
                     }
                     "list" => {
+                        // 列表不在这里筛选：界面上「修改 / 删除」是按下标做的（LSET / 按下标删），
+                        // 筛掉一部分之后剩下的行重新从 0 编号，改的、删的就成了另一个元素。筛选由界面在编好号之后做
                         let all: Value = cmd("LRANGE").arg(&key).arg(0).arg((VALUE_LIMIT - 1) as i64).query_async(c).await.map_err(redis_err)?;
-                        let tr = total.unwrap_or(0) > VALUE_LIMIT as i64;
-                        match (&filter, all) {
-                            (Some(f), Value::Array(items)) => {
-                                let f = f.to_lowercase();
-                                let kept: Vec<Value> = items.into_iter().filter(|x| as_str(x.clone()).to_lowercase().contains(&f)).collect();
-                                (Value::Array(kept), tr)
-                            }
-                            (_, v) => (v, tr),
-                        }
+                        (all, total.unwrap_or(0) > VALUE_LIMIT as i64)
                     }
                     "set" => {
                         let mut out = scan_collect(c, "SSCAN", &key, glob.as_deref(), VALUE_LIMIT).await?;
@@ -744,12 +757,33 @@ impl RedisManager {
     }
 
 
+    /// 改名。新名字已经有键占着就不改：`RENAME` 会把那个键整个顶掉（它的值没了，没有任何提示），所以用 `RENAMENX`
     pub async fn key_rename(&self, conn_id: String, key: String, new_key: String) -> AppResult<()> {
         if new_key.trim().is_empty() {
             return Err(AppError::Invalid("新的键名不能为空".into()));
         }
+        if key == new_key {
+            return Ok(());
+        }
         with_conn(self, &conn_id, move |c| {
-            Box::pin(async move { cmd("RENAME").arg(&key).arg(&new_key).query_async::<()>(c).await.map_err(redis_err) })
+            Box::pin(async move {
+                match cmd("RENAMENX").arg(&key).arg(&new_key).query_async::<i64>(c).await {
+                    Ok(1) => Ok(()),
+                    Ok(_) => Err(AppError::Redis(format!("已经有一个叫「{new_key}」的键了，没有改名。要用这个名字，先把原来那个键删掉或者改成别的名字"))),
+                    Err(e) => {
+                        let text = e.to_string().to_ascii_lowercase();
+                        if text.contains("no such key") {
+                            Err(AppError::Redis(format!("键「{key}」已经不在了（可能过期了，或者被别的程序删掉了），没有改名")))
+                        } else if text.contains("crossslot") {
+                            Err(AppError::Redis(
+                                "集群里改名要求新旧两个键名落在同一个槽位，这两个名字不在同一个槽位，没有改名。可以用花括号指定按哪一段算槽位，比如 {user}:a 和 {user}:b".into(),
+                            ))
+                        } else {
+                            Err(redis_err(e))
+                        }
+                    }
+                }
+            })
         })
         .await
     }
@@ -783,6 +817,18 @@ impl RedisManager {
         .await
     }
 
+
+    /// 保存字符串的值，过期时间原样留着（界面上只改了值、没动 TTL 那一格时走这里）。
+    /// 原来保存时会把 TTL 重设成「打开这个键那一刻」的秒数：编辑了一分半钟再保存，本来只剩 30 秒的键又变回 120 秒
+    pub async fn string_set_keep_ttl(&self, conn_id: String, key: String, value: String) -> AppResult<()> {
+        with_conn(self, &conn_id, move |c| Box::pin(async move { set_keeping_ttl(c, &key, &value, true).await })).await
+    }
+
+    /// 同上，但不用 KEEPTTL：走老版本服务器（6.0 之前）的那条路。只给集成测试用
+    #[cfg(test)]
+    pub async fn string_set_keep_ttl_legacy(&self, conn_id: String, key: String, value: String) -> AppResult<()> {
+        with_conn(self, &conn_id, move |c| Box::pin(async move { set_keeping_ttl(c, &key, &value, false).await })).await
+    }
 
     pub async fn hash_set(&self, conn_id: String, key: String, field: String, value: String) -> AppResult<()> {
         with_conn(self, &conn_id, move |c| {
@@ -942,8 +988,13 @@ pub async fn redis_key_expire(mgr: State<'_, RedisManager>, conn_id: String, key
     mgr.key_expire(conn_id, key, ttl).await
 }
 #[tauri::command]
-pub async fn redis_string_set(mgr: State<'_, RedisManager>, conn_id: String, key: String, value: String, ttl: Option<i64>) -> AppResult<()> {
-    mgr.string_set(conn_id, key, value, ttl).await
+pub async fn redis_string_set(mgr: State<'_, RedisManager>, conn_id: String, key: String, value: String, ttl: Option<i64>, keep_ttl: Option<bool>) -> AppResult<()> {
+    // keep_ttl：界面上没动 TTL 那一格——过期时间原样留着（不传的话和原来一样：按 ttl 重设，没给就是永久）
+    if keep_ttl.unwrap_or(false) {
+        mgr.string_set_keep_ttl(conn_id, key, value).await
+    } else {
+        mgr.string_set(conn_id, key, value, ttl).await
+    }
 }
 #[tauri::command]
 pub async fn redis_hash_set(mgr: State<'_, RedisManager>, conn_id: String, key: String, field: String, value: String) -> AppResult<()> {

@@ -66,15 +66,86 @@ case "$1" in
   ps) echo "  mysql-3306：Up 2 minutes (healthy)（镜像 mysql:8.4）"; exit 0 ;;
   stop) echo exited >"$STATE/container"; exit 0 ;;
   rm) rm -f "$STATE/container"; exit 0 ;;
+  stats) [ -z "${FAKE_STATS_FAIL:-}" ] || { echo "Cannot connect to the Docker daemon" >&2; exit 1; }
+    printf '120.5MiB / 2560MiB（4.7%%）\n'; exit 0 ;;
   exec)
     [ -f "$STATE/container" ] || missing mysql
-    echo "PWENV=${MYSQL_PWD:+已传入}" >>"$CALLS"
+    # docker exec 的选项：-i、-e 变量名（值从调用方的环境里取）。去掉之后参数的位置和原来一样
+    shift
+    while :; do case "${1:-}" in -i) shift ;; -e) shift 2 ;; *) break ;; esac; done
+    user=root
+    for a in "$@"; do case "$a" in -u*) user=${a#-u} ;; esac; done
+    echo "PWENV=${MYSQL_PWD:+已传入} USER=$user" >>"$CALLS"
     cat >"$STATE/sql"
+    # 账号：root 的密码在 $STATE/realpw；业务账号在 $STATE/apppw（$STATE/app-user 记着名字，在 = 账号存在）
+    if [ "$user" != root ]; then
+      if [ -n "${FAKE_APP_LOGIN_BAD:-}" ]; then
+        echo "ERROR 1045 (28000): Access denied for user '$user'@'127.0.0.1' (using password: YES)" >&2; exit 1
+      fi
+      if [ ! -f "$STATE/app-user" ] || [ "$user" != "$(cat "$STATE/app-user")" ] || { [ -f "$STATE/apppw" ] && [ "${MYSQL_PWD:-}" != "$(cat "$STATE/apppw")" ]; }; then
+        echo "ERROR 1045 (28000): Access denied for user '$user'@'127.0.0.1' (using password: YES)" >&2; exit 1
+      fi
+      echo 1; exit 0
+    fi
     if [ -f "$STATE/realpw" ] && [ "${MYSQL_PWD:-}" != "$(cat "$STATE/realpw")" ]; then
       echo "ERROR 1045 (28000): Access denied for user 'root'@'localhost' (using password: YES)" >&2; exit 1
     fi
-    if grep -q 'CREATE' "$STATE/sql"; then cp "$STATE/sql" "$STATE/sql-accounts"; fi
-    if grep -q 'VERSION()' "$STATE/sql"; then echo "8.4.6"; fi
+    # 模拟「改完第一次登录就是不通」（验证失败）：改过之后第一次登录拒绝一次
+    if [ -f "$STATE/alter-done" ] && [ ! -f "$STATE/once" ] && [ -n "${FAKE_LOGIN_FAIL_AFTER_ALTER:-}" ]; then
+      : >"$STATE/once"; echo "ERROR 1045 (28000): Access denied for user '$user'@'127.0.0.1' (using password: YES)" >&2; exit 1
+    fi
+    # 冒烟测试用的临时库：带状态（库在不在记在 $STATE/smoke-db），并且能装成各种失败
+    if grep -q 'qimen_smoke_' "$STATE/sql"; then
+      cat "$STATE/sql" >>"$STATE/sql-smoke"
+      db=$(grep -o 'qimen_smoke_[0-9_]*' "$STATE/sql" | head -1)
+      if grep -q 'CREATE DATABASE' "$STATE/sql"; then
+        [ -z "${FAKE_SMOKE_WRITE_FAIL:-}" ] || { echo "ERROR 1290 (HY000): The MySQL server is running with the --super-read-only option so it cannot execute this statement" >&2; exit 1; }
+        echo "$db" >"$STATE/smoke-db"; exit 0
+      fi
+      if grep -q 'GROUP_CONCAT' "$STATE/sql"; then
+        [ -f "$STATE/smoke-db" ] || { echo "ERROR 1146 (42S02): Table '$db.t' doesn't exist" >&2; exit 1; }
+        if [ -n "${FAKE_SMOKE_WRONG:-}" ]; then printf '2\t3\tqimen-smoke-a,qimen-smoke-b\n'; else printf '3\t6\tqimen-smoke-a,qimen-smoke-b,qimen-smoke-c\n'; fi
+        exit 0
+      fi
+      if grep -q 'DROP DATABASE' "$STATE/sql"; then
+        [ -z "${FAKE_SMOKE_DROP_FAIL:-}" ] || { echo "ERROR 1010 (HY000): Error dropping database" >&2; exit 1; }
+        rm -f "$STATE/smoke-db"; exit 0
+      fi
+      if grep -q 'information_schema.schemata' "$STATE/sql"; then if [ -f "$STATE/smoke-db" ]; then echo 1; else echo 0; fi; exit 0; fi
+      exit 0
+    fi
+    if grep -q 'VERSION()' "$STATE/sql"; then echo "8.4.6"; exit 0; fi
+    # 记下这次发的改账号 / 建账号语句（改密码的用例要看）
+    if grep -q -e '^ALTER USER' -e '^CREATE USER' -e '^DROP USER' "$STATE/sql"; then cp "$STATE/sql" "$STATE/sql-passwd"; fi
+    if grep -q 'CREATE DATABASE IF NOT EXISTS' "$STATE/sql"; then cp "$STATE/sql" "$STATE/sql-accounts"; fi
+    # 改账号密码（SQL 一条一行，密码已经过了清单校验：没有引号）
+    case "$(cat "$STATE/sql")" in
+      *"ALTER USER 'root'@'localhost' IDENTIFIED BY"*)
+        [ -z "${FAKE_ROOT_ALTER_FAIL:-}" ] || { echo "ERROR 1396 (HY000): Operation ALTER USER failed" >&2; exit 1; }
+        if [ -n "${FAKE_ROOT_ALTER_LIES:-}" ]; then echo wrong-pw >"$STATE/realpw"
+        else sed -n "s/^ALTER USER 'root'@'localhost' IDENTIFIED BY '\(.*\)';$/\1/p" "$STATE/sql" | head -1 >"$STATE/realpw"; fi
+        : >"$STATE/alter-done"; exit 0 ;;
+      *"SELECT COUNT(*) FROM mysql.user WHERE user"*)
+        u=$(sed -n "s/^SELECT COUNT(\*) FROM mysql.user WHERE user = '\([^']*\)' AND host = .*/\1/p" "$STATE/sql" | head -1)
+        if [ -f "$STATE/app-user" ] && [ "$u" = "$(cat "$STATE/app-user")" ]; then echo 1; else echo 0; fi; exit 0 ;;
+      *"authentication_string"*)
+        if [ -f "$STATE/apppw" ]; then echo "hash-$(cat "$STATE/apppw")"; fi; exit 0 ;;
+      *"CREATE USER"*)
+        [ -z "${FAKE_CREATE_USER_FAIL:-}" ] || { echo "ERROR 1396 (HY000): Operation CREATE USER failed" >&2; exit 1; }
+        sed -n "s/^CREATE USER '\([^']*\)'@.*/\1/p" "$STATE/sql" | head -1 >"$STATE/app-user"
+        sed -n "s/^CREATE USER '[^']*'@'[^']*' IDENTIFIED BY '\(.*\)';$/\1/p" "$STATE/sql" | head -1 >"$STATE/apppw"
+        : >"$STATE/alter-done"
+        if grep -q "^ALTER USER '[^']*'@'[^']*' IDENTIFIED BY" "$STATE/sql"; then
+          sed -n "s/^ALTER USER '[^']*'@'[^']*' IDENTIFIED BY '\(.*\)';$/\1/p" "$STATE/sql" | head -1 >"$STATE/apppw"
+        fi
+        exit 0 ;;
+      *"ALTER USER '"*" IDENTIFIED BY"*)
+        [ -z "${FAKE_APP_ALTER_FAIL:-}" ] || { echo "ERROR 1396 (HY000): Operation ALTER USER failed" >&2; exit 1; }
+        sed -n "s/^ALTER USER '[^']*'@'[^']*' IDENTIFIED BY '\(.*\)';$/\1/p" "$STATE/sql" | head -1 >"$STATE/apppw"
+        : >"$STATE/alter-done"; exit 0 ;;
+      *"DROP USER"*)
+        rm -f "$STATE/app-user" "$STATE/apppw"; exit 0 ;;
+    esac
     exit 0 ;;
 esac
 exit 0
@@ -101,11 +172,17 @@ base_env() {
   export MYSQL_IMAGE=mysql:8.4 MYSQL_PORT=3306 DATA_ROOT="$TMP/node/data/mysql" ROOT_PASSWORD=$PW
   export APP_USER="" APP_DB="" APP_PASSWORD=$APW APP_HOST=%
   export LOWER_CASE_TABLE_NAMES=0 DEFAULT_TIME_ZONE=+08:00 CHARACTER_SET=utf8mb4 COLLATION=utf8mb4_0900_ai_ci TRANSACTION_ISOLATION=READ-COMMITTED BINLOG_EXPIRE_DAYS=7
-  export INSTANCE_MEM_MB="" DISK_TYPE="" MAX_CONNECTIONS="" MYCNF_EXTRA="" FIREWALL_ACTION=open IMAGE_TAR="" PURGE=false
+  export INSTANCE_MEM_MB="" MEM_LIMIT_MB="" DISK_TYPE="" MAX_CONNECTIONS="" MYCNF_EXTRA="" FIREWALL_ACTION=open IMAGE_TAR="" PURGE=false
   export QIMEN_NODE_HOST=10.0.0.11 QIMEN_ALLOW_NONROOT=1 QIMEN_ASSUME_MEM_MB=16384 QIMEN_WAIT_SECS=2 QIMEN_WAIT_STEP=1 QIMEN_LAYOUT=single
+  unset FAKE_SMOKE_WRITE_FAIL FAKE_SMOKE_WRONG FAKE_SMOKE_DROP_FAIL
   unset FAKE_SS FAKE_FW FAKE_LOGS FAKE_RESTARTS FAKE_HEALTH_AFTER_UP FAKE_PULL_FAIL FAKE_DOCKER_DOWN FAKE_NO_COMPOSE FAKE_UP_FAIL FAKE_DOWN_KEEPS
+  unset FAKE_STATS_FAIL FAKE_ROOT_ALTER_FAIL FAKE_ROOT_ALTER_LIES FAKE_LOGIN_FAIL_AFTER_ALTER FAKE_CREATE_USER_FAIL FAKE_APP_ALTER_FAIL FAKE_APP_LOGIN_BAD
+  unset NEW_PASSWORD ACCOUNT
 }
 reset() { rm -rf "$TMP/node" "$STATE"; mkdir -p "$STATE"; : >"$STATE/images"; : >"$CALLS"; }
+# 装好、能登录的状态：容器健康、root 密码是参数里的；业务账号在不在按最后的参数
+up_ready() { run render >/dev/null 2>&1; run up >/dev/null 2>&1; echo "$PW" >"$STATE/realpw"; : >"$CALLS"; }
+with_app() { echo app >"$STATE/app-user"; echo "$APW" >"$STATE/apppw"; }
 run() { bash "$PACK/remote/docker.sh" "$@" </dev/null; }
 with() { ( for kv in "${@:1:$#-1}"; do export "$kv"; done; eval "${@: -1}" ); }
 D="$TMP/node/data/mysql/docker-3306"
@@ -227,6 +304,117 @@ out=$(with APP_USER=app APP_DB=shop 'run access' 2>&1)
 printf '%s' "$out" | grep -q "10.0.0.11 端口 3306" && printf '%s' "$out" | grep -q "app → 库 shop" && ok "连接信息：地址、端口、业务账号" || bad "连接信息不对"
 printf '%s' "$out" | grep -qF -e "$PW" -e "$APW" && bad "连接信息里有密码" || ok "连接信息里没有密码"
 
+echo "== 冒烟测试 =="
+base_env; reset
+expect "还没安装" 1 "容器 mysql-3306 不存在" run smoke
+run render >/dev/null 2>&1; run up >/dev/null 2>&1; : >"$CALLS"; rm -f "$STATE/sql-smoke"
+out=$(run smoke 2>&1); rc=$?
+check "建临时库、写入、读回、删掉" [ $rc = 0 ]
+printf '%s' "$out" | grep -q "写入 3 行、读回一致，临时库已删除" && ok "说清做了什么" || bad "冒烟测试的输出不对：$out"
+[ ! -e "$STATE/smoke-db" ] && ok "临时库删掉了" || bad "临时库没删"
+grep -q 'CREATE DATABASE `qimen_smoke_[0-9]*_[0-9]*`;' "$STATE/sql-smoke" && grep -q "INSERT INTO \`qimen_smoke_[0-9_]*\`.t (id, v) VALUES (1, 'qimen-smoke-a'), (2, 'qimen-smoke-b'), (3, 'qimen-smoke-c');" "$STATE/sql-smoke" && grep -q 'DROP DATABASE `qimen_smoke_' "$STATE/sql-smoke" && ok "SQL：只动自己建的临时库（qimen_smoke_<时间戳>_<进程号>）" || bad "冒烟测试的 SQL 不对"
+grep -v 'qimen_smoke_' "$STATE/sql-smoke" | grep -qi 'drop\|delete\|truncate' && bad "冒烟测试里有不针对临时库的删除语句" || ok "没有任何不针对临时库的删除语句"
+printf '%s' "$out" | grep -qF "$PW" && bad "输出里有密码" || ok "输出里没有密码"
+grep -qF "$PW" "$CALLS" && bad "密码出现在 docker 的命令行上" || ok "密码不在命令行上（经环境变量传进容器）"
+expect "写不进去：说清原因，并把临时库清掉" 1 "写不进去（建临时库 / 建表 / 插入失败）" with FAKE_SMOKE_WRITE_FAIL=1 'run smoke'
+expect "读回来的不一样：失败" 1 "读回来的和写进去的不一样" with FAKE_SMOKE_WRONG=1 'run smoke'
+[ ! -e "$STATE/smoke-db" ] && ok "读回来不一样时也把临时库删掉了" || bad "失败时留下了临时库"
+expect "临时库删不掉：算通过，但让用户手工删" 0 "请手工删：DROP DATABASE qimen_smoke_" with FAKE_SMOKE_DROP_FAIL=1 'run smoke'
+rm -f "$STATE/smoke-db"; echo other_pw >"$STATE/realpw"
+expect "root 密码对不上：说清楚，没有做" 1 "用参数里的 root 密码登录不了 MySQL" run smoke
+rm -f "$STATE/realpw"
+
+echo "== 内存上限（MEM_LIMIT_MB） =="
+base_env; reset
+expect "什么都没填：照旧按机器一半算，容器不设上限" 0 "按这台服务器内存（16384MB）的一半算，缓冲池 5120MB、最大连接数 512，容器不设内存上限" run check
+expect "填了「内存上限」（没填「每个实例可用内存」）：按它算" 0 "按「内存上限（MB）」，缓冲池 1024MB、最大连接数 300，容器内存上限 2560MB" with MEM_LIMIT_MB=2048 'run check'
+expect "填了「每个实例可用内存」：按它算内存，容器上限仍由「内存上限」管" 0 "按参数里填的，缓冲池 1024MB、最大连接数 300，容器内存上限 2560MB" with MEM_LIMIT_MB=4096 INSTANCE_MEM_MB=2048 'run check'
+expect "填 0：不限制，照旧按一半算" 0 "按这台服务器内存（16384MB）的一半算" with MEM_LIMIT_MB=0 'run check'
+expect "给得太小（MySQL 本身都不够）：拒绝并说明" 1 "至少要 512" with MEM_LIMIT_MB=300 'run check'
+expect "不是数字：拒绝" 1 "「内存上限（MB）」要填数字" with MEM_LIMIT_MB=2g 'run check'
+run render >/dev/null 2>&1
+grep -q 'mem_limit' "$D/docker-compose.yml" && bad "没设上限时 compose 里不该有 mem_limit" || ok "没设上限：compose 里没有 mem_limit"
+with MEM_LIMIT_MB=2048 'run render' >/dev/null 2>&1
+grep -q '^    mem_limit: 2560m$' "$D/docker-compose.yml" && grep -q '^    memswap_limit: 2560m$' "$D/docker-compose.yml" && ok "设了上限：compose 里有 mem_limit 和 memswap_limit（每实例可用内存 × 1.25）" || bad "compose 里的内存上限不对：$(grep -n 'mem' "$D/docker-compose.yml")"
+grep -q '^innodb_buffer_pool_size = 1024M$' "$D/conf/my.cnf" && ok "缓冲池按「内存上限」算（2048MB 的一半）" || bad "缓冲池没有按内存上限算"
+if command -v ruby >/dev/null 2>&1; then ruby -ryaml -e 'YAML.load_file(ARGV[0])' "$D/docker-compose.yml" 2>/dev/null && ok "带上限的 compose 文件仍是合法的 YAML" || bad "带上限的 compose 不合法"; fi
+: >"$D/.restart-needed"; up_ready
+out=$(with MEM_LIMIT_MB=2048 'run render' 2>&1)
+[ -e "$D/.restart-needed" ] && ok "换内存上限（compose 变了）：留「要重启」的标记" || bad "compose 变了却没说要重启"
+printf '%s' "$out" | grep -q "docker-compose.yml 和原来的不一样" && ok "说清是 compose 变了、重启才生效" || bad "没有提示 compose 变了"
+: >"$CALLS"
+expect "换上限之后重启：compose 重建容器" 0 "MySQL 已重启并就绪" with MEM_LIMIT_MB=2048 'run restart'
+grep -q "compose up -d --force-recreate" "$CALLS" && ok "重启时重建容器（新的内存上限才生效）" || bad "重启没有重建容器"
+expect "参数没变再生成：不提重启" 0 "" with MEM_LIMIT_MB=2048 'run render'
+expect "状态：带上容器内存（已用 / 上限）" 0 "容器内存（已用 / 上限）120.5MiB / 2560MiB（4.7%）" with MEM_LIMIT_MB=2048 'run status'
+expect "docker stats 用不了：状态照常" 0 "8.4.6" with FAKE_STATS_FAIL=1 'run status'
+out=$(with FAKE_STATS_FAIL=1 'run status' 2>&1)
+printf '%s' "$out" | grep -q "容器内存" && bad "查不到内存还显示那一行" || ok "查不到内存就不显示那一行"
+
+echo "== 修改账号密码（单节点）：业务账号和 root =="
+NEWPW=New_Root_pw_98765
+base_env; reset; up_ready; with_app
+export APP_USER=app APP_DB=shop ACCOUNT=app NEW_PASSWORD=$NEWPW
+out=$(run passwd 2>&1); rc=$?
+check "改业务账号：成功" [ $rc = 0 ]
+printf '%s' "$out" | grep -q "业务账号 app 的密码已改，并用新密码登进去验证过" && ok "说清改了什么、验证过" || bad "改密码的输出不对：$(printf '%s' "$out" | tail -3)"
+[ "$(cat "$STATE/apppw")" = "$NEWPW" ] && ok "业务账号运行中的密码是新的" || bad "业务账号密码没改"
+grep -qF "ALTER USER 'app'@'%' IDENTIFIED BY '$NEWPW';" "$STATE/sql-passwd" && ok "SQL：ALTER USER（已有的账号只改密码）" || bad "改业务账号的 SQL 不对"
+grep -q 'GRANT' "$STATE/sql-passwd" && bad "账号已经在了还去重复授权" || ok "账号已经在了：不重复授权"
+[ "$(cat "$STATE/sql-passwd")" = "ALTER USER 'app'@'%' IDENTIFIED BY '$NEWPW';" ] && ok "一次只发一条改密码的语句" || bad "发的语句不止一条"
+grep -q "USER=app" "$CALLS" && ok "验证时用业务账号真登了一次" || bad "没有用业务账号登录验证"
+if grep -q -e "$NEWPW" -e "$APW" "$CALLS"; then bad "密码出现在命令行上"; else ok "新旧密码都不在命令行上（SQL 走标准输入、密码经环境变量）"; fi
+printf '%s' "$out" | grep -qF -e "$NEWPW" -e "$APW" && bad "输出里有密码" || ok "输出里没有密码"
+# 部署里改了账号名（旧名字的账号还在，新名字的还不存在）：按原来的权限新建
+base_env; reset; up_ready; with_app
+out=$(with APP_USER=shop2 APP_DB=shop ACCOUNT=app NEW_PASSWORD=$NEWPW 'run passwd' 2>&1)
+grep -qF "CREATE USER 'shop2'@'%' IDENTIFIED BY '$NEWPW';" "$STATE/sql-passwd" && grep -qF 'GRANT ALL PRIVILEGES ON `shop`.* TO '"'shop2'@'%';" "$STATE/sql-passwd" && ok "新名字的账号不存在：建它并授同一个库的权限" || bad "新建账号的 SQL 不对：$(cat "$STATE/sql-passwd")"
+[ "$(cat "$STATE/app-user")" = shop2 ] && ok "新账号建好了" || bad "新账号没建"
+printf '%s' "$out" | grep -q "原来还不存在（部署里改过账号名？）" && ok "说清新账号是新建的、旧账号没删" || bad "没有说清旧账号的事"
+base_env; reset; up_ready; with_app
+expect "账号允许的来源不包括本机：核对密码字段确实变了" 0 "只允许从 10.0.0.% 连过来，在本机试不了登录" with APP_USER=app APP_DB=shop APP_HOST=10.0.0.% ACCOUNT=app NEW_PASSWORD=$NEWPW 'run passwd'
+[ "$(cat "$STATE/apppw")" = "$NEWPW" ] && ok "密码确实改了" || bad "密码没改"
+base_env; reset; up_ready; with_app
+expect "改业务账号失败：如实报错，密码没变" 1 "原来的密码没变" with APP_USER=app APP_DB=shop FAKE_APP_ALTER_FAIL=1 ACCOUNT=app NEW_PASSWORD=$NEWPW 'run passwd'
+[ "$(cat "$STATE/apppw")" = "$APW" ] && ok "失败时密码还是原来的" || bad "失败时密码被改了"
+base_env; reset; up_ready; with_app
+expect "改完验证不过：把原来的密码改回去" 1 "已经改回原来的密码" with APP_USER=app APP_DB=shop FAKE_APP_LOGIN_BAD=1 ACCOUNT=app NEW_PASSWORD=$NEWPW 'run passwd'
+[ "$(cat "$STATE/apppw")" = "$APW" ] && ok "确实改回去了" || bad "没有改回去：$(cat "$STATE/apppw")"
+base_env; reset; up_ready; with_app
+expect "新建的账号验证不过：把刚建的删掉" 1 "已经删掉了刚建的账号" with APP_USER=shop2 APP_DB=shop FAKE_APP_LOGIN_BAD=1 ACCOUNT=app NEW_PASSWORD=$NEWPW 'run passwd'
+[ ! -e "$STATE/app-user" ] && ok "刚建的账号删掉了" || bad "刚建的账号留下了"
+base_env; reset; up_ready
+expect "没配置业务账号：说清怎么办" 1 "没有配置业务账号" with ACCOUNT=app NEW_PASSWORD=$NEWPW 'run passwd'
+base_env; reset; up_ready
+expect "业务库是空的：不改" 1 "业务库" with APP_USER=app APP_DB= APP_PASSWORD=$APW ACCOUNT=app NEW_PASSWORD=$NEWPW 'run passwd'
+# root
+base_env; reset; up_ready
+out=$(with ACCOUNT=root NEW_PASSWORD=$NEWPW 'run passwd' 2>&1); rc=$?
+check "改 root：成功" [ $rc = 0 ]
+[ "$(cat "$STATE/realpw")" = "$NEWPW" ] && ok "root 运行中的密码是新的" || bad "root 密码没改"
+[ "$(cat "$D/secrets/root-password")" = "$NEWPW" ] && [ "$(perm "$D/secrets/root-password")" = 400 ] && ok "root 密码文件也换成了新的（还是 400、属主 999）" || bad "root 密码文件不对"
+grep -q "SELECT 1;" "$STATE/sql" && grep -q "USER=root" "$CALLS" && ok "改完用新密码登进去验证过" || bad "没有验证"
+grep -qF "ALTER USER 'root'@'localhost' IDENTIFIED BY '$NEWPW';" "$STATE/sql-passwd" && ok "SQL：ALTER USER 'root'@'localhost'" || bad "改 root 的 SQL 不对"
+if grep -q -e "$NEWPW" -e "$PW" "$CALLS"; then bad "密码出现在命令行上"; else ok "新旧密码都不在命令行上"; fi
+base_env; reset; up_ready
+expect "改 root 失败：如实报错，密码没变" 1 "原来的密码没变" with FAKE_ROOT_ALTER_FAIL=1 ACCOUNT=root NEW_PASSWORD=$NEWPW 'run passwd'
+[ "$(cat "$STATE/realpw")" = "$PW" ] && ok "失败时 root 密码还是原来的" || bad "失败时 root 密码被改了"
+[ "$(cat "$D/secrets/root-password")" = "$PW" ] && ok "失败时密码文件没动" || bad "失败时密码文件被改了"
+base_env; reset; up_ready
+expect "改完验证不过：改回原来的密码" 1 "已经改回原来的密码" with FAKE_LOGIN_FAIL_AFTER_ALTER=1 ACCOUNT=root NEW_PASSWORD=$NEWPW 'run passwd'
+[ "$(cat "$STATE/realpw")" = "$PW" ] && ok "确实改回去了" || bad "没有改回去：$(cat "$STATE/realpw")"
+base_env; reset; up_ready
+expect "改完验证不过又改不回：说清用新密码检查，别先改保存的" 1 "用新密码登进去看" with FAKE_ROOT_ALTER_LIES=1 ACCOUNT=root NEW_PASSWORD=$NEWPW 'run passwd'
+base_env; reset
+expect "容器不在：先安装" 1 "容器 mysql-3306 不存在" with ACCOUNT=root NEW_PASSWORD=$NEWPW 'run passwd'
+base_env; reset; up_ready; echo other >"$STATE/realpw"
+expect "用参数里的 root 密码登不了：说清原因，没有改" 1 "用参数里的 root 密码登录不了 MySQL" with ACCOUNT=root NEW_PASSWORD=$NEWPW 'run passwd'
+base_env; reset; up_ready
+expect "没有拿到新密码：不改" 1 "没有拿到新密码" with ACCOUNT=root NEW_PASSWORD= 'run passwd'
+expect "新密码里有引号（会拼进 SQL）：不改" 1 "不能用的字符" with ACCOUNT=root "NEW_PASSWORD=a'b12345" 'run passwd'
+expect "新密码太短：不改" 1 "至少 6 位" with ACCOUNT=root NEW_PASSWORD=abc 'run passwd'
+expect "不认识的账号" 1 "不认识的账号" with ACCOUNT=admin NEW_PASSWORD=$NEWPW 'run passwd'
+
 echo "== 重启、停止、卸载 =="
 base_env; reset
 expect "没装过就点重启" 1 "先点「安装」" run restart
@@ -261,6 +449,13 @@ case "$inst" in *'"d-check", "d-prepare", "d-render", "d-image-upload", "d-pull"
 for c in switchover recover remove-node tls preview; do
   awk -v c="$c" '/^\[\[command\]\]/{on=0} $0 == "id = \"" c "\""{on=1} on && /^layouts = \["local", "cluster"\]/{f=1} END{exit !f}' "$T" && ok "「${c}」只在集群下有" || bad "「${c}」在单节点下也会出现"
 done
+smk=$(awk '/^\[\[command\]\]/{on=0} /^id = "smoke"/{on=1} on && /^steps = /{print; exit}' "$T")
+[ "$smk" = 'steps = ["d-smoke", "smoke"]' ] && ok "冒烟测试：一条命令，单节点和集群各走各的步骤" || bad "冒烟测试的步骤不对：$smk"
+
+check "清单：有「内存上限（MB）」（默认 2048，最小 0，不限定部署方式）" /bin/bash -c 'awk "/^key = \"MEM_LIMIT_MB\"\$/ {f=1; next} f && /^\$/ {exit} f" "$1" | tr "\n" "|" | grep -q "label = \"内存上限（MB）\"|group = \"资源\"|type = \"int\"|default = \"2048\"|min = 0|"' _ "$T"
+check "清单：单节点改密码一条命令（业务账号 / root），第一步成功后保存新密码" /bin/bash -c 'b=$(awk "/^id = \"passwd\"\$/ && c++ == 1 {f=1} f && /^\\[\\[command\\]\\]/ {exit} f" "$1"); for l in "label = \"修改账号密码\"" "layouts = [\"single\"]" "steps = [\"d-passwd\"]" "danger = true" "[command.saves]" "param = \"NEW_PASSWORD\"" "by = \"ACCOUNT\"" "after = \"d-passwd\"" "app = \"APP_PASSWORD\"" "root = \"ROOT_PASSWORD\""; do printf "%s\n" "$b" | grep -qxF "$l" || { echo "缺 $l"; exit 1; }; done' _ "$T"
+check "清单：集群改密码一条命令（业务账号 / 集群管理账号 / root），先改再各台核对" /bin/bash -c 'b=$(awk "/^id = \"passwd-cluster\"\$/ {f=1} f && /^\\[\\[command\\]\\]/ {exit} f" "$1"); for l in "label = \"修改账号密码\"" "layouts = [\"local\", \"cluster\"]" "steps = [\"passwd\", \"passwd-files\"]" "after = \"passwd\"" "app = \"APP_PASSWORD\"" "admin = \"CLUSTER_ADMIN_PASSWORD\"" "root = \"ROOT_PASSWORD\""; do printf "%s\n" "$b" | grep -qxF "$l" || { echo "缺 $l"; exit 1; }; done' _ "$T"
+check "清单：改密码那一步只给「业务账号」「root」两个选项（单节点没有集群管理账号）" /bin/bash -c 'awk "/^id = \"passwd\"\$/ && c++ == 1 {f=1} f && /^\\[\\[command\\]\\]/ {exit} f" "$1" | grep -q "^options = \\[\"app\", \"root\"\\]$"' _ "$T"
 for c in restart stop uninstall-legacy; do
   awk -v c="$c" '/^\[\[command\]\]/{on=0} $0 == "id = \"" c "\""{on=1} on && /^layouts = \["single"\]/{f=1} END{exit !f}' "$T" && ok "「${c}」只在单节点下有" || bad "「${c}」没有限定在单节点"
 done

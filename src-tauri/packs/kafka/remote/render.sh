@@ -16,6 +16,22 @@ for v in CLUSTER_NAME CLUSTER_ID BASE_DIR DATA_DIR TZ_NAME MEM_SHARE KAFKA_IMAGE
   need "$v"
 done
 : "${DEFAULT_PARTITIONS:=}" "${BROKER_HEAP_MB:=}" "${CONTROLLER_HEAP_MB:=}" "${METRICS_ENABLE:=true}"
+# 内存上限（MB）：空 / 0 = 不限制，生成的文件和没有这个参数时一模一样。大于 0 时：
+#   调优用的内存 = min(原来算出来的, 上限)；Kafka 的堆最多占上限的一半（其余留给堆外内存和文件缓存，
+#   文件缓存也算在容器的用量里，不留的话读写会变慢）；堆外直接内存最多占上限的 20%；容器写 mem_limit。
+#   管理界面固定 768m（堆 512m）、消费延迟指标固定 256m。
+: "${MEM_LIMIT_MB:=0}"
+case "$MEM_LIMIT_MB" in *[!0-9]*) die "「内存上限」要填数字（MB）" ;; esac
+LIMIT=$((10#$MEM_LIMIT_MB))
+if [ "$LIMIT" -gt 0 ] && [ "$LIMIT" -lt 512 ]; then die "「内存上限」至少 512（MB）：再小 Kafka 起不来。不想限制就填 0"; fi
+T_DIRECT_OPT=""
+UI_JAVA_OPTS="-Xms512m -Xmx1g"
+if [ "$LIMIT" -gt 0 ]; then
+  T_DIRECT_OPT=" -XX:MaxDirectMemorySize=$((LIMIT * 20 / 100))m"
+  UI_JAVA_OPTS="-Xms256m -Xmx512m"
+fi
+# mem_limit_line <MB>：设了内存上限才输出这一行
+mem_limit_line() { if [ "$LIMIT" -gt 0 ]; then echo "    mem_limit: ${1}m"; fi; }
 # TLS（SASL_SSL）：用户自己提供证书，引擎把它们传到 <部署目录>/.certs/{cert,key,ca}/ 下（文件名不变）。
 # 选了证书 = 打开 TLS；`certs.sh` 那一步已经检查过它们能用。
 # （原脚本是在控制机上给每台节点各签一张证书；现在所有节点用同一张用户给的证书。）
@@ -323,11 +339,14 @@ EOF
     <<: *common
     image: \${KAFKA_IMAGE}
     container_name: kafka
+EOF
+      mem_limit_line "$LIMIT"
+      cat <<EOF
     command: ["bash", "/etc/kafka/mq/start.sh"]
     environment:
       TZ: "$TZ_NAME"
       KAFKA_HEAP_OPTS: "-Xms${T_HEAP}m -Xmx${T_HEAP}m"
-      KAFKA_JVM_PERFORMANCE_OPTS: "-server -XX:+UseG1GC -XX:MaxGCPauseMillis=20 -XX:InitiatingHeapOccupancyPercent=35 -XX:G1HeapRegionSize=16M -XX:MetaspaceSize=96m -XX:MinMetaspaceFreeRatio=50 -XX:MaxMetaspaceFreeRatio=80 -XX:+ExplicitGCInvokesConcurrent -XX:+AlwaysPreTouch -XX:+ParallelRefProcEnabled -Djava.awt.headless=true"
+      KAFKA_JVM_PERFORMANCE_OPTS: "-server -XX:+UseG1GC -XX:MaxGCPauseMillis=20 -XX:InitiatingHeapOccupancyPercent=35 -XX:G1HeapRegionSize=16M -XX:MetaspaceSize=96m -XX:MinMetaspaceFreeRatio=50 -XX:MaxMetaspaceFreeRatio=80 -XX:+ExplicitGCInvokesConcurrent -XX:+AlwaysPreTouch -XX:+ParallelRefProcEnabled -Djava.awt.headless=true$T_DIRECT_OPT"
       KAFKA_OPTS: "$agent"
       LOG_DIR: /var/log/kafka
     volumes:
@@ -352,6 +371,9 @@ EOF
     <<: *common
     image: \${KAFKA_UI_IMAGE}
     container_name: kafka-ui
+EOF
+      mem_limit_line 768
+      cat <<EOF
     environment:
       TZ: "$TZ_NAME"
       SERVER_PORT: "$UI_PORT"
@@ -364,7 +386,7 @@ EOF
       KAFKA_CLUSTERS_0_PROPERTIES_SECURITY_PROTOCOL: "$(kafka_proto)"
       KAFKA_CLUSTERS_0_PROPERTIES_SASL_MECHANISM: SCRAM-SHA-512
       KAFKA_CLUSTERS_0_PROPERTIES_SASL_JAAS_CONFIG: '$jaas'
-      JAVA_OPTS: "-Xms512m -Xmx1g"
+      JAVA_OPTS: "$UI_JAVA_OPTS"
 EOF
       if [ "$TLS_ENABLE" = 1 ]; then
         cat <<'EOF'
@@ -381,6 +403,9 @@ EOF
     <<: *common
     image: \${KAFKA_EXPORTER_IMAGE}
     container_name: kafka-exporter
+EOF
+      mem_limit_line 256
+      cat <<EOF
     command:
 EOF
       local j
@@ -447,7 +472,11 @@ CORES=$cores
 T_HEAP=0
 if [ "$b" = 1 ] || [ "$c" = 1 ]; then
   # MEM_SHARE：与其他服务混部时，本产品可使用的内存百分比
-  tune_kafka "$cores" $((mem * MEM_SHARE / 100)) "$b" "$c"
+  avail=$((mem * MEM_SHARE / 100))
+  if [ "$LIMIT" -gt 0 ] && [ "$avail" -gt "$LIMIT" ]; then avail=$LIMIT; fi
+  tune_kafka "$cores" "$avail" "$b" "$c"
+  # 堆（broker 和 controller 在同一个进程里，是合在一起的一个堆）最多占上限的一半：手工填的堆超了也按这个压
+  if [ "$LIMIT" -gt 0 ] && [ "$T_HEAP" -gt $((LIMIT / 2)) ]; then T_HEAP=$((LIMIT / 2)); fi
   mkdir -p "$OUT/kafka"
   render_server_properties "$SELF" "$OUT" "$b" "$c"
   render_start_script "$OUT" "$c"
@@ -463,4 +492,5 @@ render_compose_kafka "$SELF" "$OUT" "$b" "$c"
 echo "$cores $mem" >"$OUT/.hardware"
 note=""
 [ "$T_HEAP" -gt 0 ] && note="，Kafka 堆 ${T_HEAP}MB"
+if [ "$LIMIT" -gt 0 ]; then note="${note}，内存上限 ${LIMIT}MB（容器超过会被系统杀掉重启）"; fi
 log "已生成配置（${cores} 核 / $((mem / 1024)) GB，可用 ${MEM_SHARE}%${note}），暂存在 $OUT"

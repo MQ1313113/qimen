@@ -419,6 +419,7 @@ impl MssqlDriver {
         let r = run_query(&mut c, sql, limit).await;
         match r {
             Ok((columns, rows, truncated, affected)) => Ok(ResultSet {
+                lost: false,
                 statement: sql.to_string(),
                 columns,
                 rows,
@@ -436,6 +437,46 @@ impl MssqlDriver {
                 Err(e)
             }
         }
+    }
+
+    /// 把一条查询的全部行读出来，一批一批交给 `on_rows`（不整个放进内存；转储用）。
+    /// `on_rows` 出错（比如取消）之后不再交行，但要把剩下的读完再返回：TDS 的结果流不能半路丢下
+    pub async fn stream(&self, sql: &str, batch: usize, on_rows: super::RowSink<'_>) -> AppResult<u64> {
+        let mut c = self.conn().await?;
+        let mut columns: Vec<Column> = Vec::new();
+        let mut buf: Vec<Vec<J>> = Vec::with_capacity(batch);
+        let mut total = 0u64;
+        let mut stop: Option<AppError> = None;
+        let mut stream = c.simple_query(sql).await.map_err(map_err)?;
+        while let Some(item) = stream.next().await {
+            match item.map_err(map_err)? {
+                QueryItem::Metadata(meta) => {
+                    if columns.is_empty() {
+                        columns = meta.columns().iter().map(column_meta).collect();
+                    }
+                }
+                QueryItem::Row(row) => {
+                    if stop.is_some() {
+                        continue;
+                    }
+                    buf.push(row.cells().map(|(_, d)| cell_json(d)).collect());
+                    total += 1;
+                    if buf.len() >= batch
+                        && let Err(e) = on_rows(&columns, std::mem::take(&mut buf))
+                    {
+                        stop = Some(e);
+                    }
+                }
+            }
+        }
+        drop(stream);
+        if let Some(e) = stop {
+            return Err(e);
+        }
+        if !buf.is_empty() {
+            on_rows(&columns, buf)?;
+        }
+        Ok(total)
     }
 
     pub async fn cancel(&self) -> AppResult<bool> {

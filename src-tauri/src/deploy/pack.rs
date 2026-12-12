@@ -35,9 +35,61 @@ pub struct Pack {
     /// 这个包在服务器上占什么（端口、目录、内部网段、独占的东西）：用来查同一台服务器上几套部署会不会撞
     #[serde(default, rename(deserialize = "claim"))]
     pub claims: Vec<Claim>,
+    /// 装好之后别的系统怎么连它（对外的服务端口、管理界面）：只是给人看的说明，界面汇总成「连接信息」，不影响执行
+    #[serde(default, rename(deserialize = "endpoint"))]
+    pub endpoints: Vec<Endpoint>,
     /// 包所在的目录（加载时填，不在清单里）
     #[serde(skip)]
     pub dir: PathBuf,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EndpointKind {
+    /// 给业务系统连的服务端口
+    Service,
+    /// 给人用的管理界面（控制面板）
+    Console,
+}
+
+/// 一个对外的连接点：担任 `on` 里某个角色的节点上的 `port`。地址不写在这里——界面按部署里的服务器算
+/// （外网地址 = 连接的主机地址，内网地址 = 节点的「集群内地址」），配了 `vip` 指的参数时再多列一个 VIP
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct Endpoint {
+    pub label: String,
+    pub kind: EndpointKind,
+    /// 端口，可写 `${参数名}`；也可以是「6446」这样的固定值
+    pub port: String,
+    /// 协议前缀（http / https / mysql / redis / amqp / mqtt…）：给人看的，界面拼成「协议://地址:端口路径」
+    #[serde(default)]
+    pub scheme: Option<String>,
+    /// 地址后面的路径（管理界面常有，如 `/stats`）
+    #[serde(default)]
+    pub path: Option<String>,
+    /// 哪些角色的节点上有它；空 = 所有节点
+    #[serde(default)]
+    pub on: Vec<String>,
+    /// 哪些部署方式下有；空 = 都有（单机集群里只有映射出来的入口端口从外面连得到）
+    #[serde(default)]
+    pub layouts: Vec<String>,
+    /// 账号，可写 `${参数名}`
+    #[serde(default)]
+    pub user: Option<String>,
+    /// 密码是哪个密码类参数（界面只给「复制」，不显示明文）
+    #[serde(default)]
+    pub password: Option<String>,
+    /// 存 VIP 的那个参数：有值时多列一个 VIP 地址
+    #[serde(default)]
+    pub vip: Option<String>,
+    /// 只有这个参数有值时才有（如选了证书才有 TLS 端口）
+    #[serde(default)]
+    pub when: Option<String>,
+    #[serde(default)]
+    pub unless: Option<String>,
+    /// 给人看的补充说明
+    #[serde(default)]
+    pub note: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -186,6 +238,13 @@ pub struct Param {
     /// 在第一台目标服务器上执行它，标准输出每行「值<TAB>给人看的说明」就是一个选项。只能用在命令自己的 string 参数上
     #[serde(default)]
     pub options_from: Option<String>,
+    /// enum 的每个选项给人看的名字（和 `options` 一一对应）；不写就直接显示选项本身
+    #[serde(default)]
+    pub option_labels: Vec<String>,
+    /// 作废的旧默认值：部署里保存的值正好是其中一个时，当作没填、用现在的默认值。
+    /// 给「以前的默认值已经用不了」的情况用（MinIO 的官方镜像从 Docker Hub 撤掉了）——老部署不用用户挨个去改
+    #[serde(default)]
+    pub retired: Vec<String>,
     /// 留空时自动生成一次：`password:24` / `hex:32` / `alnum:8`（冒号后是长度）；
     /// `b64url:16` 是 16 个随机字节的 base64url（不带填充，22 个字符；Kafka 的 KRaft 集群 ID 就是这种）
     #[serde(default)]
@@ -382,6 +441,9 @@ pub struct Command {
     /// `uses` 里至少要填一项的那几个：都空着时这条命令无事可做，不执行（而不是跑一遍、显示成功）
     #[serde(default)]
     pub needs: Vec<String>,
+    /// 这条命令做成之后，把命令的一个密码参数存成部署的密码（「修改账号密码」：先到服务里改，改成了才更新 Qimen 里保存的）
+    #[serde(default)]
+    pub saves: Option<Saves>,
     /// 只在这几种部署方式下有这条命令（不写 = 都有）。同一个包里不同的部署方式是两套做法时用
     /// （MySQL 的单节点是 Docker 里的一个实例，没有「切换主节点」这些集群的命令）
     #[serde(default)]
@@ -389,6 +451,31 @@ pub struct Command {
     /// 这条命令自己的参数（如升级的镜像）
     #[serde(default, rename(deserialize = "param"))]
     pub params: Vec<Param>,
+}
+
+/// 命令做成之后要存下来的密码：值是命令自己的密码参数 `param`（留空时引擎按目标参数的 `generate` 现生成一个），
+/// 存到哪个密码由命令的另一个参数 `by`（enum）的取值决定：`to[<by 的值>]` = 部署的密码类参数。
+/// 节点脚本拿到的 `param` 永远是有值的；它要做的是「到服务里把密码改掉、确认新密码能用」，全部步骤都成功引擎才保存
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct Saves {
+    pub param: String,
+    pub by: String,
+    pub to: BTreeMap<String, String>,
+    /// 这一步（在所有目标节点上）做成之后就算改成了：引擎当场把新密码存进部署，
+    /// 后面的步骤拿到的目标密码参数已经是新的（可以直接接着用原有的「生成配置」「同步配置」「重启」步骤）。
+    /// 不写 = 整条命令全部做成才保存
+    #[serde(default)]
+    pub after: Option<String>,
+}
+
+impl Command {
+    /// 这次执行要存到哪个密码参数（命令没有 `saves`、或者 `by` 的值不在表里时是 None）
+    pub fn save_target(&self, command_params: &BTreeMap<String, String>) -> Option<&str> {
+        let s = self.saves.as_ref()?;
+        let by = command_params.get(&s.by).filter(|v| !v.is_empty()).cloned().or_else(|| self.params.iter().find(|p| p.key == s.by).and_then(|p| p.default.clone()))?;
+        s.to.get(&by).map(String::as_str)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -495,11 +582,24 @@ fn check_params(params: &[Param], seen: &mut HashSet<String>, scope: &str, errs:
         if p.label.trim().is_empty() {
             errs.push(format!("{at}：缺少 label（表单上显示的名字）"));
         }
+        if !p.retired.is_empty() {
+            match &p.default {
+                None => errs.push(format!("{at}：写了 retired（作废的旧默认值）就要有 default（换成什么）")),
+                Some(d) if p.retired.contains(d) => errs.push(format!("{at}：retired 里不能有现在的默认值")),
+                _ => {}
+            }
+            if p.kind == ParamKind::Password {
+                errs.push(format!("{at}：密码类参数不能写 retired"));
+            }
+        }
         if p.kind == ParamKind::Enum && p.options.is_empty() {
             errs.push(format!("{at}：enum 类型必须给出 options"));
         }
         if p.kind != ParamKind::Enum && !p.options.is_empty() {
             errs.push(format!("{at}：只有 enum 类型才能写 options"));
+        }
+        if !p.option_labels.is_empty() && p.option_labels.len() != p.options.len() {
+            errs.push(format!("{at}：optionLabels 要和 options 一样多（一一对应）"));
         }
         if (p.min.is_some() || p.max.is_some()) && p.kind != ParamKind::Int {
             errs.push(format!("{at}：min / max 只对 int 类型有意义"));
@@ -666,6 +766,42 @@ impl Pack {
                 match self.params.iter().find(|p| &p.key == k) {
                     None => errs.push(format!("{at}：引用了不存在的参数 {k}")),
                     Some(p) if p.kind == ParamKind::Password || (p.kind == ParamKind::File && !cond) => errs.push(format!("{at}：不能引用密码或文件类型的参数 {k}")),
+                    Some(_) => {}
+                }
+            }
+        }
+        for (i, e) in self.endpoints.iter().enumerate() {
+            let at = format!("第 {} 个连接点（[[endpoint]]）", i + 1);
+            if e.label.trim().is_empty() {
+                errs.push(format!("{at}：缺少 label"));
+            }
+            if e.port.trim().is_empty() {
+                errs.push(format!("{at}：缺少 port"));
+            }
+            if !e.layouts.iter().all(known) {
+                errs.push(format!("{at}：layouts 里只能写 single / local / cluster"));
+            }
+            for r in e.on.iter().filter(|r| self.role(r).is_none()) {
+                errs.push(format!("{at}：on 里的角色 {r} 没有定义"));
+            }
+            if let Some(s) = &e.scheme
+                && (s.is_empty() || !s.chars().all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '-'))
+            {
+                errs.push(format!("{at}：scheme 只能是 http / mysql 这样的协议名"));
+            }
+            // 值里只能引用普通参数（密码不显示、文件是本机路径）；when / unless 只看有没有值，文件类型可以
+            let in_value: Vec<String> = [Some(&e.port), e.user.as_ref(), e.path.as_ref()].into_iter().flatten().flat_map(|v| placeholders(v)).collect();
+            for (k, cond) in e.when.iter().chain(e.unless.iter()).chain(e.vip.iter()).map(|k| (k, true)).chain(in_value.iter().map(|k| (k, false))) {
+                match self.params.iter().find(|p| &p.key == k) {
+                    None => errs.push(format!("{at}：引用了不存在的参数 {k}")),
+                    Some(p) if p.kind == ParamKind::Password || (p.kind == ParamKind::File && !cond) => errs.push(format!("{at}：不能引用密码或文件类型的参数 {k}")),
+                    Some(_) => {}
+                }
+            }
+            if let Some(k) = &e.password {
+                match self.params.iter().find(|p| &p.key == k) {
+                    None => errs.push(format!("{at}：password 指的参数 {k} 不存在")),
+                    Some(p) if p.kind != ParamKind::Password => errs.push(format!("{at}：password 要指一个密码类参数（{k} 不是）")),
                     Some(_) => {}
                 }
             }
@@ -991,6 +1127,37 @@ impl Pack {
                     }
                 }
             }
+            if let Some(sv) = &c.saves {
+                match c.params.iter().find(|p| p.key == sv.param) {
+                    None => errs.push(format!("{at}：saves.param 指的 {} 不是这条命令自己的参数", sv.param)),
+                    Some(p) if p.kind != ParamKind::Password => errs.push(format!("{at}：saves.param 要指一个密码类参数（{} 不是）", sv.param)),
+                    Some(_) => {}
+                }
+                match c.params.iter().find(|p| p.key == sv.by) {
+                    None => errs.push(format!("{at}：saves.by 指的 {} 不是这条命令自己的参数", sv.by)),
+                    Some(p) if p.kind != ParamKind::Enum => errs.push(format!("{at}：saves.by 要指一个 enum 参数（{} 不是）", sv.by)),
+                    Some(p) => {
+                        for o in p.options.iter().filter(|o| !sv.to.contains_key(*o)) {
+                            errs.push(format!("{at}：saves.to 里没有写选项 {o} 存到哪个密码"));
+                        }
+                    }
+                }
+                if sv.to.is_empty() {
+                    errs.push(format!("{at}：saves.to 是空的"));
+                }
+                if let Some(step) = &sv.after
+                    && !c.steps.contains(step)
+                {
+                    errs.push(format!("{at}：saves.after 指的步骤 {step} 不在这条命令里"));
+                }
+                for (k, target) in &sv.to {
+                    match self.params.iter().find(|p| &p.key == target) {
+                        None => errs.push(format!("{at}：saves.to.{k} 指的参数 {target} 不存在")),
+                        Some(p) if p.kind != ParamKind::Password => errs.push(format!("{at}：saves.to.{k} 要指一个密码类参数（{target} 不是）")),
+                        Some(_) => {}
+                    }
+                }
+            }
             if !c.layouts.iter().all(|l| matches!(l.as_str(), "single" | "local" | LAYOUT_CLUSTER)) {
                 errs.push(format!("{at}：layouts 里只能写 single / local / cluster"));
             }
@@ -1197,7 +1364,7 @@ impl Pack {
             if held.contains(&p.key) {
                 continue;
             }
-            let given = input.get(&p.key).filter(|v| !v.is_empty());
+            let given = input.get(&p.key).filter(|v| !v.is_empty() && !p.retired.contains(v));
             // 点命令时填的设置（某条命令的 uses 里的）被用户明确清空了：就是空，不悄悄换回默认值
             // （否则「常用工具」这类带默认值的设置永远清不掉）。别的参数照旧：空 = 用默认值
             let cleared = given.is_none() && input.contains_key(&p.key) && !p.required && self.commands.iter().any(|c| c.uses.contains(&p.key));
@@ -1728,6 +1895,61 @@ default = ["plain"]
             let e = load(&bad).unwrap_err().to_string();
             assert!(e.contains(want), "把「{from}」改成「{to}」应该报「{want}」，实际：{e}");
         }
+    }
+
+    /// 连接点（[[endpoint]]）：写错了要报出来；每个能装服务的内置包都要有，界面的「连接信息」靠它
+    #[test]
+    fn endpoints_are_checked_and_every_service_pack_has_some() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("packs");
+        for id in ["clickhouse", "emqx", "kafka", "minio", "mysql", "rabbitmq", "redis", "rocketmq"] {
+            let pack = Pack::load(&root.join(id)).unwrap();
+            assert!(pack.endpoints.iter().any(|e| e.kind == EndpointKind::Service), "{id}：没有声明给业务系统连的端口");
+            // 每种部署方式下至少有一个连得到的服务端口
+            for l in ["single", "local", "cluster"] {
+                assert!(pack.endpoints.iter().any(|e| e.kind == EndpointKind::Service && (e.layouts.is_empty() || e.layouts.iter().any(|x| x == l))), "{id}：{l} 下没有服务端口");
+            }
+        }
+        assert!(Pack::load(&root.join("server")).unwrap().endpoints.is_empty(), "「服务器准备」不是一个服务，没有连接点");
+        let dir = root.join("minio");
+        let text = std::fs::read_to_string(dir.join("pack.toml")).unwrap();
+        let problems = |from: &str, to: &str| {
+            let bad = text.replacen(from, to, 1);
+            assert_ne!(bad, text, "没有找到要替换的 {from}");
+            let mut p: Pack = toml::from_str(&bad).unwrap();
+            p.dir = dir.clone();
+            p.problems().join("\n")
+        };
+        assert!(problems("port = \"${API_PORT}\"\n", "port = \"${NOPE}\"\n").contains("引用了不存在的参数 NOPE"));
+        assert!(problems("password = \"ROOT_PASSWORD\"", "password = \"ROOT_USER\"").contains("password 要指一个密码类参数"));
+        assert!(problems("user = \"${ROOT_USER}\"", "user = \"${ROOT_PASSWORD}\"").contains("不能引用密码或文件类型的参数 ROOT_PASSWORD"));
+        assert!(problems("label = \"S3 接口\"\nkind = \"service\"\non = [\"minio\"]", "label = \"S3 接口\"\nkind = \"service\"\non = [\"nope\"]").contains("on 里的角色 nope 没有定义"));
+    }
+
+    /// 作废的旧默认值：老部署里存的正好是它时，执行时自动换成现在的默认值（用户不用挨个去改）
+    #[test]
+    fn retired_defaults_are_replaced_by_the_current_one() {
+        let pack = Pack::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("packs/minio")).unwrap();
+        let p = pack.params.iter().find(|p| p.key == "MINIO_IMAGE").unwrap();
+        let now = p.default.clone().unwrap();
+        assert!(p.retired.iter().any(|r| r.starts_with("minio/minio:")), "官方镜像已经从 Docker Hub 撤掉，旧默认值要标成作废");
+        let mut input: BTreeMap<String, String> = BTreeMap::new();
+        for q in pack.params.iter().filter(|q| q.generate.is_some()) {
+            input.insert(q.key.clone(), "Abcdefgh12345678".into());
+        }
+        let image = |input: &BTreeMap<String, String>| pack.resolve_params_without(None, input, &HashSet::new()).unwrap().into_iter().find(|(k, _)| k == "MINIO_IMAGE").unwrap().1;
+        // 存的是作废的旧默认值：换成现在的
+        input.insert("MINIO_IMAGE".into(), p.retired[0].clone());
+        assert_eq!(image(&input), now);
+        // 用户自己填的别的镜像：原样用
+        input.insert("MINIO_IMAGE".into(), "registry.local/minio:custom".into());
+        assert_eq!(image(&input), "registry.local/minio:custom");
+        // 清单写错了要报出来
+        let text = std::fs::read_to_string(pack.dir.join("pack.toml")).unwrap();
+        let bad = text.replacen(&format!("retired = [\"{}\"]", p.retired[0]), &format!("retired = [\"{now}\"]"), 1);
+        assert_ne!(bad, text);
+        let mut broken: Pack = toml::from_str(&bad).unwrap();
+        broken.dir = pack.dir.clone();
+        assert!(broken.problems().iter().any(|e| e.contains("retired 里不能有现在的默认值")), "{:?}", broken.problems());
     }
 
     /// 命令可以只在某几种部署方式下有（MySQL：单节点是 Docker 里的一个实例，没有切主这些；集群没有「重启」）

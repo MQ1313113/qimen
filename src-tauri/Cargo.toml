@@ -61,7 +61,10 @@ redis = { version = "1.8.3", default-features = false, features = ["tokio-comp",
 flate2 = "1"
 mysql_async = { version = "0.37", default-features = false, features = ["minimal-rust", "default-rustls-ring"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream", "gzip"] }
-futures-util = { version = "0.3", default-features = false, features = ["std"] }
+# sink：往 PostgreSQL 的 COPY 里送数据要用（tokio-postgres 本来就开着它）
+futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
+# PostgreSQL COPY 的数据块类型（tokio 等已经带着它）
+bytes = "1"
 regex = "1"
 tokio-postgres = { version = "0.7", default-features = false, features = ["runtime"] }
 tokio-postgres-rustls = "0.14"

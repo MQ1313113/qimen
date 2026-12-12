@@ -3,7 +3,7 @@ import { Plus, Trash2 } from "lucide-react";
 import { useMemo, useState } from "react";
 
 import { Button, Checkbox, Field, FileInput, FormError, Modal, Select, TextInput } from "../../components/ui";
-import { errorMessage, type DeployNode, type DeployPack, type DeployPackEntry, type DeployParam, type Deployment } from "../../lib/ipc";
+import { deployParamValue, errorMessage, type DeployNode, type DeployPack, type DeployPackEntry, type DeployParam, type Deployment } from "../../lib/ipc";
 import { useConnections } from "../../stores/connections";
 import { useDeploy } from "../../stores/deploy";
 
@@ -16,7 +16,7 @@ function defaultLayout(pack: DeployPack | null | undefined): string {
 /** 表单里一个参数的初始值：保存过的 > 清单里的默认值 > 空 */
 function initialParams(pack: DeployPack, saved: Record<string, string>): Record<string, string> {
   const out: Record<string, string> = {};
-  for (const p of pack.params) if (p.type !== "password") out[p.key] = saved[p.key] ?? p.default ?? (p.type === "bool" ? "false" : "");
+  for (const p of pack.params) if (p.type !== "password") out[p.key] = deployParamValue(p, saved, p.key);
   return out;
 }
 
@@ -38,7 +38,7 @@ export function ParamInput({ param, value, onChange, saved }: { param: DeployPar
     case "bool":
       return <Checkbox label={param.hint ?? "启用"} checked={value === "true"} onChange={(v) => onChange(v ? "true" : "false")} />;
     case "enum":
-      return <Select value={value} onChange={onChange} options={param.options.map((o) => ({ value: o, label: o }))} />;
+      return <Select value={value} onChange={onChange} options={param.options.map((o, i) => ({ value: o, label: param.optionLabels?.[i] ?? o }))} />;
     case "text":
       return (
         <textarea

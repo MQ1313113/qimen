@@ -125,7 +125,12 @@ impl Opener {
     async fn manager_with(&self, host: &str, port: u16, db: i64, fail_fast: bool) -> AppResult<(ConnectionManager, Option<TunnelLease>)> {
         let (h, p, lease) = self.endpoint(host, port).await?;
         let client = self.client(&h, p, db, true)?;
-        let mut config = redis::aio::ConnectionManagerConfig::new().set_connection_timeout(Some(Duration::from_secs(10)));
+        // 响应超时要自己设：redis 库的默认值只有 0.5 秒，稍大的键、慢一点的网络（VPN、跳板机）、
+        // KEYS / FLUSHDB 这类命令都会被它掐掉——写命令多半其实已经在服务器上执行了，界面却报失败。
+        // 用和上层同一个上限（`CMD_TIMEOUT`）
+        let mut config = redis::aio::ConnectionManagerConfig::new()
+            .set_connection_timeout(Some(Duration::from_secs(10)))
+            .set_response_timeout(Some(super::CMD_TIMEOUT));
         if fail_fast {
             config = config.set_number_of_retries(1).set_connection_timeout(Some(Duration::from_secs(3)));
         }

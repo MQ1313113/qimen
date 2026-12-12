@@ -18,7 +18,7 @@ if [ "$(id -u)" != 0 ] && [ -z "${QIMEN_ALLOW_NONROOT:-}" ]; then die "需要 ro
 : "${MYSQL_IMAGE:=mysql:8.4}" "${MYSQL_PORT:=3306}" "${DATA_ROOT:=/data/mysql}" "${ROOT_PASSWORD:=}"
 : "${APP_USER:=}" "${APP_DB:=}" "${APP_PASSWORD:=}" "${APP_HOST:=%}"
 : "${LOWER_CASE_TABLE_NAMES:=0}" "${DEFAULT_TIME_ZONE:=}" "${CHARACTER_SET:=utf8mb4}" "${COLLATION:=utf8mb4_0900_ai_ci}"
-: "${TRANSACTION_ISOLATION:=READ-COMMITTED}" "${BINLOG_EXPIRE_DAYS:=7}" "${INSTANCE_MEM_MB:=}" "${DISK_TYPE:=}" "${MAX_CONNECTIONS:=}"
+: "${TRANSACTION_ISOLATION:=READ-COMMITTED}" "${BINLOG_EXPIRE_DAYS:=7}" "${INSTANCE_MEM_MB:=}" "${MEM_LIMIT_MB:=}" "${DISK_TYPE:=}" "${MAX_CONNECTIONS:=}"
 : "${MYCNF_EXTRA:=}" "${FIREWALL_ACTION:=open}" "${IMAGE_TAR:=}" "${PURGE:=false}" "${QIMEN_NODE_HOST:=}"
 
 is_uint() { case "$1" in '' | *[!0-9]*) return 1 ;; esac; return 0; }
@@ -111,14 +111,30 @@ hw() {
 tuning() {
   local ratio bp chunk
   hw
+  # 「内存上限（MB）」（Qimen 新加的）：没填或 0 = 不限制，和原来完全一样（按机器算、容器不设上限）
+  local capped=0
+  if [ -n "$MEM_LIMIT_MB" ]; then
+    is_uint "$MEM_LIMIT_MB" || die "「内存上限（MB）」要填数字"
+    if [ "$MEM_LIMIT_MB" -gt 0 ]; then
+      if [ "$MEM_LIMIT_MB" -lt 512 ]; then die "「内存上限（MB）」至少要 512（MySQL 本身就要这么多内存）；要是不限制就填 0"; fi
+      capped=1
+    fi
+  fi
   if [ -n "$INSTANCE_MEM_MB" ]; then
     is_uint "$INSTANCE_MEM_MB" || die "「每个实例可用内存」要填数字（MB）"
     T_MEM=$INSTANCE_MEM_MB; T_MEM_HOW="按参数里填的"
+  elif [ "$capped" = 1 ]; then
+    # 没单独填「每个实例可用内存」时，「内存上限（MB）」就是每实例可用内存
+    T_MEM=$MEM_LIMIT_MB; T_MEM_HOW="按「内存上限（MB）」"
   else
     # 单节点通常和别的服务挤在一台机器上：没填就只按一半内存算
     T_MEM=$((HW_MEM / 2)); T_MEM_HOW="没填「每个实例可用内存」，按这台服务器内存（${HW_MEM}MB）的一半算"
   fi
   if [ "$T_MEM" -lt 512 ]; then T_MEM=512; fi
+  # 容器的硬上限 = 每实例可用内存 × 1.25（缓冲池之外还有连接缓冲、临时表）：超了会被系统杀掉重启，不会拖垮整台机器。
+  # 只在设了「内存上限（MB）」时才有；0 = 不设上限
+  T_MEM_CAP=0; T_CAP_SAID="容器不设内存上限"
+  if [ "$capped" = 1 ]; then T_MEM_CAP=$((T_MEM * 125 / 100)); T_CAP_SAID="容器内存上限 ${T_MEM_CAP}MB"; fi
   if [ "$T_MEM" -lt 4096 ]; then ratio=50; elif [ "$T_MEM" -lt 16384 ]; then ratio=65; else ratio=75; fi
   bp=$((T_MEM * ratio / 100))
   T_BP_INST=$(clamp $((bp / 1024)) 1 16)
@@ -180,6 +196,13 @@ services:
     container_name: $C
     network_mode: host
     restart: always
+EOF
+  if [ "${T_MEM_CAP:-0}" -gt 0 ]; then
+    echo "    # 内存硬上限（每实例可用内存 × 1.25）：容器真超了会被系统杀掉重启，不会拖垮整台机器"
+    echo "    mem_limit: ${T_MEM_CAP}m"
+    echo "    memswap_limit: ${T_MEM_CAP}m"
+  fi
+  cat <<EOF
     environment:
       MYSQL_ROOT_PASSWORD_FILE: /run/qimen/root-password
       MYSQL_ROOT_HOST: localhost
@@ -225,7 +248,7 @@ act_check() {
       log "数据目录 ${D}/data 里已经有数据：会接着用它，不重新初始化（root 密码以当时设的为准）"
     fi
   fi
-  log "检查通过：Docker 可用，端口 ${MYSQL_PORT}，数据放在 ${D}；${T_MEM_HOW}，缓冲池 ${T_BP}MB、最大连接数 ${T_CONN}"
+  log "检查通过：Docker 可用，端口 ${MYSQL_PORT}，数据放在 ${D}；${T_MEM_HOW}，缓冲池 ${T_BP}MB、最大连接数 ${T_CONN}，${T_CAP_SAID}"
 }
 
 act_prepare() {
@@ -260,7 +283,10 @@ act_render() {
   else
     mv -f "$tmp" "$D/conf/my.cnf"
   fi
-  render_compose >"$D/docker-compose.yml"
+  local yml_changed=0
+  render_compose >"$D/.docker-compose.yml.new"
+  if [ -f "$D/docker-compose.yml" ] && ! cmp -s "$D/.docker-compose.yml.new" "$D/docker-compose.yml"; then yml_changed=1; fi
+  mv -f "$D/.docker-compose.yml.new" "$D/docker-compose.yml"
   chmod 644 "$D/docker-compose.yml"
   if [ -n "$ROOT_PASSWORD" ]; then
     ( umask 077; printf '%s\n' "$ROOT_PASSWORD" >"$D/secrets/.root-password.new" )
@@ -268,10 +294,14 @@ act_render() {
     own_secret "$D/secrets" "$D/secrets/.root-password.new"
     mv -f "$D/secrets/.root-password.new" "$D/secrets/root-password"
   fi
-  log "配置已生成到 ${D}（${T_MEM_HOW}：缓冲池 ${T_BP}MB、redo ${T_REDO}MB、最大连接数 ${T_CONN}）"
+  log "配置已生成到 ${D}（${T_MEM_HOW}：缓冲池 ${T_BP}MB、redo ${T_REDO}MB、最大连接数 ${T_CONN}、${T_CAP_SAID}）"
   if [ "$changed" = 1 ]; then
     : >"$D/.restart-needed"
     log "my.cnf 和原来的不一样（原来的留在 ${D}/my.cnf.qimen-prev）：点「重启」之后才生效"
+  fi
+  if [ "$yml_changed" = 1 ] && container_exists; then
+    : >"$D/.restart-needed"
+    log "docker-compose.yml 和原来的不一样（比如内存上限、镜像变了）：点「重启」之后才生效（重启时重建容器，数据不动）"
   fi
 }
 
@@ -344,6 +374,9 @@ act_status() {
   else
     echo "  查不出运行情况（用参数里的 root 密码登录不了？）：$(printf '%s' "$out" | tail -n 1)"
   fi
+  if out=$(docker stats --no-stream --format '{{.MemUsage}}（{{.MemPerc}}）' "$C" 2>/dev/null) && [ -n "$out" ]; then
+    echo "  容器内存（已用 / 上限）${out}"
+  fi
   out=$(du -sh "$D/data" 2>/dev/null | awk '{print $1}') || out=""
   echo "  数据目录 ${D}/data${out:+（${out}）}"
   if [ -e "$D/.restart-needed" ]; then echo "  配置改过、还没有重启：点「重启」之后才生效"; fi
@@ -397,6 +430,156 @@ act_uninstall() {
   fi
 }
 
+# ---- 修改账号密码（「修改账号密码」命令的单节点部分）----
+# ACCOUNT：app（业务账号）/ root。SQL 从标准输入给容器里的 mysql，密码经环境变量 MYSQL_PWD 传进去——哪个都不上命令行。
+# 业务账号改的是 APP_USER 这个名字：部署里把它改成了新名字（账号还不存在）时按原来的权限新建，旧名字的账号不删。
+# 改完立刻用新密码登一次；验证不过就把原来的密码改回去，并说清楚现在是什么状况。
+sql_pw() { local pw=$1; shift; MYSQL_PWD="$pw" docker exec -i -e MYSQL_PWD "$C" mysql -uroot --protocol=socket -N -B "$@"; }
+pw_login() { # pw_login <账号> <密码>：以这个账号走 TCP 登本机实例，成功才算密码对
+  local u=$1 pw=$2 out
+  out=$(echo "SELECT 1;" | MYSQL_PWD="$pw" docker exec -i -e MYSQL_PWD "$C" mysql -u"$u" --protocol=tcp -h 127.0.0.1 -P "$MYSQL_PORT" -N -B 2>&1) || return 1
+  [ "$(printf '%s' "$out" | tr -d '[:space:]')" = 1 ]
+}
+root_secret() { # 把 root 密码文件换成新的（只在第一次初始化时用，仍然保持和部署里保存的一致）
+  mkdir -p "$D/secrets"; chmod 700 "$D/secrets"
+  ( umask 077; printf '%s\n' "$1" >"$D/secrets/.root-password.new" )
+  chmod 400 "$D/secrets/.root-password.new"
+  own_secret "$D/secrets" "$D/secrets/.root-password.new"
+  mv -f "$D/secrets/.root-password.new" "$D/secrets/root-password"
+}
+act_passwd() {
+  need_docker
+  [ -n "$ROOT_PASSWORD" ] || die "缺少 root 密码"
+  local new=$NEW_PASSWORD old="" user host db made=0 before after out how=login
+  case "$ACCOUNT" in app | root) ;; *) die "不认识的账号：${ACCOUNT}（这个部署能改的是 app 和 root）" ;; esac
+  [ -n "$new" ] || die "没有拿到新密码。没有改"
+  safe_password "新密码" "$new"
+  [ ${#new} -ge 6 ] || die "新密码至少 6 位。没有改"
+  container_exists || die "容器 ${C} 不存在（还没有安装？先点「安装」）"
+  if ! out=$(echo "SELECT 1;" | sql 2>&1); then
+    case "$out" in
+      *"Access denied"*) die "用参数里的 root 密码登录不了 MySQL（数据目录是以前留下的、当时的密码和现在的不一样？）。没有改" ;;
+      *) die "连不上容器里的 MySQL：$(printf '%s' "$out" | tail -n 2 | tr '\n' ' ')。没有改" ;;
+    esac
+  fi
+
+  if [ "$ACCOUNT" = root ]; then
+    old=$ROOT_PASSWORD
+    if ! out=$(printf "ALTER USER 'root'@'localhost' IDENTIFIED BY '%s';\n" "$new" | sql 2>&1); then
+      die "改 root 密码失败：$(printf '%s' "$out" | tail -n 2 | tr '\n' ' ')。原来的密码没变"
+    fi
+    if ! echo "SELECT 1;" | sql_pw "$new" >/dev/null 2>&1; then
+      if printf "ALTER USER 'root'@'localhost' IDENTIFIED BY '%s';\n" "$old" | sql_pw "$new" >/dev/null 2>&1; then
+        die "改完之后用新密码登不进去，已经改回原来的密码。没有改"
+      fi
+      die "改完之后用新密码登不进去，也没能改回去：在服务器上 docker exec -it ${C} mysql -uroot -p 用新密码登进去看（Qimen 里先不要改保存的密码）"
+    fi
+    if root_secret "$new" 2>/dev/null; then
+      log "root 的密码已改，并用新密码登进去验证过（只在服务器本机能登录）"
+    else
+      log "root 的密码已改，并用新密码登进去验证过。但 ${D}/secrets/root-password 没能更新（它只在第一次初始化时用，不影响已经装好的；下次点「安装」会按部署里的新密码重写）"
+    fi
+    return 0
+  fi
+
+  [ -n "$APP_USER" ] || die "这个部署没有配置业务账号：先在「编辑部署」里填「业务账号」「业务库」，点一次「安装」，再来改密码。没有改"
+  [ -n "$APP_DB" ] || die "业务账号没有对应的库（「业务库」是空的）。没有改"
+  user=$APP_USER; host=$APP_HOST; db=$APP_DB; old=$APP_PASSWORD
+  if ! out=$(echo "SELECT COUNT(*) FROM mysql.user WHERE user = '$user' AND host = '$host';" | sql 2>&1); then
+    die "查不了账号在不在：$(printf '%s' "$out" | tail -n 1)。没有改"
+  fi
+  if [ "$(printf '%s' "$out" | tr -d '[:space:]')" = 0 ]; then made=1; else
+    # 账号在：先记下现在的密码字段，来源里没有本机地址时用它核对确实变了
+    before=$(echo "SELECT COALESCE(authentication_string, '') FROM mysql.user WHERE user = '$user' AND host = '$host';" | sql 2>/dev/null | tr -d '[:space:]') || before=""
+  fi
+  if [ "$made" = 1 ]; then
+    if ! out=$(printf "CREATE USER '%s'@'%s' IDENTIFIED BY '%s';\nGRANT ALL PRIVILEGES ON \`%s\`.* TO '%s'@'%s';\n" "$user" "$host" "$new" "$db" "$user" "$host" | sql 2>&1); then
+      after=$(echo "SELECT COUNT(*) FROM mysql.user WHERE user = '$user' AND host = '$host';" | sql 2>/dev/null | tr -d '[:space:]') || after=""
+      if [ "$after" = 0 ]; then die "新建业务账号失败：$(printf '%s' "$out" | tail -n 2 | tr '\n' ' ')。没有改"; fi
+      die "业务账号 ${user} 已经建好、密码是新的，但授权失败：$(printf '%s' "$out" | tail -n 2 | tr '\n' ' ')。用新密码登进去后手工执行：GRANT ALL PRIVILEGES ON \`${db}\`.* TO '${user}'@'${host}';"
+    fi
+  else
+    if ! out=$(printf "ALTER USER '%s'@'%s' IDENTIFIED BY '%s';\n" "$user" "$host" "$new" | sql 2>&1); then
+      die "改业务账号密码失败：$(printf '%s' "$out" | tail -n 2 | tr '\n' ' ')。原来的密码没变"
+    fi
+  fi
+  # 验证：账号允许的来源包括本机（% / 127.0.0.1 / ::1）就用新密码真登一次；否则只能核对密码字段变了
+  case "$host" in
+    % | 127.0.0.1 | ::1)
+      if ! pw_login "$user" "$new"; then
+        if [ "$made" = 1 ]; then
+          printf "DROP USER '%s'@'%s';\n" "$user" "$host" | sql >/dev/null 2>&1 || true
+          die "新建的账号用新密码登不进去，已经删掉了刚建的账号。没有改"
+        fi
+        if [ -n "$old" ] && printf "ALTER USER '%s'@'%s' IDENTIFIED BY '%s';\n" "$user" "$host" "$old" | sql >/dev/null 2>&1; then
+          die "改完之后用新密码登不进去，已经改回原来的密码。没有改"
+        fi
+        die "改完之后用新密码登不进去，也没能改回去：用新密码（Qimen 里还没保存，先不要关这个页面）登进去检查"
+      fi
+      ;;
+    *)
+      how=hash
+      after=$(echo "SELECT COALESCE(authentication_string, '') FROM mysql.user WHERE user = '$user' AND host = '$host';" | sql 2>/dev/null | tr -d '[:space:]') || after=""
+      if [ "$made" = 1 ] || { [ -n "$after" ] && [ "$after" != "$before" ]; }; then
+        log "业务账号 ${user} 的密码已经换了（核对过密码字段确实变了）；这个账号只允许从 ${host} 连过来，在本机试不了登录"
+      else
+        die "改完之后核对，业务账号的密码字段没有变化。没有改"
+      fi
+      ;;
+  esac
+  if [ "$made" = 1 ]; then
+    log "业务账号 ${user} 原来还不存在（部署里改过账号名？），已经按原来的权限新建：库 ${db}，来源 ${host}，密码是新的。旧名字的账号没有动，要删的话在数据库里手工 DROP USER"
+  elif [ "$how" = hash ]; then
+    log "业务账号 ${user} 的密码已改（库 ${db}，来源 ${host}；来源里没有本机地址，密码是对着账号的密码字段核对换掉的）"
+  else
+    log "业务账号 ${user} 的密码已改，并用新密码登进去验证过（库 ${db}，来源 ${host}）"
+  fi
+}
+
+# 冒烟测试：建一个临时库 → 建表 → 插 3 行 → 读回来核对 → 删库。只动自己建的那个库（qimen_smoke_<时间戳>_<进程号>）。
+# 用 root 走容器里的 socket，密码照旧经环境变量传进容器。哪一步失败都先把临时库删掉再报错。
+act_smoke() {
+  need_docker
+  [ -n "$ROOT_PASSWORD" ] || die "缺少 root 密码"
+  container_exists || die "容器 ${C} 不存在（还没有安装？先点「安装」）"
+  local db out want left
+  db="qimen_smoke_$(date +%s)_$$"
+  case "$db" in *[!A-Za-z0-9_]*) die "临时库的名字不对：${db}" ;; esac
+  smoke_drop() { echo "DROP DATABASE IF EXISTS \`$db\`;" | sql >/dev/null 2>&1 || true; }
+  if ! out=$(sql 2>&1 <<EOF
+CREATE DATABASE \`$db\`;
+CREATE TABLE \`$db\`.t (id INT PRIMARY KEY, v VARCHAR(64) NOT NULL) ENGINE=InnoDB;
+INSERT INTO \`$db\`.t (id, v) VALUES (1, 'qimen-smoke-a'), (2, 'qimen-smoke-b'), (3, 'qimen-smoke-c');
+EOF
+  ); then
+    smoke_drop
+    case "$out" in
+      *"Access denied"*) die "用参数里的 root 密码登录不了 MySQL（数据目录是以前留下的、当时的密码和现在的不一样？）。没有做冒烟测试" ;;
+      *) die "写不进去（建临时库 / 建表 / 插入失败）：$(printf '%s' "$out" | tail -n 2 | tr '\n' ' ')" ;;
+    esac
+  fi
+  want=$(printf '3\t6\tqimen-smoke-a,qimen-smoke-b,qimen-smoke-c')
+  if ! out=$(echo "SELECT COUNT(*), COALESCE(SUM(id), 0), GROUP_CONCAT(v ORDER BY id SEPARATOR ',') FROM \`$db\`.t;" | sql 2>&1); then
+    smoke_drop
+    die "读不回来：$(printf '%s' "$out" | tail -n 2 | tr '\n' ' ')"
+  fi
+  out=$(printf '%s' "$out" | tr -d '\r')
+  if [ "$out" != "$want" ]; then
+    smoke_drop
+    die "读回来的和写进去的不一样：应该是 3 行（qimen-smoke-a,b,c），读到「$(printf '%s' "$out" | tr '\t' ' ' | head -n 2 | tr '\n' ' ')」"
+  fi
+  if ! out=$(echo "DROP DATABASE \`$db\`;" | sql 2>&1); then
+    log "冒烟测试通过：写入 3 行、读回一致。但临时库 ${db} 没删掉（$(printf '%s' "$out" | tail -n 1)），请手工删：DROP DATABASE ${db};"
+    return 0
+  fi
+  left=$(echo "SELECT COUNT(*) FROM information_schema.schemata WHERE schema_name = '$db';" | sql 2>/dev/null | tr -d '[:space:]') || left=""
+  if [ "$left" = 0 ]; then
+    log "冒烟测试通过：建临时库、建表、写入 3 行、读回一致，临时库已删除（容器 ${C}，端口 ${MYSQL_PORT}）"
+  else
+    log "冒烟测试通过：写入 3 行、读回一致。但临时库 ${db} 好像还在，请手工删：DROP DATABASE ${db};"
+  fi
+}
+
 case "$action" in
   check) act_check ;;          # 只读：参数、Docker、端口
   prepare) act_prepare ;;      # 建目录、放行端口
@@ -406,6 +589,8 @@ case "$action" in
   accounts) act_accounts ;;    # 业务库和账号
   status) act_status ;;
   access) act_access ;;
+  smoke) act_smoke ;;          # 冒烟测试：临时库里写入、读回、删掉
+  passwd) act_passwd ;;        # 修改账号密码（app / root）
   restart) act_restart ;;
   stop) act_stop ;;
   uninstall) act_uninstall ;;

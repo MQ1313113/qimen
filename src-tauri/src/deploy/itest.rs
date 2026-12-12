@@ -958,6 +958,10 @@ async fn builtin_packs_reconfigure_through_the_engine() {
         for p in pack.params.iter().filter(|p| p.generate.is_some()) {
             input.insert(p.key.clone(), super::generate_secret(p.generate.as_deref().unwrap()).unwrap());
         }
+        // 内存上限关掉：下面核对的是「按采集到的硬件算出来的值」，和没有上限时一样（带上限的算法由各包的离线测试守着）
+        if pack.params.iter().any(|p| p.key == "MEM_LIMIT_MB") {
+            input.insert("MEM_LIMIT_MB".into(), "0".into());
+        }
         input.insert("BASE_DIR".into(), base.to_str().unwrap().into());
         // 数据目录也指到临时目录：RabbitMQ 的同步步骤会往里写节点间 Cookie
         let data = work.path().join(id).join("data");
@@ -2313,4 +2317,149 @@ fn builtin_packs_report_conflicts_on_a_shared_server() {
     let c = clash(&m3);
     assert!(c.iter().any(|l| l.contains("已经有部署「mysql-b」的MySQL Router")), "{c:?}");
     let _ = (ch, r1, m1, ids);
+}
+
+/// 「修改账号密码」这类命令：服务里改成了才把新密码存进部署；清单写了 `after` 的，那一步之后的步骤拿到的已经是新密码
+#[tokio::test]
+#[ignore = "需要 /usr/sbin/sshd"]
+async fn a_changed_password_is_saved_only_after_the_service_took_it() {
+    let s = stack();
+    let dir = s._dirs.path().join("packs/itest");
+    let mut toml = std::fs::read_to_string(dir.join("pack.toml")).unwrap();
+    toml.push_str(
+        r#"
+[[step]]
+id = "chpw"
+label = "到服务里改密码"
+on = ["proxy"]
+action = "run"
+script = "remote/chpw.sh"
+args = ["${WORK}", "change"]
+
+[[step]]
+id = "reconf"
+label = "把配置里的也换掉"
+on = ["proxy"]
+action = "run"
+script = "remote/chpw.sh"
+args = ["${WORK}", "reconf"]
+
+[[command]]
+id = "passwd"
+label = "修改账号密码"
+steps = ["chpw", "reconf"]
+[command.saves]
+param = "NEW_PASSWORD"
+by = "ACCOUNT"
+after = "chpw"
+[command.saves.to]
+admin = "ADMIN_PASSWORD"
+[[command.param]]
+key = "ACCOUNT"
+label = "哪个账号"
+type = "enum"
+options = ["admin"]
+optionLabels = ["管理员"]
+default = "admin"
+[[command.param]]
+key = "NEW_PASSWORD"
+label = "新密码"
+type = "password"
+"#,
+    );
+    std::fs::write(dir.join("pack.toml"), toml).unwrap();
+    // change：记下拿到的旧密码和新密码（有 chpw-broken 就失败）；reconf：记下这时候的「部署的密码」（有 reconf-broken 就失败）
+    let script = "set -eu\ncase \"$2\" in\n  change) [ ! -f \"$1/chpw-broken\" ] || { echo \"服务不让改（新密码 $NEW_PASSWORD）\" >&2; exit 3; }\n    printf '%s\\n%s\\n' \"$ADMIN_PASSWORD\" \"$NEW_PASSWORD\" > \"$1/chpw-seen\"; echo \"改成了 $NEW_PASSWORD\" ;;\n  reconf) [ ! -f \"$1/reconf-broken\" ] || { echo '配置写不进去' >&2; exit 4; }\n    printf '%s\\n' \"$ADMIN_PASSWORD\" > \"$1/reconf-seen\" ;;\nesac\n";
+    std::fs::write(dir.join("remote/chpw.sh"), script).unwrap();
+    let d = super::save(&s.state, &s.mgr, None, s.input("改密码"), &Map::new()).unwrap();
+    let old = s.secret(&d.id, "ADMIN_PASSWORD").unwrap();
+    let work = s.work.path().to_path_buf();
+    let seen = |name: &str| std::fs::read_to_string(work.join(name)).unwrap_or_default();
+    let run = async |run_id: &str, new: &str| -> Result<(), AppError> {
+        s.events.lock().unwrap().clear();
+        let mut req = s.request(&d.id, run_id, "passwd", true);
+        if !new.is_empty() {
+            req.params.insert("NEW_PASSWORD".into(), new.into());
+        }
+        let mut prepared = super::prepare(&s.state, &s.mgr, &req.deploy_id, Some(&req.command), &req.params)?;
+        for n in &mut prepared.nodes {
+            n.sudo = false;
+        }
+        let (state, id) = (&s.state, d.id.clone());
+        let saver = move |key: &str, value: &str| -> crate::error::AppResult<()> {
+            let vault = state.vault()?;
+            state.store()?.set_deploy_secret(&vault, &id, key, value)
+        };
+        super::execute_saving(&s.mgr, s.ssh_env.kh.clone(), s.asker.clone(), prepared, &req, s.emit(), Some(&saver)).await
+    };
+    let text = |s: &Stack| serde_json::to_string(&s.events()).unwrap();
+
+    // ① 服务不让改：什么都不存，后面的步骤不做；报错和输出里都没有新密码
+    std::fs::write(work.join("chpw-broken"), "").unwrap();
+    let e = run("pw-1", "Fresh-Secret-001").await.unwrap_err().to_string();
+    assert_eq!(s.secret(&d.id, "ADMIN_PASSWORD").unwrap(), old, "没改成就不能存");
+    assert!(!work.join("reconf-seen").exists());
+    assert!(!e.contains("Fresh-Secret-001") && !text(&s).contains("Fresh-Secret-001"), "{e}");
+    assert!(!s.step_ends().iter().any(|(id, _)| id == super::SAVE_STEP));
+    std::fs::remove_file(work.join("chpw-broken")).unwrap();
+
+    // ② 改成了：改的那一步拿到的是旧密码和新密码；存好之后，后面的步骤拿到的「部署的密码」已经是新的
+    run("pw-2", "Fresh-Secret-002").await.unwrap();
+    assert_eq!(seen("chpw-seen"), format!("{old}\nFresh-Secret-002\n"));
+    assert_eq!(seen("reconf-seen"), "Fresh-Secret-002\n");
+    assert_eq!(s.secret(&d.id, "ADMIN_PASSWORD").unwrap(), "Fresh-Secret-002");
+    assert_eq!(s.step_ends(), vec![("connect".to_string(), true), ("chpw".to_string(), true), (super::SAVE_STEP.to_string(), true), ("reconf".to_string(), true)]);
+    assert!(!text(&s).contains("Fresh-Secret-002") && !text(&s).contains(&old), "输出里的新旧密码都要打码");
+    // 执行记录里也没有
+    let logs = s.mgr.history_dir().unwrap().join(&d.id);
+    for f in std::fs::read_dir(&logs).unwrap() {
+        let body = std::fs::read_to_string(f.unwrap().path()).unwrap();
+        assert!(!body.contains("Fresh-Secret-00") && !body.contains(&old), "{body}");
+    }
+
+    // ③ 新密码留空：按那个密码的规则现生成一个（20 位），照样存下来
+    run("pw-3", "").await.unwrap();
+    let generated = s.secret(&d.id, "ADMIN_PASSWORD").unwrap();
+    assert!(generated.len() == 20 && generated != "Fresh-Secret-002", "{}", generated.len());
+    assert_eq!(seen("chpw-seen"), format!("Fresh-Secret-002\n{generated}\n"));
+    assert_eq!(seen("reconf-seen"), format!("{generated}\n"));
+
+    // ④ 改成了、但后面的步骤失败：密码已经存了（和服务里的一致），报错里说清楚
+    std::fs::write(work.join("reconf-broken"), "").unwrap();
+    let e = run("pw-4", "Fresh-Secret-004").await.unwrap_err().to_string();
+    assert_eq!(s.secret(&d.id, "ADMIN_PASSWORD").unwrap(), "Fresh-Secret-004");
+    assert!(e.contains("密码已经改成新的、也已经保存到这个部署") && !e.contains("Fresh-Secret-004"), "{e}");
+
+    // ⑤ 新密码不合那个密码的格式（换行）：还没连服务器就拒绝
+    let e = run("pw-5", "bad\nvalue").await.unwrap_err().to_string();
+    assert!(e.contains("不能换行"), "{e}");
+    assert_eq!(s.secret(&d.id, "ADMIN_PASSWORD").unwrap(), "Fresh-Secret-004");
+}
+
+/// 包升级后新加了一个「留空自动生成」的密码：老部署照样能执行（执行时补生成一次、存下来），检查时不碰凭据库
+#[tokio::test]
+#[ignore = "需要 /usr/sbin/sshd"]
+async fn a_generated_secret_added_by_a_newer_pack_is_filled_in_for_old_deployments() {
+    let s = stack();
+    let d = super::save(&s.state, &s.mgr, None, s.input("老部署"), &Map::new()).unwrap();
+    assert_eq!(d.secret_keys, vec!["ADMIN_PASSWORD".to_string()]);
+    // 包「升级」：多了一个自动生成的密码
+    let dir = s._dirs.path().join("packs/itest");
+    let toml = std::fs::read_to_string(dir.join("pack.toml")).unwrap();
+    let toml = toml.replacen("[[param]]\nkey = \"REPLICAS\"", "[[param]]\nkey = \"EXTRA_PASSWORD\"\nlabel = \"后来加的密码\"\ntype = \"password\"\ngenerate = \"password:16\"\n\n[[param]]\nkey = \"REPLICAS\"", 1);
+    assert!(toml.contains("EXTRA_PASSWORD"));
+    std::fs::write(dir.join("pack.toml"), toml).unwrap();
+    assert!(s.secret(&d.id, "EXTRA_PASSWORD").is_none());
+    // 只做检查：过得去，而且没有生成
+    super::check(&s.state, &s.mgr, &d.id).unwrap();
+    assert!(s.secret(&d.id, "EXTRA_PASSWORD").is_none());
+    // 真执行：补生成、存下来，脚本拿得到；再执行一次不换
+    let p1 = super::prepare(&s.state, &s.mgr, &d.id, Some("start"), &Map::new()).unwrap();
+    let v1 = s.secret(&d.id, "EXTRA_PASSWORD").unwrap();
+    assert_eq!(v1.len(), 16);
+    assert!(p1.params.iter().any(|(k, v)| k == "EXTRA_PASSWORD" && v == &v1));
+    let p2 = super::prepare(&s.state, &s.mgr, &d.id, Some("start"), &Map::new()).unwrap();
+    assert!(p2.params.iter().any(|(k, v)| k == "EXTRA_PASSWORD" && v == &v1));
+    assert_eq!(s.secret(&d.id, "EXTRA_PASSWORD").unwrap(), v1);
+    assert!(s.state.store().unwrap().get_deployment(&d.id).unwrap().secret_keys.contains(&"EXTRA_PASSWORD".to_string()));
 }

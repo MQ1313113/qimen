@@ -14,7 +14,7 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
-import { Button, ConfirmDialog, Field, Modal, PromptDialog, TextInput } from "../../components/ui";
+import { Button, ConfirmDialog, Field, FormError, Modal, PromptDialog, TextInput } from "../../components/ui";
 import { errorMessage, sftpApi, type OnExists, type SftpEntry } from "../../lib/ipc";
 import { useTransfers, type Transfer } from "../../stores/transfers";
 
@@ -23,8 +23,10 @@ const itemCls =
   "flex cursor-default items-center gap-2 rounded px-2 py-1 outline-none data-[highlighted]:bg-accent data-[highlighted]:text-white";
 
 const ON_EXISTS: { value: OnExists; label: string }[] = [
-  { value: "resume", label: "续传（已完整则跳过）" },
   { value: "overwrite", label: "覆盖" },
+  // 续传只比文件大小：目标比源小就从断的地方接着传，一样大或更大就跳过。
+  // 文件内容改过的时候用它，要么被跳过（没传上去）、要么新文件的后半截接在旧文件后面（传坏了）
+  { value: "resume", label: "续传（只比文件大小）" },
   { value: "skip", label: "跳过" },
   { value: "rename", label: "自动改名" },
 ];
@@ -121,7 +123,8 @@ export function SftpPanel({ sessionId, connected, shellCwd, onClose }: SftpPanel
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [follow, setFollow] = useState(() => localStorage.getItem("qimen.sftp.follow") !== "0");
   const [showHidden, setShowHidden] = useState(() => localStorage.getItem("qimen.sftp.hidden") === "1");
-  const [onExists, setOnExists] = useState<OnExists>(() => (localStorage.getItem(ON_EXISTS_KEY) as OnExists) || "resume");
+  // 没选过时默认「覆盖」。原来默认是「续传」：把改过的文件再传一次，会被悄悄跳过，或者接成一个坏文件
+  const [onExists, setOnExists] = useState<OnExists>(() => (localStorage.getItem(ON_EXISTS_KEY) as OnExists) || "overwrite");
   const [dialog, setDialog] = useState<Dialog | null>(null);
   /** 有文件从系统拖到面板上方；dropDir 是落点目录（悬停某个文件夹行时是那个文件夹） */
   const [dropActive, setDropActive] = useState(false);
@@ -541,7 +544,7 @@ export function SftpPanel({ sessionId, connected, shellCwd, onClose }: SftpPanel
       <div className="flex h-6 shrink-0 items-center gap-1 border-t border-line px-2 text-[11px] text-muted">
         <span className="truncate">{selected.size ? `已选 ${selected.size} 项` : `${visible.length} 项`}</span>
         <span className="flex-1" />
-        <span title="上传 / 下载时，目标已存在的处理方式">已存在：</span>
+        <span title={"上传 / 下载时，目标位置已经有同名文件怎么办。\n续传只比文件大小：目标比源文件小就从断的地方接着传，一样大或更大就跳过——只适合接着传上次没传完的大文件，文件内容改过的时候不要用。"}>已存在：</span>
         <select
           className="h-5 rounded border border-line bg-bg px-1 text-[11px] outline-none"
           value={onExists}
@@ -570,7 +573,7 @@ export function SftpPanel({ sessionId, connected, shellCwd, onClose }: SftpPanel
       )}
 
       {dialog?.type === "mkdir" && (
-        <PromptDialog open title="新建文件夹" label="名称" onClose={() => setDialog(null)} onSubmit={(n) => sftpApi.mkdir(sessionId, joinPath(path, n)).then(() => load(path)).catch(rethrow(setError))} />
+        <PromptDialog open title="新建文件夹" label="名称" onClose={() => setDialog(null)} onSubmit={(n) => sftpApi.mkdir(sessionId, joinPath(path, n)).then(() => load(path))} />
       )}
       {dialog?.type === "rename" && (
         <PromptDialog
@@ -579,7 +582,7 @@ export function SftpPanel({ sessionId, connected, shellCwd, onClose }: SftpPanel
           label="新名称"
           initial={dialog.entry.name}
           onClose={() => setDialog(null)}
-          onSubmit={(n) => sftpApi.rename(sessionId, dialog.entry.path, joinPath(parentOf(dialog.entry.path), n)).then(() => load(path)).catch(rethrow(setError))}
+          onSubmit={(n) => sftpApi.rename(sessionId, dialog.entry.path, joinPath(parentOf(dialog.entry.path), n)).then(() => load(path))}
         />
       )}
       {dialog?.type === "delete" && (
@@ -598,23 +601,31 @@ export function SftpPanel({ sessionId, connected, shellCwd, onClose }: SftpPanel
           }
           onClose={() => setDialog(null)}
           onConfirm={async () => {
-            for (const e of dialog.entries) await sftpApi.remove(sessionId, e.path).catch(rethrow(setError));
+            // 一项删不掉不耽误别的：都试一遍，列表照样刷新，最后把没删掉的和原因列出来
+            // （原来第一项失败就停下，前面删掉的在列表里还显示着，后面的也没删）
+            const failed: { entry: SftpEntry; why: string }[] = [];
+            for (const e of dialog.entries) {
+              try {
+                await sftpApi.remove(sessionId, e.path);
+              } catch (err) {
+                failed.push({ entry: e, why: errorMessage(err) });
+              }
+            }
             await load(path);
+            if (failed.length > 0) {
+              const done = dialog.entries.length - failed.length;
+              // 对话框里只留没删掉的那几项
+              setDialog({ type: "delete", entries: failed.map((f) => f.entry) });
+              throw new Error(`${done > 0 ? `${done} 项已删除，` : ""}${failed.length} 项没删掉：\n${failed.map((f) => `${f.entry.name}：${f.why}`).join("\n")}`);
+            }
           }}
         />
       )}
-      {dialog?.type === "chmod" && <ChmodDialog entry={dialog.entry} onClose={() => setDialog(null)} onSubmit={(m) => sftpApi.chmod(sessionId, dialog.entry.path, m).then(() => load(path)).catch(rethrow(setError))} />}
+      {dialog?.type === "chmod" && <ChmodDialog entry={dialog.entry} onClose={() => setDialog(null)} onSubmit={(m) => sftpApi.chmod(sessionId, dialog.entry.path, (dialog.entry.mode & 0o7000) | m).then(() => load(path))} />}
     </div>
   );
 }
 
-/** 把错误显示到面板，并继续抛出让对话框保持打开 */
-function rethrow(setError: (s: string) => void) {
-  return (e: unknown) => {
-    setError(errorMessage(e));
-    throw e;
-  };
-}
 
 function Item({ children, onSelect, danger }: { children: ReactNode; onSelect: () => void; danger?: boolean }) {
   return (
@@ -628,6 +639,7 @@ function ChmodDialog({ entry, onClose, onSubmit }: { entry: SftpEntry; onClose: 
   const [mode, setMode] = useState(entry.mode & 0o777);
   const [text, setText] = useState((entry.mode & 0o777).toString(8).padStart(3, "0"));
   const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
   const bit = (i: number) => !!(mode & (1 << i));
   const toggle = (i: number) => {
     const m = mode ^ (1 << i);
@@ -645,14 +657,17 @@ function ChmodDialog({ entry, onClose, onSubmit }: { entry: SftpEntry; onClose: 
           <Button onClick={onClose}>取消</Button>
           <Button
             variant="primary"
-            disabled={busy}
+            // 八进制那一格没填满三位时不能点：那时候上面的勾选还是改之前的样子，点了会把旧的权限再写一遍
+            disabled={busy || text.length !== 3}
             onClick={async () => {
               setBusy(true);
+              setError(null);
               try {
                 await onSubmit(mode);
                 onClose();
-              } catch {
-                // 面板已显示错误
+              } catch (e) {
+                // 没改成：原因显示在对话框里（面板上那条在对话框的遮罩后面）
+                setError(errorMessage(e));
               } finally {
                 setBusy(false);
               }
@@ -663,6 +678,7 @@ function ChmodDialog({ entry, onClose, onSubmit }: { entry: SftpEntry; onClose: 
         </>
       }
     >
+      {error && <FormError className="mb-3 text-[12px]">{error}</FormError>}
       <table className="mb-3 w-full text-center text-[12px]">
         <thead>
           <tr className="text-muted">
@@ -699,6 +715,11 @@ function ChmodDialog({ entry, onClose, onSubmit }: { entry: SftpEntry; onClose: 
         />
       </Field>
       <div className="font-mono text-[12px] text-muted">{formatMode(mode)}</div>
+      {(entry.mode & 0o7000) !== 0 && (
+        <div className="mt-1 text-[11px] text-muted" data-special-bits>
+          另有特殊权限位（setuid / setgid / 粘滞位，八进制 {(entry.mode & 0o7000).toString(8)}）：保持不变
+        </div>
+      )}
     </Modal>
   );
 }
@@ -727,7 +748,15 @@ function TransferList({ items, onCancel, onRemove, onClear }: { items: Transfer[
               <span className="ml-auto shrink-0 text-muted">
                 {t.status === "running" && `${formatSize(t.transferred)} / ${formatSize(t.total)}${t.speed ? ` · ${formatSize(t.speed)}/s` : ""}`}
                 {t.status === "queued" && "排队中"}
-                {t.status === "done" && `完成${t.filesSkipped ? `（跳过 ${t.filesSkipped}）` : ""}`}
+                {t.status === "done" &&
+                  (t.filesSkipped ? (
+                    // 有文件因为目标已存在没有传：不能和真的传完了显示成一个样
+                    <span className="text-amber-700" data-transfer-skipped title="目标位置已经有同名的文件，按「已存在」的设置没有传。要重新传的话，把下面的「已存在」改成「覆盖」再传一次">
+                      {t.filesDone ? `完成，跳过 ${t.filesSkipped} 个已存在的` : t.filesSkipped > 1 ? `没有传：${t.filesSkipped} 个都已存在` : "没有传：目标已存在"}
+                    </span>
+                  ) : (
+                    "完成"
+                  ))}
                 {t.status === "cancelled" && "已取消"}
                 {t.status === "error" && <span className="text-danger">失败</span>}
               </span>

@@ -37,6 +37,12 @@ if [ "${QIMEN_LAYOUT:-}" = local ]; then PH=${QIMEN_NODE_HOST:-127.0.0.1}; fi
 h=${QIMEN_NODE_HOST:?}
 echo "== ${h}（${QIMEN_NODE_ROLES:-}）=="
 docker ps -a --filter name="^emqx.*${QIMEN_SUFFIX:-}\$" --format '  {{.Names}}：{{.Status}}' 2>/dev/null || echo "  Docker 不可用"
+# 每个容器现在用了多少内存 / 上限多少（没设上限时上限是整台机器的内存）。查不出来不影响别的
+if mem_out=$(docker stats --no-stream --format '{{.Name}}\t{{.MemUsage}}\t{{.MemPerc}}' 2>/dev/null); then
+  printf '%s\n' "$mem_out" | awk -F'\t' -v suf="${QIMEN_SUFFIX:-}" '
+    { n = $1; if (suf != "") { if (substr(n, length(n) - length(suf) + 1) != suf) next; n = substr(n, 1, length(n) - length(suf)) }
+      if (n == "emqx" || n == "emqx-haproxy") printf "  内存 %s：%s（%s）\n", $1, $2, $3 }'
+fi
 field() { printf '%s' "$1" | sed -n "s/.*\"$2\" *: *\"\{0,1\}\([^,\"}]*\).*/\1/p" | head -n 1; }
 if my_role emqx; then
   if r=$(emqx_api "$h" GET "/nodes/emqx@$h" 2>/dev/null) && [ "$(api_code "$r")" = 200 ]; then

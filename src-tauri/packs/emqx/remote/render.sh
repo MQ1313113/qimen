@@ -77,6 +77,20 @@ for ((i = 0; i < NODE_COUNT; i++)); do
   HW_C[i]=$1; HW_M[i]=$2
 done
 
+# ---------- 内存上限 ----------
+# MEM_LIMIT_MB（0 / 没填 = 不限制，生成的东西和没有这个参数时一模一样）：
+#   EMQX：连接上限按「本机内存」和上限里小的那个算，容器再加一个硬上限（超了由系统杀掉重启，不拖垮整台机器）。
+#   HAProxy：每条客户端连接都从它过，给得太小会把整个集群的连接数卡住，所以它的上限和 EMQX 的一样（不低于 512MB），
+#            最大并发也按这个上限算。
+MEM_LIMIT_MB=${MEM_LIMIT_MB:-0}
+case "$MEM_LIMIT_MB" in '' | *[!0-9]*) die "「内存上限」要填数字（MB），0 = 不限制" ;; esac
+if [ "$MEM_LIMIT_MB" -gt 0 ] && [ "$MEM_LIMIT_MB" -lt 512 ]; then die "「内存上限」太小（${MEM_LIMIT_MB}MB）：EMQX 至少要 512MB 才跑得稳。填 0 = 不限制"; fi
+LB_MEM_LIMIT_MB=$MEM_LIMIT_MB
+if [ "$MEM_LIMIT_MB" -gt 0 ] && [ "$LB_MEM_LIMIT_MB" -lt 512 ]; then LB_MEM_LIMIT_MB=512; fi
+# emqx_mem / lb_mem <节点序号>：调优时这个节点按多少内存算
+emqx_mem() { if [ "$MEM_LIMIT_MB" -gt 0 ] && [ "${HW_M[$1]}" -gt "$MEM_LIMIT_MB" ]; then echo "$MEM_LIMIT_MB"; else echo "${HW_M[$1]}"; fi; }
+lb_mem() { if [ "$MEM_LIMIT_MB" -gt 0 ] && [ "${HW_M[$1]}" -gt "$LB_MEM_LIMIT_MB" ]; then echo "$LB_MEM_LIMIT_MB"; else echo "${HW_M[$1]}"; fi; }
+
 # ---------- 调优（原 lib/tune.sh） ----------
 # 容量模型（EMQX 5，小报文，内核 tcp_rmem/wmem 默认值已调到 4KB）：
 #   每条空闲连接约 28KB（会话进程 + 内核收发缓冲 + 驱动缓冲），每核约 6 万连接。
@@ -150,7 +164,7 @@ CAP=(); POOL=1
 caps=""
 for i in $(idx_with_role emqx); do
   colocated=0; has_role "$i" lb && colocated=1
-  tune_emqx "${HW_C[$i]}" "${HW_M[$i]}" "$colocated"
+  tune_emqx "${HW_C[$i]}" "$(emqx_mem "$i")" "$colocated"
   CAP[i]=$T_MAX_CONN; caps="$caps $T_MAX_CONN"
 done
 # shellcheck disable=SC2086
@@ -579,14 +593,16 @@ x-common: &common
 services:
 EOF
     if has_role "$i" emqx; then
-      local nofile certs=""
+      local nofile certs="" memline=""
       nofile=$(cat "$out/emqx/.nofile")
+      if [ "$MEM_LIMIT_MB" -gt 0 ]; then memline="    mem_limit: ${MEM_LIMIT_MB}m"; fi
       tls_enabled && certs="      - ./emqx/certs:$CERT_MOUNT:ro"
       cat <<EOF
   emqx:
     <<: *common
     image: \${EMQX_IMAGE}
     container_name: emqx
+$memline
     environment:
       EMQX_NODE_NAME: emqx@${N_IP[$i]}
     ulimits:
@@ -608,13 +624,15 @@ $certs
 EOF
     fi
     if has_role "$i" lb; then
-      local nofile
+      local nofile memline=""
       nofile=$(cat "$out/haproxy/.nofile")
+      if [ "$MEM_LIMIT_MB" -gt 0 ]; then memline="    mem_limit: ${LB_MEM_LIMIT_MB}m"; fi
       cat <<EOF
   haproxy:
     <<: *common
     image: \${HAPROXY_IMAGE}
     container_name: emqx-haproxy
+$memline
     user: root
     ulimits:
       nofile: { soft: $nofile, hard: $nofile }
@@ -638,9 +656,9 @@ rm -rf "$OUT"
 mkdir -p "$OUT"
 cores=${HW_C[$SELF]} mem=${HW_M[$SELF]}
 
-has_role "$SELF" emqx && render_emqx "$SELF" "$OUT" "$cores" "$mem"
+has_role "$SELF" emqx && render_emqx "$SELF" "$OUT" "$cores" "$(emqx_mem "$SELF")"
 if has_role "$SELF" lb; then
-  render_haproxy "$SELF" "$OUT" "$cores" "$mem"
+  render_haproxy "$SELF" "$OUT" "$cores" "$(lb_mem "$SELF")"
   [ -n "$VIP" ] && render_keepalived "$SELF" "$OUT"
 fi
 render_compose "$SELF" "$OUT"
@@ -651,3 +669,7 @@ has_role "$SELF" emqx && note="${note}，EMQX 连接上限 ${CAP[$SELF]}"
 has_role "$SELF" lb && note="${note}，HAProxy 最大并发 $(awk '/^    maxconn/{print $2; exit}' "$OUT/haproxy/haproxy.cfg")"
 [ "$(count_role lb)" -gt 0 ] && note="${note}，端口池每种协议 ${POOL} 个内部端口"
 log "已生成配置（${cores} 核 / $((mem / 1024)) GB${note}），暂存在 $OUT"
+if [ "$MEM_LIMIT_MB" -gt 0 ]; then
+  if has_role "$SELF" emqx; then log "内存上限 ${MEM_LIMIT_MB}MB：连接上限按 $(emqx_mem "$SELF")MB 内存算，EMQX 容器超过 ${MEM_LIMIT_MB}MB 会被系统杀掉重启"; fi
+  if has_role "$SELF" lb; then log "内存上限：HAProxy 的最大并发按 $(lb_mem "$SELF")MB 内存算，容器的硬上限 ${LB_MEM_LIMIT_MB}MB"; fi
+fi

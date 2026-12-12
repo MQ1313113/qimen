@@ -308,9 +308,20 @@ export const useDeploy = create<DeployState>((set, get) => ({
       usePrompts.getState().dropSession(`deploy-${runId}`);
       set((s) => (s.runs[deployId]?.runId === runId ? { runs: { ...s.runs, [deployId]: { ...s.runs[deployId], ...patch, cancelling: false, endedAt: Date.now() } } } : s));
     };
+    // 会把新密码存进部署的命令（修改账号密码）：做完重新读一遍部署，「已保存的密码」才是新的
+    const reloadIfSaves = async () => {
+      const st = get();
+      const packId = st.deployments.find((x) => x.id === deployId)?.packId;
+      const pack = st.packs.find((e) => e.id === packId)?.pack;
+      const dep = st.deployments.find((x) => x.id === deployId);
+      // 还有：包后来才加的自动生成的密码，后端在第一次执行时补上了
+      const filled = pack?.params.some((p) => p.type === "password" && p.generate && !dep?.secretKeys.includes(p.key));
+      if (pack?.commands.find((c) => c.id === command)?.saves || filled) await st.load().catch(() => {});
+    };
     try {
       await deployApi.run({ deployId, runId, command, params, force: opts.force, confirmed: opts.confirmed });
       finish({ status: "ok" });
+      await reloadIfSaves();
       // 做成了：这条命令后面还有一步的话留一条提醒；做的正是别人等着的那一步，提醒收掉
       const s = get();
       const packId = s.deployments.find((x) => x.id === deployId)?.packId;
@@ -336,6 +347,8 @@ export const useDeploy = create<DeployState>((set, get) => ({
         return errorMessage(e);
       }
       finish(code === "cancelled" ? { status: "cancelled" } : { status: "failed", error: errorMessage(e) });
+      // 改密码的命令：改成了、后面的步骤才失败的，密码也已经存了
+      await reloadIfSaves();
     }
     return null;
   },

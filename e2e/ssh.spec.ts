@@ -168,6 +168,11 @@ test("远程转发与动态转发：连接设置里配置、校验；打开终�
   await r.locator("input").nth(0).fill("8080");
   await r.locator("input").nth(1).fill("127.0.0.1");
   await r.locator("input").nth(2).fill("80");
+  // 手滑多打了一个字母、或者粘贴进来带着冒号：只留下数字（原来整个端口会被清空，变成「自动分配」）
+  await r.locator("input").nth(0).fill("8080a");
+  await expect(r.locator("input").nth(0)).toHaveValue("8080");
+  await r.locator("input").nth(2).fill(":80");
+  await expect(r.locator("input").nth(2)).toHaveValue("80");
   // 再加一条：端口留空（服务器分配）→ 本机 3000
   await dlg.getByRole("button", { name: "添加远程转发" }).click();
   const r2 = dlg.locator('[aria-label="删除远程转发"]').nth(1).locator("xpath=..");

@@ -8,6 +8,26 @@ import { searchKeymap, highlightSelectionMatches } from "@codemirror/search";
 import { useEffect, useImperativeHandle, useRef, forwardRef } from "react";
 
 import type { ConnectionKind } from "../../lib/ipc";
+import { formatShortcut } from "../../lib/shortcuts";
+
+/** 编辑器自带的查找 / 替换面板里的文字 */
+const PHRASES: Record<string, string> = {
+  Find: "查找",
+  Replace: "替换为",
+  next: "下一个",
+  previous: "上一个",
+  all: "全部选中",
+  "match case": "区分大小写",
+  regexp: "正则",
+  "by word": "整词",
+  replace: "替换",
+  "replace all": "全部替换",
+  close: "关闭",
+  "current match": "当前这一处",
+  "on line": "在第几行",
+  "Go to line": "跳到第几行",
+  go: "跳转",
+};
 
 export interface SqlEditorHandle {
   getValue: () => string;
@@ -133,13 +153,22 @@ export const SqlEditor = forwardRef<
         EditorView.updateListener.of((u) => {
           if (u.docChanged) changeRef.current?.(u.state.doc.toString());
         }),
-        cmPlaceholder(placeholder ?? "输入 SQL，⌘↵ 执行当前语句 / 选中，⌘⇧↵ 执行全部"),
+        EditorState.phrases.of(PHRASES),
+        cmPlaceholder(placeholder ?? `输入 SQL，${formatShortcut("mod+enter")} 执行光标所在的语句（或选中的部分），${formatShortcut("mod+shift+enter")} 执行全部`),
         EditorView.theme({
           "&": { height: "100%", fontSize: "12.5px" },
           ".cm-scroller": { fontFamily: "ui-monospace, Menlo, 'SF Mono', Consolas, monospace", lineHeight: "1.5" },
           ".cm-content": { padding: "6px 0" },
           "&.cm-focused": { outline: "none" },
           ".cm-gutters": { background: "transparent", borderRight: "1px solid var(--color-line, #e5e7eb)" },
+          // 查找 / 替换面板：跟着应用的样子走
+          ".cm-panels": { backgroundColor: "var(--color-panel, #f5f5f5)", color: "var(--color-fg, #111)" },
+          ".cm-panels.cm-panels-bottom": { borderTop: "1px solid var(--color-line, #e5e7eb)" },
+          ".cm-panel.cm-search": { padding: "6px 30px 4px 8px", fontSize: "12px" },
+          ".cm-panel.cm-search label": { fontSize: "12px", marginRight: "8px" },
+          ".cm-textfield": { fontSize: "12px", width: "220px", border: "1px solid var(--color-line, #d4d4d8)", borderRadius: "4px", padding: "2px 6px", backgroundColor: "var(--color-bg, #fff)" },
+          ".cm-button": { fontSize: "12px", border: "1px solid var(--color-line, #d4d4d8)", borderRadius: "4px", padding: "2px 8px", backgroundImage: "none", backgroundColor: "var(--color-bg, #fff)" },
+          ".cm-panel.cm-search [name=close]": { fontSize: "16px", top: "4px", right: "8px" },
         }),
       ],
     });

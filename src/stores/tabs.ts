@@ -1,6 +1,7 @@
 import { create } from "zustand";
 
 import type { OpenTarget } from "../lib/ipc";
+import { useConnections } from "./connections";
 import { useSettings } from "./settings";
 
 /** 标签 / 窗格上显示的会话状态 */
@@ -55,7 +56,11 @@ function layoutOf(t: LayoutTemplate, ids: string[]): Layout {
 interface TabsState {
   tabs: Tab[];
   activeId: string | null;
-  /** 打开新标签（同一连接可开多个会话，与 Xshell 一致） */
+  /**
+   * 打开连接。SSH：每次开一个新标签（同一连接可开多个会话，与 Xshell 一致）。
+   * 数据库 / Redis：已经开着就切过去——后端一个连接只有一个会话，开两个标签的话它们共用这一个，
+   * 关掉其中一个，另一个就断了
+   */
   open: (connId: string) => void;
   openAdhoc: (target: Adhoc) => void;
   close: (id: string) => void;
@@ -117,6 +122,19 @@ export function clearSnapshot() {
 let seq = 0;
 const newId = (prefix: string) => `${prefix}-${Date.now().toString(36)}-${++seq}`;
 
+/**
+ * 关标签之前要不要多问一句。标签里的视图（数据库）在这里登记：返回要提醒的话，没有要提醒的返回 null。
+ * 和「SSH 会话还连着」是两回事：那条跟着设置里的「关闭前确认」走，这条不管设置都要问（丢的是用户没提交的修改）
+ */
+const closeGuards = new Map<string, () => string | null>();
+export function setCloseGuard(tabId: string, guard: (() => string | null) | null) {
+  if (guard) closeGuards.set(tabId, guard);
+  else closeGuards.delete(tabId);
+}
+export function closeWarning(tabId: string): string | null {
+  return closeGuards.get(tabId)?.() ?? null;
+}
+
 /** 标签状态：任一窗格已连接即已连接；否则任一连接中；否则关闭 / 空闲 */
 export function tabStatus(t: Tab): TabStatus {
   const list = Object.values(t.panes);
@@ -166,6 +184,11 @@ export const useTabs = create<TabsState>((set, get) => {
     activeId: null,
 
     open: (connId) => {
+      const kind = useConnections.getState().connections.find((c) => c.id === connId)?.kind;
+      if (kind && kind !== "ssh") {
+        const existing = get().tabs.find((t) => t.connId === connId);
+        if (existing) return set({ activeId: existing.id });
+      }
       const tab = makeTab(connId);
       set((s) => ({ tabs: [...s.tabs, tab], activeId: tab.id }));
     },
@@ -216,7 +239,8 @@ export const useTabs = create<TabsState>((set, get) => {
     confirmCloseId: null,
     requestClose: (id) => {
       const t = get().tabs.find((x) => x.id === id);
-      if (t && tabStatus(t) === "connected" && useSettings.getState().terminal.confirmClose) set({ confirmCloseId: id });
+      const live = !!t && tabStatus(t) === "connected" && useSettings.getState().terminal.confirmClose;
+      if (t && (live || closeWarning(id))) set({ confirmCloseId: id });
       else get().close(id);
     },
     cancelClose: () => set({ confirmCloseId: null, confirmCloseMany: null }),
@@ -228,8 +252,9 @@ export const useTabs = create<TabsState>((set, get) => {
       if (targets.length === 0) return;
       // 只有一个时和点叉号完全一样
       if (targets.length === 1) return get().requestClose(targets[0].id);
-      const live = targets.some((t) => tabStatus(t) === "connected");
-      if (live && useSettings.getState().terminal.confirmClose) set({ confirmCloseMany: targets.map((t) => t.id), confirmCloseId: null });
+      const live = targets.some((t) => tabStatus(t) === "connected") && useSettings.getState().terminal.confirmClose;
+      const unsaved = targets.some((t) => closeWarning(t.id));
+      if (live || unsaved) set({ confirmCloseMany: targets.map((t) => t.id), confirmCloseId: null });
       else get().closeMany(ids);
     },
     closeMany: (ids) =>

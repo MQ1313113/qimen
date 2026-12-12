@@ -397,6 +397,15 @@ pattern = "[A-Za-z0-9_]{0,8}"
 hint = "最多 8 位；留空则从集群密钥派生"
 
 [[param]]
+key = "MEM_LIMIT_MB"
+label = "内存上限（MB）"
+group = "资源"
+type = "int"
+default = "4096"
+min = 0
+hint = "这个服务最多用多少内存：既按它算服务自己的堆 / 缓存，也是容器的硬上限（超了会被系统杀掉重启，不会拖垮整台机器）。同一台服务器上跑很多服务时不要给太大。0 = 不限制（按整台机器的内存算，容器不设上限）。ClickHouse 至少要 1024；另外 Keeper 的容器固定 1024MB、入口（HAProxy）固定 512MB。改了之后点「更新配置」再点「滚动重启」才生效"
+
+[[param]]
 key = "MAX_CONCURRENT_QUERIES"
 label = "最大并发查询"
 group = "调优"
@@ -685,6 +694,24 @@ args = ["restart", "--owner", "clickhouse-cluster/${CLUSTER_NAME}", "--vip", "${
 timeout = 120
 
 [[step]]
+id = "passwd"
+label = "改之前检查（服务在运行、管理员能登录）"
+on = ["ch"]
+action = "run"
+script = "remote/passwd.sh"
+args = ["check"]
+timeout = 120
+
+[[step]]
+id = "passwd-verify"
+label = "用新密码登录验证"
+on = ["ch"]
+action = "run"
+script = "remote/passwd.sh"
+args = ["verify"]
+timeout = 300
+
+[[step]]
 id = "status"
 label = "状态"
 action = "run"
@@ -805,6 +832,24 @@ timeout = 120
 
 # ---------------- 命令 ----------------
 
+[[step]]
+id = "vip-drop"
+label = "让出 VIP（卸载）"
+on = ["proxy"]
+action = "run"
+script = "remote/vip.sh"
+args = ["release", "--owner", "clickhouse-cluster/${CLUSTER_NAME}"]
+timeout = 120
+
+[[step]]
+id = "uninstall"
+label = "卸载（移除容器）"
+action = "run"
+script = "remote/uninstall.sh"
+args = ["${DATA_DIR}", "${KEEPER_DIR}"]
+mode = "serial"
+timeout = 900
+
 [[command]]
 id = "install"
 label = "安装"
@@ -822,7 +867,36 @@ hint = "改了参数或节点后用：重新生成并分发配置。账号、集
 id = "status"
 label = "状态"
 steps = ["status"]
-hint = "每台节点的容器、Keeper 身份、复制延迟"
+hint = "每台节点的容器、各容器现在用了多少内存 / 上限多少、Keeper 身份、复制延迟"
+
+[[command]]
+id = "passwd"
+label = "修改账号密码"
+steps = ["passwd", "render", "localize", "apply", "passwd-verify"]
+danger = true
+confirm = "会把选中的账号在每台 ClickHouse 上的密码改掉（换账号配置文件，ClickHouse 几秒内自动重新加载，不重启）。正在用旧密码的业务系统会连不上，要跟着改。检查通过后 Qimen 里保存的密码就换成新的，再生成并分发配置，最后用新密码登录验证。顺带会把别的还没分发的参数改动一起分发下去（和「更新配置」一样）。确认继续？"
+hint = "业务账号 / 只读账号 / default 管理员。新密码留空 = 自动生成。在「编辑部署」里改了业务账号或只读账号的名字之后点这条：按新名字建出来（原来那个名字的账号随之消失）"
+[command.saves]
+param = "NEW_PASSWORD"
+by = "ACCOUNT"
+after = "passwd"
+[command.saves.to]
+app = "APP_PASSWORD"
+ro = "RO_PASSWORD"
+default = "DEFAULT_PASSWORD"
+[[command.param]]
+key = "ACCOUNT"
+label = "改谁的密码"
+type = "enum"
+options = ["app", "ro", "default"]
+optionLabels = ["连接账号 ${APP_USER}（业务系统读写数据用）", "只读账号 ${RO_USER}（只查不改的系统用）", "管理员 default（建库建表、管理用）"]
+default = "app"
+required = true
+[[command.param]]
+key = "NEW_PASSWORD"
+label = "新密码"
+type = "password"
+hint = "留空 = 自动生成一个强密码。自己填的话至少 6 位，不能有空白和 < > & \" ' 。改完在部署页面上点「复制」取用"
 
 [[command]]
 id = "restart"
@@ -837,6 +911,20 @@ label = "停止集群"
 steps = ["stop-proxy", "stop-ch", "stop-keeper", "down-all"]
 danger = true
 confirm = "会停止所有容器（数据保留）。VIP 会从本集群名下的机器上让出。确认继续？"
+
+[[command]]
+id = "uninstall"
+label = "卸载"
+after = "down"
+steps = ["vip-drop", "uninstall"]
+danger = true
+confirm = "会把这套 ClickHouse 在所有服务器上的容器停掉并移除，所有客户端都会断开。配了 VIP 的话会先让出。默认保留数据和配置（再点「安装」会接着用）；勾选「同时删除数据」后数据目录和部署目录一起删掉，不可恢复。确认继续？"
+[[command.param]]
+key = "PURGE"
+label = "同时删除数据"
+type = "bool"
+default = "false"
+hint = "连数据目录和部署目录一起删，不可恢复"
 
 [[command]]
 id = "smoke"
@@ -1058,3 +1146,105 @@ when = "VIP"
 [[claim]]
 kind = "exclusive"
 value = "ClickHouse 容器（容器名是固定的，同一台服务器上只能装一套 ClickHouse 部署）"
+
+# ---------------- 装好之后怎么连 ----------------
+# 给人看的：界面把它汇总成「连接信息」（外网地址 = 连接的主机地址，内网地址 = 服务器的「集群内地址」）。不影响执行。
+# 单机集群（local）里各节点的端口只在内部网段里，从外面连得到的只有映射出来的入口端口。
+
+[[endpoint]]
+label = "HTTP 接口"
+kind = "service"
+on = ["ch"]
+layouts = ["single", "cluster"]
+scheme = "http"
+port = "${CH_HTTP_PORT}"
+user = "${APP_USER}"
+password = "APP_PASSWORD"
+note = "JDBC / HTTP 客户端用。直连某一台节点"
+
+[[endpoint]]
+label = "Native（TCP）接口"
+kind = "service"
+on = ["ch"]
+layouts = ["single", "cluster"]
+scheme = "clickhouse"
+port = "${CH_TCP_PORT}"
+user = "${APP_USER}"
+password = "APP_PASSWORD"
+note = "clickhouse-client 和原生驱动用"
+
+[[endpoint]]
+label = "HTTP 接口（入口）"
+kind = "service"
+on = ["proxy"]
+scheme = "http"
+port = "${PROXY_HTTP_PORT}"
+user = "${APP_USER}"
+password = "APP_PASSWORD"
+vip = "VIP"
+note = "有入口时应用连这里"
+
+[[endpoint]]
+label = "Native（TCP）接口（入口）"
+kind = "service"
+on = ["proxy"]
+scheme = "clickhouse"
+port = "${PROXY_TCP_PORT}"
+user = "${APP_USER}"
+password = "APP_PASSWORD"
+vip = "VIP"
+
+[[endpoint]]
+label = "HTTPS 接口"
+kind = "service"
+on = ["ch"]
+layouts = ["single", "cluster"]
+scheme = "https"
+port = "${CH_HTTPS_PORT}"
+user = "${APP_USER}"
+password = "APP_PASSWORD"
+when = "TLS_CERT"
+
+[[endpoint]]
+label = "HTTPS 接口（入口）"
+kind = "service"
+on = ["proxy"]
+scheme = "https"
+port = "${PROXY_HTTPS_PORT}"
+user = "${APP_USER}"
+password = "APP_PASSWORD"
+vip = "VIP"
+when = "TLS_CERT"
+
+[[endpoint]]
+label = "网页查询界面（Play）"
+kind = "console"
+on = ["ch"]
+layouts = ["single", "cluster"]
+scheme = "http"
+port = "${CH_HTTP_PORT}"
+path = "/play"
+user = "default"
+password = "DEFAULT_PASSWORD"
+note = "ClickHouse 自带的网页查询页；default 是管理员"
+
+[[endpoint]]
+label = "网页查询界面（入口）"
+kind = "console"
+on = ["proxy"]
+scheme = "http"
+port = "${PROXY_HTTP_PORT}"
+path = "/play"
+user = "default"
+password = "DEFAULT_PASSWORD"
+vip = "VIP"
+
+[[endpoint]]
+label = "HAProxy 状态页"
+kind = "console"
+on = ["proxy"]
+scheme = "http"
+port = "${PROXY_STATS_PORT}"
+path = "/stats"
+user = "admin"
+password = "HAPROXY_STATS_PASSWORD"

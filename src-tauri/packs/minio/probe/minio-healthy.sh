@@ -19,12 +19,22 @@ C="minio${QIMEN_SUFFIX:-}"
 API=${API_PORT:-9002}
 # 容器在不在：看退出码，不看输出（新版 Docker 查不到容器时会往标准输出打一个空行）
 container_exists() { docker inspect "$C" >/dev/null 2>&1; }
-# 在容器里用它自带的 curl 问健康接口（不要账号）。输出 HTTP 状态码；连不上是 000。docker exec 本身失败时返回非 0
+# 问健康接口（不要账号）。输出 HTTP 状态码；问不到是 000。
+# 先从服务器上问：不依赖镜像里有没有 curl（官方镜像从 Docker Hub 撤掉之后，各家重新打的镜像里不一定带）；
+# 单机集群里节点的端口在它自己的内部地址上。服务器上问不到（没装 curl、被拦）再进容器用它自带的 curl 问。
 health_code() {
-  local out
+  local out="" at=127.0.0.1
+  if [ "${QIMEN_LAYOUT:-}" = local ] && [ -n "${QIMEN_NODE_HOST:-}" ]; then at=$QIMEN_NODE_HOST; fi
+  if command -v curl >/dev/null 2>&1; then
+    out=$(curl -s -o /dev/null -m 5 -w '%{http_code}' "http://$at:$API/minio/health/$1" 2>/dev/null) || true
+    out=$(printf '%s' "$out" | tr -d '[:space:]')
+  fi
+  case "$out" in
+    [1-9][0-9][0-9]) echo "$out"; return 0 ;;
+  esac
   out=$(docker exec "$C" curl -s -o /dev/null -m 5 -w '%{http_code}' "http://127.0.0.1:$API/minio/health/$1" 2>/dev/null) || true
   out=$(printf '%s' "$out" | tr -d '[:space:]')
-  case "$out" in [0-9][0-9][0-9]) echo "$out" ;; *) echo 000 ;; esac
+  case "$out" in [1-9][0-9][0-9]) echo "$out" ;; *) echo 000 ;; esac
 }
 # 容器起不来时它最后说了什么（一行）：优先挑报错的
 container_said() {

@@ -24,6 +24,7 @@ use futures_util::FutureExt;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, State};
 use tokio_util::sync::CancellationToken;
+use zeroize::Zeroizing;
 
 use self::pack::{Layout, NodeSpec, Pack, Param, ParamKind, Step, substitute};
 use self::runner::{Connector, Emit, Event, Node, NodeState, Run, conn_of};
@@ -366,7 +367,24 @@ pub struct Prepared {
     pub params: Vec<(String, String)>,
     /// 每个节点的跳板链（连接 ID → 第一跳在前、节点自己在最后）
     pub hops: HashMap<String, Vec<HopSpec>>,
+    /// 这条命令做成之后要存进部署的密码（「修改账号密码」这类命令，见 `pack::Saves`）
+    pub save: Option<SavePlan>,
 }
+
+/// 命令做成之后要存的密码：存到部署的哪个密码参数、值是什么、哪一步做完就存
+pub struct SavePlan {
+    /// 部署的密码类参数
+    pub target: String,
+    pub value: Zeroizing<String>,
+    /// 这一步做成就存；None = 全部步骤做成才存
+    pub after: Option<String>,
+}
+
+/// 把密码存进部署（`run` 给的是写配置库的；集成测试可以给别的）
+pub type Saver<'a> = &'a (dyn Fn(&str, &str) -> AppResult<()> + Send + Sync);
+
+/// 引擎自己加的一步：把新密码存进部署
+pub const SAVE_STEP: &str = "save-secret";
 
 /// 读出部署、解密密码、把节点清单对到连接上，并做全部校验。`command` 为 None 时只查部署本身。
 /// 有问题时把所有问题一次列出来
@@ -408,8 +426,25 @@ fn prepare_how(state: &AppState, mgr: &DeployManager, deploy_id: &str, command: 
             }
         }
     }
+    // 包升级后新加的「留空自动生成」的密码（如 EMQX 后来才有的 MQTT 连接密码）：老部署里还没有。
+    // 真要执行时现生成一个并存进部署（和新建部署时一样，只生成这一次）；只做检查时当作有值，不碰凭据库
+    let missing: Vec<&Param> = pack
+        .params
+        .iter()
+        .filter(|p| p.kind == ParamKind::Password && p.generate.is_some() && !deployment.secret_keys.contains(&p.key))
+        .filter(|p| p.layouts.is_empty() || p.layouts.contains(&deployment.layout))
+        .collect();
+    if secrets && !missing.is_empty() {
+        let vault = state.vault()?;
+        let store = state.store()?;
+        for p in &missing {
+            let v = generate_secret(p.generate.as_deref().unwrap_or("password:24"))?;
+            store.set_deploy_secret(&vault, deploy_id, &p.key, &v)?;
+            input.insert(p.key.clone(), v);
+        }
+    }
     // 只做检查时：保存的密码不拿出来，当作有值
-    let held: HashSet<String> = if secrets { HashSet::new() } else { deployment.secret_keys.iter().cloned().collect() };
+    let held: HashSet<String> = if secrets { HashSet::new() } else { deployment.secret_keys.iter().cloned().chain(missing.iter().map(|p| p.key.clone())).collect() };
     // 包升级后去掉的参数不算错，直接忽略
     input.retain(|k, _| global_param(&pack, k).is_some());
     for (k, v) in command_params {
@@ -442,6 +477,22 @@ fn prepare_how(state: &AppState, mgr: &DeployManager, deploy_id: &str, command: 
         && let Some(msg) = pack.unmet_needs(&c.id, &params)
     {
         errs.push(msg);
+    }
+    // 做成之后要存下来的密码（修改账号密码）：留空就按目标密码的规则现生成一个；格式按目标密码的要求查
+    let mut save = None;
+    if let Some(c) = cmd
+        && let Some(sv) = &c.saves
+        && let Some(target) = c.save_target(command_params)
+        && let Some(tp) = global_param(&pack, target)
+        && let Some(slot) = params.iter_mut().find(|(k, _)| k == &sv.param)
+    {
+        if slot.1.is_empty() {
+            slot.1 = generate_secret(tp.generate.as_deref().unwrap_or("password:24"))?;
+        }
+        match pack::check_value(tp, &slot.1) {
+            Ok(()) => save = Some(SavePlan { target: target.to_string(), value: Zeroizing::new(slot.1.clone()), after: sv.after.clone() }),
+            Err(e) => errs.push(format!("新密码{e}（要符合「{}」的要求）", tp.label)),
+        }
     }
     // 告诉节点脚本这是哪种部署方式（single / local / cluster）
     params.push(("QIMEN_LAYOUT".to_string(), deployment.layout.clone()));
@@ -524,7 +575,7 @@ fn prepare_how(state: &AppState, mgr: &DeployManager, deploy_id: &str, command: 
     errs.extend(pack.check_nodes(&specs));
 
     if errs.is_empty() {
-        Ok(Prepared { deployment, pack, nodes, params, hops })
+        Ok(Prepared { deployment, pack, nodes, params, hops, save })
     } else {
         Err(AppError::Invalid(errs.join("\n")))
     }
@@ -658,7 +709,12 @@ pub async fn run(state: &AppState, mgr: &DeployManager, known_hosts: Arc<KnownHo
             return Err(AppError::NeedsConfirm(format!("{prefix}{}（{} 台节点）\n\n{}", prepared.deployment.name, prepared.nodes.len(), ask.join("\n\n"))));
         }
     }
-    execute(mgr, known_hosts, asker, prepared, &req, emit).await
+    let deploy_id = req.deploy_id.clone();
+    let saver = move |key: &str, value: &str| -> AppResult<()> {
+        let vault = state.vault()?;
+        state.store()?.set_deploy_secret(&vault, &deploy_id, key, value)
+    };
+    execute_saving(mgr, known_hosts, asker, prepared, &req, emit, Some(&saver)).await
 }
 
 /// sudo 密码最多试几次（记住的、保存的登录密码、用户现输的都算）：再多，服务器可能把这个账号锁住
@@ -827,7 +883,17 @@ async fn capture_on(mgr: &DeployManager, known_hosts: Arc<KnownHosts>, asker: Ar
 }
 
 /// 连接节点并执行（参数、节点都已经校验过，危险命令也已经确认过）
+#[cfg(test)]
 pub async fn execute(mgr: &DeployManager, known_hosts: Arc<KnownHosts>, asker: Arc<dyn Asker>, prepared: Prepared, req: &RunRequest, emit: Emit) -> AppResult<()> {
+    execute_saving(mgr, known_hosts, asker, prepared, req, emit, None).await
+}
+
+/// 同 `execute`；命令带着「做成之后要存的密码」时，到点调 `saver` 把它存进部署。
+///
+/// 先后顺序是这件事的要害：**服务里改成了才存**（没改成就存，Qimen 里的密码和服务对不上，之后每条命令都登录不了）；
+/// 清单写了 `after` 的，那一步做成当场就存，后面的步骤（重新生成配置、重启）拿到的已经是新密码——
+/// 这些步骤再失败，密码也已经是新的了，报错里要说清楚
+pub async fn execute_saving(mgr: &DeployManager, known_hosts: Arc<KnownHosts>, asker: Arc<dyn Asker>, prepared: Prepared, req: &RunRequest, emit: Emit, saver: Option<Saver<'_>>) -> AppResult<()> {
     let cancel = CancellationToken::new();
     let _guard = mgr.begin(&req.deploy_id, &req.run_id, cancel.clone())?;
 
@@ -934,7 +1000,39 @@ pub async fn execute(mgr: &DeployManager, known_hosts: Arc<KnownHosts>, asker: A
             let table = table.clone();
             async move { table.get(&node.id).cloned().ok_or_else(|| AppError::Internal(format!("节点 {} 没有连接", node.name))) }.boxed()
         });
-        Run { pack: prepared.pack.clone(), nodes: prepared.nodes.clone(), params: prepared.params.clone(), force: req.force, connector, sudos: Arc::new(sudos), cancel: cancel.clone(), emit: emit.clone(), collected: Default::default() }.run_command(&req.command).await
+        let run = Run { pack: prepared.pack.clone(), nodes: prepared.nodes.clone(), params: prepared.params.clone(), force: req.force, connector, sudos: Arc::new(sudos), cancel: cancel.clone(), emit: emit.clone(), collected: Default::default() };
+        let Some(plan) = &prepared.save else { return run.run_command(&req.command).await };
+        let label = prepared.pack.params.iter().find(|p| p.key == plan.target).map_or(plan.target.as_str(), |p| p.label.as_str()).to_string();
+        let persist = || -> AppResult<()> {
+            emit(Event::StepStart { step: SAVE_STEP.into(), label: format!("把新密码保存到这个部署（{label}）"), nodes: vec![] });
+            let r = saver.map_or(Ok(()), |save| save(&plan.target, &plan.value)).map_err(|e| {
+                AppError::Internal(format!("服务里的密码已经改成新的了，但没能保存到 Qimen：{e}。Qimen 里存的还是旧密码——修好原因后重新执行这条命令之前，需要先到服务器上把密码改回去，或者编辑部署把「{label}」改成现在的"))
+            });
+            emit(Event::StepEnd { step: SAVE_STEP.into(), ok: r.is_ok(), message: r.as_ref().err().map(|e| e.to_string()) });
+            r
+        };
+        let steps = prepared.pack.command(&req.command).map(|c| c.steps.clone()).unwrap_or_default();
+        match plan.after.as_ref().and_then(|a| steps.iter().position(|s| s == a)) {
+            None => {
+                run.run_steps(&steps).await?;
+                persist()
+            }
+            Some(i) => {
+                run.run_steps(&steps[..=i]).await?;
+                persist()?;
+                // 后面的步骤：部署的那个密码已经是新的
+                let mut params = run.params.clone();
+                match params.iter_mut().find(|(k, _)| k == &plan.target) {
+                    Some(slot) => slot.1 = plan.value.to_string(),
+                    None => params.push((plan.target.clone(), plan.value.to_string())),
+                }
+                let later = Run { params, ..run };
+                later.run_steps(&steps[i + 1..]).await.map_err(|e| match e {
+                    AppError::Cancelled => AppError::Cancelled,
+                    e => AppError::Invalid(format!("{e}\n\n注意：密码已经改成新的、也已经保存到这个部署（「{label}」）。没做完的是后面的步骤（把配置文件里的也换成新的 / 重启）：修好原因后点「更新配置」这类命令补上，不用再改一次密码")),
+                })
+            }
+        }
     }
     .await;
 

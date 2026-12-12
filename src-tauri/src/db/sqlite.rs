@@ -290,12 +290,95 @@ impl SqliteDriver {
             .map_err(|e| AppError::Internal(format!("spawn_blocking 失败：{e}")))?
     }
 
+    /// 执行一段脚本（可以是多条语句，触发器这种正文里带分号的也行），返回改动的行数
+    pub async fn execute_batch(&self, sql: &str) -> AppResult<u64> {
+        let c = self.conn.clone();
+        let s = sql.to_string();
+        task::spawn_blocking(move || {
+            let conn = c.lock().map_err(|_| AppError::Internal("SQLite 连接锁已损坏".into()))?;
+            let before = conn.total_changes();
+            conn.execute_batch(&s).map_err(map_err)?;
+            Ok(conn.total_changes().saturating_sub(before))
+        })
+        .await
+        .map_err(|e| AppError::Internal(format!("spawn_blocking 失败：{e}")))?
+    }
+
+    /// 这条连接上是不是有开着没提交的事务
+    pub async fn in_transaction(&self) -> Option<bool> {
+        let c = self.conn.clone();
+        task::spawn_blocking(move || c.lock().ok().map(|conn| !conn.is_autocommit())).await.ok().flatten()
+    }
+
+    /// 一条查询的全部结果，每个值按文本（NULL 是 None，二进制按十六进制）。读 sqlite_master、PRAGMA 这类小结果用
+    pub async fn rows_text(&self, sql: &str) -> AppResult<Vec<Vec<Option<String>>>> {
+        let c = self.conn.clone();
+        let s = sql.to_string();
+        task::spawn_blocking(move || {
+            let conn = c.lock().map_err(|_| AppError::Internal("SQLite 连接锁已损坏".into()))?;
+            let mut st = conn.prepare(&s).map_err(map_err)?;
+            let n = st.column_count();
+            let mut rows = st.query([]).map_err(map_err)?;
+            let mut out = Vec::new();
+            while let Some(r) = rows.next().map_err(map_err)? {
+                let mut row = Vec::with_capacity(n);
+                for i in 0..n {
+                    row.push(match r.get_ref(i).map_err(map_err)? {
+                        rusqlite::types::ValueRef::Null => None,
+                        rusqlite::types::ValueRef::Integer(v) => Some(v.to_string()),
+                        rusqlite::types::ValueRef::Real(v) => Some(v.to_string()),
+                        rusqlite::types::ValueRef::Text(t) => Some(String::from_utf8_lossy(t).into_owned()),
+                        rusqlite::types::ValueRef::Blob(b) => Some(hex::encode(b)),
+                    });
+                }
+                out.push(row);
+            }
+            Ok(out)
+        })
+        .await
+        .map_err(|e| AppError::Internal(format!("spawn_blocking 失败：{e}")))?
+    }
+
+    /// 把一条查询的每一行写成 `(值, 值, …)` 这样的 SQL 元组，一批一批从通道送出去（转储用，不整个放进内存）。
+    /// 接收的一方不要了（取消 / 写文件出错）就停下。返回一共读了多少行
+    pub fn stream_tuples(&self, sql: String, batch: usize, tx: tokio::sync::mpsc::Sender<Vec<String>>) -> task::JoinHandle<AppResult<u64>> {
+        let c = self.conn.clone();
+        task::spawn_blocking(move || {
+            let conn = c.lock().map_err(|_| AppError::Internal("SQLite 连接锁已损坏".into()))?;
+            let mut st = conn.prepare(&sql).map_err(map_err)?;
+            let n = st.column_count();
+            let mut rows = st.query([]).map_err(map_err)?;
+            let mut buf: Vec<String> = Vec::with_capacity(batch);
+            let mut total = 0u64;
+            while let Some(r) = rows.next().map_err(map_err)? {
+                let mut t = String::from("(");
+                for i in 0..n {
+                    if i > 0 {
+                        t.push_str(", ");
+                    }
+                    t.push_str(&sql_literal(r.get_ref(i).map_err(map_err)?));
+                }
+                t.push(')');
+                buf.push(t);
+                total += 1;
+                if buf.len() >= batch && tx.blocking_send(std::mem::take(&mut buf)).is_err() {
+                    return Err(AppError::Cancelled);
+                }
+            }
+            if !buf.is_empty() && tx.blocking_send(buf).is_err() {
+                return Err(AppError::Cancelled);
+            }
+            Ok(total)
+        })
+    }
+
     fn execute_sync(conn: &Connection, sql: &str, limit: usize) -> AppResult<ResultSet> {
         let started = Instant::now();
         // 多语句按分号拆，逐条执行；遇错即停（后续不跑）
         let stmts = split_sql(sql);
         if stmts.is_empty() {
             return Ok(ResultSet {
+                lost: false,
                 statement: sql.to_string(),
                 columns: Vec::new(),
                 rows: Vec::new(),
@@ -323,6 +406,7 @@ impl SqliteDriver {
         if col_count == 0 {
             let affected = st.execute([]).map_err(map_err)?;
             return Ok(ResultSet {
+                lost: false,
                 statement: sql.to_string(),
                 columns: Vec::new(),
                 rows: Vec::new(),
@@ -350,6 +434,7 @@ impl SqliteDriver {
             }
         }
         Ok(ResultSet {
+            lost: false,
             statement: sql.to_string(),
             columns,
             rows: rows_data,
@@ -378,6 +463,25 @@ impl SqliteDriver {
 
     pub async fn close(self) {
         // Connection 丢弃即关闭
+    }
+}
+
+/// 一个值写成 SQL 字面量（转储用）。原样存回去要和原来一模一样：
+/// 实数用能读回同一个值的最短写法，文本里有 NUL 或者不是合法 UTF-8 时按字节写
+pub fn sql_literal(v: rusqlite::types::ValueRef) -> String {
+    use rusqlite::types::ValueRef as V;
+    match v {
+        V::Null => "NULL".into(),
+        V::Integer(i) => i.to_string(),
+        // SQLite 里存不了 NaN（会变成 NULL）；无穷大没有字面量，用一个必然溢出的数
+        V::Real(f) if f.is_nan() => "NULL".into(),
+        V::Real(f) if f.is_infinite() => (if f > 0.0 { "9e999" } else { "-9e999" }).into(),
+        V::Real(f) => format!("{f:?}"),
+        V::Text(t) => match std::str::from_utf8(t) {
+            Ok(s) if !s.contains('\0') => format!("'{}'", s.replace('\'', "''")),
+            _ => format!("CAST(X'{}' AS TEXT)", hex::encode(t)),
+        },
+        V::Blob(b) => format!("X'{}'", hex::encode(b)),
     }
 }
 

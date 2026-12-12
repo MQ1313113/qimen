@@ -132,7 +132,6 @@ test("部署：新建（草稿 → 补齐）、参数校验、安装的进度和
   await expect(detail.locator("[data-deploy-problems]")).toContainText("node-1 还没有指派角色");
   await expect(detail.locator("[data-deploy-problems]")).toContainText("「数据节点」至少要 1 台，现在 0 台");
   await expect(detail.getByRole("button", { name: "安装" })).toBeDisabled();
-  await expect(detail.getByText("未经真机验证")).toBeVisible();
 
   // 编辑：指派角色、填字段；参数不合规时留在对话框里说明原因
   await detail.getByRole("button", { name: "编辑部署" }).click();
@@ -1385,6 +1384,77 @@ test("部署：项目的架构拓扑图——哪些服务器、每台上装了�
   await expect(topo.locator('[data-topo-edge="订单库→tp-2"]')).toHaveCount(1);
   await expect(topo.locator('[data-topo-edge="日志库→tp-2"]')).toHaveCount(1);
   await page.screenshot({ path: "e2e/shots/20-deploy-topology.png" });
+  // 线连到服务器框里它自己那一行（左右两列，不是上下两排）：部署在左，服务器在右
+  const dBox = (await topo.locator('[data-topo-deploy="订单库"]').boundingBox())!;
+  const sBox = (await s1.boundingBox())!;
+  expect(dBox.x + dBox.width).toBeLessThan(sBox.x);
+
+  // 放大缩小：图不大时一打开是 100%；点「放大」「缩小」按档位变，画布跟着真的变大变小；「适应窗口」回到一打开的大小
+  const zoomBar = topo.locator("[data-topo-zoom]");
+  await expect(zoomBar).toHaveAttribute("data-topo-zoom", "100");
+  const widthNow = async () => (await topo.locator('[data-topo-deploy="订单库"]').boundingBox())!.width;
+  const w100 = await widthNow();
+  await zoomBar.getByRole("button", { name: "放大" }).click();
+  await expect(zoomBar).toHaveAttribute("data-topo-zoom", "125");
+  expect(Math.round((await widthNow()) / w100 * 100)).toBe(125);
+  await zoomBar.getByRole("button", { name: "缩小" }).click();
+  await zoomBar.getByRole("button", { name: "缩小" }).click();
+  await expect(zoomBar).toHaveAttribute("data-topo-zoom", "90");
+  expect(Math.round((await widthNow()) / w100 * 100)).toBe(90);
+  await zoomBar.getByRole("button", { name: "缩放比例" }).click();
+  await expect(zoomBar).toHaveAttribute("data-topo-zoom", "100");
+  for (let i = 0; i < 8; i++) await zoomBar.getByRole("button", { name: "缩小" }).click({ force: true }).catch(() => {});
+  await expect(zoomBar).toHaveAttribute("data-topo-zoom", "40");
+  await expect(zoomBar.getByRole("button", { name: "缩小" })).toBeDisabled(); // 到头了
+  await zoomBar.getByRole("button", { name: "适应窗口" }).click();
+  await expect(zoomBar).toHaveAttribute("data-topo-zoom", "100");
+  // 按住 Ctrl 滚滚轮也能缩放；不按 Ctrl 只是滚动
+  await topo.locator("[data-topo-canvas]").hover();
+  await page.mouse.wheel(0, -100);
+  await expect(zoomBar).toHaveAttribute("data-topo-zoom", "100");
+  await page.keyboard.down("Control");
+  await page.mouse.wheel(0, -100);
+  await page.keyboard.up("Control");
+  await expect(zoomBar).toHaveAttribute("data-topo-zoom", "125");
+  await zoomBar.getByRole("button", { name: "适应窗口" }).click();
+  // 缩小之后点部署照样点得中（位置是跟着缩放算的）
+  await zoomBar.getByRole("button", { name: "缩小" }).click();
+  await zoomBar.getByRole("button", { name: "缩小" }).click();
+
+  // 「连接信息」那一页：这个项目里每套部署连哪个地址、端口、账号；密码只给复制
+  await dlg.getByRole("tab", { name: "连接信息" }).click();
+  const info = dlg.locator("[data-conn-info]");
+  await expect(info.locator("[data-conn-deploy]")).toHaveCount(2);
+  const orders = info.locator('[data-conn-deploy="订单库"]');
+  // 订单库在 tp-1、tp-2 上都是数据节点：HTTP 接口两台都列；没有入口节点所以没有「入口」那一行；只在单机集群下有的也不列
+  const http = orders.locator('[data-conn-row="HTTP 接口"]');
+  await expect(http).toContainText("端口 8123");
+  await expect(http.locator("[data-conn-addr]")).toHaveText([/http:\/\/10\.0\.0\.1:8123.*tp-1/, /http:\/\/10\.0\.0\.2:8123.*tp-2/]);
+  await expect(http.locator("[data-conn-user]")).toHaveText("app");
+  await expect(orders.locator('[data-conn-row="HTTP 接口（入口）"]')).toHaveCount(0);
+  await expect(orders.locator('[data-conn-row="只有集群才有的"]')).toHaveCount(0);
+  // 管理界面：带路径，账号是固定的
+  const play = orders.locator('[data-conn-row="网页查询界面"]');
+  await expect(play).toContainText("管理界面");
+  await expect(play.locator("[data-conn-addr]").first()).toContainText("http://10.0.0.1:8123/play");
+  await expect(play.locator("[data-conn-user]")).toHaveText("default");
+  // 密码不显示：页面上没有明文，点「复制密码」由后端放进剪贴板
+  const secrets = await page.evaluate(() => {
+    const db = (window as unknown as { __QIMEN_MOCK__: { deployments: { id: string; name: string }[]; deploySecrets: Record<string, Record<string, string>> } }).__QIMEN_MOCK__;
+    return db.deploySecrets[db.deployments.find((d) => d.name === "订单库")!.id];
+  });
+  expect(secrets.APP_PASSWORD.length).toBeGreaterThan(8);
+  await expect(info).not.toContainText(secrets.APP_PASSWORD);
+  await expect(info).not.toContainText(secrets.DEFAULT_PASSWORD);
+  await http.getByRole("button", { name: "复制密码" }).click();
+  await expect(info.locator("[data-conn-note]")).toContainText("已复制「订单库」的「业务账号密码」");
+  expect(await page.evaluate(() => (window as unknown as { __QIMEN_MOCK__: { clipboard: string } }).__QIMEN_MOCK__.clipboard)).toBe(secrets.APP_PASSWORD);
+  await play.getByRole("button", { name: "复制密码" }).click();
+  expect(await page.evaluate(() => (window as unknown as { __QIMEN_MOCK__: { clipboard: string } }).__QIMEN_MOCK__.clipboard)).toBe(secrets.DEFAULT_PASSWORD);
+  await page.screenshot({ path: "e2e/shots/21-deploy-conn-info.png" });
+  // 回到拓扑图：缩放还是刚才的 75%
+  await dlg.getByRole("tab", { name: "拓扑图" }).click();
+  await expect(zoomBar).toHaveAttribute("data-topo-zoom", "75");
   // 点上面的部署：关掉图、直接打开那套部署
   await topo.locator('[data-topo-deploy="日志库"]').click();
   await expect(dlg).toBeHidden();
@@ -1397,6 +1467,13 @@ test("部署：项目的架构拓扑图——哪些服务器、每台上装了�
   await expect(sub.locator("[data-topo-deploy]")).toHaveCount(1);
   await expect(sub.locator("[data-topo-server]")).toHaveText([/tp-2/]);
   await sub.getByRole("button", { name: "关闭" }).click();
+  // 右键菜单的「连接信息…」直接打开那一页
+  await page.locator('[data-project-group="缓存"]').getByRole("button", { name: /缓存/ }).click({ button: "right" });
+  await page.getByRole("menuitem", { name: "连接信息…" }).click();
+  const sub2 = page.getByRole("dialog", { name: "「缓存」的架构拓扑图" });
+  await expect(sub2.getByRole("tab", { name: "连接信息" })).toHaveAttribute("aria-selected", "true");
+  await expect(sub2.locator("[data-conn-deploy]")).toHaveText([/日志库/]);
+  await sub2.getByRole("button", { name: "关闭" }).click();
 
   // 空项目：说明一句
   await workspace(page).getByRole("button", { name: "新建项目" }).click();
@@ -1404,4 +1481,81 @@ test("部署：项目的架构拓扑图——哪些服务器、每台上装了�
   await page.getByRole("dialog", { name: "新建项目" }).getByRole("button", { name: "确定" }).click();
   await page.locator('[data-project-group="空的"]').getByRole("button", { name: "架构拓扑图" }).click();
   await expect(page.getByRole("dialog", { name: "「空的」的架构拓扑图" })).toContainText("还没有部署");
+});
+
+test("部署：修改账号密码——选哪个账号、新密码可以留空自动生成；改成了才更新保存的密码，没改成不动", async ({ page }) => {
+  await newSshConn(page, "pw-1", "10.0.0.31");
+  await newSshConn(page, "pw-bad", "pwfail.example");
+  await openDeploy(page);
+  const node = (conn: string): NodePlan => ({ conn, roles: ["数据节点", "协调节点"], fields: { 分片号: "1", 副本号: "1", "Keeper 编号": "1" } });
+  await createDeployment(page, "改密码的", [node("pw-1")]);
+  const detail = page.locator('[data-deployment="改密码的"]');
+  const id = (await mock(page)).deployments!.find((d) => d.name === "改密码的")!.id;
+  const before = (await mock(page)).deploySecrets![id];
+
+  await detail.locator("[data-deploy-commands]").getByRole("button", { name: "修改账号密码" }).click();
+  const dlg = page.getByRole("dialog", { name: "修改账号密码" });
+  // 选项显示的是给人看的名字，不是内部的值
+  // 名字里带着这个部署实际的账号名
+  await expect(dlg.locator("option")).toHaveText(["管理员（default）", "连接账号 app（业务系统用）"]);
+  await expect(dlg.locator("[data-saves-note]")).toContainText("服务里改成了，新密码才会保存到这个部署");
+  await expect(dlg.getByLabel("新密码")).toHaveAttribute("placeholder", "留空 = 自动生成");
+  await dlg.getByLabel("新密码").fill("Brand-New-9");
+  await dlg.getByRole("button", { name: "执行" }).click();
+  const confirm = page.getByRole("dialog", { name: "修改账号密码" });
+  await expect(confirm).toContainText("正在用旧密码的业务系统要跟着改");
+  await confirm.getByRole("button", { name: "继续" }).click();
+  await expect(runPanel(page)).toHaveAttribute("data-deploy-run", "ok");
+  await expect(step(page, "save-secret")).toBeVisible();
+  let now = (await mock(page)).deploySecrets![id];
+  expect(now.APP_PASSWORD).toBe("Brand-New-9");
+  expect(now.DEFAULT_PASSWORD).toBe(before.DEFAULT_PASSWORD);
+  // 明文不在页面上
+  await expect(page.locator("body")).not.toContainText("Brand-New-9");
+
+  // 改不成的服务器：保存的密码不动
+  await createDeployment(page, "改不成的", [node("pw-bad")]);
+  const bad = page.locator('[data-deployment="改不成的"]');
+  const badId = (await mock(page)).deployments!.find((d) => d.name === "改不成的")!.id;
+  const badBefore = { ...(await mock(page)).deploySecrets![badId] };
+  await bad.locator("[data-deploy-commands]").getByRole("button", { name: "修改账号密码" }).click();
+  await page.getByRole("dialog", { name: "修改账号密码" }).getByRole("button", { name: "执行" }).click();
+  await page.getByRole("dialog", { name: "修改账号密码" }).getByRole("button", { name: "继续" }).click();
+  await expect(runPanel(page)).toHaveAttribute("data-deploy-run", "failed");
+  await expect(runPanel(page)).toContainText("密码没有改");
+  now = (await mock(page)).deploySecrets![badId];
+  expect(now).toEqual(badBefore);
+});
+
+test("部署：执行中要问 sudo 密码时，人已经切到「连接」那边了——提问照样弹出来，并说明是哪套部署、哪条命令在问", async ({ page }) => {
+  await newSshConn(page, "ws-1", "sudo.local");
+  await page.evaluate(() => {
+    const db = (window as unknown as { __QIMEN_MOCK__: { connections: { username: string }[]; sudoPassword: string; sudoDelay: number } }).__QIMEN_MOCK__;
+    db.connections[0].username = "ops";
+    db.sudoPassword = "right-pw";
+    // 提问晚一点出来：留出时间切到别的界面
+    db.sudoDelay = 700;
+  });
+  await openDeploy(page);
+  await createDeployment(page, "工作站", [{ conn: "ws-1", roles: ["数据节点", "协调节点"], fields: { 分片号: "1", 副本号: "1", "Keeper 编号": "1" } }]);
+  await page.locator('[data-deployment="工作站"]').getByRole("button", { name: "状态" }).click();
+  // 点完就切回「连接」（原来这样提问就弹不出来了：命令一直等着，最后超时失败，用户不知道为什么）
+  await closeDeploy(page);
+  await expect(workspace(page)).toBeHidden();
+  // 「部署」那个开关上有个转圈：有命令在执行
+  const busy = page.locator("[data-workspace-switch] [data-deploy-busy]");
+  await expect(busy).toBeVisible();
+
+  const ask = page.getByRole("dialog", { name: "需要 sudo 密码" });
+  await expect(ask).toBeVisible();
+  await expect(ask.locator("[data-prompt-origin]")).toContainText("部署「工作站」正在执行「状态」");
+  await expectOnTop(ask);
+  await ask.getByRole("textbox").fill("right-pw");
+  await ask.getByRole("button", { name: "确定" }).click();
+  await expect(ask).toBeHidden();
+  // 做完了：转圈消失；回到部署页面，这次执行是成功的
+  await expect(busy).toHaveCount(0);
+  await openDeploy(page);
+  await expect(runPanel(page)).toHaveAttribute("data-deploy-run", "ok");
+  await expect(page.locator("body")).not.toContainText("right-pw");
 });

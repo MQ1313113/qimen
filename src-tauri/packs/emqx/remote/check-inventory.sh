@@ -127,9 +127,16 @@ for u in ${MQTT_USERS:-}; do
   printf '%s' "$name" | grep -Eq '^[A-Za-z0-9_.-]+$' || bad "MQTT 用户名只能包含字母数字和 _.-：$name"
   check_secret "MQTT 用户 $name 的密码" "$pw"
 done
+if [ -n "${MQTT_USER:-}" ]; then
+  printf '%s' "$MQTT_USER" | grep -Eq '^[A-Za-z0-9_.-]+$' || bad "MQTT 连接账号只能包含字母数字和 _.-：$MQTT_USER"
+  check_secret "MQTT 连接密码" "${MQTT_PASSWORD:-}"
+  for u in ${MQTT_USERS:-}; do
+    if [ "${u%%:*}" = "$MQTT_USER" ]; then warn "「更多 MQTT 账号」里也写了连接账号 ${MQTT_USER}：会按那里的密码来。建议从那里去掉，只留「MQTT 连接密码」一处"; fi
+  done
+fi
 if is_yes "${ALLOW_ANONYMOUS:-false}"; then
   warn "已允许匿名接入：不启用认证，任何客户端都能连接（仅限测试环境）"
-elif [ -z "${MQTT_USERS:-}" ]; then
+elif [ -z "${MQTT_USERS:-}" ] && [ -z "${MQTT_USER:-}" ]; then
   warn "没有配置 MQTT 账号：安装后需要在 Dashboard 里添加账号，设备才能接入"
 fi
 

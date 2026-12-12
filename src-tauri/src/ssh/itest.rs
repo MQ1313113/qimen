@@ -644,6 +644,25 @@ async fn sftp_browse_and_file_ops() {
     use std::os::unix::fs::PermissionsExt;
     assert_eq!(std::fs::metadata(root.path().join("newdir/b.txt")).unwrap().permissions().mode() & 0o777, 0o600);
 
+    // 改名：新名字已经有东西占着就不改（原来会把那个文件悄悄顶掉）
+    std::fs::write(root.path().join("newdir/c.txt"), b"keep me").unwrap();
+    let err = sftp::rename(&h, &format!("{base}/newdir/b.txt"), &format!("{base}/newdir/c.txt")).await.unwrap_err();
+    assert!(err.to_string().contains("已经有一个叫「c.txt」的了"), "{err}");
+    assert_eq!(std::fs::read(root.path().join("newdir/c.txt")).unwrap(), b"keep me");
+    assert_eq!(std::fs::read(root.path().join("newdir/b.txt")).unwrap(), b"hello");
+    // 不分大小写的文件系统（macOS 默认就是）：改成 C.TXT 也查得到 c.txt，同样不能顶掉它
+    if root.path().join("NEWDIR/C.TXT").exists() {
+        let err = sftp::rename(&h, &format!("{base}/newdir/b.txt"), &format!("{base}/newdir/C.TXT")).await.unwrap_err();
+        assert!(err.to_string().contains("已经有一个叫「C.TXT」的了"), "{err}");
+        assert_eq!(std::fs::read(root.path().join("newdir/c.txt")).unwrap(), b"keep me");
+    }
+    // 只改大小写：放行（不分大小写的文件系统上，新名字「已经存在」其实就是它自己）
+    sftp::rename(&h, &format!("{base}/newdir/b.txt"), &format!("{base}/newdir/B.txt")).await.unwrap();
+    let names: Vec<String> = std::fs::read_dir(root.path().join("newdir")).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    assert!(names.contains(&"B.txt".to_string()) && !names.contains(&"b.txt".to_string()), "{names:?}");
+    sftp::rename(&h, &format!("{base}/newdir/B.txt"), &format!("{base}/newdir/b.txt")).await.unwrap();
+    std::fs::remove_file(root.path().join("newdir/c.txt")).unwrap();
+
     // 递归删除：含子目录和符号链接（只删链接，不动目标）
     std::fs::create_dir_all(root.path().join("sub/deep/deeper")).unwrap();
     std::fs::write(root.path().join("sub/deep/deeper/f"), b"1").unwrap();

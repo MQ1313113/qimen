@@ -3,7 +3,8 @@ import { ArrowDown, ArrowUp, Copy, Pencil, Trash2, Undo2 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
 import { Button, Modal } from "../../components/ui";
-import type { DbCell, DbColumn, DbSort } from "../../lib/ipc";
+import type { ConnectionKind, DbCell, DbColumn, DbSort } from "../../lib/ipc";
+import { boolLiteral, hexLiteral, quoteIdent, quoteString } from "./dialect";
 
 const ROW_H = 26;
 const HEADER_H = 28;
@@ -38,15 +39,15 @@ function isHex(v: DbCell): v is { $hex: string } {
   return typeof v === "object" && v !== null && !Array.isArray(v) && "$hex" in v;
 }
 
-/** SQL 字面量（INSERT 复制用） */
-function sqlLiteral(v: DbCell, numeric: boolean): string {
+/** SQL 字面量（INSERT 复制用）。kind：按哪种数据库的写法（不给 = MySQL） */
+function sqlLiteral(v: DbCell, numeric: boolean, kind?: ConnectionKind): string {
   if (v === null || v === undefined) return "NULL";
   if (typeof v === "number") return String(v);
-  if (typeof v === "boolean") return v ? "1" : "0";
-  if (isHex(v)) return "0x" + v.$hex;
+  if (typeof v === "boolean") return boolLiteral(kind, v);
+  if (isHex(v)) return hexLiteral(kind, v.$hex);
   const s = typeof v === "string" ? v : JSON.stringify(v);
   if (numeric && /^-?\d+(\.\d+)?$/.test(s)) return s;
-  return "'" + s.replace(/\\/g, "\\\\").replace(/'/g, "\\'") + "'";
+  return quoteString(kind, s);
 }
 
 function csvField(s: string): string {
@@ -66,16 +67,36 @@ export function rowsToJson(columns: DbColumn[], rows: DbCell[][]): string {
   );
 }
 
-export function rowsToInsert(table: string, columns: DbColumn[], rows: DbCell[][]): string {
-  const cols = columns.map((c) => "`" + c.name.replace(/`/g, "``") + "`").join(", ");
-  return rows.map((r) => `INSERT INTO ${table} (${cols}) VALUES (${r.map((v, i) => sqlLiteral(v, columns[i]?.numeric ?? false)).join(", ")});`).join("\n");
+/** table：已经按这种数据库的写法加好引号的表名 */
+export function rowsToInsert(table: string, columns: DbColumn[], rows: DbCell[][], kind?: ConnectionKind): string {
+  const cols = columns.map((c) => quoteIdent(kind ?? "mysql", c.name)).join(", ");
+  return rows.map((r) => `INSERT INTO ${table} (${cols}) VALUES (${r.map((v, i) => sqlLiteral(v, columns[i]?.numeric ?? false, kind)).join(", ")});`).join("\n");
 }
 
+/** 估一段文字画出来有多宽（中日韩文字按两个字符算） */
+function textWidth(s: string, perChar = 7.2): number {
+  let n = 0;
+  for (const ch of s) n += ch.charCodeAt(0) > 0x2e7f ? 2 : 1;
+  return n * perChar;
+}
+
+/** 表头里列名 / 列名加类型各要多宽（字号 11px；含两边的留白和排序箭头的位置） */
+function headWidth(c: DbColumn): { name: number; full: number } {
+  const name = textWidth(c.name, 6.6) + 24;
+  return { name, full: name + textWidth(c.typeName, 6.2) + 8 };
+}
+
+/**
+ * 默认列宽：内容放得下；**列名一定放得下**；类型在不把列撑得太宽的前提下也放下（放不下时先省略的是类型）。
+ * 原来只看内容：数字列固定 96，`id int unsigned` 这种表头里列名被挤成「i…」
+ */
 function defaultWidth(c: DbColumn, sample: DbCell[]): number {
-  if (c.numeric) return 96;
-  let max = c.name.length;
-  for (const v of sample) max = Math.max(max, cellText(v).length);
-  return Math.min(320, Math.max(90, 24 + max * 7.2));
+  let content = 0;
+  for (const v of sample) content = Math.max(content, textWidth(cellText(v)));
+  const body = 20 + content;
+  const head = headWidth(c);
+  const base = Math.max(c.numeric ? 72 : 90, body, head.name);
+  return Math.round(Math.min(360, Math.max(base, Math.min(head.full, base + 80))));
 }
 
 /** 行内编辑：改动由调用方攒着（`rows` 里已经是改过的值），网格只负责交互 */
@@ -113,12 +134,16 @@ export interface DataGridProps {
   emptyText?: string;
   /** 传了就能行内编辑 */
   edit?: GridEditing;
+  /** 哪种数据库（复制为 INSERT 时的引号和字面量写法；不传按 MySQL） */
+  dialect?: ConnectionKind;
+  /** 传了的话，右键菜单里多出「按这个格子的值筛选」 */
+  onFilter?: (column: string, op: "=" | "!=" | "isNull" | "isNotNull", value: string | null) => void;
 }
 
 /**
  * 虚拟滚动数据网格：只渲染可见行；列宽可拖；点表头排序；双击单元格看完整值；右键复制。
  */
-export function DataGrid({ columns, rows, sort, onSort, insertTable, rowOffset = 0, emptyText = "没有数据", edit }: DataGridProps) {
+export function DataGrid({ columns, rows, sort, onSort, insertTable, rowOffset = 0, emptyText = "没有数据", edit, dialect, onFilter }: DataGridProps) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const [scrollTop, setScrollTop] = useState(0);
   const [viewportH, setViewportH] = useState(400);
@@ -137,7 +162,8 @@ export function DataGrid({ columns, rows, sort, onSort, insertTable, rowOffset =
   const sel = selState?.key === colKey ? selState : null;
   const setSel = (v: { r: number; c: number } | null) => setSelState(v ? { key: colKey, ...v } : null);
   const [detail, setDetail] = useState<{ r: number; c: number } | null>(null);
-  const [editing, setEditing] = useState<{ r: number; c: number; text: string } | null>(null);
+  // typed：选中格子后直接打字开始的修改（光标放在打的那个字后面，不全选）
+  const [editing, setEditing] = useState<{ r: number; c: number; text: string; typed?: boolean } | null>(null);
   const [draft, setDraft] = useState<{ r: number; c: number; text: string } | null>(null);
 
   const canEdit = (r: number, c: number) => {
@@ -214,13 +240,65 @@ export function DataGrid({ columns, rows, sort, onSort, insertTable, rowOffset =
     window.addEventListener("mouseup", onUp);
   };
 
+  /** 双击列的分隔线：按这一页里最宽的内容和表头自动调整列宽 */
+  const autoFit = (i: number) => {
+    const c = columns[i];
+    if (!c) return;
+    // 普通文字是比例字体，量一下才准；数字列是等宽字体，按字数算就行
+    const el = scrollRef.current;
+    const ctx = c.numeric || !el ? null : document.createElement("canvas").getContext("2d");
+    if (ctx && el) {
+      const cs = getComputedStyle(el);
+      ctx.font = `${cs.fontWeight} ${cs.fontSize} ${cs.fontFamily}`;
+    }
+    let content = 0;
+    for (const row of rows) {
+      const t = cellText(row[i] ?? null);
+      content = Math.max(content, ctx ? ctx.measureText(t).width : textWidth(t));
+      if (content > 900) break;
+    }
+    const w = Math.round(Math.min(900, Math.max(60, content + 22, headWidth(c).full)));
+    setWidths((ws) => ws.map((x, j) => (j === i ? w : x)));
+  };
+
+  /** 右键菜单里「按这个格子的值筛选」的几项（值太长、二进制、新增的行不给） */
+  const filterItems = (r: number) => {
+    if (!onFilter || sel?.r !== r || edit?.rowState(r) === "new") return null;
+    const col = columns[sel.c];
+    const v = rows[r]?.[sel.c] ?? null;
+    if (!col || !isEditableValue(v)) return null;
+    const text = v === null ? null : cellText(v);
+    if (text !== null && text.length > 200) return null;
+    const short = text === null ? "" : text.length > 24 ? `${text.slice(0, 24)}…` : text;
+    return (
+      <>
+        <ContextMenu.Separator className="my-1 h-px bg-line" />
+        {text === null ? (
+          <>
+            <MenuItem onSelect={() => onFilter(col.name, "isNull", null)}>筛选：{col.name} 是 NULL</MenuItem>
+            <MenuItem onSelect={() => onFilter(col.name, "isNotNull", null)}>筛选：{col.name} 不是 NULL</MenuItem>
+          </>
+        ) : (
+          <>
+            <MenuItem onSelect={() => onFilter(col.name, "=", text)}>
+              筛选：{col.name} = {short}
+            </MenuItem>
+            <MenuItem onSelect={() => onFilter(col.name, "!=", text)}>
+              筛选：{col.name} ≠ {short}
+            </MenuItem>
+          </>
+        )}
+      </>
+    );
+  };
+
   const copyCell = useCallback((r: number, c: number) => copyText(cellText(rows[r]?.[c] ?? null)), [rows]);
   const copyRow = (r: number, fmt: "tsv" | "json" | "insert") => {
     const row = rows[r];
     if (!row) return;
     if (fmt === "tsv") return copyText(row.map(cellText).join("\t"));
     if (fmt === "json") return copyText(rowsToJson(columns, [row]));
-    return copyText(rowsToInsert(insertTable ?? "`table`", columns, [row]));
+    return copyText(rowsToInsert(insertTable ?? "`table`", columns, [row], dialect));
   };
 
   // 键盘：方向键移动选中，⌘C 复制单元格
@@ -239,19 +317,35 @@ export function DataGrid({ columns, rows, sort, onSort, insertTable, rowOffset =
       setSel({ r, c });
       const el = scrollRef.current;
       if (el) {
+        // 竖直方向：表头粘在顶上，占掉可视区域最上面的一条（原来没算它，往下走时选中的那一行会被底边挡住）
         const top = r * ROW_H;
         if (top < el.scrollTop) el.scrollTop = top;
-        else if (top + ROW_H > el.scrollTop + viewportH) el.scrollTop = top + ROW_H - viewportH;
+        else if (top + ROW_H + HEADER_H > el.scrollTop + el.clientHeight) el.scrollTop = top + ROW_H + HEADER_H - el.clientHeight;
+        // 水平方向：选中的格子要整个看得见（原来左右走出屏幕之后不跟着滚）
+        const left = 48 + widths.slice(0, c).reduce((a, b) => a + b, 0);
+        if (left < el.scrollLeft) el.scrollLeft = left;
+        else if (left + widths[c] > el.scrollLeft + el.clientWidth) el.scrollLeft = left + widths[c] - el.clientWidth;
       }
     };
+    const pageRows = Math.max(1, Math.floor((viewportH - HEADER_H) / ROW_H) - 1);
     if (e.key === "ArrowDown") move(1, 0);
     else if (e.key === "ArrowUp") move(-1, 0);
     else if (e.key === "ArrowLeft") move(0, -1);
     else if (e.key === "ArrowRight") move(0, 1);
+    else if (e.key === "PageDown") move(pageRows, 0);
+    else if (e.key === "PageUp") move(-pageRows, 0);
+    else if (e.key === "Home") move(mod ? -total : 0, -columns.length);
+    else if (e.key === "End") move(mod ? total : 0, columns.length);
     else if (e.key === "Enter" || e.key === "F2") {
       e.preventDefault();
       if (canEdit(sel.r, sel.c)) beginEdit(sel.r, sel.c);
       else setDetail(sel);
+    } else if (e.key.length === 1 && !mod && !e.altKey && !e.nativeEvent.isComposing && canEdit(sel.r, sel.c) && !needsBigEditor(rows[sel.r]?.[sel.c] ?? null)) {
+      // 选中格子直接打字 = 开始修改，打的字换掉原来的内容（Excel / Navicat 的习惯）。
+      // 改动只是先攒着：格子会标黄，提交前还要看一遍 SQL；按 Esc 放弃这一格
+      e.preventDefault();
+      skipBlur.current = false;
+      setEditing({ r: sel.r, c: sel.c, text: e.key, typed: true });
     }
   };
 
@@ -328,16 +422,24 @@ export function DataGrid({ columns, rows, sort, onSort, insertTable, rowOffset =
                 title={`${c.name}  ${c.typeName}`}
                 onClick={() => headerClick(c.name)}
               >
-                <span className="truncate text-fg">{c.name}</span>
+                <span className="min-w-0 truncate text-fg" data-col-name>
+                  {c.name}
+                </span>
                 {sortIcon(c.name)}
-                <span className="ml-auto shrink-0 pl-1 font-normal text-muted/70">{c.typeName}</span>
+                {/* 列窄的时候先省略的是类型，列名尽量留全 */}
+                <span className="ml-auto min-w-0 shrink-[9999] truncate pl-1 font-normal text-muted/70">{c.typeName}</span>
                 <span
                   role="separator"
                   aria-orientation="vertical"
                   aria-label={`调整「${c.name}」列宽`}
+                  title="拖动调整列宽；双击按内容自动调整"
                   className="absolute top-0 right-0 bottom-0 w-[6px] cursor-col-resize hover:bg-accent/40"
                   onMouseDown={startResize(i)}
                   onClick={(e) => e.stopPropagation()}
+                  onDoubleClick={(e) => {
+                    e.stopPropagation();
+                    autoFit(i);
+                  }}
                 />
               </div>
             ))}
@@ -383,7 +485,12 @@ export function DataGrid({ columns, rows, sort, onSort, insertTable, rowOffset =
                               spellCheck={false}
                               value={editing.text}
                               onChange={(e) => setEditing({ r, c: ci, text: e.target.value })}
-                              onFocus={(e) => e.currentTarget.select()}
+                              onFocus={(e) => {
+                                // 直接打字开始的修改：光标放在打的那个字后面（全选的话下一个字会把它盖掉）
+                                const n = e.currentTarget.value.length;
+                                if (editing.typed) e.currentTarget.setSelectionRange(n, n);
+                                else e.currentTarget.select();
+                              }}
                               onBlur={() => {
                                 if (skipBlur.current) skipBlur.current = false;
                                 else commitEdit(editing);
@@ -455,9 +562,10 @@ export function DataGrid({ columns, rows, sort, onSort, insertTable, rowOffset =
                     <ContextMenu.Separator className="my-1 h-px bg-line" />
                     <MenuItem onSelect={() => copyText(rowsToCsv(columns, rows))}>复制全部为 CSV</MenuItem>
                     <MenuItem onSelect={() => copyText(rowsToJson(columns, rows))}>复制全部为 JSON</MenuItem>
-                    {insertTable && <MenuItem onSelect={() => copyText(rowsToInsert(insertTable, columns, rows))}>复制全部为 INSERT</MenuItem>}
+                    {insertTable && <MenuItem onSelect={() => copyText(rowsToInsert(insertTable, columns, rows, dialect))}>复制全部为 INSERT</MenuItem>}
                     <ContextMenu.Separator className="my-1 h-px bg-line" />
                     <MenuItem onSelect={() => setDetail({ r, c: sel?.r === r ? sel.c : 0 })}>{canEdit(r, sel?.r === r ? sel.c : 0) ? "查看 / 编辑完整值…" : "查看完整值…"}</MenuItem>
+                    {filterItems(r)}
                     {edit && (edit.canModify || edit.rowState(r) === "new") && (
                       <>
                         <ContextMenu.Separator className="my-1 h-px bg-line" />

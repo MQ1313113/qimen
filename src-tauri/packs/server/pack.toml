@@ -708,6 +708,38 @@ args = ["fw-enable"]
 timeout = 600
 
 [[step]]
+id = "fw-stop"
+label = "停止防火墙（这次开机）"
+action = "run"
+script = "remote/agent.sh"
+args = ["fw-stop"]
+timeout = 120
+
+[[step]]
+id = "fw-disable"
+label = "禁用防火墙（开机也不启动）"
+action = "run"
+script = "remote/agent.sh"
+args = ["fw-disable"]
+timeout = 120
+
+[[step]]
+id = "selinux-stop"
+label = "停止 SELinux（切到宽容模式）"
+action = "run"
+script = "remote/agent.sh"
+args = ["selinux-stop"]
+timeout = 120
+
+[[step]]
+id = "selinux-disable"
+label = "禁用 SELinux（重启后彻底关闭）"
+action = "run"
+script = "remote/agent.sh"
+args = ["selinux-disable"]
+timeout = 120
+
+[[step]]
 id = "ssh-port-add"
 label = "SSH 加新端口"
 mode = "serial"
@@ -1306,6 +1338,40 @@ steps = ["fw-enable"]
 uses = ["FIREWALL_SERVICES", "FIREWALL_PORTS", "FIREWALL_FROM"]
 danger = true
 confirm = "会打开服务器的防火墙（CentOS 系是 firewalld，Ubuntu / Debian 是 ufw）并设成开机启动：先放行 SSH 现在用的端口和参数里填的端口，再打开。打开之后，没放行的端口从外面都连不进来——这台服务器上要是有别的服务在对外用，先把它们的端口填进「要放行的端口」。确认继续？"
+
+[[command]]
+id = "fw-stop"
+label = "停止防火墙"
+group = "网络和防火墙"
+steps = ["fw-stop"]
+after = "fw-enable"
+danger = true
+confirm = "会立刻停掉这台服务器上的防火墙（firewalld / ufw）：所有端口都不再拦截，外网能连到正在监听的每一个服务。firewalld 重启后会恢复开机设置；ufw 关掉后不会自己再开。确认继续？"
+
+[[command]]
+id = "fw-disable"
+label = "禁用防火墙"
+group = "网络和防火墙"
+steps = ["fw-disable"]
+after = "fw-enable"
+danger = true
+confirm = "会关掉防火墙并让它开机不再启动（firewalld：停止并 disable；ufw：disable）。这之后所有端口长期对外敞开，直到再点「打开防火墙」。确认继续？"
+
+[[command]]
+id = "selinux-stop"
+label = "停止 SELinux"
+group = "系统基础"
+steps = ["selinux-stop"]
+danger = true
+confirm = "会把 SELinux 切到宽容模式（只记日志、不再拦截）：这次开机期间就生效，重启后按原来的设置恢复。生产环境请确认确实需要再继续。确认继续？"
+
+[[command]]
+id = "selinux-disable"
+label = "禁用 SELinux"
+group = "系统基础"
+steps = ["selinux-disable"]
+danger = true
+confirm = "会把 SELinux 永久设为禁用（/etc/selinux/config 里改成 SELINUX=disabled，这次开机先切到宽容模式，重启后彻底关闭）。关闭后系统的强制访问控制不再生效，应用出问题时也少了一层隔离。确认继续？"
 
 [[command]]
 id = "fw-open"

@@ -69,6 +69,10 @@ case "$1" in
   is-active) grep -qxF -- "$unit" "$FAKE/active" 2>/dev/null; exit $? ;;
   is-enabled) if grep -qxF -- "$unit" "$FAKE/disabled" 2>/dev/null; then exit 1; fi; exit 0 ;;
   enable) if [ -f "$FAKE/disabled" ]; then grep -vxF -- "$unit" "$FAKE/disabled" >"$FAKE/disabled.new"; mv -f "$FAKE/disabled.new" "$FAKE/disabled"; fi; [ "$now" = 1 ] || exit 0; echo "$unit" >>"$FAKE/active"; exit 0 ;;
+  disable)
+    echo "$unit" >>"$FAKE/disabled"
+    if [ "$now" = 1 ]; then grep -vxF -- "$unit" "$FAKE/active" >"$FAKE/active.new" 2>/dev/null; mv -f "$FAKE/active.new" "$FAKE/active"; fi
+    exit 0 ;;
   start) [ -z "${FAKE_START_FAIL:-}" ] || exit 1; for u in "$@"; do [ "$u" = "$1" ] || echo "${u%.service}" >>"$FAKE/active"; done; exit 0 ;;
   stop) shift; for u in "$@"; do grep -vxF -- "${u%.service}" "$FAKE/active" >"$FAKE/active.new" 2>/dev/null; mv -f "$FAKE/active.new" "$FAKE/active"; done; exit 0 ;;
   reset-failed) shift; touch "$FAKE/failed-units"; for u in "$@"; do grep -vxF -- "$u" "$FAKE/failed-units" >"$FAKE/failed.new"; mv -f "$FAKE/failed.new" "$FAKE/failed-units"; done; exit 0 ;;
@@ -141,13 +145,19 @@ case "$1" in
     shift 2; r=$(spec "$@")
     grep -vxF -- "$r" "$rules" >"$rules.new" 2>/dev/null; mv -f "$rules.new" "$rules"
     [ "$1" = from ] || { grep -vxF -- "$1" "$FAKE/fw-ports" >"$FAKE/fw-ports.new" 2>/dev/null; mv -f "$FAKE/fw-ports.new" "$FAKE/fw-ports"; } ;;
-  --force) touch "$FAKE/ufw-on" ;;
+  --force | enable) touch "$FAKE/ufw-on" ;;
+  disable) rm -f "$FAKE/ufw-on" ;;
 esac
 exit 0
 EOF2
 mk getenforce <<'EOF2'
 #!/bin/bash
-echo "${FAKE_SELINUX:-Disabled}"
+if [ -f "$FAKE/selinux" ]; then cat "$FAKE/selinux"; else echo "${FAKE_SELINUX:-Disabled}"; fi
+EOF2
+mk setenforce <<'EOF2'
+#!/bin/bash
+echo "setenforce $*" >>"$CALLS"
+case "$1" in 0 | Permissive) echo Permissive >"$FAKE/selinux" ;; 1 | Enforcing) echo Enforcing >"$FAKE/selinux" ;; *) exit 1 ;; esac
 EOF2
 mk semanage <<'EOF2'
 #!/bin/bash
@@ -376,7 +386,7 @@ R="$QIMEN_TEST_ROOT"
 # 一台干净的服务器：给定系统，SSH 默认端口，没有防火墙
 fresh() {
   rm -rf "$FAKE" "$R"; mkdir -p "$FAKE" "$R/etc/ssh" "$R/etc/nginx/conf.d" "$R/var/lib/qimen/server/upload"
-  : >"$CALLS"; : >"$FAKE/active"; : >"$FAKE/pkgs"; : >"$FAKE/fw-ports"
+  : >"$CALLS"; : >"$FAKE/active"; : >"$FAKE/pkgs"; : >"$FAKE/fw-ports"; rm -f "$FAKE/selinux" "$FAKE/ufw-on"
   echo "sshd 22" >"$FAKE/listen"; echo sshd >>"$FAKE/active"
   echo root >"$FAKE/users"
   echo "eth0 10.0.0.50/24 10.0.0.1 dynamic" >"$FAKE/net"
@@ -1015,6 +1025,36 @@ fresh rocky; more_env
 EPEL_MIRROR="https://mirrors.tuna.tsinghua.edu.cn/epel" expect "可以换镜像" 0 "mirrors.tuna.tsinghua.edu.cn/epel/9" epel
 fresh rocky; more_env
 EPEL_MIRROR="ftp.example" expect "镜像地址写法不对" 1 "要写成 http(s)://" epel
+
+echo "== 停止 / 禁用防火墙、SELinux =="
+fresh rocky; more_env; echo firewalld >>"$FAKE/active"
+expect "停止防火墙（firewalld）：这次开机不再拦" 0 "firewalld 已停止" fw-stop
+check "firewalld 真的不在运行了" /bin/bash -c '! grep -qx firewalld "$1"' _ "$FAKE/active"
+check "只是停，没有设成开机不启动" /bin/bash -c '! grep -q "disable" "$1"' _ "$CALLS"
+expect "再点一次：本来就没开着" 0 "现在就没开着" fw-stop
+fresh rocky; more_env; echo firewalld >>"$FAKE/active"
+expect "禁用防火墙：停止并设成开机不启动" 0 "已停止并设为开机不启动" fw-disable
+check "disable --now 一起做了" /bin/bash -c 'grep -q "systemctl disable --now firewalld" "$1" && ! grep -qx firewalld "$2"' _ "$CALLS" "$FAKE/active"
+fresh ubuntu; more_env; touch "$FAKE/ufw-on"
+expect "ufw：关掉并说清楚不会自己再开" 0 "重启也不会自己打开" fw-stop
+check "ufw 真的关了" /bin/bash -c '[ ! -e "$1" ]' _ "$FAKE/ufw-on"
+fresh ubuntu; more_env
+expect "没有防火墙在跑：什么都不做" 0 "没有在运行" fw-stop
+fresh rocky; more_env
+FAKE_SELINUX=Enforcing expect "SELinux：切到宽容模式" 0 "已切到宽容模式" selinux-stop
+check "setenforce 0 执行了、状态变成 Permissive" /bin/bash -c 'grep -q "^setenforce 0$" "$1" && [ "$(cat "$2")" = Permissive ]' _ "$CALLS" "$FAKE/selinux"
+expect "SELinux 已经是宽容：不用改" 0 "已经是宽容模式" selinux-stop
+fresh rocky; more_env
+expect "SELinux 本来就是关着的" 0 "现在是关着的" selinux-stop
+fresh rocky; more_env; mkdir -p "$R/etc/selinux"
+printf 'SELINUX=enforcing\nSELINUXTYPE=targeted\n' >"$R/etc/selinux/config"
+FAKE_SELINUX=Enforcing expect "禁用 SELinux：改配置、这次开机先切宽容" 0 "已设为禁用" selinux-disable
+check "配置改成 disabled，别的行没动，留了备份" /bin/bash -c 'grep -q "^SELINUX=disabled$" "$1" && grep -q "^SELINUXTYPE=targeted$" "$1" && grep -q "^SELINUX=enforcing$" "$2"' _ "$R/etc/selinux/config" "$R/etc/selinux/config.qimen-prev"
+check "这次开机也切到了宽容" /bin/bash -c '[ "$(cat "$1")" = Permissive ]' _ "$FAKE/selinux"
+expect "再做一次：已经是禁用" 0 "已经是禁用的" selinux-disable
+fresh ubuntu; more_env
+PATH=/usr/bin:/bin expect "没有 SELinux 的系统：停止" 1 "没有 SELinux" selinux-stop
+PATH=/usr/bin:/bin expect "没有 SELinux 的系统：禁用" 1 "没有可禁用的" selinux-disable
 
 echo "== 工具组 =="
 fresh ubuntu

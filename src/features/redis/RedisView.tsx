@@ -6,7 +6,9 @@ import { Button, ConfirmDialog, Field, Modal, PromptDialog, Select, TextInput } 
 import { errorMessage, redisApi, type AppError, type Connection, type RedisInfo, type RedisKeyInfo, type RedisKeyValue, type RedisNewKind } from "../../lib/ipc";
 import { PromptHost } from "../ssh/PromptDialogs";
 import { completeCommand, describeCommand, type RedisCmd } from "./commands";
+import { setCloseGuard } from "../../stores/tabs";
 import { DecodeDialog, isBinaryValue, toRawValue } from "./Decode";
+import { detectJsonStyle, formatJson, minifyJson, restyleJson, type JsonStyle } from "./jsonText";
 import { RedisMonitor } from "./Monitor";
 import { RedisPubSub } from "./PubSub";
 
@@ -30,17 +32,6 @@ function asList(v: unknown): string[] {
 
 function asText(v: unknown): string {
   return typeof v === "string" ? v : JSON.stringify(v, null, 2);
-}
-
-/** 字符串是不是 JSON（对象或数组）；是则返回格式化后的文本 */
-function prettyJson(s: string): string | null {
-  const t = s.trim();
-  if (!(t.startsWith("{") || t.startsWith("["))) return null;
-  try {
-    return JSON.stringify(JSON.parse(t), null, 2);
-  } catch {
-    return null;
-  }
 }
 
 function fmtBytes(n: number | null | undefined): string {
@@ -88,7 +79,7 @@ async function copyText(t: string) {
   await writeText(t).catch(() => {});
 }
 
-export function RedisView({ conn, active }: { conn: Connection; active: boolean }) {
+export function RedisView({ conn, active, tabId }: { conn: Connection; active: boolean; tabId?: string }) {
   const [status, setStatus] = useState<"connecting" | "ready" | "error">("connecting");
   const [info, setInfo] = useState<RedisInfo | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -110,7 +101,13 @@ export function RedisView({ conn, active }: { conn: Connection; active: boolean 
   const [ttlLive, setTtlLive] = useState(-1);
   const [memberFilter, setMemberFilter] = useState("");
   const [busy, setBusy] = useState(false);
-  const [pending, setPending] = useState<{ type: "deleteKey" | "rename"; key: string } | null>(null);
+  const [pending, setPending] = useState<{ type: "deleteKey" | "rename" | "discard"; key: string } | null>(null);
+  /** String 值打开时的样子：raw 服务器上的原文，shown 文本框里一开始放的（JSON 排了版），style 原文的排版 */
+  const [loaded, setLoaded] = useState<{ key: string; raw: string; shown: string; style: JsonStyle | null } | null>(null);
+  /** TTL 那一格打开时的内容：没动过它，保存值的时候就不碰过期时间 */
+  const [ttlLoaded, setTtlLoaded] = useState("");
+  /** 值刚保存成功：下一次重新读要拿服务器上的新值把文本框换掉 */
+  const savedRef = useRef(false);
   const [edit, setEdit] = useState<{ kind: "hash" | "list" | "zset"; a: string; b: number | string } | null>(null);
   const [newKey, setNewKey] = useState<{ prefix: string } | null>(null);
   const [bulk, setBulk] = useState<{ pattern: string; keys: string[]; more: boolean } | null>(null);
@@ -236,8 +233,23 @@ export function RedisView({ conn, active }: { conn: Connection; active: boolean 
       const [i, v] = await Promise.all([redisApi.keyInfo(conn.id, key), redisApi.keyValue(conn.id, key, filter || null)]);
       setKeyInfo(i);
       setKv(v);
-      if (v.type === "string") setDraft(prettyJson(String(v.value ?? "")) ?? asText(v.value));
-      setTtlDraft(v.ttl >= 0 ? String(v.ttl) : "");
+      if (v.type === "string") {
+        // 同一个键、文本框里还有没保存的修改：不拿服务器上的值把它冲掉
+        // （比如只是设了一下 TTL、在命令行里跑了条命令——原来这样一来刚改的内容就没了）
+        const keep = !savedRef.current && key === sel && loaded?.key === key && draft !== loaded.shown;
+        if (!keep) {
+          const raw = typeof v.value === "string" ? v.value : asText(v.value);
+          const shown = typeof v.value === "string" ? (formatJson(raw) ?? raw) : raw;
+          setLoaded({ key, raw, shown, style: typeof v.value === "string" ? detectJsonStyle(raw) : null });
+          setDraft(shown);
+        }
+      } else {
+        setLoaded(null);
+      }
+      savedRef.current = false;
+      const t = v.ttl >= 0 ? String(v.ttl) : "";
+      setTtlDraft(t);
+      setTtlLoaded(t);
       setTtlLive(v.ttl);
     } catch (e) {
       setError(errorMessage(e));
@@ -265,8 +277,39 @@ export function RedisView({ conn, active }: { conn: Connection; active: boolean 
 
   const groups = useMemo(() => buildTree(keys), [keys]);
   const dbs = Array.from({ length: 16 }, (_, i) => ({ value: String(i), label: `DB ${i}` }));
-  const draftJson = useMemo(() => prettyJson(draft), [draft]);
+  const draftJson = useMemo(() => formatJson(draft), [draft]);
   const draftIsJsonLike = draft.trim().startsWith("{") || draft.trim().startsWith("[");
+  /** String 值改了还没保存 */
+  const dirty = kv?.type === "string" && loaded !== null && loaded.key === sel && draft !== loaded.shown;
+  /** 服务器上是一行的 JSON、这里排了版显示：保存时照原来的一行写回去 */
+  const oneLine = loaded !== null && loaded.key === sel && loaded.style?.indent === null && loaded.shown !== loaded.raw;
+
+  /** 保存时写回去的内容：没改就是原文；在排好版的样子上改的，照原文的排版写；用户自己另排过的（压成一行 / 手工排）照他看到的写 */
+  const stringToSave = () => {
+    if (!loaded || loaded.key !== sel) return draft;
+    if (draft === loaded.shown) return loaded.raw;
+    if (loaded.style && formatJson(draft) === draft) return restyleJson(draft, loaded.style) ?? draft;
+    return draft;
+  };
+  const saveString = () =>
+    write(async () => {
+      // 没动 TTL 那一格：过期时间原样留着（原来会重设成打开这个键那一刻的秒数）
+      const ttlTouched = ttlDraft !== ttlLoaded;
+      await redisApi.stringSet(conn.id, sel!, stringToSave(), ttlTouched && ttlDraft.trim() !== "" ? Number(ttlDraft) : null, !ttlTouched);
+      savedRef.current = true;
+    });
+  /** 点了树上的一个键：手上的值改了还没保存就先问一句 */
+  const chooseKey = (key: string) => {
+    if (dirty && key !== sel) setPending({ type: "discard", key });
+    else void pickKey(key);
+  };
+
+  // 值改了还没保存时，关这个标签（点叉、⌘W）之前要问
+  useEffect(() => {
+    if (!tabId) return;
+    setCloseGuard(tabId, dirty ? () => `「${conn.name}」里键「${sel}」的值改了还没保存，关闭后这些修改会丢失。确定关闭吗？` : null);
+    return () => setCloseGuard(tabId, null);
+  }, [tabId, dirty, conn.name, sel]);
 
   const toggleGroup = (path: string) =>
     setExpanded((s) => {
@@ -354,8 +397,8 @@ export function RedisView({ conn, active }: { conn: Connection; active: boolean 
         style={{ paddingLeft: 8 + depth * 14 }}
         aria-label={n.leaf ?? n.path}
         onClick={() => {
-          if (isLeaf) pickKey(n.leaf!);
-          else if (n.leaf) pickKey(n.leaf);
+          if (isLeaf) chooseKey(n.leaf!);
+          else if (n.leaf) chooseKey(n.leaf);
           else toggleGroup(n.path);
         }}
         title={n.leaf ?? n.path}
@@ -699,7 +742,7 @@ export function RedisView({ conn, active }: { conn: Connection; active: boolean 
                         <Button onClick={() => setDraft(draftJson)}>格式化</Button>
                       )}
                       {draftJson && (
-                        <Button onClick={() => setDraft(JSON.stringify(JSON.parse(draft)))}>压缩成一行</Button>
+                        <Button onClick={() => setDraft(minifyJson(draft) ?? draft)}>压缩成一行</Button>
                       )}
                       <span className="flex-1" />
                       <button className="flex items-center gap-1 rounded px-1.5 py-0.5 text-muted hover:bg-hover" title="按 MsgPack / gzip 等方式解码查看（看的是服务器上保存的值，不含未保存的修改）" onClick={() => setDecoding({ raw: String(kv.value ?? ""), title: sel })}>
@@ -715,18 +758,20 @@ export function RedisView({ conn, active }: { conn: Connection; active: boolean 
                       spellCheck={false}
                       className="min-h-[160px] flex-1 resize-none rounded border border-line bg-panel p-2 font-mono text-[12px] outline-none focus:border-accent"
                     />
-                    <div>
-                      <Button
-                        variant="primary"
-                        disabled={busy}
-                        onClick={() =>
-                          write(() =>
-                            redisApi.stringSet(conn.id, sel, draft, ttlDraft.trim() === "" ? null : Number(ttlDraft)),
-                          )
-                        }
-                      >
+                    <div className="flex items-center gap-2">
+                      <Button variant="primary" disabled={busy} onClick={() => void saveString()}>
                         <Save size={13} /> 保存
                       </Button>
+                      {dirty && (
+                        <span className="text-[11px] text-amber-700" data-redis-dirty>
+                          有修改还没保存
+                        </span>
+                      )}
+                      {oneLine && (
+                        <span className="text-[11px] text-muted" data-json-oneline>
+                          服务器上这个值是一行的 JSON，这里排了版方便看；保存时仍然按原来的一行写回去
+                        </span>
+                      )}
                     </div>
                   </div>
                 )}
@@ -762,7 +807,10 @@ export function RedisView({ conn, active }: { conn: Connection; active: boolean 
                   <Rows
                     cols={["#", "值"]}
                     onDecode={(r) => setDecoding({ raw: toRawValue(r[1]), title: `${sel} · ${r[0]}` })}
-                    rows={asList(kv.value).map((v, i) => [String(i), v])}
+                    // 先按真实的下标编号、再筛选：「修改 / 删除」是按下标做的，筛完再编号的话动的就是另一个元素
+                    rows={asList(kv.value)
+                      .map((v, i) => [String(i), v])
+                      .filter((r) => !memberFilter.trim() || r[1].toLowerCase().includes(memberFilter.trim().toLowerCase()))}
                     onEdit={(r) => setEdit({ kind: "list", a: r[1], b: Number(r[0]) })}
                     onDelete={(r) => write(() => redisApi.listRemove(conn.id, sel, Number(r[0])))}
                     onCopy={(r) => copyText(r[1])}
@@ -948,12 +996,32 @@ export function RedisView({ conn, active }: { conn: Connection; active: boolean 
           confirmText="删除"
           onClose={() => setPending(null)}
           onConfirm={async () => {
-            await write(() => redisApi.keyDelete(conn.id, pending.key));
-            if (sel === pending.key) {
+            const key = pending.key;
+            // 没删成：原因显示在对话框里，右边开着的键不动（原来不管成没成都把它收起来，像是删掉了）
+            await redisApi.keyDelete(conn.id, key);
+            if (sel === key) {
               setSel(null);
               setKv(null);
+              setLoaded(null);
             }
             setPending(null);
+            await loadKeys(0);
+          }}
+        />
+      )}
+      {pending?.type === "discard" && (
+        <ConfirmDialog
+          open
+          title="放弃修改？"
+          message={<>键「{sel}」的值改了还没保存，切到别的键这些修改就没了。</>}
+          confirmText="放弃修改"
+          onClose={() => setPending(null)}
+          onConfirm={async () => {
+            const next = pending.key;
+            setPending(null);
+            // 放弃：下一次读这个键时拿服务器上的值
+            setLoaded(null);
+            await pickKey(next);
           }}
         />
       )}
@@ -966,8 +1034,17 @@ export function RedisView({ conn, active }: { conn: Connection; active: boolean 
           onClose={() => setPending(null)}
           onSubmit={async (n) => {
             const old = pending.key;
-            await write(() => redisApi.keyRename(conn.id, old, n));
-            if (sel === old) setSel(n);
+            if (n !== old) {
+              // 没改成（新名字已经有键占着、键已经不在了）：原因显示在对话框里
+              await redisApi.keyRename(conn.id, old, n);
+              // 改名不动值：右边开着的正是它时，只把名字换过去（文本框里没保存的修改留着），不用重新读
+              // （原来改完去读的是旧名字，右边停在「键不存在」上）
+              if (sel === old) {
+                setSel(n);
+                setLoaded((l) => (l && l.key === old ? { ...l, key: n } : l));
+              }
+              await loadKeys(0);
+            }
             setPending(null);
           }}
         />

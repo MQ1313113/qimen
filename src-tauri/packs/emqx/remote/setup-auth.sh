@@ -54,6 +54,26 @@ else
   { [ "$code" = 200 ] || [ "$code" = 201 ]; } || die "创建认证器失败（HTTP ${code}）：$(api_body "$r")"
   echo "已启用内置数据库密码认证（sha256 加盐），未知账号与匿名连接将被拒绝"
 fi
+# 连接账号（业务系统、设备用的那一个）。「更多 MQTT 账号」里也写了同名的：这次以那里的为准，不悄悄把它的密码换掉
+# （升级前就在用的部署，业务系统里配的是那里的密码）
+main=${MQTT_USER:-}
+dup=0
+for u in ${MQTT_USERS:-}; do if [ "${u%%:*}" = "$main" ]; then dup=1; fi; done
+if [ -n "$main" ] && [ "$dup" = 1 ]; then
+  echo "[WARN] 「更多 MQTT 账号」里也写了连接账号 ${main}：这次按那里的密码来。要让「MQTT 连接密码」生效，在「编辑部署」里把它从「更多 MQTT 账号」里去掉，再点「修改账号密码」" >&2
+elif [ -n "$main" ]; then
+  [ -n "${MQTT_PASSWORD:-}" ] || die "缺少「MQTT 连接密码」"
+  r=$(emqx_api "$h" POST "$AUTHN_PATH/users" "{\"user_id\":\"$main\",\"password\":\"$MQTT_PASSWORD\",\"is_superuser\":false}")
+  code=$(api_code "$r")
+  if [ "$code" = 409 ]; then
+    r=$(emqx_api "$h" PUT "$AUTHN_PATH/users/$main" "{\"password\":\"$MQTT_PASSWORD\"}")
+    code=$(api_code "$r")
+  fi
+  case $code in
+    200|201) echo "MQTT 连接账号 ${main} 已就绪（密码和这个部署里保存的一致）" ;;
+    *) die "创建 MQTT 连接账号 ${main} 失败（HTTP ${code}）" ;;
+  esac
+fi
 for u in ${MQTT_USERS:-}; do
   name=${u%%:*}; pw=${u#*:}; super=false
   case $pw in *:super) pw=${pw%:super}; super=true ;; esac

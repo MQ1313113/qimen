@@ -46,13 +46,25 @@ case "$1" in
   load) [ -z "${FAKE_LOAD_FAIL:-}" ] || exit 1; [ -n "${FAKE_LOAD_OTHER:-}" ] || : >"$STATE/image-loaded"; exit 0 ;;
   pull) exit "${FAKE_PULL_RC:-0}" ;;
   # 和真的一样：查不到容器时往标准输出打一个空行、报错走标准错误、退出码非 0（新版 Docker 的行为）
-  inspect) [ -f "$STATE/c/$last" ] || { echo; echo "Error response from daemon: No such container: $last" >&2; exit 1; }; if [ "$(cat "$STATE/c/$last")" = running ]; then echo true; else echo false; fi; exit 0 ;;
-  run) [ -z "${FAKE_RUN_FAIL:-}" ] || { echo "docker: Error response from daemon: driver failed programming external connectivity" >&2; exit 125; }; name=""; while [ $# -gt 0 ]; do [ "$1" = --name ] && name=$2; shift; done; echo running >"$STATE/c/$name"; echo cid; exit 0 ;;
+  inspect) [ -f "$STATE/c/$last" ] || { echo; echo "Error response from daemon: No such container: $last" >&2; exit 1; }
+    # 容器的内存上限（字节）：$STATE/mem/<容器名> 里记的是 MB，没有 = 0（不限制）
+    case "$*" in *HostConfig.Memory*) [ -z "${FAKE_INSPECT_MEM_FAIL:-}" ] || exit 1; echo $(( $(cat "$STATE/mem/$last" 2>/dev/null || echo 0) * 1048576 )); exit 0 ;; esac
+    if [ "$(cat "$STATE/c/$last")" = running ]; then echo true; else echo false; fi; exit 0 ;;
+  run) [ -z "${FAKE_RUN_FAIL:-}" ] || { echo "docker: Error response from daemon: driver failed programming external connectivity" >&2; exit 125; }; name=""; mem=""; while [ $# -gt 0 ]; do [ "$1" = --name ] && name=$2; [ "$1" = --memory ] && mem=${2%m}; shift; done; echo running >"$STATE/c/$name"; mkdir -p "$STATE/mem"; [ -z "$mem" ] || echo "$mem" >"$STATE/mem/$name"; echo cid; exit 0 ;;
+  update) [ -z "${FAKE_UPDATE_FAIL:-}" ] || { echo "Error response from daemon: Cannot update container: memory limit below current usage" >&2; exit 1; }
+    [ -f "$STATE/c/$last" ] || { echo "No such container: $last" >&2; exit 1; }
+    mem=""; while [ $# -gt 0 ]; do [ "$1" = --memory ] && mem=${2%m}; shift; done; mkdir -p "$STATE/mem"; [ -z "$mem" ] || echo "$mem" >"$STATE/mem/$last"; exit 0 ;;
+  stats) [ -z "${FAKE_STATS_FAIL:-}" ] || { echo "Cannot connect to the Docker daemon" >&2; exit 1; }
+    for a in "$@"; do case "$a" in rc-*) printf '%s\t%s\t%s\n' "$a" "120.5MiB / $(cat "$STATE/mem/$a" 2>/dev/null || echo 0)MiB" "11.77%" ;; esac; done; exit 0 ;;
   start|restart) [ -f "$STATE/c/$last" ] || { echo "No such container: $last" >&2; exit 1; }; echo running >"$STATE/c/$last"; exit 0 ;;
   stop) [ -f "$STATE/c/$last" ] || { echo "No such container: $last" >&2; exit 1; }; echo stopped >"$STATE/c/$last"; exit 0 ;;
   rm) rm -f "$STATE/c/$last"; exit 0 ;;
   logs) echo "fake log line"; exit 0 ;;
-  exec) ;;
+  exec)
+    # exec 的选项：-i（接标准输入）、-e 变量名（把这个环境变量带进容器）。去掉之后参数的位置和原来一样
+    shift; EI=0; EAUTH=0
+    while :; do case "${1:-}" in -i) EI=1; shift ;; -e) if [ "$2" = REDISCLI_AUTH ]; then EAUTH=1; fi; shift 2 ;; *) break ;; esac; done
+    set -- exec "$@" ;;
   *) exit 0 ;;
 esac
 # exec <容器> sh -c <脚本> sh <参数…>
@@ -83,9 +95,55 @@ esac
 h=$1; p=$2; shift 2
 hp="$h:$p"
 [ ! -f "$STATE/$h.$p.down" ] || { echo "Could not connect to Redis at $hp: Connection refused" >&2; exit 1; }
+# 带密码的实例（$STATE/pw/<主机>.<端口> 在才查，里面是它运行中的密码）：
+# 客户端给的密码 = 带了 -e REDISCLI_AUTH 就是那个环境变量，否则是执行 redis-cli 的那个容器里 redis.conf 的 requirepass。对不上和真的一样回 NOAUTH
+if [ -f "$STATE/pw/$h.$p" ]; then
+  if [ "$EAUTH" = 1 ]; then offered=${REDISCLI_AUTH:-}; else offered=$(sed -n 's/^requirepass "\(.*\)"$/\1/p' "$DATA_DIR/${c##*-}/conf/redis.conf" 2>/dev/null | head -n 1); fi
+  if [ "$offered" != "$(cat "$STATE/pw/$h.$p")" ]; then echo "NOAUTH Authentication required."; exit 0; fi
+fi
+# 没有命令、接了标准输入：从标准输入一行一条命令地读（改密码走这条路，密码不上命令行）
+if [ "$#" = 0 ] && [ "$EI" = 1 ]; then
+  mkdir -p "$STATE/ma" "$STATE/pw"
+  while IFS= read -r line; do
+    case "$line" in
+      'CONFIG SET masterauth "'*) v=${line#*\"}; v=${v%\"}; printf '%s' "$v" >"$STATE/ma/$h.$p"; echo OK ;;
+      'CONFIG SET requirepass "'*)
+        n=$(cat "$STATE/setpw-count" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" >"$STATE/setpw-count"
+        if { [ -n "${FAKE_SETPW_FAIL_AT:-}" ] && [ "$n" = "$FAKE_SETPW_FAIL_AT" ]; } || { [ -n "${FAKE_SETPW_FAIL_FROM:-}" ] && [ "$n" -ge "$FAKE_SETPW_FAIL_FROM" ]; }; then
+          echo "ERR CONFIG SET failed (possibly related to argument 'requirepass') - 模拟的失败"
+        else
+          v=${line#*\"}; v=${v%\"}; printf '%s' "$v" >"$STATE/pw/$h.$p"; echo OK
+        fi ;;
+      *) echo "ERR unknown command" ;;
+    esac
+  done
+  exit 0
+fi
 flags=$(line_of "$hp" | awk '{print $3}')
+# -c：集群模式（跟着 MOVED 跳到对的分片）。记一笔，测试要看集群时带没带它
+cmode=0
+if [ "${1:-}" = -c ]; then cmode=1; shift; fi
+case "${1:-}" in
+  set | get | del)
+    # 只给这三条记一笔（别的命令已经在 docker exec 那一行里了，再记会把别的用例数乱）
+    if [ "$cmode" = 1 ]; then echo "CLI -c $*" >>"$CALLS"; else echo "CLI $*" >>"$CALLS"; fi
+    # 和真的一样：Cluster 里不带 -c 去别的分片的键会回 MOVED（这里简单处理成：有集群又没带 -c 就回 MOVED）
+    if [ -s "$N" ] && [ -z "${FAKE_STANDALONE:-}" ] && [ "$cmode" = 0 ]; then echo "MOVED 866 10.0.0.12:7000"; exit 0; fi
+    mkdir -p "$STATE/keys"; kf="$STATE/keys/$(printf '%s' "$2" | tr -c 'A-Za-z0-9_.-' '_')"
+    case "$1" in
+      set)
+        [ -z "${FAKE_SET_FAIL:-}" ] || { echo "READONLY You can't write against a read only replica."; exit 0; }
+        n=$(cat "$STATE/set-count" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" >"$STATE/set-count"
+        if [ -n "${FAKE_SET_FAIL_AT:-}" ] && [ "$n" = "$FAKE_SET_FAIL_AT" ]; then echo "CLUSTERDOWN The cluster is down"; exit 0; fi
+        printf '%s' "$3" >"$kf"; echo OK ;;
+      get) if [ -n "${FAKE_GET_WRONG:-}" ]; then echo "somebody-else"; elif [ -f "$kf" ]; then cat "$kf"; echo; else echo; fi ;;
+      del) if [ -n "${FAKE_DEL_FAIL:-}" ]; then echo 0; elif [ -f "$kf" ]; then rm -f "$kf"; echo 1; else echo 0; fi ;;
+    esac
+    exit 0 ;;
+esac
 case "$*" in
   ping) echo PONG ;;
+  "config get maxclients") if [ -n "${FAKE_NO_CONFIG:-}" ]; then echo "ERR unknown command 'config', with args beginning with: 'get' 'maxclients'"; else printf 'maxclients\n50000\n'; fi ;;
   "cluster info")
     if [ -s "$N" ]; then a=16384; else a=0; fi
     printf 'cluster_state:%s\ncluster_slots_assigned:%s\ncluster_slots_ok:%s\ncluster_slots_pfail:0\ncluster_slots_fail:0\ncluster_known_nodes:%s\ncluster_size:3\n' \
@@ -148,6 +206,8 @@ base_env() {
 10.0.0.12 -
 10.0.0.13 -"
   unset TLS_CERT TLS_KEY TLS_CA TLS_VERIFY_PEER TLS_BASE_PORT FAKE_LISTEN
+  unset FAKE_SET_FAIL FAKE_SET_FAIL_AT FAKE_GET_WRONG FAKE_DEL_FAIL
+  unset MEM_LIMIT_MB NEW_PASSWORD ACCOUNT FAKE_UPDATE_FAIL FAKE_STATS_FAIL FAKE_INSPECT_MEM_FAIL FAKE_SETPW_FAIL_AT FAKE_SETPW_FAIL_FROM FAKE_NO_CONFIG
   unset STANDALONE FAKE_STANDALONE FAKE_MODE FAKE_LOADING FAKE_RDB IMAGE_TAR FAKE_LOAD_FAIL FAKE_LOAD_OTHER FAKE_NO_IMAGE FAKE_PULL_RC FAKE_CREATE_FAIL FAKE_REBALANCE_FAIL FAKE_CHECK_RC FAKE_NODES_FAIL FAKE_FAILOVER_STUCK FAKE_LINK FAKE_NO_DOCKER_DAEMON PURGE_DATA
   rm -rf "$TMP/data" "$STATE"; mkdir -p "$STATE"; : >"$CALLS"
 }
@@ -328,6 +388,30 @@ grep -q 'cluster failover$' "$CALLS" && bad "已归位时不该再切换" || ok 
 built
 expect "切换一直不成功：给出提醒" 0 "30 秒内未完成切换" bash -c 'docker exec rc-7000 sh -c x sh 10.0.0.12 7001 cluster failover >/dev/null; FAKE_FAILOVER_STUCK=1 bash "$0/remote/restore-masters.sh" </dev/null' "$PACK"
 
+echo "== 冒烟测试（Cluster） =="
+keys_left() { ls "$STATE/keys" 2>/dev/null | wc -l | tr -d ' '; }
+built; : >"$CALLS"
+expect "写 8 个键、读回一致、删掉" 0 "写入 8 个键、读回一致，测试键已删除" run remote/smoke.sh
+[ "$(grep -c '^CLI -c set qimen:smoke:' "$CALLS")" = 8 ] && [ "$(grep -c '^CLI -c get qimen:smoke:' "$CALLS")" = 8 ] && [ "$(grep -c '^CLI -c del qimen:smoke:' "$CALLS")" = 8 ] && ok "集群时每条都带 -c（键不在入口节点上也写得进去）" || bad "集群的冒烟测试没有带 -c，或者条数不对"
+grep -q '^CLI -c set qimen:smoke:[0-9]*-[0-9]*:1 qimen-smoke-.* EX 60$' "$CALLS" && ok "键带 qimen:smoke: 前缀和时间戳，60 秒过期" || bad "测试键的写法不对：$(grep '^CLI -c set' "$CALLS" | head -1)"
+[ "$(keys_left)" = 0 ] && ok "没有留下测试键" || bad "留下了 $(keys_left) 个测试键"
+grep -q "$PW" "$CALLS" && bad "密码出现在命令行上" || ok "密码不在任何命令行上"
+built
+expect "写不进去：说清是哪一步" 1 "写不进去：SET qimen:smoke:" with FAKE_SET_FAIL=1 'run remote/smoke.sh'
+built
+expect "写到第 3 个失败：前两个要删掉" 1 "CLUSTERDOWN" with FAKE_SET_FAIL_AT=3 'run remote/smoke.sh'
+[ "$(keys_left)" = 0 ] && ok "失败时把已经写进去的键删掉了" || bad "失败时留下了 $(keys_left) 个测试键"
+built
+expect "读回来不一样" 1 "读回来的和写进去的不一样" with FAKE_GET_WRONG=1 'run remote/smoke.sh'
+[ "$(keys_left)" = 0 ] && ok "读回来不一样时也把测试键删掉了" || bad "读回来不一样时留下了测试键"
+built
+expect "删不掉：算通过，但说清楚" 0 "有 8 个测试键没删掉" with FAKE_DEL_FAIL=1 'run remote/smoke.sh'
+planned
+expect "集群还没建好：找不到入口" 1 "找不到入口" run remote/smoke.sh
+base_env
+expect "还没安装（没有拓扑文件）" 1 "还没有拓扑文件" run remote/smoke.sh
+grep -q '^id = "smoke"' "$PACK/pack.toml" && awk '/^\[\[step\]\]/{on=0} /^id = "smoke"/{on=1} on && /^single = true/{f=1} on && /^action = /{exit} END{exit !f}' "$PACK/pack.toml" && ok "清单：冒烟测试只在第一台主机上做" || bad "清单里的 smoke 步骤不对"
+
 echo "== 滚动重启（一台主机） =="
 built
 expect "先从后主，主节点先切走再重启" 0 "10.0.0.11:7000 已重启并完成同步" run remote/restart-host.sh
@@ -419,12 +503,130 @@ expect "探测：健康" 0 "" run probe/cluster-ok.sh
 expect "重启：直接重启并等它起来，提醒会中断" 0 "是单机版，重启期间服务中断" run remote/restart-host.sh
 grep -q '^docker restart rc-7000$' "$CALLS" && ! grep -q 'cluster failover\|cluster myid' "$CALLS" && ok "重启了容器，没有去做主从切换" || bad "单机版的重启不对"
 expect "主节点归位：没有这回事" 0 "单机版没有主从" run remote/restore-masters.sh
+: >"$CALLS"
+expect "冒烟测试（单机版）：写 1 个键、读回、删掉" 0 "单机版 10.0.0.11:7000，写入 1 个键、读回一致，测试键已删除" run remote/smoke.sh
+grep -q '^CLI set qimen:smoke:' "$CALLS" && ! grep -q '^CLI -c ' "$CALLS" && ok "单机版不带 -c" || bad "单机版的冒烟测试带了 -c"
+expect "冒烟测试（单机版）：读回来不一样" 1 "读回来的和写进去的不一样" with FAKE_GET_WRONG=1 'run remote/smoke.sh'
 expect "连接信息：一个地址，用非 Cluster 客户端" 0 "用普通（非 Cluster）模式的客户端连接" run remote/info.sh
 run remote/info.sh 2>&1 | grep -q "$PW" && bad "连接信息里出现了密码" || ok "连接信息里不带密码"
 echo stopped >"$STATE/c/rc-7000"
 expect "容器停了：状态命令失败并说明" 1 "连不上" run remote/status.sh
 expect "容器停了：健康检查失败" 1 "连不上" run remote/healthcheck.sh
+expect "容器停了：冒烟测试失败并说明" 1 "连不上" run remote/smoke.sh
 expect "容器停了：探测查不出来（不当成健康）" 2 "连不上" run probe/cluster-ok.sh
+
+echo "== 内存上限（MEM_LIMIT_MB）：每个实例最多用多少 =="
+base_env; run remote/plan.sh >/dev/null 2>&1
+f="$TMP/data/7000/conf/redis.conf"
+run remote/instances.sh conf >/dev/null 2>&1; cp "$f" "$TMP/conf.nolimit"
+with MEM_LIMIT_MB=0 'run remote/instances.sh conf' >/dev/null 2>&1
+check "填 0：和没有这个参数时生成的 redis.conf 一个字不差" cmp -s "$f" "$TMP/conf.nolimit"
+expect "设了 1024：redis.conf 变了" 0 "7000: redis.conf 已更新" with MEM_LIMIT_MB=1024 'run remote/instances.sh conf'
+check "maxmemory = 1024 ÷ 1.5 = 682MB（原来按机器算是 4915MB）" grep -q '^maxmemory 682mb$' "$f"
+with MEM_LIMIT_MB=1024 MEM_LIMIT_FACTOR=0 'run remote/instances.sh conf' >/dev/null 2>&1
+check "容器内存上限系数是 0（原来 = 不限制）：数据按 ÷ 1.5 留余量" grep -q '^maxmemory 682mb$' "$f"
+with MEM_LIMIT_MB=1024 MEM_LIMIT_FACTOR=2 'run remote/instances.sh conf' >/dev/null 2>&1
+check "系数 2：数据最多用一半" grep -q '^maxmemory 512mb$' "$f"
+with MEM_LIMIT_MB=100000 'run remote/instances.sh conf' >/dev/null 2>&1
+check "上限比按机器算出来的还大：还是按机器算的（取小的）" grep -q '^maxmemory 4915mb$' "$f"
+with MEM_LIMIT_MB=1024 MAXMEMORY_PER_NODE=2gb 'run remote/instances.sh conf' >/dev/null 2>&1
+check "单独填了「单实例内存上限」：以它为准" grep -q '^maxmemory 2048mb$' "$f"
+expect "上限给得太小（数据连 64MB 都不到）：拒绝并说明" 1 "「内存上限（MB）」给得太小" with MEM_LIMIT_MB=80 'run remote/instances.sh conf'
+expect "不是数字：拒绝" 1 "要填数字" with MEM_LIMIT_MB=1g 'run remote/instances.sh conf'
+rm -rf "$STATE/c" "$STATE/mem"; : >"$CALLS"
+expect "安装：新建的容器带上限" 0 "已创建并启动（maxmemory 682MB，容器内存上限 1023MB）" with MEM_LIMIT_MB=1024 'run remote/instances.sh up'
+check "docker run 带 --memory 1023m --memory-swap 1023m" /bin/bash -c '[ "$(grep -c "^docker run .* --memory 1023m --memory-swap 1023m " "$1")" = 2 ]' _ "$CALLS"
+rm -rf "$STATE/c" "$STATE/mem"; : >"$CALLS"
+expect "系数 0 + 上限 1024：容器上限就是 1024" 0 "容器内存上限 1024MB" with MEM_LIMIT_MB=1024 MEM_LIMIT_FACTOR=0 'run remote/instances.sh up'
+rm -rf "$STATE/c" "$STATE/mem"; : >"$CALLS"
+with MEM_LIMIT_MB=0 'run remote/instances.sh up' >/dev/null 2>&1
+check "填 0：容器上限和原来一样（7372MB）" /bin/bash -c 'grep -q "^docker run .* --memory 7372m --memory-swap 7372m " "$1"' _ "$CALLS"
+: >"$CALLS"
+expect "已经在运行的实例：不重建，只说滚动重启时换上" 0 "7000: 容器现在的内存上限是 7372MB，按参数应该是 1023MB：执行「滚动重启」时换上" with MEM_LIMIT_MB=1024 'run remote/instances.sh up'
+check "没有重建、没有当场改运行中的容器" /bin/bash -c '! grep -q -e "^docker run" -e "^docker rm" -e "^docker update" "$1"' _ "$CALLS"
+check "上限和参数一致时不啰嗦" /bin/bash -c 'out=$(MEM_LIMIT_MB=0 bash "$1/remote/instances.sh" up </dev/null 2>&1); ! printf "%s" "$out" | grep -q "滚动重启时换上"' _ "$PACK"
+check "查不出容器现在的上限：不说，也不失败" /bin/bash -c 'out=$(MEM_LIMIT_MB=1024 FAKE_INSPECT_MEM_FAIL=1 bash "$1/remote/instances.sh" up </dev/null 2>&1) && ! printf "%s" "$out" | grep -q "滚动重启时换上"' _ "$PACK"
+# 滚动重启时换上
+built; run remote/instances.sh conf >/dev/null 2>&1; mkdir -p "$STATE/mem"; echo 7372 >"$STATE/mem/rc-7000"; echo 7372 >"$STATE/mem/rc-7001"
+with MEM_LIMIT_MB=1024 'run remote/instances.sh conf' >/dev/null 2>&1; : >"$CALLS"
+expect "滚动重启：重启前把容器的上限换成新的" 0 "容器的内存上限：7372MB → 1023MB" with MEM_LIMIT_MB=1024 'run remote/restart-host.sh'
+a=$(at 'docker update --memory 1023m --memory-swap 1023m rc-7001'); b=$(at 'docker restart rc-7001')
+[ -n "$a" ] && [ -n "$b" ] && [ "$a" -lt "$b" ] && ok "先 docker update 再 docker restart（不重建容器）" || bad "顺序不对：$a $b"
+check "两个实例都换了" /bin/bash -c '[ "$(cat "$1/mem/rc-7000")" = 1023 ] && [ "$(cat "$1/mem/rc-7001")" = 1023 ]' _ "$STATE"
+built; run remote/instances.sh conf >/dev/null 2>&1; mkdir -p "$STATE/mem"; echo 7372 >"$STATE/mem/rc-7000"; echo 7372 >"$STATE/mem/rc-7001"; : >"$CALLS"
+expect "上限没变：滚动重启不碰它" 0 "已重启并完成同步" run remote/restart-host.sh
+check "没有调 docker update" /bin/bash -c '! grep -q "^docker update" "$1"' _ "$CALLS"
+built; run remote/instances.sh conf >/dev/null 2>&1; : >"$CALLS"
+expect "原来没有上限的容器：滚动重启时加上" 0 "容器的内存上限：原来没有 → 7372MB" run remote/restart-host.sh
+built; with MEM_LIMIT_MB=1024 'run remote/instances.sh conf' >/dev/null 2>&1; : >"$CALLS"
+expect "docker update 不成：告警，照常重启" 0 "容器的内存上限没换上" with MEM_LIMIT_MB=1024 FAKE_UPDATE_FAIL=1 'run remote/restart-host.sh'
+check "重启照做了" /bin/bash -c '[ "$(grep -c "^docker restart " "$1")" = 2 ]' _ "$CALLS"
+built; mkdir -p "$STATE/mem"; echo 1023 >"$STATE/mem/rc-7000"; echo 1023 >"$STATE/mem/rc-7001"
+expect "状态：带上各容器现在用了多少内存 / 上限" 0 "rc-7000                  120.5MiB / 1023MiB（11.77%）" run remote/status.sh
+expect "docker stats 用不了：状态照常" 0 "10.0.0.12:7001" with FAKE_STATS_FAIL=1 'run remote/status.sh'
+check "那时不显示内存那一段" /bin/bash -c 'out=$(FAKE_STATS_FAIL=1 bash "$1/remote/status.sh" </dev/null 2>&1); ! printf "%s" "$out" | grep -q "容器的内存"' _ "$PACK"
+
+echo "== 修改账号密码（passwd.sh）：每个实例在线改，redis.conf 跟着换 =="
+NEWPW=New_Pass_7654321
+# 6 个实例都带密码（运行中的密码 = 现在的 $PW），redis.conf 已经生成
+pw_ready() {
+  built; run remote/instances.sh conf >/dev/null 2>&1 || bad "准备 redis.conf 失败"
+  mkdir -p "$STATE/pw"
+  for hp in 10.0.0.11.7000 10.0.0.12.7000 10.0.0.13.7000 10.0.0.12.7001 10.0.0.13.7001 10.0.0.11.7001; do printf '%s' "$PW" >"$STATE/pw/$hp"; done
+  export ACCOUNT=redis NEW_PASSWORD=$NEWPW; : >"$CALLS"
+}
+all_pw() { local hp; for hp in 10.0.0.11.7000 10.0.0.12.7000 10.0.0.13.7000 10.0.0.12.7001 10.0.0.13.7001 10.0.0.11.7001; do [ "$(cat "$STATE/pw/$hp")" = "$1" ] || return 1; done; }
+pw_ready
+expect "假 Redis 认密码：redis.conf 里的密码对，健康检查通过" 0 "健康检查通过" run remote/healthcheck.sh
+expect "改密码：6 个实例都改了并用新密码连通" 0 "6 个实例都已经在用新密码" run remote/passwd.sh
+check "每个实例运行中的密码都是新的" all_pw "$NEWPW"
+check "主从之间的密码（masterauth）也都换了" /bin/bash -c 'for f in "$1"/ma/*; do [ "$(cat "$f")" = "$2" ] || exit 1; done; [ "$(ls "$1/ma" | wc -l | tr -d " ")" = 6 ]' _ "$STATE" "$NEWPW"
+if grep -q -e "$NEWPW" -e "$PW" "$CALLS"; then bad "密码出现在了命令行上"; else ok "新旧密码都没有出现在任何命令行上"; fi
+check "新密码经标准输入 / 环境变量名进容器（docker exec -i、-e REDISCLI_AUTH）" /bin/bash -c 'grep -q "^docker exec -i rc-700[01] sh -c " "$1" && grep -q "^docker exec -e REDISCLI_AUTH rc-700[01] sh -c " "$1"' _ "$CALLS"
+check "这一步没有动 redis.conf（还是原来的密码）" grep -q "^requirepass \"$PW\"$" "$TMP/data/7000/conf/redis.conf"
+expect "这时 redis.conf 还是旧密码：核对那一步如实说对不上" 1 "运行中的密码和 redis.conf 里的对不上" run remote/passwd.sh verify
+expect "下一步（引擎已经把新密码当成部署的密码）：redis.conf 换成新密码，说明不用重启" 0 "7000: redis.conf 里的密码已换成新的（运行中的实例上一步已经改好，不用重启" with "REDIS_PASSWORD=$NEWPW" 'run remote/instances.sh conf passwd'
+check "redis.conf 里 requirepass 和 masterauth 都是新的" /bin/bash -c 'grep -q "^requirepass \"$2\"$" "$1" && grep -q "^masterauth \"$2\"$" "$1"' _ "$TMP/data/7001/conf/redis.conf" "$NEWPW"
+expect "最后一步：这台主机上的实例用 redis.conf 里的新密码连得上" 0 "2 个实例都能用 redis.conf 里的新密码连上" with "REDIS_PASSWORD=$NEWPW" 'run remote/passwd.sh verify'
+expect "改完之后管理脚本照常能用（健康检查）" 0 "健康检查通过" with "REDIS_PASSWORD=$NEWPW" 'run remote/healthcheck.sh'
+expect "核对：没有分到实例的主机跳过" 0 "没有分到实例" with QIMEN_NODE_HOST=10.0.0.19 "QIMEN_NODES=$H3
+10.0.0.19 22 redis" 'run remote/passwd.sh verify'
+pw_ready
+out=$(with FAKE_SETPW_FAIL_AT=3 'run remote/passwd.sh' 2>&1); rc=$?
+check "第 3 个实例改不了：停下（失败），已经改了的改回去" /bin/bash -c '[ "$1" = 1 ] && printf "%s" "$2" | grep -q "已经改了的实例都改回了原来的密码"' _ "$rc" "$out"
+check "所有实例运行中的还是原来的密码" all_pw "$PW"
+check "报出是哪个实例、Redis 说了什么" /bin/bash -c 'printf "%s" "$1" | grep -q "10.0.0.13:7000 改密码失败：ERR CONFIG SET failed"' _ "$out"
+check "失败之后管理脚本还能用（密码没乱）" /bin/bash -c 'bash "$1/remote/healthcheck.sh" </dev/null >/dev/null 2>&1' _ "$PACK"
+pw_ready
+expect "改到一半失败、又改不回去：说清哪几个实例现在是新密码、怎么回到原来的" 1 "这几个实例没能改回去" with FAKE_SETPW_FAIL_FROM=3 'run remote/passwd.sh'
+pw_ready
+check "列出的正是已经改了的那两个" /bin/bash -c 'out=$(FAKE_SETPW_FAIL_FROM=3 bash "$1/remote/passwd.sh" </dev/null 2>&1 || true); printf "%s" "$out" | grep -q "： 10.0.0.11:7000 10.0.0.12:7000 10.0.0.13:7000。它们的 redis.conf 里还是原来的密码"' _ "$PACK"
+pw_ready; : >"$STATE/10.0.0.13.7001.down"
+expect "有实例不在线：一个都不改" 1 "10.0.0.13:7001 用现在的密码连不上" run remote/passwd.sh
+check "确实一个都没改" /bin/bash -c '! grep -q "^docker exec -i " "$1"' _ "$CALLS"
+pw_ready; printf other >"$STATE/pw/10.0.0.12.7001"
+expect "有实例的密码已经和 redis.conf 对不上：一个都不改" 1 "10.0.0.12:7001 用现在的密码连不上（NOAUTH" run remote/passwd.sh
+pw_ready
+expect "CONFIG 命令被禁用：说明原因，一个都不改" 1 "CONFIG 命令用不了" with FAKE_NO_CONFIG=1 'run remote/passwd.sh'
+check "确实一个都没改" all_pw "$PW"
+expect "没有拿到新密码：不改" 1 "没有拿到新密码" with NEW_PASSWORD= 'run remote/passwd.sh'
+expect "新密码里有不能用的字符：不改" 1 "不能用的字符" with 'NEW_PASSWORD=bad pass"1' 'run remote/passwd.sh'
+expect "新密码太短：不改" 1 "至少 6 位" with NEW_PASSWORD=abc 'run remote/passwd.sh'
+expect "不认识的账号" 1 "不认识的账号" with ACCOUNT=root 'run remote/passwd.sh'
+expect "不认识的用法" 1 "只认 verify" run remote/passwd.sh nope
+base_env
+expect "还没安装（没有拓扑）：拒绝" 1 "还没有拓扑文件" with NEW_PASSWORD=$NEWPW 'run remote/passwd.sh'
+# 单机版
+sa_env; run remote/plan.sh >/dev/null 2>&1; run remote/instances.sh conf >/dev/null 2>&1; mkdir -p "$STATE/c" "$STATE/pw"; echo running >"$STATE/c/rc-7000"; printf '%s' "$PW" >"$STATE/pw/10.0.0.11.7000"; : >"$CALLS"
+expect "单机版：改那一个实例" 0 "10.0.0.11:7000 已经在用新密码" with NEW_PASSWORD=$NEWPW 'run remote/passwd.sh'
+check "单机版：运行中的密码是新的" /bin/bash -c '[ "$(cat "$1")" = "$2" ]' _ "$STATE/pw/10.0.0.11.7000" "$NEWPW"
+with "REDIS_PASSWORD=$NEWPW" 'run remote/instances.sh conf passwd' >/dev/null 2>&1
+expect "单机版：redis.conf 换过之后核对通过，冒烟测试也能用" 0 "冒烟测试通过" with "REDIS_PASSWORD=$NEWPW" 'run remote/passwd.sh verify && run remote/smoke.sh'
+# 清单
+M="$PACK/pack.toml"
+check "清单：命令 passwd 三步——在线改 → 换 redis.conf → 核对，新密码在第一步成功后保存" /bin/bash -c 'awk "/^id = \"passwd\"\$/ && c++ == 1 {f=1} f && /^\\[\\[command\\]\\]/ {exit} f" "$1" | tr "\n" "|" | grep -q "steps = \\[\"passwd\", \"passwd-conf\", \"passwd-verify\"\\]|danger = true|.*\\[command.saves\\]|param = \"NEW_PASSWORD\"|by = \"ACCOUNT\"|after = \"passwd\"||\\[command.saves.to\\]|redis = \"REDIS_PASSWORD\"|"' _ "$M"
+check "清单：在线改那一步只在第一台主机上做，换 redis.conf 和核对每台都做" /bin/bash -c 'a=$(awk "/^id = \"passwd\"\$/ {f=1} f && /^\$/ {exit} f" "$1"); b=$(awk "/^id = \"passwd-conf\"\$/ {f=1} f && /^\$/ {exit} f" "$1"); printf "%s" "$a" | grep -q "^single = true\$" && ! printf "%s" "$b" | grep -q "^single" && printf "%s" "$b" | grep -q "args = \\[\"conf\", \"passwd\"\\]"' _ "$M"
+check "清单：有 MEM_LIMIT_MB（默认 1024，最小 0）" /bin/bash -c 'awk "/^key = \"MEM_LIMIT_MB\"\$/ {f=1} f && /^\$/ {exit} f" "$1" | tr "\n" "|" | grep -q "group = \"资源\"|type = \"int\"|default = \"1024\"|min = 0|"' _ "$M"
 
 echo "== 安装前的检查 =="
 # 这个脚本读 /proc 和 /etc/os-release（Linux 才有）：换成测试用的文件再跑
@@ -613,6 +815,34 @@ if command -v redis-server >/dev/null 2>&1 && command -v redis-cli >/dev/null 2>
   fi
 else
   echo "  [跳过] 本机没有 redis-server / redis-cli / openssl，真 Redis 的验证没有跑"
+fi
+
+echo "== 用真的 redis-server 验证：改密码的做法（CONFIG SET 从标准输入送进 redis-cli）它认不认 =="
+if command -v redis-server >/dev/null 2>&1 && command -v redis-cli >/dev/null 2>&1; then
+  R="$TMP/realpw"; mkdir -p "$R"; rp=$((44000 + $$ % 2000))
+  printf 'bind 127.0.0.1\nport %s\nrequirepass "%s"\nmasterauth "%s"\ndaemonize yes\npidfile %s/redis.pid\nlogfile %s/redis.log\ndir %s\nsave ""\n' "$rp" "$PW" "$PW" "$R" "$R" "$R" >"$R/redis.conf"
+  if redis-server "$R/redis.conf" >/dev/null 2>&1; then
+    i=0; while [ $i -lt 30 ] && ! REDISCLI_AUTH=$PW redis-cli -p "$rp" ping >/dev/null 2>&1; do i=$((i + 1)); sleep 0.2; done
+    # 和 passwd.sh 里一模一样的两行输入、一样的判断（输出恰好是两行 OK）
+    out=$(printf 'CONFIG SET masterauth "%s"\nCONFIG SET requirepass "%s"\n' "$NEWPW" "$NEWPW" | REDISCLI_AUTH=$PW redis-cli -h 127.0.0.1 -p "$rp" 2>&1 | tr -d '\r')
+    [ "$out" = "OK
+OK" ] && ok "真的 redis-cli 从标准输入读两条 CONFIG SET，回的恰好是两行 OK" || bad "真 Redis 回的不是两行 OK：$(printf '%s' "$out" | head -3 | tr '\n' '|')"
+    [ "$(REDISCLI_AUTH=$NEWPW redis-cli -p "$rp" ping 2>&1 | tail -n 1)" = PONG ] && ok "真 Redis：新密码立刻能用（没有重启）" || bad "新密码连不上"
+    out=$(REDISCLI_AUTH=$PW redis-cli -p "$rp" ping 2>&1 | tail -n 1)
+    [ "$out" != PONG ] && ok "真 Redis：旧密码不能用了" || bad "旧密码居然还能用"
+    [ "$(REDISCLI_AUTH=$NEWPW redis-cli -p "$rp" config get masterauth 2>&1 | tail -n 1)" = "$NEWPW" ] && ok "真 Redis：masterauth 也换了" || bad "masterauth 没有换"
+    out=$(printf 'CONFIG SET masterauth "%s"\nCONFIG SET requirepass "%s"\n' "$PW" "$PW" | REDISCLI_AUTH=wrong-password redis-cli -h 127.0.0.1 -p "$rp" 2>&1 | tr -d '\r')
+    [ "$out" != "OK
+OK" ] && [ "$(REDISCLI_AUTH=$NEWPW redis-cli -p "$rp" ping 2>&1 | tail -n 1)" = PONG ] && ok "真 Redis：登录密码不对时不是两行 OK（脚本会当成失败），密码也没被改" || bad "密码不对时的表现和脚本想的不一样：$(printf '%s' "$out" | head -3 | tr '\n' '|')"
+    pid=$(cat "$R/redis.pid" 2>/dev/null)
+    REDISCLI_AUTH=$NEWPW redis-cli -p "$rp" shutdown nosave >/dev/null 2>&1 || true
+    i=0; while [ $i -lt 50 ] && [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; do i=$((i + 1)); sleep 0.2; done
+    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then kill -9 "$pid" 2>/dev/null; bad "测试用的 redis-server 没有正常退出（已强杀）"; else ok "测试用的 redis-server 已经收干净"; fi
+  else
+    bad "真的 redis-server 起不来：$(tail -3 "$R/redis.log" 2>/dev/null)"
+  fi
+else
+  echo "  [跳过] 本机没有 redis-server / redis-cli，改密码做法的真 Redis 验证没有跑"
 fi
 
 echo

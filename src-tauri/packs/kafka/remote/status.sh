@@ -61,6 +61,13 @@ container_state() { # 返回：0 健康；1 不健康；2 容器不存在
 h=${QIMEN_NODE_HOST:?}
 echo "== ${h}（${QIMEN_NODE_ROLES:-}）=="
 docker ps -a --filter name="^kafka.*${QIMEN_SUFFIX:-}\$" --format '  {{.Names}}：{{.Status}}' 2>/dev/null || echo "  Docker 不可用"
+# 每个容器现在用了多少内存 / 上限多少（没设上限时显示的是整台机器的内存）。查不出来不影响别的
+names=$(docker ps --filter name="^kafka.*${QIMEN_SUFFIX:-}\$" --format '{{.Names}}' 2>/dev/null | tr '\n' ' ') || names=""
+if [ -n "${names// /}" ]; then
+  echo "  内存（现在用了 / 上限）："
+  # shellcheck disable=SC2086
+  docker stats --no-stream --format '    {{.Name}}：{{.MemUsage}}（{{.MemPerc}}）' $names 2>/dev/null || echo "    查不出来（docker stats 失败）"
+fi
 first_broker=""
 for i in $(idx_with_role broker); do first_broker=${N_HOST[$i]}; break; done
 [ "$first_broker" = "$h" ] || exit 0

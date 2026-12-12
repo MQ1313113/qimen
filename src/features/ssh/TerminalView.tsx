@@ -54,10 +54,20 @@ const itemCls = "flex cursor-default items-center gap-2 rounded px-2 py-1 outlin
 function SplitMenu({ split, dir }: { split: SplitActions; dir: "row" | "col" }) {
   const label = dir === "row" ? "左右分屏" : "上下分屏";
   const combo = dir === "row" ? "mod+d" : "mod+shift+d";
+  // 快捷键（App 里的 openSplit）给这个按钮发 qimen:open-menu 来打开菜单
+  const [open, setOpen] = useState(false);
+  const btn = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    const el = btn.current;
+    if (!el) return;
+    const on = () => setOpen(true);
+    el.addEventListener("qimen:open-menu", on);
+    return () => el.removeEventListener("qimen:open-menu", on);
+  }, []);
   return (
-    <DropdownMenu.Root>
+    <DropdownMenu.Root open={open} onOpenChange={setOpen}>
       <DropdownMenu.Trigger asChild>
-        <button className="rounded p-1 hover:bg-hover" title={`${label}（${formatShortcut(combo, true)}）`} aria-label={label}>
+        <button ref={btn} className="rounded p-1 hover:bg-hover" title={`${label}（${formatShortcut(combo, true)}）`} aria-label={label}>
           {dir === "row" ? <Columns2 size={13} /> : <Rows2 size={13} />}
         </button>
       </DropdownMenu.Trigger>

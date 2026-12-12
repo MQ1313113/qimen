@@ -48,6 +48,12 @@ container_state() {
 h=${QIMEN_NODE_HOST:?}
 echo "== ${h}（${QIMEN_NODE_ROLES:-}）=="
 docker ps -a --filter name="^rabbitmq.*${QIMEN_SUFFIX:-}\$" --format '  {{.Names}}：{{.Status}}' 2>/dev/null || echo "  Docker 不可用"
+# 每个容器现在用了多少内存 / 上限多少（没设上限时上限是整台机器的内存）。查不出来不影响别的
+if mem_out=$(docker stats --no-stream --format '{{.Name}}\t{{.MemUsage}}\t{{.MemPerc}}' 2>/dev/null); then
+  printf '%s\n' "$mem_out" | awk -F'\t' -v suf="${QIMEN_SUFFIX:-}" '
+    { n = $1; if (suf != "") { if (substr(n, length(n) - length(suf) + 1) != suf) next; n = substr(n, 1, length(n) - length(suf)) }
+      if (n == "rabbitmq" || n == "rabbitmq-haproxy") printf "  内存 %s：%s（%s）\n", $1, $2, $3 }'
+fi
 if my_role proxy && [ -n "${VIP:-}" ]; then
   if ip -o addr 2>/dev/null | grep -qw "$VIP"; then echo "  VIP：${VIP} 现在在这台机器上"; else echo "  VIP：${VIP} 不在这台机器上"; fi
 fi

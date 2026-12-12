@@ -226,7 +226,7 @@ async fn session(spec: &DbSpec, protected: bool, read_only: bool) -> (DbManager,
     let driver = open_driver(spec, "127.0.0.1", spec.port).await.unwrap();
     let mgr = DbManager::new();
     let initial_schema = if matches!(spec.kind, ConnectionKind::Postgres | ConnectionKind::Kingbase | ConnectionKind::Sqlite | ConnectionKind::SqlServer) { None } else { spec.database.clone() };
-    mgr.put("c", Arc::new(Session::new(driver, None, protected, read_only, initial_schema))).unwrap();
+    mgr.put("c", Arc::new(Session::new(driver, None, protected, read_only, initial_schema).with_origin(spec.clone(), "127.0.0.1".into(), spec.port))).unwrap();
     (mgr, "c".to_string())
 }
 
@@ -864,7 +864,7 @@ async fn mssql_end_to_end() {
     };
     let driver = open_driver(&spec, &spec.host, spec.port).await.unwrap();
     let m = DbManager::new();
-    m.put("c", Arc::new(Session::new(driver, None, false, false, None))).unwrap();
+    m.put("c", Arc::new(Session::new(driver, None, false, false, None).with_origin(spec.clone(), spec.host.clone(), spec.port))).unwrap();
     let id = "c".to_string();
     let info = m.server_info(&id).await.unwrap();
     assert!(info.product.contains("SQL"), "{info:?}");
@@ -1813,4 +1813,989 @@ async fn postgres_test_server_releases_shared_memory() {
         assert!(started.elapsed() < Duration::from_secs(4), "停止用了 {:?}，应该是正常退出而不是等到超时强杀", started.elapsed());
     }
     assert_eq!(shm_segments(), before, "起停 3 次后共享内存段个数应和开始时一样");
+}
+
+// ---------------- 转储 SQL 文件 / 运行 SQL 文件 / 新建、删除库和表 ----------------
+//
+// 做法：建一个什么类型都有的库 → 转储 → 导进另一个库（或者删掉原来的再导回去）→ 逐表比对。
+// 建库用的那段 SQL 本身也是经「运行 SQL 文件」跑进去的。另外拿官方的 mysqldump / pg_dump 导出的文件来试导入。
+
+use std::sync::atomic::Ordering as AtomicOrdering;
+
+use super::JobProgress;
+use super::dump::{Content, DumpOptions};
+use super::manage::{DatabaseDef, TableOp};
+use super::sqlfile::{RunFileOptions, RunFileSummary};
+
+fn quiet(_: JobProgress) {}
+
+async fn sql_ok(m: &DbManager, sql: &str) {
+    let sets = m.query("c".into(), sql.into(), Some(10_000), true).await.unwrap();
+    for s in &sets {
+        assert!(s.error.is_none(), "{}：{:?}", s.statement, s.error);
+    }
+}
+
+async fn sql_err(m: &DbManager, sql: &str) -> String {
+    let sets = m.query("c".into(), sql.into(), Some(10), true).await.unwrap();
+    sets.last().and_then(|s| s.error.clone()).unwrap_or_else(|| panic!("本该出错：{sql}"))
+}
+
+async fn rows_of(m: &DbManager, sql: &str) -> Vec<Vec<serde_json::Value>> {
+    let mut sets = m.query("c".into(), sql.into(), Some(10_000), true).await.unwrap();
+    let s = sets.pop().unwrap();
+    assert!(s.error.is_none(), "{sql}：{:?}", s.error);
+    assert!(!s.truncated, "{sql} 的结果被截断了");
+    s.rows
+}
+
+async fn one(m: &DbManager, sql: &str) -> String {
+    cell_str(&rows_of(m, sql).await[0][0])
+}
+
+async fn run_file(m: &DbManager, path: &std::path::Path, schema: Option<&str>, keep_going: bool) -> RunFileSummary {
+    let never = AtomicBool::new(false);
+    m.run_sql_file("c".into(), path.to_str().unwrap().into(), RunFileOptions { schema: schema.map(str::to_string), continue_on_error: keep_going }, true, &never, &quiet).await.unwrap()
+}
+
+async fn run_clean(m: &DbManager, path: &std::path::Path, schema: Option<&str>) -> RunFileSummary {
+    let s = run_file(m, path, schema, false).await;
+    assert!(s.failed == 0 && !s.stopped && !s.cancelled, "{}：{:#?}", path.display(), s.errors);
+    s
+}
+
+async fn dump_to(m: &DbManager, schema: &str, path: &std::path::Path, opts: DumpOptions) -> super::dump::DumpSummary {
+    let never = AtomicBool::new(false);
+    let s = m.dump("c".into(), schema.into(), path.to_str().unwrap().into(), opts, &never, &quiet).await.unwrap();
+    assert!(path.exists() && !path.with_file_name(format!("{}.qimen-part", path.file_name().unwrap().to_str().unwrap())).exists());
+    s
+}
+
+const MYSQL_SETUP: &str = r#"-- 建一个什么都有的库
+CREATE DATABASE src CHARACTER SET utf8mb4;
+USE src;
+SET time_zone = '+08:00';
+CREATE TABLE z_parent (id INT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY, name VARCHAR(64) NOT NULL COMMENT '名称; 带分号') ENGINE=InnoDB;
+# 子表的名字排在父表前面：导回去时外键检查得是关着的
+CREATE TABLE a_child (
+  id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+  parent_id INT UNSIGNED NOT NULL,
+  price DECIMAL(12,2) NULL,
+  big BIGINT UNSIGNED NULL,
+  ratio DOUBLE NULL,
+  flags BIT(8) NULL,
+  raw VARBINARY(16) NULL,
+  note TEXT NULL,
+  doc JSON NULL,
+  born DATE NULL,
+  seen DATETIME(3) NULL,
+  ts TIMESTAMP NULL,
+  dur TIME NULL,
+  tag ENUM('a','b') NULL,
+  tags SET('x','y','z') NULL,
+  doubled DECIMAL(14,2) AS (price * 2) STORED,
+  label VARCHAR(80) AS (CONCAT('#', parent_id)) VIRTUAL,
+  CONSTRAINT fk_parent FOREIGN KEY (parent_id) REFERENCES z_parent (id)
+);
+CREATE TABLE pairs (a INT NOT NULL, b INT NOT NULL, v VARCHAR(32), PRIMARY KEY (a, b));
+CREATE TABLE nokey (x INT, y VARCHAR(8));
+CREATE TABLE audit (id INT AUTO_INCREMENT PRIMARY KEY, msg VARCHAR(200));
+CREATE TABLE zero (id INT NOT NULL AUTO_INCREMENT PRIMARY KEY, v INT);
+SET SESSION sql_mode = CONCAT(@@sql_mode, ',NO_AUTO_VALUE_ON_ZERO');
+INSERT INTO zero VALUES (0, 10), (5, 50);
+INSERT INTO z_parent (id, name) VALUES (1, '甲'), (2, 'it''s "乙"; \\ back');
+INSERT INTO a_child (id, parent_id, price, big, ratio, flags, raw, note, doc, born, seen, ts, dur, tag, tags) VALUES
+ (1, 1, 12.50, 18446744073709551615, 1.5e100, b'10100101', X'00FF10', 'line1\nline2\r\n\ttab ''q'' "dq" \\ back \0 nul 😀 中文;', '{"k": [1, "二"]}', '2024-02-29', '2024-02-29 23:59:59.123', '2024-06-01 08:00:00', '-12:30:45', 'b', 'x,z'),
+ (2, 2, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL),
+ (3, 1, -0.01, 0, 0.1, b'0', '', '', '[]', '1000-01-01', '1000-01-01 00:00:00.000', '1970-01-02 00:00:01', '838:59:59', 'a', '');
+SET SESSION cte_max_recursion_depth = 5000;
+INSERT INTO pairs WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 1300) SELECT i DIV 7, i, CONCAT('v', i) FROM s;
+INSERT INTO nokey VALUES (1,'a'),(1,'a'),(NULL,NULL);
+CREATE VIEW v_b AS SELECT id, name FROM z_parent;
+/* v_a 依赖 v_b，名字却排在前面 */
+CREATE VIEW v_a AS SELECT b.id, b.name, COUNT(c.id) AS kids FROM v_b b LEFT JOIN a_child c ON c.parent_id = b.id GROUP BY b.id, b.name;
+DELIMITER ;;
+CREATE FUNCTION f_double(x INT) RETURNS INT DETERMINISTIC BEGIN DECLARE r INT; SET r = x * 2; RETURN r; END;;
+CREATE PROCEDURE p_note(IN t VARCHAR(50)) BEGIN
+  -- 正文里的注释和分号都要原样留着
+  INSERT INTO audit (msg) VALUES (CONCAT('proc; ', t));
+END;;
+CREATE TRIGGER trg_parent AFTER INSERT ON z_parent FOR EACH ROW BEGIN INSERT INTO audit (msg) VALUES (CONCAT('new parent ', NEW.name)); END;;
+CREATE EVENT ev_clean ON SCHEDULE EVERY 1 DAY STARTS '2030-01-01 03:00:00' DISABLE DO BEGIN DELETE FROM audit WHERE id < 0; END;;
+DELIMITER ;
+"#;
+
+const MYSQL_TABLES: [&str; 6] = ["a_child", "audit", "nokey", "pairs", "z_parent", "zero"];
+
+async fn mysql_same(m: &DbManager, a: &str, b: &str) {
+    for t in MYSQL_TABLES {
+        let order = if t == "nokey" { "x, y" } else { "1, 2" };
+        let (ra, rb) = (rows_of(m, &format!("SELECT * FROM {a}.{t} ORDER BY {order}")).await, rows_of(m, &format!("SELECT * FROM {b}.{t} ORDER BY {order}")).await);
+        assert_eq!(ra, rb, "{a}.{t} 和 {b}.{t} 的数据不一样");
+        let (da, db) = (rows_of(m, &format!("SHOW CREATE TABLE {a}.{t}")).await, rows_of(m, &format!("SHOW CREATE TABLE {b}.{t}")).await);
+        assert_eq!(da[0][1], db[0][1], "{t} 的结构不一样");
+    }
+    for v in ["v_a", "v_b"] {
+        assert_eq!(rows_of(m, &format!("SELECT * FROM {a}.{v} ORDER BY 1")).await, rows_of(m, &format!("SELECT * FROM {b}.{v} ORDER BY 1")).await, "{v}");
+    }
+}
+
+#[tokio::test]
+#[ignore]
+async fn mysql_dump_and_run_sql_file() {
+    let srv = mysqld();
+    let sp = spec(ConnectionKind::Mysql, srv.port, "root", None, None);
+    let (m, id) = session(&sp, false, false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let file = |name: &str| dir.path().join(name);
+    std::fs::write(file("setup.sql"), MYSQL_SETUP).unwrap();
+    let setup = run_clean(&m, &file("setup.sql"), None).await;
+    assert_eq!(setup.encoding, "UTF-8");
+    assert_eq!(rows_of(&m, "SELECT COUNT(*) FROM src.pairs").await[0][0], json!(1300));
+    assert_eq!(one(&m, "SELECT ROUTINE_DEFINITION FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA = 'src' AND ROUTINE_NAME = 'p_note'").await.matches("-- 正文里的注释").count(), 1, "存储过程正文里的注释被吃掉了");
+    let mode_before = one(&m, "SELECT @@sql_mode").await;
+    // 给这个会话设一个不是默认的时区：后面要核对转储、导入之后它没有被改掉
+    // （setup.sql 里也有一句 SET time_zone，那只管运行文件用的那条连接）
+    assert_eq!(one(&m, "SELECT @@session.time_zone").await, "SYSTEM", "文件里的 SET 不该留在这个会话上");
+    sql_ok(&m, "SET time_zone = '+08:00'").await;
+
+    // ---- 整库转储 ----
+    let sum = dump_to(&m, "src", &file("src.sql"), DumpOptions::default()).await;
+    assert_eq!((sum.tables, sum.views, sum.routines, sum.rows), (6, 2, 4, 1310), "{sum:?}");
+    assert!(sum.notes.is_empty(), "{:?}", sum.notes);
+    let text = std::fs::read_to_string(file("src.sql")).unwrap();
+    assert!(text.contains("DROP TABLE IF EXISTS `a_child`;") && text.contains("DELIMITER ;;") && text.contains("SET FOREIGN_KEY_CHECKS = @OLD_FOREIGN_KEY_CHECKS;"), "{}", &text[..400]);
+    assert_eq!(text.matches("INSERT INTO `pairs` (`a`, `b`, `v`) VALUES").count(), 3, "1300 行应该拼成 3 条 INSERT");
+    assert!(!text.contains("DEFINER=`root`") && !text.contains("`src`."), "DEFINER 和原库名不该留在文件里");
+    assert!(text.contains("INSERT INTO `a_child` (`id`, `parent_id`") && !text.contains("`doubled`, `label`) VALUES"), "生成列不该出现在 INSERT 里");
+    // 会话里临时改过的东西都放回去了：时区、事务
+    assert_eq!(one(&m, "SELECT @@session.time_zone").await, "+08:00");
+    assert_eq!(one(&m, "SELECT COUNT(*) FROM information_schema.INNODB_TRX WHERE trx_mysql_thread_id = CONNECTION_ID()").await, "0");
+
+    // ---- 导进另一个库，逐表比对 ----
+    sql_ok(&m, "CREATE DATABASE dst").await;
+    let back = run_clean(&m, &file("src.sql"), Some("dst")).await;
+    assert!(back.statements > 30, "{back:?}");
+    mysql_same(&m, "src", "dst").await;
+    assert_eq!(one(&m, "SELECT @@sql_mode").await, mode_before, "文件里临时改的 sql_mode 要放回去");
+    assert_eq!(one(&m, "SELECT @@session.time_zone").await, "+08:00");
+    assert_eq!(one(&m, "SELECT @@foreign_key_checks").await, "1");
+    // 视图指向的是新库自己的表
+    assert!(!cell_str(&rows_of(&m, "SHOW CREATE VIEW dst.v_a").await[0][1]).contains("src"));
+    // 函数、存储过程、触发器、事件都能用，自增接着原来的数
+    assert_eq!(one(&m, "SELECT dst.f_double(21)").await, "42");
+    sql_ok(&m, "CALL dst.p_note('x'); INSERT INTO dst.z_parent (name) VALUES ('丙')").await;
+    assert_eq!(rows_of(&m, "SELECT msg FROM dst.audit ORDER BY id").await, vec![vec![json!("proc; x")], vec![json!("new parent 丙")]]);
+    assert_eq!(one(&m, "SELECT MAX(id) FROM dst.z_parent").await, "3");
+    let ev = |db: &'static str| format!("SELECT STATUS, TIME_ZONE, STARTS, EVENT_DEFINITION FROM information_schema.EVENTS WHERE EVENT_SCHEMA = '{db}'");
+    assert_eq!(rows_of(&m, &ev("src")).await, rows_of(&m, &ev("dst")).await);
+    assert_eq!(rows_of(&m, &ev("dst")).await[0][1], json!("+08:00"));
+    let modes = |db: &'static str| format!("SELECT ROUTINE_NAME, SQL_MODE FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA = '{db}' ORDER BY 1");
+    assert_eq!(rows_of(&m, &modes("src")).await, rows_of(&m, &modes("dst")).await, "存储过程的 sql_mode 要和原来一样");
+
+    // ---- 仅结构 / 只要几张表 / 点名的表不存在 ----
+    let s = dump_to(&m, "src", &file("structure.sql"), DumpOptions { content: Content::Structure, ..Default::default() }).await;
+    let t = std::fs::read_to_string(file("structure.sql")).unwrap();
+    assert!(s.rows == 0 && !t.contains("INSERT INTO `") && t.contains("CREATE TABLE `pairs`") && t.contains("CREATE PROCEDURE"), "{s:?}");
+    let s = dump_to(&m, "src", &file("some.sql"), DumpOptions { tables: Some(vec!["pairs".into(), "v_b".into(), "z_parent".into()]), ..Default::default() }).await;
+    let t = std::fs::read_to_string(file("some.sql")).unwrap();
+    assert_eq!((s.tables, s.views, s.routines, s.rows), (2, 1, 1, 1302), "只带上这两张表、这个视图和表上的触发器");
+    assert!(!t.contains("a_child") && !t.contains("PROCEDURE") && t.contains("TRIGGER") && t.contains("VIEW `v_b`"));
+    let s = dump_to(&m, "src", &file("data.sql"), DumpOptions { content: Content::Data, tables: Some(vec!["nokey".into()]), ..Default::default() }).await;
+    let t = std::fs::read_to_string(file("data.sql")).unwrap();
+    assert!(s.rows == 3 && !t.contains("CREATE TABLE") && !t.contains("DROP TABLE") && t.contains("(1, 'a'),\n(1, 'a'),\n(NULL, NULL);"), "{t}");
+    let never = AtomicBool::new(false);
+    let e = m.dump(id.clone(), "src".into(), file("x.sql").to_str().unwrap().into(), DumpOptions { tables: Some(vec!["nope".into()]), ..Default::default() }, &never, &quiet).await.unwrap_err();
+    assert!(e.to_string().contains("src.nope 不存在"), "{e}");
+    assert!(!file("x.sql").exists() && !file("x.sql.qimen-part").exists(), "失败了不该留下文件");
+
+    // ---- 取消：不留半截文件，连接还能用，时区照样放回去 ----
+    let cancel = AtomicBool::new(false);
+    let stop_after = |p: JobProgress| {
+        if p.rows >= 500 {
+            cancel.store(true, AtomicOrdering::Relaxed);
+        }
+    };
+    let e = m.dump(id.clone(), "src".into(), file("c.sql").to_str().unwrap().into(), DumpOptions::default(), &cancel, &stop_after).await.unwrap_err();
+    assert!(matches!(e, AppError::Cancelled), "{e}");
+    assert!(!file("c.sql").exists() && !file("c.sql.qimen-part").exists());
+    assert_eq!(one(&m, "SELECT @@session.time_zone").await, "+08:00");
+    assert_eq!(one(&m, "SELECT COUNT(*) FROM src.pairs").await, "1300");
+
+    // ---- 官方 mysqldump 导出的文件也导得进来 ----
+    if let Some(bin) = which("mysqldump") {
+        let out = Command::new(bin).args(["--no-defaults", "-h127.0.0.1", "-uroot", "--protocol=tcp", "--routines", "--events", "--triggers", "--hex-blob"]).arg(format!("-P{}", srv.port)).arg("src").output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        std::fs::write(file("md.sql"), &out.stdout).unwrap();
+        sql_ok(&m, "CREATE DATABASE md").await;
+        let s = run_clean(&m, &file("md.sql"), Some("md")).await;
+        assert!(s.statements > 40, "{s:?}");
+        // 开着 GTID 的服务器导出的文件里有一句 GTID_PURGED：跳过并说明，不让整个导入卡在第一步
+        if String::from_utf8_lossy(&out.stdout).contains("GTID_PURGED") {
+            assert!(s.notes.iter().any(|n| n.contains("GTID_PURGED")), "{:?}", s.notes);
+        }
+        mysql_same(&m, "src", "md").await;
+        assert_eq!(one(&m, "SELECT md.f_double(4)").await, "8");
+    }
+
+    // ---- 运行 SQL 文件：出错停下 / 继续、只读、生产确认、GBK、取消 ----
+    std::fs::write(file("bad.sql"), "CREATE TABLE rf (id INT PRIMARY KEY);\nINSERT INTO rf VALUES (1);\n\nINSERT INTO rf\n  VALUES (1);\nINSERT INTO rf VALUES (2);\n").unwrap();
+    let s = run_file(&m, &file("bad.sql"), Some("dst"), false).await;
+    assert_eq!((s.statements, s.failed, s.stopped, s.errors.len()), (2, 1, true, 1), "{s:?}");
+    assert!(s.errors[0].line == 4 && s.errors[0].statement == "INSERT INTO rf VALUES (1)" && s.errors[0].message.contains("Duplicate"), "{:?}", s.errors);
+    assert_eq!(one(&m, "SELECT COUNT(*) FROM dst.rf").await, "1", "出错之前的照样生效，之后的不执行");
+    sql_ok(&m, "DROP TABLE dst.rf").await;
+    let s = run_file(&m, &file("bad.sql"), Some("dst"), true).await;
+    assert_eq!((s.statements, s.failed, s.stopped), (3, 1, false), "{s:?}");
+    assert_eq!(one(&m, "SELECT COUNT(*) FROM dst.rf").await, "2");
+    let (ro, _) = session(&sp, false, true).await;
+    let never = AtomicBool::new(false);
+    let e = ro.run_sql_file(id.clone(), file("bad.sql").to_str().unwrap().into(), RunFileOptions::default(), true, &never, &quiet).await.unwrap_err();
+    assert!(e.to_string().contains("只读"), "{e}");
+    let (prod, _) = session(&sp, true, false).await;
+    let e = prod.run_sql_file(id.clone(), file("bad.sql").to_str().unwrap().into(), RunFileOptions::default(), false, &never, &quiet).await.unwrap_err();
+    assert!(matches!(&e, AppError::NeedsConfirm(t) if t.contains("bad.sql")), "{e}");
+    assert!(prod.table_op(id.clone(), "dst".into(), "rf".into(), TableOp::Truncate, false).await.is_err_and(|e| matches!(e, AppError::NeedsConfirm(_))));
+    let (gbk, _, _) = encoding_rs::GB18030.encode("CREATE TABLE zh (名称 VARCHAR(20));\nINSERT INTO zh VALUES ('中文数据; 带分号');\n");
+    std::fs::write(file("gbk.sql"), &gbk).unwrap();
+    let s = run_clean(&m, &file("gbk.sql"), Some("dst")).await;
+    assert!(s.encoding.contains("GBK"), "{}", s.encoding);
+    assert_eq!(one(&m, "SELECT 名称 FROM dst.zh").await, "中文数据; 带分号");
+    std::fs::write(file("slow.sql"), "SELECT SLEEP(60);\nCREATE TABLE never_made (id INT);\n").unwrap();
+    let flag = Arc::new(AtomicBool::new(false));
+    let f2 = flag.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        f2.store(true, AtomicOrdering::Relaxed);
+    });
+    let started = std::time::Instant::now();
+    let s = m.run_sql_file(id.clone(), file("slow.sql").to_str().unwrap().into(), RunFileOptions { schema: Some("dst".into()), continue_on_error: false }, true, &flag, &quiet).await.unwrap();
+    assert!(s.cancelled && started.elapsed() < Duration::from_secs(20), "{s:?}");
+    assert_eq!(one(&m, "SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA = 'dst' AND TABLE_NAME = 'never_made'").await, "0");
+
+    // ---- 新建 / 删除数据库，删除 / 清空 / 重命名表 ----
+    let o = m.database_options(id.clone()).await.unwrap();
+    assert_eq!(o.kinds, vec!["database"]);
+    assert!(o.charsets.iter().any(|c| c.name == "utf8mb4" && !c.default_collation.is_empty()) && o.collations.iter().any(|c| c.charset == "utf8mb4") && o.default_charset.is_some(), "{o:?}");
+    let def = DatabaseDef { name: "新库 a".into(), kind: None, charset: Some("utf8mb4".into()), collation: Some("utf8mb4_bin".into()) };
+    assert_eq!(m.database_create_preview(id.clone(), def.clone()).await.unwrap(), vec!["CREATE DATABASE `新库 a` CHARACTER SET utf8mb4 COLLATE utf8mb4_bin"]);
+    m.database_create(id.clone(), def.clone()).await.unwrap();
+    assert!(m.schemas(id.clone()).await.unwrap().iter().any(|s| s.name == "新库 a" && !s.is_system));
+    assert_eq!(one(&m, "SELECT DEFAULT_COLLATION_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = '新库 a'").await, "utf8mb4_bin");
+    assert!(m.database_create(id.clone(), def.clone()).await.is_err(), "同名的库建不了第二次");
+    assert!(ro.database_create(id.clone(), DatabaseDef { name: "x".into(), ..Default::default() }).await.unwrap_err().to_string().contains("只读"));
+    sql_ok(&m, "CREATE TABLE `新库 a`.t (id INT PRIMARY KEY, v INT); INSERT INTO `新库 a`.t VALUES (1, 1), (2, 2); CREATE VIEW `新库 a`.v AS SELECT * FROM `新库 a`.t").await;
+    let db = || "新库 a".to_string();
+    assert_eq!(m.table_op_preview(id.clone(), db(), "t".into(), TableOp::Rename { to: "t2".into() }).await.unwrap(), vec!["RENAME TABLE `新库 a`.`t` TO `新库 a`.`t2`"]);
+    m.table_op(id.clone(), db(), "t".into(), TableOp::Rename { to: "t2".into() }, false).await.unwrap();
+    assert!(m.table_op(id.clone(), db(), "t".into(), TableOp::Drop, false).await.unwrap_err().to_string().contains("不存在"));
+    m.table_op(id.clone(), db(), "t2".into(), TableOp::Truncate, false).await.unwrap();
+    assert_eq!(one(&m, "SELECT COUNT(*) FROM `新库 a`.t2").await, "0");
+    assert!(m.table_op(id.clone(), db(), "v".into(), TableOp::Truncate, false).await.is_err());
+    m.table_op(id.clone(), db(), "v".into(), TableOp::Drop, false).await.unwrap();
+    m.table_op(id.clone(), db(), "t2".into(), TableOp::Drop, false).await.unwrap();
+    assert!(m.tables(id.clone(), db()).await.unwrap().is_empty());
+    assert!(ro.table_op(id.clone(), "dst".into(), "rf".into(), TableOp::Drop, true).await.unwrap_err().to_string().contains("只读"));
+    // 删库：名字要原样再输一遍；系统库不让删
+    assert!(m.database_drop(id.clone(), db(), "新库".into()).await.unwrap_err().to_string().contains("不一致"));
+    assert!(m.database_drop(id.clone(), "mysql".into(), "mysql".into()).await.unwrap_err().to_string().contains("系统自带"));
+    assert!(m.schemas(id.clone()).await.unwrap().iter().any(|s| s.name == "新库 a"));
+    assert_eq!(m.database_drop(id.clone(), db(), db()).await.unwrap(), vec!["DROP DATABASE `新库 a`"]);
+    assert!(!m.schemas(id.clone()).await.unwrap().iter().any(|s| s.name == "新库 a"));
+}
+
+const SQLITE_SETUP: &str = r#"PRAGMA foreign_keys=ON;
+CREATE TABLE parent (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL);
+CREATE TABLE child (id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parent(id), amount REAL, n INTEGER, raw BLOB, note TEXT,
+  doubled REAL GENERATED ALWAYS AS (amount * 2) STORED, [odd;col] TEXT, "quo""te" TEXT);
+CREATE TABLE kv (k TEXT PRIMARY KEY, v) WITHOUT ROWID;
+CREATE TABLE audit (msg TEXT);
+CREATE INDEX child_parent ON child (parent_id);
+CREATE VIEW v_child AS SELECT c.id, p.name FROM child c JOIN parent p ON p.id = c.parent_id;
+-- 触发器的正文里有分号，还有 CASE … END
+CREATE TRIGGER trg_parent AFTER INSERT ON parent BEGIN
+  INSERT INTO audit VALUES ('new; ' || NEW.name);
+  UPDATE audit SET msg = CASE WHEN msg IS NULL THEN '' ELSE msg END;
+END;
+CREATE VIRTUAL TABLE docs USING fts5(title, body);
+INSERT INTO parent (name) VALUES ('甲'), ('it''s "乙"; \ back');
+DELETE FROM audit;
+INSERT INTO child (id, parent_id, amount, n, raw, note, [odd;col], "quo""te") VALUES
+ (1, 1, 1.5, 9223372036854775807, X'00FF10', 'line1' || char(10) || 'line2 ''q'' 😀;', 'x', 'y'),
+ (2, 2, NULL, NULL, NULL, NULL, NULL, NULL),
+ (3, 1, 1e100, -9223372036854775808, X'', '', '', ''),
+ (4, 1, 0.1, 0, NULL, 'nul' || char(0) || 'inside', NULL, NULL);
+INSERT INTO kv VALUES ('a', 1), ('b', 'text'), ('c', X'AB'), ('d', 2.5), ('e', NULL);
+INSERT INTO docs (title, body) VALUES ('你好 hello', 'world 世界'), ('second', 'body two');
+"#;
+
+#[tokio::test]
+#[ignore]
+async fn sqlite_dump_and_run_sql_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = |name: &str| dir.path().join(name);
+    let open = |name: &str| spec(ConnectionKind::Sqlite, 0, "", None, Some(file(name).to_str().unwrap()));
+    let (m, id) = session(&open("src.db"), false, false).await;
+    std::fs::write(file("setup.sql"), SQLITE_SETUP).unwrap();
+    let fk_before = one(&m, "PRAGMA foreign_keys").await;
+    run_clean(&m, &file("setup.sql"), None).await;
+    assert_eq!(one(&m, "SELECT COUNT(*) FROM child").await, "4");
+    assert_eq!(one(&m, "PRAGMA foreign_keys").await, fk_before, "文件里改的外键开关要放回去");
+
+    let sum = dump_to(&m, "main", &file("src.sql"), DumpOptions::default()).await;
+    assert_eq!((sum.tables, sum.views, sum.routines), (5, 1, 1), "{sum:?}");
+    assert_eq!(sum.rows, 2 + 4 + 5 + 2, "{sum:?}");
+    assert!(sum.notes.iter().any(|n| n.contains("docs")), "{:?}", sum.notes);
+    let text = std::fs::read_to_string(file("src.sql")).unwrap();
+    assert!(text.contains("CAST(X'6e756c00696e73696465' AS TEXT)") && text.contains("INSERT INTO sqlite_sequence") && !text.contains("docs_data") && !text.contains("\"doubled\") VALUES"), "{text}");
+
+    // 导进一个全新的库文件，逐表比对
+    let (n, _) = session(&open("dst.db"), false, false).await;
+    run_clean(&n, &file("src.sql"), None).await;
+    for q in [
+        "SELECT * FROM parent ORDER BY 1",
+        "SELECT *, typeof(amount), typeof(n), typeof(raw), typeof(note) FROM child ORDER BY 1",
+        "SELECT k, v, typeof(v) FROM kv ORDER BY 1",
+        "SELECT * FROM audit",
+        "SELECT rowid, title, body FROM docs ORDER BY 1",
+        "SELECT * FROM v_child ORDER BY 1",
+        "SELECT * FROM sqlite_sequence ORDER BY 1",
+        "SELECT type, name, tbl_name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' AND name NOT LIKE 'docs_%' ORDER BY type, name",
+        "SELECT hex(note) FROM child WHERE id = 4",
+    ] {
+        assert_eq!(rows_of(&m, q).await, rows_of(&n, q).await, "{q}");
+    }
+    // 触发器、全文索引、自增在新库里都是好的
+    sql_ok(&n, "INSERT INTO parent (name) VALUES ('丙')").await;
+    assert_eq!(rows_of(&n, "SELECT msg FROM audit").await, vec![vec![json!("new; 丙")]]);
+    assert_eq!(one(&n, "SELECT MAX(id) FROM parent").await, "3");
+    assert_eq!(one(&n, "SELECT title FROM docs WHERE docs MATCH 'world'").await, "你好 hello");
+
+    // 只要几张表：索引、触发器跟着表走，别的不带
+    let s = dump_to(&m, "main", &file("some.sql"), DumpOptions { tables: Some(vec!["child".into(), "v_child".into()]), ..Default::default() }).await;
+    let t = std::fs::read_to_string(file("some.sql")).unwrap();
+    assert!((s.tables, s.views, s.rows) == (1, 1, 4) && t.contains("child_parent") && !t.contains("trg_parent") && !t.contains("sqlite_sequence"), "{s:?}\n{t}");
+
+    // 两万条单行 INSERT：没有替它包事务的话每条各落一次盘，要跑几分钟
+    let mut big = String::from("CREATE TABLE bulk (id INTEGER PRIMARY KEY, v TEXT);\n");
+    for i in 0..20_000 {
+        big.push_str(&format!("INSERT INTO bulk VALUES ({i}, 'v{i}');\n"));
+    }
+    big.push_str("BEGIN;\nINSERT INTO bulk VALUES (-1, 'own tx');\nCOMMIT;\nINSERT INTO bulk VALUES (-2, 'after');\n");
+    std::fs::write(file("bulk.sql"), big).unwrap();
+    let started = std::time::Instant::now();
+    let s = run_clean(&n, &file("bulk.sql"), None).await;
+    assert_eq!(s.statements, 20_005);
+    assert!(started.elapsed() < Duration::from_secs(60), "太慢了：{:?}", started.elapsed());
+    assert_eq!(one(&n, "SELECT COUNT(*) FROM bulk").await, "20002");
+    // 出错停下：前面的已经落盘（另开一条连接也看得到）
+    std::fs::write(file("bad.sql"), "INSERT INTO bulk VALUES (-3, 'kept');\nINSERT INTO bulk VALUES (-3, 'dup');\nINSERT INTO bulk VALUES (-4, 'never');\n").unwrap();
+    let s = run_file(&n, &file("bad.sql"), None, false).await;
+    assert_eq!((s.statements, s.failed, s.stopped, s.errors[0].line), (1, 1, true, 2), "{s:?}");
+    let (again, _) = session(&open("dst.db"), false, false).await;
+    assert_eq!(one(&again, "SELECT COUNT(*) FROM bulk WHERE id IN (-3, -4)").await, "1");
+    // 文件自己开了事务、停在半路：撤销掉并说明，连接不会停在一个没提交的事务里
+    std::fs::write(file("tx.sql"), "CREATE TABLE leak (id INTEGER PRIMARY KEY);\nINSERT INTO leak VALUES (1);\nBEGIN;\nINSERT INTO leak VALUES (2);\nINSERT INTO leak VALUES (2);\nCOMMIT;\n").unwrap();
+    let s = run_file(&n, &file("tx.sql"), None, false).await;
+    assert!(s.stopped && s.rolled_back && s.notes.iter().any(|x| x.contains("没有提交")), "{s:?}");
+    assert_eq!(rows_of(&n, "SELECT id FROM leak").await, vec![vec![json!(1)]]);
+    sql_ok(&n, "BEGIN; INSERT INTO leak VALUES (3); COMMIT").await;
+    let (third, _) = session(&open("dst.db"), false, false).await;
+    assert_eq!(one(&third, "SELECT COUNT(*) FROM leak").await, "2", "后面写的数据要真的落盘（没有落在一个没提交的事务里）");
+    // SQLite 没有「新建数据库」；表的改名、清空、删除照常
+    assert!(m.database_options(id.clone()).await.unwrap().kinds.is_empty());
+    assert!(m.database_create(id.clone(), DatabaseDef { name: "x".into(), ..Default::default() }).await.is_err());
+    n.table_op(id.clone(), "main".into(), "bulk".into(), TableOp::Rename { to: "bulk2".into() }, false).await.unwrap();
+    n.table_op(id.clone(), "main".into(), "bulk2".into(), TableOp::Truncate, false).await.unwrap();
+    assert_eq!(one(&n, "SELECT COUNT(*) FROM bulk2").await, "0");
+    n.table_op(id.clone(), "main".into(), "bulk2".into(), TableOp::Drop, false).await.unwrap();
+    n.table_op(id.clone(), "main".into(), "v_child".into(), TableOp::Drop, false).await.unwrap();
+    assert!(!n.tables(id.clone(), "main".into()).await.unwrap().iter().any(|t| t.name == "bulk2" || t.name == "v_child"));
+}
+
+const PG_SETUP: &str = r#"CREATE SCHEMA src;
+SET search_path = src;
+CREATE TYPE mood AS ENUM ('sad', 'ok', 'it''s great');
+CREATE SEQUENCE ticket_seq START WITH 100 INCREMENT BY 5;
+CREATE TABLE parent (id serial PRIMARY KEY, name text NOT NULL UNIQUE, feeling mood DEFAULT 'ok', ticket bigint DEFAULT nextval('ticket_seq'));
+COMMENT ON TABLE parent IS '父表; 带分号';
+COMMENT ON COLUMN parent.name IS '名''称';
+CREATE TABLE child (
+  id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  parent_id int NOT NULL REFERENCES parent (id) ON DELETE CASCADE,
+  amount numeric(12,2),
+  ok boolean,
+  raw bytea,
+  tags text[],
+  doc jsonb,
+  seen timestamptz,
+  day date,
+  span interval,
+  ratio double precision,
+  note text,
+  doubled numeric(14,2) GENERATED ALWAYS AS (amount * 2) STORED,
+  CONSTRAINT amount_floor CHECK (amount IS NULL OR amount > -1000)
+);
+CREATE INDEX child_parent_idx ON child (parent_id) WHERE ok;
+CREATE TABLE by_default (id int GENERATED BY DEFAULT AS IDENTITY (START WITH 10) PRIMARY KEY, v text);
+CREATE TABLE events (id int NOT NULL, at date NOT NULL, what text, PRIMARY KEY (id, at)) PARTITION BY RANGE (at);
+CREATE TABLE events_2024 PARTITION OF events FOR VALUES FROM ('2024-01-01') TO ('2025-01-01');
+CREATE TABLE events_rest PARTITION OF events DEFAULT;
+CREATE TABLE audit (id serial PRIMARY KEY, msg text);
+INSERT INTO parent (name, feeling) VALUES ('甲', 'sad'), ('it''s "乙"; \ back', 'it''s great');
+INSERT INTO child (parent_id, amount, ok, raw, tags, doc, seen, day, span, ratio, note) VALUES
+ (1, 12.50, true, '\x00ff10', ARRAY['a,b', 'c "d"', NULL], '{"k": [1, "二"]}', '2024-02-29 23:59:59.123456+08', '2024-02-29', '1 day 02:03:04', 1.5e100, E'line1\nline2\ttab ''q'' \\ back 😀;'),
+ (2, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 'NaN', NULL),
+ (1, -0.01, false, '', '{}', '[]', 'infinity', '0001-01-01', '-1 mon', '-Infinity', '');
+INSERT INTO by_default (v) VALUES ('a'), ('b');
+INSERT INTO events SELECT g, DATE '2023-12-01' + g, 'e' || g FROM generate_series(1, 2000) g;
+CREATE FUNCTION log_parent() RETURNS trigger LANGUAGE plpgsql AS $fn$
+BEGIN
+  INSERT INTO src.audit (msg) VALUES ('new parent; ' || NEW.name);
+  RETURN NEW;
+END;
+$fn$;
+CREATE TRIGGER trg_parent AFTER INSERT ON parent FOR EACH ROW EXECUTE FUNCTION log_parent();
+CREATE FUNCTION twice(x int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT x * 2';
+CREATE VIEW v_parent AS SELECT p.id, p.name, count(c.id) AS kids FROM parent p LEFT JOIN child c ON c.parent_id = p.id GROUP BY p.id, p.name;
+CREATE MATERIALIZED VIEW mv_totals AS SELECT parent_id, sum(amount) AS total FROM child GROUP BY parent_id;
+CREATE UNIQUE INDEX mv_totals_idx ON mv_totals (parent_id);
+SELECT nextval('ticket_seq');
+"#;
+
+const PG_CHECKS: [&str; 9] = [
+    "SELECT * FROM src.parent ORDER BY 1",
+    "SELECT * FROM src.child ORDER BY 1",
+    "SELECT * FROM src.by_default ORDER BY 1",
+    "SELECT * FROM src.events ORDER BY 1",
+    "SELECT tableoid::regclass::text, count(*) FROM src.events GROUP BY 1 ORDER BY 1",
+    "SELECT * FROM src.audit ORDER BY 1",
+    "SELECT * FROM src.v_parent ORDER BY 1",
+    "SELECT * FROM src.mv_totals ORDER BY 1",
+    "SELECT c.relname, a.attname, col_description(c.oid, a.attnum), obj_description(c.oid, 'pg_class') FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace JOIN pg_attribute a ON a.attrelid = c.oid \
+     WHERE n.nspname = 'src' AND c.relkind IN ('r','p') AND a.attnum > 0 ORDER BY 1, a.attnum",
+];
+
+async fn pg_snapshot(m: &DbManager) -> Vec<Vec<Vec<serde_json::Value>>> {
+    let mut out = Vec::new();
+    for q in PG_CHECKS {
+        out.push(rows_of(m, q).await);
+    }
+    out
+}
+
+#[tokio::test]
+#[ignore]
+async fn postgres_dump_and_run_sql_file() {
+    let srv = postgres();
+    let sp = spec(ConnectionKind::Postgres, srv.port, "postgres", None, Some("postgres"));
+    let (m, id) = session(&sp, false, false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let file = |name: &str| dir.path().join(name);
+    std::fs::write(file("setup.sql"), PG_SETUP).unwrap();
+    run_clean(&m, &file("setup.sql"), None).await;
+    // 文件里改过 search_path；跑完之后界面上按模式查表照样对（驱动会重新设）
+    assert_eq!(m.table_rows(id.clone(), "src".into(), "by_default".into(), None, vec![], 10, 0, true).await.unwrap().total, Some(2));
+    let before = pg_snapshot(&m).await;
+    assert_eq!(before[3].len(), 2000);
+
+    let sum = dump_to(&m, "src", &file("src.sql"), DumpOptions::default()).await;
+    assert!(sum.notes.is_empty(), "{:?}", sum.notes);
+    assert_eq!((sum.tables, sum.views), (7, 2), "{sum:?}");
+    assert_eq!(sum.rows, 2 + 3 + 2 + 2000, "{sum:?}");
+    let text = std::fs::read_to_string(file("src.sql")).unwrap();
+    for must in [
+        "CREATE TYPE \"src\".\"mood\" AS ENUM ('sad', 'ok', 'it''s great');",
+        "PARTITION OF src.events FOR VALUES FROM ('2024-01-01') TO ('2025-01-01');",
+        "PARTITION BY RANGE (at);",
+        "OVERRIDING SYSTEM VALUE VALUES",
+        "GENERATED ALWAYS AS IDENTITY (SEQUENCE NAME src.child_id_seq",
+        "SELECT pg_catalog.setval('\"src\".\"ticket_seq\"', 110, true);",
+        "ALTER SEQUENCE \"src\".\"parent_id_seq\" OWNED BY src.parent.id;",
+        "REFRESH MATERIALIZED VIEW \"src\".\"mv_totals\";",
+        "DROP TABLE IF EXISTS \"src\".\"child\" CASCADE;",
+    ] {
+        assert!(text.contains(must), "文件里没有：{must}\n{}", &text[..text.len().min(3000)]);
+    }
+    assert!(!text.contains("\"doubled\") VALUES") && !text.contains("\"doubled\") OVERRIDING"), "生成列不该出现在 INSERT 里");
+    // 转储期间改过的会话设置都放回去了
+    assert_eq!(m.table_rows(id.clone(), "src".into(), "parent".into(), None, vec![], 10, 0, true).await.unwrap().total, Some(2));
+    assert_eq!(one(&m, "SHOW extra_float_digits").await, "1");
+
+    // 删掉整个模式，用文件导回去，和原来逐项比对
+    sql_ok(&m, "DROP SCHEMA src CASCADE").await;
+    run_clean(&m, &file("src.sql"), None).await;
+    assert_eq!(pg_snapshot(&m).await, before);
+    // 没删就再导一遍（文件开头会先删同名的对象）：结果一样
+    run_clean(&m, &file("src.sql"), None).await;
+    assert_eq!(pg_snapshot(&m).await, before);
+    // 序列、自增列接着原来的数；触发器、外键、检查约束、函数、部分索引都在
+    assert_eq!(rows_of(&m, "INSERT INTO src.parent (name) VALUES ('丙') RETURNING id, ticket").await, vec![vec![json!(3), json!(115)]]);
+    assert_eq!(rows_of(&m, "SELECT msg FROM src.audit").await, vec![vec![json!("new parent; 丙")]]);
+    assert_eq!(rows_of(&m, "INSERT INTO src.child (parent_id, amount) VALUES (3, 1) RETURNING id, doubled").await, vec![vec![json!(4), json!("2.00")]]);
+    assert_eq!(rows_of(&m, "INSERT INTO src.by_default (v) VALUES ('c') RETURNING id").await, vec![vec![json!(12)]]);
+    assert!(sql_err(&m, "INSERT INTO src.child (parent_id) VALUES (999)").await.contains("child_parent_id_fkey"));
+    assert!(sql_err(&m, "INSERT INTO src.child (parent_id, amount) VALUES (1, -5000)").await.contains("amount_floor"));
+    assert_eq!(one(&m, "SELECT src.twice(21)").await, "42");
+    assert!(one(&m, "SELECT indexdef FROM pg_indexes WHERE schemaname = 'src' AND indexname = 'child_parent_idx'").await.contains("WHERE ok"));
+    assert_eq!(one(&m, "SELECT count(*) FROM pg_indexes WHERE schemaname = 'src' AND indexname = 'mv_totals_idx'").await, "1");
+
+    // 只要一张表：它的序列、约束、索引跟着，别的表和函数不带
+    let s = dump_to(&m, "src", &file("one.sql"), DumpOptions { tables: Some(vec!["parent".into()]), ..Default::default() }).await;
+    let t = std::fs::read_to_string(file("one.sql")).unwrap();
+    assert!(s.tables == 1 && s.rows == 3 && t.contains("CREATE SEQUENCE \"src\".\"parent_id_seq\"") && !t.contains("ticket_seq\" AS") && !t.contains("\"child\"") && !t.contains("CREATE TYPE") && !t.contains("FUNCTION src.twice"), "{s:?}\n{t}");
+
+    // ---- 官方 pg_dump 默认格式的文件（数据是 COPY … FROM stdin）也导得进来 ----
+    // 物化视图是导回来那一刻算的，之后又插过数据：先刷新，快照才是 pg_dump 导回来之后该有的样子
+    sql_ok(&m, "REFRESH MATERIALIZED VIEW src.mv_totals").await;
+    let snapshot = pg_snapshot(&m).await;
+    let bindir = std::path::Path::new(&which("pg_ctl").unwrap_or_else(|| "/opt/homebrew/opt/postgresql@17/bin/pg_ctl".into())).parent().unwrap().to_path_buf();
+    if bindir.join("pg_dump").exists() {
+        let out = Command::new(bindir.join("pg_dump")).args(["-h", "127.0.0.1", "-U", "postgres", "-n", "src", "-p"]).arg(srv.port.to_string()).arg("postgres").output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let dumped = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(dumped.contains("FROM stdin;"), "pg_dump 的默认格式应该是 COPY");
+        std::fs::write(file("pgd.sql"), &out.stdout).unwrap();
+        sql_ok(&m, "DROP SCHEMA src CASCADE").await;
+        let s = run_clean(&m, &file("pgd.sql"), None).await;
+        if dumped.contains("\\restrict") {
+            assert!(s.notes.iter().any(|n| n.contains("psql")), "{:?}", s.notes);
+        }
+        for ((q, got), want) in PG_CHECKS.iter().zip(pg_snapshot(&m).await).zip(&snapshot) {
+            assert!(&got == want, "pg_dump 的文件导回来之后和原来不一样：{q}\n现在 {} 行，原来 {} 行", got.len(), want.len());
+        }
+        // COPY 的数据不合格式：这一段不算数，后面的语句照样对得上位置
+        std::fs::write(file("badcopy.sql"), "CREATE TABLE src.cp (id int PRIMARY KEY, v text);\nCOPY src.cp (id, v) FROM stdin;\n1\ta\nnot-a-number\tb\n\\.\nINSERT INTO src.cp VALUES (9, 'after; copy');\n").unwrap();
+        let s = run_file(&m, &file("badcopy.sql"), None, true).await;
+        assert_eq!((s.statements, s.failed), (2, 1), "{s:?}");
+        assert_eq!(rows_of(&m, "SELECT * FROM src.cp").await, vec![vec![json!(9), json!("after; copy")]]);
+    }
+
+    // ---- 文件停在事务中间、清空了 search_path、改了超时：都不留在用户正在用的会话里 ----
+    sql_ok(&m, "CREATE TABLE public.leak (id int PRIMARY KEY)").await;
+    std::fs::write(
+        file("leak.sql"),
+        "SELECT pg_catalog.set_config('search_path', '', false);\nSET statement_timeout = '45s';\nINSERT INTO public.leak VALUES (1);\nBEGIN;\nINSERT INTO public.leak VALUES (2);\nINSERT INTO public.leak VALUES (2);\nCOMMIT;\n",
+    )
+    .unwrap();
+    let s = run_file(&m, &file("leak.sql"), None, false).await;
+    assert!(s.stopped && s.rolled_back && s.notes.iter().any(|n| n.contains("没有提交")), "{s:?}");
+    assert_eq!(rows_of(&m, "SELECT id FROM public.leak ORDER BY id").await, vec![vec![json!(1)]], "事务外面的生效，事务里的撤销");
+    assert_eq!(one(&m, "SHOW statement_timeout").await, "0");
+    assert_eq!(one(&m, "SELECT count(*) FROM leak").await, "1", "用户会话的 search_path 不该被文件清空");
+    // 事务好好的、只是文件里少了 COMMIT：也撤销并说明；提交了的没有这句话
+    std::fs::write(file("nocommit.sql"), "BEGIN;\nINSERT INTO public.leak VALUES (3);\n").unwrap();
+    let s = run_file(&m, &file("nocommit.sql"), None, false).await;
+    assert!(!s.stopped && s.failed == 0 && s.rolled_back, "{s:?}");
+    std::fs::write(file("committed.sql"), "BEGIN;\nINSERT INTO public.leak VALUES (4);\nCOMMIT;\n").unwrap();
+    let s = run_clean(&m, &file("committed.sql"), None).await;
+    assert!(!s.rolled_back && s.notes.is_empty(), "{s:?}");
+    assert_eq!(rows_of(&m, "SELECT id FROM public.leak ORDER BY id").await, vec![vec![json!(1)], vec![json!(4)]]);
+    // 运行文件用的连接都关掉了
+    assert_eq!(one(&m, "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid() AND backend_type = 'client backend'").await, "0", "运行文件用的专用连接没有关");
+
+    // ---- 新建 / 删除模式；表的改名、清空、删除 ----
+    let o = m.database_options(id.clone()).await.unwrap();
+    assert_eq!(o.kinds, vec!["schema", "database"]);
+    m.database_create(id.clone(), DatabaseDef { name: "新 模式".into(), ..Default::default() }).await.unwrap();
+    assert!(m.schemas(id.clone()).await.unwrap().iter().any(|s| s.name == "新 模式"));
+    sql_ok(&m, "CREATE TABLE \"新 模式\".t (id int PRIMARY KEY); INSERT INTO \"新 模式\".t VALUES (1); CREATE MATERIALIZED VIEW \"新 模式\".mv AS SELECT * FROM \"新 模式\".t").await;
+    let ns = || "新 模式".to_string();
+    m.table_op(id.clone(), ns(), "t".into(), TableOp::Rename { to: "t2".into() }, false).await.unwrap();
+    m.table_op(id.clone(), ns(), "t2".into(), TableOp::Truncate, false).await.unwrap();
+    assert_eq!(one(&m, "SELECT count(*) FROM \"新 模式\".t2").await, "0");
+    assert_eq!(m.table_op_preview(id.clone(), ns(), "mv".into(), TableOp::Drop).await.unwrap(), vec!["DROP MATERIALIZED VIEW \"新 模式\".\"mv\""]);
+    m.table_op(id.clone(), ns(), "mv".into(), TableOp::Drop, false).await.unwrap();
+    assert!(m.database_drop(id.clone(), ns(), "新".into()).await.is_err());
+    assert!(m.database_drop(id.clone(), "public".into(), "public".into()).await.unwrap_err().to_string().contains("系统自带"));
+    assert_eq!(m.database_drop(id.clone(), ns(), ns()).await.unwrap(), vec!["DROP SCHEMA \"新 模式\" CASCADE"]);
+    assert!(!m.schemas(id.clone()).await.unwrap().iter().any(|s| s.name == "新 模式"));
+    // 也能新建数据库（建好之后要另建一个连接去用它）
+    m.database_create(id.clone(), DatabaseDef { name: "otherdb".into(), kind: Some("database".into()), ..Default::default() }).await.unwrap();
+    assert_eq!(one(&m, "SELECT count(*) FROM pg_database WHERE datname = 'otherdb'").await, "1");
+}
+
+/// 运行 SQL 文件用的是另开的一条连接：文件怎么折腾会话（改时区、关外键检查、锁表、事务开着不提交），
+/// 都不留在用户正在用的这条连接上。另外拿别的工具的文件来回试：Navicat 导出的导得进来，我们导出的 mysql 命令行导得进去
+#[tokio::test]
+#[ignore]
+async fn mysql_sql_files_leave_the_session_alone_and_work_with_other_tools() {
+    let srv = mysqld();
+    let sp = spec(ConnectionKind::Mysql, srv.port, "root", None, None);
+    let (m, id) = session(&sp, false, false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let file = |name: &str| dir.path().join(name);
+    std::fs::write(file("setup.sql"), MYSQL_SETUP).unwrap();
+    run_clean(&m, &file("setup.sql"), None).await;
+    let mode_before = one(&m, "SELECT @@sql_mode").await;
+    sql_ok(&m, "CREATE DATABASE dst").await;
+    dump_to(&m, "src", &file("src.sql"), DumpOptions::default()).await;
+
+    // ---- 文件跑到一半停下：它改过的会话设置、锁着的表、没提交的事务，都不能留在用户正在用的这条连接上 ----
+    sql_ok(&m, "CREATE TABLE dst.leak (id INT PRIMARY KEY); CREATE TABLE dst.other (id INT)").await;
+    let tz = one(&m, "SELECT @@session.time_zone").await;
+    let db_before = one(&m, "SELECT IFNULL(DATABASE(), '')").await;
+    std::fs::write(
+        file("leak.sql"),
+        "SET time_zone = '+00:00';\nSET FOREIGN_KEY_CHECKS = 0;\nSET UNIQUE_CHECKS = 0;\nSET sql_mode = '';\nINSERT INTO leak VALUES (1);\nBEGIN;\nINSERT INTO leak VALUES (2);\nINSERT INTO leak VALUES (2);\nCOMMIT;\n",
+    )
+    .unwrap();
+    let s = run_file(&m, &file("leak.sql"), Some("dst"), false).await;
+    assert!(s.stopped && s.rolled_back && s.notes.iter().any(|n| n.contains("没有提交")), "{s:?}");
+    // 事务外面的那条生效了；事务里的那条跟着事务一起撤销
+    assert_eq!(rows_of(&m, "SELECT id FROM dst.leak ORDER BY id").await, vec![vec![json!(1)]]);
+    // 用户的会话原封不动
+    assert_eq!(one(&m, "SELECT @@session.time_zone").await, tz);
+    assert_eq!(one(&m, "SELECT CONCAT(@@foreign_key_checks, @@unique_checks, @@autocommit)").await, "111");
+    assert_eq!(one(&m, "SELECT @@sql_mode").await, mode_before);
+    assert_eq!(one(&m, "SELECT IFNULL(DATABASE(), '')").await, db_before, "文件是在 dst 里跑的，用户的会话不该被切到 dst");
+    assert_ne!(db_before, "dst");
+    // 锁着表的时候停下：用户的会话照样能查别的表、能写这张表（锁跟着那条专用连接一起没了）
+    std::fs::write(file("lock.sql"), "LOCK TABLES leak WRITE;\nINSERT INTO leak VALUES (1);\nUNLOCK TABLES;\n").unwrap();
+    let s = run_file(&m, &file("lock.sql"), Some("dst"), false).await;
+    assert!(s.stopped && !s.rolled_back, "{s:?}");
+    assert_eq!(one(&m, "SELECT COUNT(*) FROM dst.other").await, "0");
+    tokio::time::timeout(Duration::from_secs(20), sql_ok(&m, "INSERT INTO dst.leak VALUES (5)")).await.expect("表还被锁着：运行文件用的那条连接没有关掉");
+    // 关掉了自动提交、最后又没有 COMMIT：同样撤销并说明
+    std::fs::write(file("noac.sql"), "SET autocommit = 0;\nINSERT INTO leak VALUES (7);\n").unwrap();
+    let s = run_file(&m, &file("noac.sql"), Some("dst"), false).await;
+    assert!(!s.stopped && s.failed == 0 && s.statements == 2 && s.rolled_back, "{s:?}");
+    assert_eq!(one(&m, "SELECT COUNT(*) FROM dst.leak WHERE id = 7").await, "0");
+    // 正常提交了的文件没有这句话；文件里的 USE 只管文件自己
+    std::fs::write(file("usedb.sql"), "USE src;\nBEGIN;\nINSERT INTO dst.leak VALUES (8);\nCOMMIT;\nSELECT COUNT(*) FROM pairs;\n").unwrap();
+    let s = run_clean(&m, &file("usedb.sql"), Some("dst")).await;
+    assert!(!s.rolled_back && s.notes.is_empty(), "{s:?}");
+    assert_eq!(one(&m, "SELECT COUNT(*) FROM dst.leak WHERE id = 8").await, "1");
+    // 目标库不存在：一条都不执行，说清原因
+    let never = AtomicBool::new(false);
+    let e = m.run_sql_file(id.clone(), file("usedb.sql").to_str().unwrap().into(), RunFileOptions { schema: Some("no_such_db".into()), continue_on_error: true }, true, &never, &quiet).await.unwrap_err();
+    assert!(e.to_string().contains("no_such_db") && e.to_string().contains("没有运行"), "{e}");
+    assert_eq!(one(&m, "SELECT COUNT(*) FROM dst.leak WHERE id = 8").await, "1");
+    // 运行文件用的连接都关掉了：服务器上只剩下测试自己的这几条
+    assert_eq!(one(&m, "SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE COMMAND = 'Sleep' AND DB = 'dst'").await, "0", "运行文件用的专用连接没有关");
+
+    // ---- Navicat「转储 SQL 文件」导出的文件（小写的 delimiter、每张表的数据包在 BEGIN / COMMIT 里、反斜杠转义的引号）----
+    std::fs::write(file("navicat.sql"), NAVICAT_DUMP).unwrap();
+    sql_ok(&m, "CREATE DATABASE nv").await;
+    let s = run_clean(&m, &file("navicat.sql"), Some("nv")).await;
+    assert!(!s.rolled_back && s.notes.is_empty() && s.statements >= 20, "{s:?}");
+    assert_eq!(one(&m, "SELECT note FROM nv.nv_orders WHERE id = 1").await, "it's; ok");
+    assert_eq!(one(&m, "SELECT name FROM nv.nv_users WHERE id = 2").await, "O'Brien\\path -- 不是注释 /* 也不是 */");
+    assert_eq!(one(&m, "SELECT nv.nv_total(2)").await, "100.00");
+    sql_ok(&m, "CALL nv.nv_add(1, -5)").await;
+    assert_eq!(one(&m, "SELECT CONCAT(COUNT(*), '/', MIN(amount)) FROM nv.nv_v").await, "3/0.00", "视图、存储过程、触发器都要能用");
+    assert_eq!(one(&m, "SELECT COLUMN_COMMENT FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = 'nv' AND TABLE_NAME = 'nv_orders' AND COLUMN_NAME = 'note'").await, "备注；带分号");
+
+    // ---- 我们转储出来的文件，官方的 mysql 命令行也导得进去（不是只有 Qimen 自己认）----
+    if let Some(bin) = which("mysql") {
+        sql_ok(&m, "CREATE DATABASE cli").await;
+        let out = Command::new(bin)
+            .args(["--no-defaults", "-h127.0.0.1", "-uroot", "--protocol=tcp", "--default-character-set=utf8mb4"])
+            .arg(format!("-P{}", srv.port))
+            .arg("cli")
+            .stdin(std::fs::File::open(file("src.sql")).unwrap())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "mysql 命令行导入我们转储的文件失败：{}", String::from_utf8_lossy(&out.stderr));
+        mysql_same(&m, "src", "cli").await;
+        assert_eq!(one(&m, "SELECT cli.f_double(5)").await, "10");
+    }
+}
+
+/// 照 Navicat「转储 SQL 文件 → 结构和数据」的样子写的文件
+const NAVICAT_DUMP: &str = r#"/*
+ Navicat Premium Data Transfer
+
+ Source Server         : local
+ Source Server Type    : MySQL
+ Source Server Version : 80036
+ Source Host           : localhost:3306
+ Source Schema         : shop
+
+ Target Server Type    : MySQL
+ Target Server Version : 80036
+ File Encoding         : 65001
+
+ Date: 12/12/2026 10:00:00
+*/
+
+SET NAMES utf8mb4;
+SET FOREIGN_KEY_CHECKS = 0;
+
+-- ----------------------------
+-- Table structure for nv_orders
+-- ----------------------------
+DROP TABLE IF EXISTS `nv_orders`;
+CREATE TABLE `nv_orders`  (
+  `id` bigint NOT NULL AUTO_INCREMENT,
+  `user_id` int NOT NULL,
+  `amount` decimal(10, 2) NOT NULL DEFAULT 0.00,
+  `note` varchar(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci NULL DEFAULT NULL COMMENT '备注；带分号',
+  `created_at` datetime NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (`id`) USING BTREE,
+  INDEX `idx_user`(`user_id` ASC) USING BTREE,
+  CONSTRAINT `fk_nv_user` FOREIGN KEY (`user_id`) REFERENCES `nv_users` (`id`) ON DELETE CASCADE ON UPDATE RESTRICT
+) ENGINE = InnoDB AUTO_INCREMENT = 3 CHARACTER SET = utf8mb4 COLLATE = utf8mb4_0900_ai_ci COMMENT = '订单' ROW_FORMAT = Dynamic;
+
+-- ----------------------------
+-- Records of nv_orders
+-- ----------------------------
+BEGIN;
+INSERT INTO `nv_orders` VALUES (1, 1, 9.50, 'it\'s; ok', '2024-01-01 10:00:00');
+INSERT INTO `nv_orders` VALUES (2, 2, 100.00, NULL, '2024-01-02 10:00:00');
+COMMIT;
+
+-- ----------------------------
+-- Table structure for nv_users
+-- ----------------------------
+DROP TABLE IF EXISTS `nv_users`;
+CREATE TABLE `nv_users`  (
+  `id` int NOT NULL AUTO_INCREMENT,
+  `name` varchar(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci NOT NULL,
+  PRIMARY KEY (`id`) USING BTREE
+) ENGINE = InnoDB AUTO_INCREMENT = 3 CHARACTER SET = utf8mb4 COLLATE = utf8mb4_0900_ai_ci ROW_FORMAT = Dynamic;
+
+-- ----------------------------
+-- Records of nv_users
+-- ----------------------------
+BEGIN;
+INSERT INTO `nv_users` VALUES (1, '张三');
+INSERT INTO `nv_users` VALUES (2, 'O\'Brien\\path -- 不是注释 /* 也不是 */');
+COMMIT;
+
+-- ----------------------------
+-- View structure for nv_v
+-- ----------------------------
+DROP VIEW IF EXISTS `nv_v`;
+CREATE ALGORITHM = UNDEFINED SQL SECURITY DEFINER VIEW `nv_v` AS select `o`.`id` AS `id`,`u`.`name` AS `name`,`o`.`amount` AS `amount` from (`nv_orders` `o` join `nv_users` `u` on((`u`.`id` = `o`.`user_id`)));
+
+-- ----------------------------
+-- Procedure structure for nv_add
+-- ----------------------------
+DROP PROCEDURE IF EXISTS `nv_add`;
+delimiter ;;
+CREATE PROCEDURE `nv_add`(IN uid INT, IN amt DECIMAL(10,2))
+BEGIN
+  -- 过程里的注释; 带分号
+  INSERT INTO nv_orders (user_id, amount) VALUES (uid, amt);
+END
+;;
+delimiter ;
+
+-- ----------------------------
+-- Function structure for nv_total
+-- ----------------------------
+DROP FUNCTION IF EXISTS `nv_total`;
+delimiter ;;
+CREATE FUNCTION `nv_total`(uid INT)
+ RETURNS decimal(12,2)
+  READS SQL DATA 
+BEGIN
+  DECLARE t DECIMAL(12,2);
+  SELECT IFNULL(SUM(amount), 0) INTO t FROM nv_orders WHERE user_id = uid;
+  RETURN t;
+END
+;;
+delimiter ;
+
+-- ----------------------------
+-- Triggers structure for table nv_orders
+-- ----------------------------
+DROP TRIGGER IF EXISTS `nv_orders_bi`;
+delimiter ;;
+CREATE TRIGGER `nv_orders_bi` BEFORE INSERT ON `nv_orders` FOR EACH ROW BEGIN
+  IF NEW.amount < 0 THEN
+    SET NEW.amount = 0;
+  END IF;
+END
+;;
+delimiter ;
+
+SET FOREIGN_KEY_CHECKS = 1;
+"#;
+
+const CH_SETUP: &str = r#"CREATE DATABASE src;
+CREATE TABLE src.events (id UInt64, name String, tags Array(String), attrs Map(String, UInt32), pair Tuple(Int32, String), opt Nullable(Float64),
+  at DateTime64(3, 'UTC'), day Date, amount Decimal(18, 4), lc LowCardinality(String), kind Enum8('a' = 1, 'b\'q' = 2), uid UUID, fx FixedString(4),
+  big UInt64 MATERIALIZED id * 2, shout String ALIAS concat(name, '!')) ENGINE = MergeTree ORDER BY id;
+CREATE TABLE src.totals (kind String, n UInt64) ENGINE = SummingMergeTree ORDER BY kind;
+CREATE MATERIALIZED VIEW src.mv_to TO src.totals AS SELECT toString(kind) AS kind, count() AS n FROM src.events GROUP BY kind;
+CREATE MATERIALIZED VIEW src.mv_inner ENGINE = AggregatingMergeTree ORDER BY day AS SELECT day, countState() AS c FROM src.events GROUP BY day;
+CREATE VIEW src.v_names AS SELECT id, name FROM src.events WHERE id < 10;
+CREATE TABLE src.mem (k String, v Int32) ENGINE = Memory;
+CREATE TABLE src.sink (x UInt8) ENGINE = Null;
+INSERT INTO src.events (id, name, tags, attrs, pair, opt, at, day, amount, lc, kind, uid, fx) VALUES
+ (1, 'it\'s "x"; \\ back\nline 中文 😀', ['a,b', 'c\'d', ''], {'k1': 1, 'k;2': 2}, (-5, 't(1)'), NULL, '2024-02-29 23:59:59.123', '2024-02-29', -12.3456, 'lc', 'b\'q', '123e4567-e89b-12d3-a456-426614174000', 'ab\0\xff'),
+ (2, '', [], {}, (0, ''), 1.5e100, '1970-01-01 00:00:00.000', '1970-01-01', 0, '', 'a', '00000000-0000-0000-0000-000000000000', 'zzzz');
+INSERT INTO src.events (id, name, tags, attrs, pair, opt, at, day, amount, lc, kind, uid, fx) SELECT number + 10, concat('n', toString(number)), [toString(number)], map('n', toUInt32(number)), (toInt32(number), 'p'), number / 3, toDateTime64('2024-01-01 00:00:00', 3, 'UTC') + number, toDate('2024-01-01') + number % 30, number / 7, 'x', 'a', generateUUIDv4(), 'abcd' FROM numbers(25000);
+INSERT INTO src.mem VALUES ('a', 1), ('b', -2);
+"#;
+
+const CH_CHECKS: [&str; 6] = [
+    "SELECT count(), sum(cityHash64(id, name, tags, attrs, pair, opt, at, day, amount, lc, kind, uid, fx, big, shout)) FROM src.events",
+    "SELECT id, name, tags, attrs, pair, opt, at, day, amount, lc, kind, uid, hex(fx), big, shout FROM src.events WHERE id < 12 ORDER BY id",
+    "SELECT kind, sum(n) FROM src.totals GROUP BY kind ORDER BY kind",
+    "SELECT day, countMerge(c) FROM src.mv_inner GROUP BY day ORDER BY day",
+    "SELECT * FROM src.mem ORDER BY k",
+    "SELECT * FROM src.v_names ORDER BY id",
+];
+
+#[tokio::test]
+#[ignore]
+async fn clickhouse_dump_and_run_sql_file() {
+    let srv = clickhouse();
+    let sp = spec(ConnectionKind::ClickHouse, srv.port, "default", None, None);
+    let (m, id) = session(&sp, false, false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let file = |name: &str| dir.path().join(name);
+    std::fs::write(file("setup.sql"), CH_SETUP).unwrap();
+    run_clean(&m, &file("setup.sql"), None).await;
+    let mut before = Vec::new();
+    for q in CH_CHECKS {
+        before.push(rows_of(&m, q).await);
+    }
+    assert_eq!(before[0][0][0], json!("25002"));
+
+    let sum = dump_to(&m, "src", &file("src.sql"), DumpOptions::default()).await;
+    assert_eq!((sum.tables, sum.views), (4, 3), "{sum:?}");
+    assert!(sum.notes.len() == 1 && sum.notes[0].contains("Null") && sum.notes[0].contains("sink"), "{:?}", sum.notes);
+    let text = std::fs::read_to_string(file("src.sql")).unwrap();
+    assert!(std::str::from_utf8(text.as_bytes()).is_ok());
+    assert!(text.contains("'ab\\0\\xFF'"), "不是合法 UTF-8 的字节要写成 \\xHH");
+    assert!(!text.contains(".inner") && !text.contains("`big`,") && !text.contains("`shout`)"), "内部表、算出来的列不该导出");
+    assert_eq!(text.matches("INSERT INTO `src`.`events` (").count(), 3, "25002 行应该拼成 3 条 INSERT");
+    // 视图排在表后面，物化视图排在最后
+    let pos = |s: &str| text.find(s).unwrap_or_else(|| panic!("文件里没有 {s}"));
+    assert!(pos("CREATE TABLE src.totals") < pos("CREATE VIEW src.v_names") && pos("CREATE VIEW src.v_names") < pos("CREATE MATERIALIZED VIEW src.mv_to"));
+
+    sql_ok(&m, "DROP DATABASE src SYNC").await;
+    run_clean(&m, &file("src.sql"), None).await;
+    for (q, want) in CH_CHECKS.iter().zip(&before) {
+        assert_eq!(&rows_of(&m, q).await, want, "{q}");
+    }
+    // 物化视图导回来之后还在工作
+    sql_ok(&m, "INSERT INTO src.events (id, name, kind, day) VALUES (99999, 'new', 'b\\'q', '2030-01-01')").await;
+    assert_eq!(one(&m, "SELECT sum(n) FROM src.totals WHERE kind = 'b\\'q'").await, "2");
+    assert_eq!(one(&m, "SELECT countMerge(c) FROM src.mv_inner WHERE day = '2030-01-01'").await, "1");
+
+    // 取消：不留文件
+    let cancel = AtomicBool::new(false);
+    let stop_after = |p: JobProgress| {
+        if p.rows >= 1000 {
+            cancel.store(true, AtomicOrdering::Relaxed);
+        }
+    };
+    let e = m.dump(id.clone(), "src".into(), file("c.sql").to_str().unwrap().into(), DumpOptions::default(), &cancel, &stop_after).await.unwrap_err();
+    assert!(matches!(e, AppError::Cancelled), "{e}");
+    assert!(!file("c.sql").exists() && !file("c.sql.qimen-part").exists());
+    assert_eq!(one(&m, "SELECT count() FROM src.events").await, "25003");
+
+    // 文件里的 USE：后面的语句落在那个库里
+    std::fs::write(file("use.sql"), "CREATE DATABASE other;\nUSE other;\nCREATE TABLE t (a UInt8) ENGINE = Memory;\nINSERT INTO t VALUES (1), (2);\n").unwrap();
+    run_clean(&m, &file("use.sql"), None).await;
+    assert_eq!(one(&m, "SELECT count() FROM other.t").await, "2");
+
+    // 新建 / 删除数据库，表的改名、清空、删除
+    assert_eq!(m.database_options(id.clone()).await.unwrap().kinds, vec!["database"]);
+    m.database_create(id.clone(), DatabaseDef { name: "newdb".into(), ..Default::default() }).await.unwrap();
+    assert!(m.schemas(id.clone()).await.unwrap().iter().any(|s| s.name == "newdb"));
+    m.table_op(id.clone(), "other".into(), "t".into(), TableOp::Rename { to: "t2".into() }, false).await.unwrap();
+    m.table_op(id.clone(), "other".into(), "t2".into(), TableOp::Truncate, false).await.unwrap();
+    assert_eq!(one(&m, "SELECT count() FROM other.t2").await, "0");
+    m.table_op(id.clone(), "other".into(), "t2".into(), TableOp::Drop, false).await.unwrap();
+    m.table_op(id.clone(), "src".into(), "v_names".into(), TableOp::Drop, false).await.unwrap();
+    assert!(m.database_drop(id.clone(), "system".into(), "system".into()).await.is_err());
+    m.database_drop(id.clone(), "newdb".into(), "newdb".into()).await.unwrap();
+    assert!(!m.schemas(id.clone()).await.unwrap().iter().any(|s| s.name == "newdb"));
+}
+
+async fn query_in_db(m: &DbManager, db: Option<&str>, sql: &str) -> Vec<super::ResultSet> {
+    m.query_in("c".into(), sql.into(), db.map(str::to_string), None, false).await.unwrap()
+}
+
+fn last_cell(sets: &[super::ResultSet]) -> String {
+    let s = sets.last().unwrap();
+    assert!(s.error.is_none(), "{:?}", s.error);
+    cell_str(&s.rows[0][0])
+}
+
+/// 每个查询页自己选的库：语句就在那个库里执行，几个查询页互不串；批里的 USE 只管这一批。
+/// 服务器断开之后的报错带着「连接断了」的记号（界面上据此给「重新连接」）
+#[tokio::test]
+#[ignore]
+async fn query_tabs_run_in_their_own_database() {
+    // ---- MySQL：连接没有默认库 ----
+    let srv = mysqld();
+    let (m, _) = session(&spec(ConnectionKind::Mysql, srv.port, "root", None, None), false, false).await;
+    sql_ok(&m, "CREATE DATABASE qa; CREATE DATABASE qb; CREATE TABLE qa.t (v VARCHAR(8)); CREATE TABLE qb.t (v VARCHAR(8)); INSERT INTO qa.t VALUES ('in-a'); INSERT INTO qb.t VALUES ('in-b')").await;
+    // 没选库：和以前一样，不带库名的表查不了
+    let r = query_in_db(&m, None, "SELECT v FROM t").await;
+    assert!(r[0].error.as_deref().is_some_and(|e| e.contains("1046")) && !r[0].lost, "{r:?}");
+    assert_eq!(last_cell(&query_in_db(&m, Some("qa"), "SELECT v FROM t").await), "in-a");
+    assert_eq!(last_cell(&query_in_db(&m, Some("qb"), "SELECT v FROM t").await), "in-b");
+    // 另一个查询页刚在 qb 里跑过，这一页仍然在 qa
+    assert_eq!(last_cell(&query_in_db(&m, Some("qa"), "SELECT v FROM t").await), "in-a");
+    // 批里的 USE 只管这一批后面的语句（小写、带反引号也认），下一批回到这一页选的库
+    assert_eq!(last_cell(&query_in_db(&m, Some("qa"), "use `qb`; SELECT v FROM t").await), "in-b");
+    assert_eq!(last_cell(&query_in_db(&m, Some("qa"), "SELECT v FROM t").await), "in-a");
+    // 不指定库的老调用方式：USE 之后会话记住；指定了库的那一页不受它影响，也不把它带偏
+    sql_ok(&m, "USE qb").await;
+    assert_eq!(one(&m, "SELECT v FROM t").await, "in-b");
+    assert_eq!(last_cell(&query_in_db(&m, Some("qa"), "SELECT v FROM t").await), "in-a");
+    assert_eq!(one(&m, "SELECT v FROM t").await, "in-b");
+    // 选的库不存在：说清原因，不算「连接断了」
+    let r = query_in_db(&m, Some("nope"), "SELECT 1").await;
+    assert!(r[0].error.as_deref().is_some_and(|e| e.contains("nope")) && !r[0].lost, "{r:?}");
+    // 保活：连接好着的时候不报错
+    m.ping("c").await.unwrap();
+    // 闲太久被服务器掐掉的连接（wait_timeout）：服务器是先回一个错误包（4031）再断开的，这也要算「连接断了」
+    let (idle, _) = session(&spec(ConnectionKind::Mysql, srv.port, "root", None, None), false, false).await;
+    sql_ok(&idle, "SET SESSION wait_timeout = 1").await;
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    let r = query_in_db(&idle, None, "SELECT 1").await;
+    assert!(r[0].lost, "闲太久被 MySQL 断开之后的报错没有带上记号：{r:?}");
+    assert!(matches!(idle.ping("c").await, Err(AppError::Ssh(_))), "保活要能认出闲太久被断开的连接");
+    // 服务器没了
+    drop(srv);
+    let started = std::time::Instant::now();
+    let r = query_in_db(&m, Some("qa"), "SELECT 1").await;
+    assert!(r[0].lost && r[0].error.is_some(), "MySQL 断开之后的报错没有带上记号：{r:?}");
+    assert!(started.elapsed() < Duration::from_secs(8), "服务器没了之后等了 {:?} 才报错", started.elapsed());
+    assert!(matches!(m.ping("c").await, Err(AppError::Ssh(_))), "保活要能认出连接已经断了");
+
+    // ---- PostgreSQL：选的是模式（search_path）----
+    let pg = postgres();
+    let (p, _) = session(&spec(ConnectionKind::Postgres, pg.port, "postgres", None, Some("postgres")), false, false).await;
+    sql_ok(&p, "CREATE SCHEMA s1; CREATE SCHEMA s2; CREATE TABLE s1.t (v text); CREATE TABLE s2.t (v text); INSERT INTO s1.t VALUES ('in-s1'); INSERT INTO s2.t VALUES ('in-s2')").await;
+    assert_eq!(last_cell(&query_in_db(&p, Some("s1"), "SELECT v FROM t").await), "in-s1");
+    assert_eq!(last_cell(&query_in_db(&p, Some("s2"), "SELECT v FROM t").await), "in-s2");
+    assert_eq!(last_cell(&query_in_db(&p, Some("s1"), "SELECT v FROM t").await), "in-s1");
+    p.ping("c").await.unwrap();
+    // 闲太久被服务器掐掉的连接（idle_session_timeout，PostgreSQL 14 起）
+    let (idle, _) = session(&spec(ConnectionKind::Postgres, pg.port, "postgres", None, Some("postgres")), false, false).await;
+    sql_ok(&idle, "SET idle_session_timeout = '1s'").await;
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    let r = query_in_db(&idle, None, "SELECT 1").await;
+    assert!(r[0].lost, "闲太久被 PostgreSQL 断开之后的报错没有带上记号：{r:?}");
+    assert!(matches!(idle.ping("c").await, Err(AppError::Ssh(_))), "保活要能认出闲太久被断开的连接");
+    drop(pg);
+    let pinged = p.ping("c").await;
+    assert!(matches!(pinged, Err(AppError::Ssh(_))), "保活要能认出连接已经断了：{pinged:?}");
+    let started = std::time::Instant::now();
+    let r = query_in_db(&p, Some("s1"), "SELECT 1").await;
+    assert!(r[0].lost && r[0].error.as_deref().is_some_and(|e| e.contains("断开")), "PostgreSQL 断开之后的报错没有带上记号：{r:?}");
+    // 原来会空转 30 秒，最后报一句「结果被截断后…」
+    assert!(started.elapsed() < Duration::from_secs(8), "服务器没了之后等了 {:?} 才报错", started.elapsed());
+    // 再来一次：直接说连接断了，同样带着记号
+    let r = query_in_db(&p, Some("s1"), "SELECT 1").await;
+    assert!(r[0].lost && r[0].error.as_deref().is_some_and(|e| e.contains("重新连接")), "{r:?}");
+
+    // ---- ClickHouse：每条语句各带各的库 ----
+    let ch = clickhouse();
+    let (c, _) = session(&spec(ConnectionKind::ClickHouse, ch.port, "default", None, None), false, false).await;
+    sql_ok(&c, "CREATE DATABASE qa; CREATE DATABASE qb; CREATE TABLE qa.t (v String) ENGINE = Memory; CREATE TABLE qb.t (v String) ENGINE = Memory; INSERT INTO qa.t VALUES ('in-a'); INSERT INTO qb.t VALUES ('in-b')").await;
+    assert_eq!(last_cell(&query_in_db(&c, Some("qa"), "SELECT v FROM t").await), "in-a");
+    assert_eq!(last_cell(&query_in_db(&c, Some("qb"), "SELECT v FROM t").await), "in-b");
+    assert_eq!(last_cell(&query_in_db(&c, Some("qa"), "USE qb; SELECT v FROM t").await), "in-b");
+    assert_eq!(last_cell(&query_in_db(&c, Some("qa"), "SELECT v FROM t").await), "in-a");
 }

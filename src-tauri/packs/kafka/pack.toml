@@ -72,6 +72,15 @@ max = 100
 hint = "和别的服务放在同一台机器上时调低，调优参数按这个比例折算"
 
 [[param]]
+key = "MEM_LIMIT_MB"
+label = "内存上限（MB）"
+group = "资源"
+type = "int"
+default = "2048"
+min = 0
+hint = "这个服务最多用多少内存：既按它算服务自己的堆 / 缓存，也是容器的硬上限（超了会被系统杀掉重启，不会拖垮整台机器）。同一台服务器上跑很多服务时不要给太大。0 = 不限制（按整台机器的内存算，容器不设上限）。说的是每个 Kafka 容器：堆最多占一半，其余留给堆外内存和文件缓存；填了至少 512。管理界面另算，固定 768MB"
+
+[[param]]
 key = "KAFKA_IMAGE"
 label = "Kafka 镜像"
 group = "镜像"
@@ -149,7 +158,7 @@ group = "账号"
 type = "password"
 generate = "password:24"
 pattern = "[A-Za-z0-9_@+.:-]{6,}"
-hint = "留空会自动生成。自己填的话至少 6 位，只能含字母、数字和 _ @ + . : -。集群建好后在这里改不会生效"
+hint = "留空会自动生成。自己填的话至少 6 位，只能含字母、数字和 _ @ + . : -。集群建好后在这里改不会生效，也不支持用「修改账号密码」改（它同时是节点之间互相认证用的账号）"
 
 [[param]]
 key = "APP_USER"
@@ -159,7 +168,7 @@ type = "string"
 default = "app"
 required = true
 pattern = "[A-Za-z0-9_.-]+"
-hint = "可以读写全部 topic、消费组、事务"
+hint = "可以读写全部 topic、消费组、事务。集群建好后改了这个名字：点「修改账号密码」（选业务账号）会按新名字新建账号并授权，旧名字的账号不会删"
 
 [[param]]
 key = "APP_PASSWORD"
@@ -168,7 +177,7 @@ group = "账号"
 type = "password"
 generate = "password:24"
 pattern = "[A-Za-z0-9_@+.:-]{6,}"
-hint = "留空会自动生成。自己填的话至少 6 位，只能含字母、数字和 _ @ + . : -。集群建好后在这里改不会生效"
+hint = "留空会自动生成。自己填的话至少 6 位，只能含字母、数字和 _ @ + . : -。集群建好后要改密码：用「修改账号密码」这条命令"
 
 [[param]]
 key = "UI_USER"
@@ -186,7 +195,7 @@ group = "账号"
 type = "password"
 generate = "password:24"
 pattern = "[A-Za-z0-9_@+.:-]{6,}"
-hint = "留空会自动生成。自己填的话至少 6 位，只能含字母、数字和 _ @ + . : -"
+hint = "留空会自动生成。自己填的话至少 6 位，只能含字母、数字和 _ @ + . : -。装好之后要改密码：用「修改账号密码」这条命令"
 
 [[param]]
 key = "BROKER_PORT"
@@ -375,7 +384,7 @@ group = "调优"
 type = "string"
 default = ""
 pattern = "([0-9]+)?"
-hint = "留空 = 内存的 25%，1G～8G，其余留给系统的文件缓存"
+hint = "留空 = 内存的 25%，1G～8G，其余留给系统的文件缓存。设了「内存上限」时，堆（broker 和 controller 合在一起）最多占上限的一半"
 
 [[param]]
 key = "CONTROLLER_HEAP_MB"
@@ -710,6 +719,25 @@ script = "remote/smoke.sh"
 timeout = 900
 
 [[step]]
+id = "passwd"
+label = "修改密码并用新密码验证"
+on = ["broker"]
+single = true
+action = "run"
+script = "remote/passwd.sh"
+args = ["change"]
+timeout = 600
+
+[[step]]
+id = "passwd-ui"
+label = "管理界面换上新密码并验证（只在改管理界面账号时）"
+on = ["ui"]
+action = "run"
+script = "remote/passwd.sh"
+args = ["ui"]
+timeout = 900
+
+[[step]]
 id = "stop-ui"
 label = "停管理界面"
 on = ["ui"]
@@ -745,6 +773,15 @@ timeout = 300
 
 # ---------------- 命令 ----------------
 
+[[step]]
+id = "uninstall"
+label = "卸载（移除容器）"
+action = "run"
+script = "remote/uninstall.sh"
+args = ["${DATA_DIR}"]
+mode = "serial"
+timeout = 900
+
 [[command]]
 id = "install"
 label = "安装"
@@ -762,7 +799,35 @@ hint = "改了参数或节点后用：重新生成并分发配置。要再点「
 id = "status"
 label = "状态"
 steps = ["status"]
-hint = "容器、KRaft 仲裁、在线 broker、未同步分区、无 leader 分区"
+hint = "容器、每个容器的内存用量和上限、KRaft 仲裁、在线 broker、未同步分区、无 leader 分区"
+
+[[command]]
+id = "passwd"
+label = "修改账号密码"
+steps = ["passwd", "fetch-jmx", "render", "localize", "apply", "passwd-ui"]
+danger = true
+confirm = "会把选的那个账号的密码改掉。业务账号：直接到 Kafka 里改，马上生效、不用重启——正在用旧密码的业务系统下次连接时会被拒绝，要跟着改成新密码。管理界面账号：重新生成配置并重建管理界面的容器（界面会断一下，Kafka 本身不受影响）。新密码验证能用之后才更新 Qimen 里保存的密码；随后会重新生成并同步各节点的配置（等于顺带做了一次「更新配置」）。确认继续？"
+hint = "业务账号（Kafka 里的 SCRAM 账号）或管理界面的登录账号。改完在部署页面上点「复制」取新密码。在「编辑部署」里改过业务账号名的话，这里会按新名字新建账号。管理员账号不支持改（它同时是节点之间互相认证用的）"
+[command.saves]
+param = "NEW_PASSWORD"
+by = "ACCOUNT"
+after = "passwd"
+[command.saves.to]
+app = "APP_PASSWORD"
+ui = "UI_PASSWORD"
+[[command.param]]
+key = "ACCOUNT"
+label = "改谁的密码"
+type = "enum"
+options = ["app", "ui"]
+optionLabels = ["连接账号 ${APP_USER}（业务系统收发消息用）", "管理界面的登录账号 ${UI_USER}（Kafka UI）"]
+default = "app"
+required = true
+[[command.param]]
+key = "NEW_PASSWORD"
+label = "新密码"
+type = "password"
+hint = "留空 = 自动生成一个强密码。改完在部署页面上点「复制」取用"
 
 [[command]]
 id = "restart"
@@ -807,6 +872,20 @@ confirm = "会停止整个 Kafka 集群（数据保留），所有生产者和�
 # ---------------- 部署方式 ----------------
 # single = 单节点（一台服务器、一个节点）；local = 单机集群（一台服务器上起一整套集群）；cluster = 多机集群。
 # 前两种用户只挑一台服务器，角色和字段照这里的预设来；[layout.params] 里的参数在这种方式下固定，表单里不让填。
+
+[[command]]
+id = "uninstall"
+label = "卸载"
+after = "down"
+steps = ["uninstall"]
+danger = true
+confirm = "会把这套 Kafka 在所有服务器上的容器停掉并移除，所有客户端都会断开。默认保留数据和配置（再点「安装」会接着用）；勾选「同时删除数据」后数据目录和部署目录一起删掉，不可恢复。确认继续？"
+[[command.param]]
+key = "PURGE"
+label = "同时删除数据"
+type = "bool"
+default = "false"
+hint = "连数据目录和部署目录一起删，不可恢复"
 
 [[layout]]
 id = "single"
@@ -914,3 +993,38 @@ layouts = ["local"]
 [[claim]]
 kind = "exclusive"
 value = "Kafka 容器（容器名是固定的，同一台服务器上只能装一套 Kafka 部署）"
+
+# ---------------- 装好之后怎么连 ----------------
+# 给人看的：界面把它汇总成「连接信息」（外网地址 = 连接的主机地址，内网地址 = 服务器的「集群内地址」）。不影响执行。
+# 单机集群（local）里各节点的端口只在内部网段里，从外面连得到的只有映射出来的入口端口。
+
+[[endpoint]]
+label = "Kafka（bootstrap）"
+kind = "service"
+on = ["broker"]
+layouts = ["single", "cluster"]
+scheme = "kafka"
+port = "${BROKER_PORT}"
+user = "${APP_USER}"
+password = "APP_PASSWORD"
+note = "bootstrap.servers 里把每台 broker 都写上。认证是 SASL/SCRAM（选了证书是 SASL_SSL）"
+
+[[endpoint]]
+label = "Kafka（bootstrap，对外端口）"
+kind = "service"
+on = ["broker"]
+layouts = ["local"]
+scheme = "kafka"
+port = "${EXTERNAL_PORT_1},${EXTERNAL_PORT_2},${EXTERNAL_PORT_3}"
+user = "${APP_USER}"
+password = "APP_PASSWORD"
+note = "单机集群：三个 broker 各一个对外端口，bootstrap.servers 里三个都写上"
+
+[[endpoint]]
+label = "管理界面（Kafka UI）"
+kind = "console"
+on = ["ui"]
+scheme = "http"
+port = "${UI_PORT}"
+user = "${UI_USER}"
+password = "UI_PASSWORD"

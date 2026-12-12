@@ -7,6 +7,14 @@ export function inTerminal(target: EventTarget | null = document.activeElement):
   return target instanceof Element && !!target.closest(".xterm");
 }
 
+/** 焦点是否在 SQL 编辑器里（含它自带的查找面板） */
+export function inEditor(target: EventTarget | null = document.activeElement): boolean {
+  return target instanceof Element && !!target.closest(".cm-editor");
+}
+
+/** 编辑器自己要用的组合键：查找、选中下一个相同的词、增减缩进。焦点在编辑器里时不抢 */
+const EDITOR_KEYS = new Set(["mod+f", "mod+d", "mod+[", "mod+]"]);
+
 /**
  * Windows 上 Ctrl+W/K/N/F 等在 shell 里都有用途（删词、删行、历史、前进）。
  * 焦点在终端时，应用快捷键改为 Ctrl+Shift+字母，把 Ctrl+字母留给 shell。
@@ -64,7 +72,11 @@ export function useShortcuts(bindings: Record<string, () => void>) {
   });
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      // 有对话框开着：应用级的快捷键都不响应（不然 ⌘W 关掉的是对话框后面看不见的标签）
+      if (document.querySelector('[role="dialog"][data-state="open"]')) return;
+      const editor = inEditor(e.target);
       for (const [combo, handler] of Object.entries(ref.current)) {
+        if (editor && EDITOR_KEYS.has(combo)) continue;
         if (matches(e, combo)) {
           e.preventDefault();
           e.stopPropagation();

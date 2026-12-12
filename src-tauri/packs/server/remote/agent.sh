@@ -779,6 +779,82 @@ do_tools() {
   fi
 }
 
+# ---------------------------------------------------------------- 防火墙 / SELinux：停止、禁用
+# 「停止」= 这次开机先关掉，重启后按开机设置恢复（firewalld 能这样；ufw 关掉就是关掉）。
+# 「禁用」= 关掉并让它开机不再启动。两个都会让所有端口对外敞开 / 少了强制访问控制，命令上都标了危险。
+do_fw_stop() {
+  case "$(fw_kind)" in
+    none) note "没有在运行的 firewalld / ufw：防火墙现在就没开着"; return 0 ;;
+    firewalld)
+      systemctl stop firewalld >/dev/null 2>&1 || die "停止 firewalld 失败（systemctl stop firewalld）"
+      [ "$(fw_kind)" = firewalld ] && die "firewalld 还在运行，没有停下来"
+      note "firewalld 已停止：这次开机期间所有端口都不再拦。重启后还会按开机设置启动；要永久关掉点「禁用防火墙」"
+      ;;
+    ufw)
+      ufw disable >/dev/null 2>&1 || die "关掉 ufw 失败（ufw disable）"
+      note "ufw 已关闭。ufw 没有「只停这一次」：关掉后重启也不会自己打开，要重新打开点「打开防火墙」"
+      ;;
+  esac
+}
+do_fw_disable() {
+  local k
+  k=$(fw_kind)
+  case "$k" in
+    firewalld)
+      systemctl disable --now firewalld >/dev/null 2>&1 || die "关掉 firewalld 失败（systemctl disable --now firewalld）"
+      note "firewalld 已停止并设为开机不启动"
+      ;;
+    ufw)
+      ufw disable >/dev/null 2>&1 || die "关掉 ufw 失败（ufw disable）"
+      note "ufw 已关闭（会一直关着，直到再点「打开防火墙」）"
+      ;;
+    *)
+      if command -v firewall-cmd >/dev/null 2>&1; then
+        systemctl disable firewalld >/dev/null 2>&1 || true
+        note "firewalld 现在没在运行，已设成开机不启动"
+      else
+        note "这台服务器上没有装 firewalld / ufw，也没有在运行的防火墙，不用改"
+      fi
+      ;;
+  esac
+}
+do_selinux_stop() {
+  command -v getenforce >/dev/null 2>&1 || die "这台服务器没有 SELinux（系统没装，或者内核参数把它关掉了）"
+  local now
+  now=$(getenforce 2>/dev/null || echo "")
+  case "$now" in
+    Enforcing)
+      setenforce 0 >/dev/null 2>&1 || die "切到宽容模式失败（setenforce 0）：可能是内核参数把 SELinux 锁在 enforcing，或者权限不够"
+      [ "$(getenforce 2>/dev/null)" = Permissive ] || die "setenforce 0 之后状态还是 $(getenforce 2>/dev/null)，没有生效"
+      note "SELinux 已切到宽容模式（只记日志、不再拦）：这次开机期间有效，重启后按 /etc/selinux/config 的设置恢复"
+      ;;
+    Permissive) note "SELinux 已经是宽容模式（不拦），不用再改" ;;
+    Disabled | "") note "SELinux 现在是关着的（${now:-查不出来}），不用再改" ;;
+    *) die "认不出 SELinux 现在的状态：${now}" ;;
+  esac
+}
+do_selinux_disable() {
+  local f=$R/etc/selinux/config now
+  [ -f "$f" ] || die "找不到 ${f}：这台系统不是用 SELinux 的（如 Ubuntu / Alpine），没有可禁用的"
+  now=$(getenforce 2>/dev/null || echo "")
+  if grep -q '^SELINUX=disabled' "$f"; then
+    note "SELinux 已经是禁用的（当前 ${now:-查不出来}），重启后也不会开"
+    return 0
+  fi
+  cp -p "$f" "$f.qimen-prev" || die "备份 ${f} 失败（部署目录未改动）"
+  if grep -q '^SELINUX=' "$f.qimen-prev"; then
+    # 只换 SELINUX= 这一行；SELINUXTYPE= 别的行一个字不动。不用 sed -i（老版本和 macOS 不一样）
+    sed 's/^SELINUX=.*/SELINUX=disabled/' "$f.qimen-prev" >"$f" || die "写 ${f} 失败"
+  else
+    { cat "$f.qimen-prev"; echo "SELINUX=disabled"; } >"$f" || die "写 ${f} 失败"
+  fi
+  if [ "$now" = Enforcing ]; then
+    # 这次开机也先别让它拦（真正的关闭要重启）
+    setenforce 0 >/dev/null 2>&1 || note "配置已改成禁用，但这次开机切到宽容模式失败：重启后才会彻底关闭"
+  fi
+  note "SELinux 已设为禁用：${f} 里改成了 SELINUX=disabled（原来的备份在 ${f}.qimen-prev）。这次开机先切到了宽容模式，重启后彻底关闭"
+}
+
 # ---------------------------------------------------------------- 软件：EPEL 源
 # CentOS / RHEL / Rocky / AlmaLinux 的扩展源。htop、iftop、tcpdump 这一类工具不在系统自带的源里，在 EPEL 里。
 # 先试装官方的 epel-release；系统源里没有（CentOS 8 已经停更，部分镜像把 extras 撤了）就写一份镜像站的 EPEL 源。
@@ -3454,6 +3530,10 @@ case "$ACTION" in
   python) do_python ;;
   fw-open) do_fw_open ;;
   fw-enable) do_fw_enable ;;
+  fw-stop) do_fw_stop ;;
+  fw-disable) do_fw_disable ;;
+  selinux-stop) do_selinux_stop ;;
+  selinux-disable) do_selinux_disable ;;
   ssh-port-add) do_ssh_port_add ;;
   ssh-port-drop) do_ssh_port_drop ;;
   passwd) do_passwd ;;

@@ -44,7 +44,15 @@ case "$1" in
     case "$*" in *RestartCount*) echo "${FAKE_RESTARTS:-0} ${FAKE_OOM:-false} 1"; exit 0 ;; esac
     echo "${FAKE_HEALTH:-healthy}"; exit 0 ;;
   logs) printf '%s\n' "${FAKE_LOGS:-}"; exit 0 ;;
-  ps) case "$*" in *'{{.Names}}'*) [ -n "${FAKE_PS:-}" ] && printf '%s\n' $FAKE_PS ;; esac; exit 0 ;;
+  ps) case " $* " in *" -a "*) exit 0 ;; esac; case "$*" in *'{{.Names}}'*) [ -n "${FAKE_PS:-}" ] && printf '%s\n' $FAKE_PS ;; esac; exit 0 ;;
+  stats)
+    [ -z "${FAKE_STATS_FAIL:-}" ] || { echo "Cannot connect to the Docker daemon" >&2; exit 1; }
+    for n in "$@"; do case "$n" in rmq-*) echo "    ${n}：512MiB / 2GiB（25%）" ;; esac; done; exit 0 ;;
+  compose)
+    [ -z "${FAKE_COMPOSE_FAIL:-}" ] || exit 1
+    # 重建管理界面：它启动时读挂进去的 users.properties（文件换了、容器不重建的话里面还是旧的）
+    case "$*" in *"--force-recreate dashboard"*) grep -v '^[[:space:]]*$' dashboard/users.properties >"$STATE/ui-pass" 2>/dev/null || : ;; esac
+    exit 0 ;;
   exec)
     [ "${FAKE_CONTAINER:-1}" = 1 ] || exit 1
     # 往一个不存在的容器里 exec：和真的一样失败
@@ -54,6 +62,11 @@ case "$1" in
 esac
 cmd="${@: -1}"   # docker exec [-e VAR] <容器> bash -c "<命令>"
 case " $* " in *" -e APP_PASSWORD "*) echo "PWENV=${APP_PASSWORD:+已传入}" >>"$CALLS" ;; esac
+# 容器里的 bash 会把 $APP_PASSWORD / $QIMEN_PW 展开（-e 传进去的环境变量）；这里照样展开
+cmd=${cmd//\\\$APP_PASSWORD/${APP_PASSWORD:-}}
+cmd=${cmd//\$APP_PASSWORD/${APP_PASSWORD:-}}
+cmd=${cmd//\\\$QIMEN_PW/${QIMEN_PW:-}}
+cmd=${cmd//\$QIMEN_PW/${QIMEN_PW:-}}
 tab=$'\t'
 arg() { printf '%s\n' "$cmd" | sed -n "s/.* $1 '\{0,1\}\([^' ]*\)'\{0,1\}.*/\1/p"; }
 case "$cmd" in
@@ -74,8 +87,32 @@ case "$cmd" in
     echo "#MasterAddr${tab}${!m-$dm}"
     echo "#MasterEpoch${tab}3"
     echo "#SyncStateSetNums${tab}${!s-2}" ;;
-  *"mqadmin createUser"*|*"mqadmin updateUser"*|*"mqadmin createAcl"*) echo "ok" ;;
-  *"mqadmin listUser"*) [ -n "${FAKE_NO_USER:-}" ] || echo "app  Normal  enable" ;;
+  *"mqadmin createUser"*|*"mqadmin updateUser"*)
+    # 账号是每台 broker 各存一份的：$STATE/users-<地址> 里每行「账号 密码」
+    a=$(arg -b); u=$(arg -u); p=$(printf '%s' "$cmd" | sed -n "s/.* -p \"\([^\"]*\)\".*/\1/p")
+    [ ! -f "$STATE/fail-user-$a" ] || { echo "org.apache.rocketmq.remoting.exception.RemotingConnectException: connect to $a failed"; exit 0; }
+    if [ "$(printf '%s' "$cmd" | grep -o 'updateUser' | head -1)" = updateUser ]; then
+      # 这台 broker 上没有这个账号（文件不在也算没有）：和真的一样拒绝
+      grep -qs "^$u " "$STATE/users-$a" || { echo "The user is not exist"; exit 0; }
+    fi
+    grep -v "^$u " "$STATE/users-$a" 2>/dev/null >"$STATE/u.tmp" || :; printf '%s %s\n' "$u" "$p" >>"$STATE/u.tmp"; mv "$STATE/u.tmp" "$STATE/users-$a"
+    case "$cmd" in
+      *updateUser*) echo "update user to $a success." ;;
+      *) echo "create user to $a success." ;;
+    esac ;;
+  *"mqadmin createAcl"*) a=$(arg -b); [ -z "${FAKE_ACL_FAIL:-}" ] || { echo "create acl to $a failed"; exit 0; }; echo "create acl to $a success." ;;
+  *"mqadmin deleteUser"*) a=$(arg -b); u=$(arg -u); grep -v "^$u " "$STATE/users-$a" 2>/dev/null >"$STATE/u.tmp" || :; mv "$STATE/u.tmp" "$STATE/users-$a"; echo "delete user to $a success." ;;
+  *"mqadmin listUser"*)
+    if [ -z "${FAKE_NO_USER:-}" ]; then a=$(arg -b); awk '{ printf "%s  Normal  enable\n", $1 }' "$STATE/users-$a" 2>/dev/null; fi ;;
+  *"mqadmin brokerStatus"*)
+    # 业务账号拿新密码来认证：tools.yml 里的账号密码（这里从命令行上解析出来的那份）对不对
+    a=$(arg -b); u=$(printf '%s' "$cmd" | sed -n "s/.*accessKey: '\([^']*\)'.*/\1/p"); p=${QIMEN_PW:-}
+    # 模拟「新密码设进去了、broker 却不认」：只对这次的新密码生效（旧密码照样能登录，回滚才不会误判）
+    if [ -n "${FAKE_LOGIN_BROKEN:-}" ] && [ "$p" = "${NEW_PASSWORD:-}" ]; then p="${p}broken"; fi
+    if [ -n "${FAKE_LOGIN_ALL_BROKEN:-}" ]; then p="${p}broken"; fi
+    if ! grep -q "^$u " "$STATE/users-$a" 2>/dev/null; then echo "javax.security.auth.login.LoginException: check signature failed"; exit 0; fi
+    if [ -n "$(awk -v u="$u" -v p="$p" '$1 == u && $2 == p { print 1 }' "$STATE/users-$a")" ]; then echo "org.apache.rocketmq.acl.common.AclException: $u has no permission to access brokerStatus"; else echo "javax.security.auth.login.LoginException: check signature failed"; fi ;;
+  *"mqadmin createUser"*) echo "ok" ;;
   *"mqadmin updateTopic"*) if [ -n "${FAKE_TOPIC_FAIL:-}" ]; then echo "create topic failed: no broker"; else : >"$STATE/topic"; echo "create topic to 10.0.0.31:10911 success."; fi ;;
   *"mqadmin sendMessage"*)
     n=$(($(cat "$STATE/sent" 2>/dev/null || echo 0) + 1))
@@ -89,6 +126,21 @@ case "$cmd" in
   *"mqadmin consumeMessage"*) head -n "${FAKE_CONSUME:-10}" "$STATE/bodies" 2>/dev/null | sed 's/^/MSGID: x BODY: /' ;;
   *"mqadmin deleteTopic"*) rm -f "$STATE/topic" ;;
   *"mqadmin clusterList"*) echo "#Cluster Name  #Broker Name  #BID  #Addr"; echo "rmq_prod  broker-a  0  10.0.0.31:10911" ;;
+esac
+exit 0
+EOS
+cat >"$BIN/curl" <<'EOS'
+#!/bin/bash
+echo "curl $*" >>"$CALLS"
+if [ " $* " != "${*#* -K -}" ] || [ " $* " != "${*//-K -/}" ]; then :; fi
+case " $* " in *" -K - "*)
+  cfg=$(cat)
+  # 管理界面登录：账号密码从标准输入来（-K -）。界面用的是它上次重建时读的那个 users.properties
+  [ -z "${FAKE_UI_DOWN:-}" ] && [ -f "$STATE/ui-pass" ] || exit 7
+  u=$(printf '%s\n' "$cfg" | sed -n 's/^data-urlencode = "username=\(.*\)"$/\1/p')
+  p=$(printf '%s\n' "$cfg" | sed -n 's/^data-urlencode = "password=\(.*\)"$/\1/p')
+  if [ "$(cat "$STATE/ui-pass")" = "$u=$p,1" ]; then echo '{"status":0,"data":{"username":"'"$u"'"}}'; else echo '{"status":1,"errMsg":"Bad username or password!"}'; fi
+  exit 0 ;;
 esac
 exit 0
 EOS
@@ -122,6 +174,8 @@ base_env() {
   export QIMEN_NODES="$EXAMPLE" QIMEN_NODE_HOST=10.0.0.31 QIMEN_NODE_ROLES=namesrv,broker
   unset FAKE_CONTAINER FAKE_HEALTH FAKE_LEADER FAKE_LEADER_KNOWN_BY FAKE_NO_USER FAKE_TOPIC_FAIL FAKE_SEND_OK FAKE_CONSUME IMAGE SMOKE_KEEP \
     FAKE_MASTER_broker_a FAKE_SYNC_broker_a FAKE_MASTER_broker_b FAKE_SYNC_broker_b \
+    FAKE_STATS_FAIL FAKE_COMPOSE_FAIL FAKE_USER_FAIL FAKE_ACL_FAIL FAKE_LOGIN_BROKEN FAKE_LOGIN_ALL_BROKEN FAKE_UI_DOWN FAKE_PS \
+    ACCOUNT NEW_PASSWORD MEM_LIMIT_MB BROKER_HEAP_MB NAMESRV_HEAP_MB PROXY_HEAP_MB QIMEN_LAYOUT \
     TLS_CERT TLS_KEY TLS_CA TLS_MODE
   rm -rf "$TMP/base"; mkdir -p "$TMP/base"; rm -f "$STATE"/*; : >"$CALLS"
 }
@@ -296,6 +350,146 @@ mkdir -p "$TMP/base/.incoming/rocketmq/tls"; echo NEWKEY >"$TMP/base/.incoming/r
 echo "x: 1" >"$TMP/base/.incoming/docker-compose.yml"; echo "A=1" >"$TMP/base/.incoming/.env"
 expect "这次的配置带证书" 0 "配置已同步" run remote/apply.sh
 [ "$(cat "$TMP/base/rocketmq/tls/node.key")" = NEWKEY ] && [ "$(stat -f %Lp "$TMP/base/rocketmq/tls/node.key" 2>/dev/null || stat -c %a "$TMP/base/rocketmq/tls/node.key")" = 600 ] && ok "证书放进部署目录，别人读不了" || bad "证书没有放好或者权限不对"
+
+echo "== 内存上限 =="
+# 真的跑一遍生成配置
+render_env() {
+  export TZ_NAME=Asia/Shanghai MEM_SHARE=100 ROCKETMQ_IMAGE=apache/rocketmq:5.3.2 DASHBOARD_IMAGE=apacherocketmq/rocketmq-dashboard:2.0.0 \
+    FILE_RESERVED_HOURS=72 DELETE_WHEN=04 DISK_MAX_USED_RATIO=85 MAX_MESSAGE_SIZE=4194304 QIMEN_ALLOW_NONROOT=1 QIMEN_ASSUME_CPU=8 \
+    QIMEN_ASSUME_MEM_MB=65536 QIMEN_NODES="$EXAMPLE"
+  export UI_USER=uiadmin METRICS_PORT=5557 PROXY_METRICS_PORT=5558
+}
+Y="$TMP/base/.incoming/docker-compose.yml"
+S="$TMP/base/.incoming/rocketmq/start.sh"
+heaps() { sed -n 's/.*HEAP_OPTS="-Xms\([0-9]*\)m -Xmx[0-9]*m\( -XX:MaxDirectMemorySize=[0-9]*m\)\?".*/\1\2/p' "$S" | tr '\n' '|'; }
+base_env; render_env
+expect "不设上限：照常生成" 0 "已生成配置" run remote/render.sh
+cp "$Y" "$TMP/compose-nolimit.yml"; cp "$S" "$TMP/start-nolimit"
+if [ "$(grep -c 'MaxDirectMemorySize' "$S")" = 1 ] && ! grep -q 'mem_limit' "$Y"; then ok "不设上限：没有 mem_limit，JVM 参数只有 broker 原来那条堆外上限"; else bad "没设上限却写了 mem_limit / 多出来的堆外上限：$(grep -c MaxDirectMemorySize "$S")"; fi
+grep -q 'HEAP_OPTS="-Xms16384m -Xmx16384m -XX:MaxDirectMemorySize=8192m"' "$S" && grep -q 'HEAP_OPTS="-Xms2048m -Xmx2048m"' "$S" && ok "不设上限：堆照旧（64G → broker 16G + 堆外 8G，NameServer 2G）" || bad "不设上限时的堆变了：$(grep HEAP_OPTS "$S" | tr '\n' ' ')"
+expect "上限填 0 = 不限制" 0 "" with MEM_LIMIT_MB=0 'run remote/render.sh'
+cmp -s "$Y" "$TMP/compose-nolimit.yml" && cmp -s "$S" "$TMP/start-nolimit" && ok "填 0 和不填生成的文件一模一样" || bad "填 0 和不填不一样"
+expect "上限 2048：说明里带上限" 0 "内存上限：broker 2048MB" with MEM_LIMIT_MB=2048 'run remote/render.sh'
+awk '/container_name: rmq-broker$/{getline; print}' "$Y" | grep -qx '    mem_limit: 2048m' && ok "broker 容器的硬上限 = 2048m" || bad "broker 的 mem_limit 不对：$(grep -n mem_limit "$Y")"
+grep -q 'HEAP_OPTS="-Xms1024m -Xmx1024m -XX:MaxDirectMemorySize=409m"' "$S" && ok "broker：堆 1024（下限 2G 压到上限的一半）+ 堆外 409 = 上限的 70%" || bad "broker 的堆没有压下来：$(heaps)"
+grep -q 'HEAP_OPTS="-Xms384m -Xmx384m -XX:MaxDirectMemorySize=192m"' "$S" && ok "NameServer：堆 384 + 堆外 192（容器 768m 之内）" || bad "NameServer 的堆不对：$(heaps)"
+awk '/container_name: rmq-namesrv$/{getline; print}' "$Y" | grep -qx '    mem_limit: 768m' && ok "NameServer 的容器上限 768m" || bad "NameServer 的上限不对：$(grep -n -B1 mem_limit "$Y" | tr '\n' ' ')"
+# Proxy 和管理界面在 10.0.0.34 上
+with MEM_LIMIT_MB=2048 "QIMEN_NODE_HOST=10.0.0.34" "QIMEN_NODE_ROLES=broker,grpc,dashboard" 'run remote/render.sh' >/dev/null 2>&1
+awk '/container_name: rmq-proxy$/{getline; print}' "$Y" | grep -qx '    mem_limit: 1024m' && awk '/container_name: rmq-dashboard$/{getline; print}' "$Y" | grep -qx '    mem_limit: 768m' && awk '/container_name: rmq-broker$/{getline; print}' "$Y" | grep -qx '    mem_limit: 2048m' && ok "Proxy 1024m、管理界面 768m、broker 2048m" || bad "辅助容器的上限不对：$(grep -n -B1 mem_limit "$Y" | tr '\n' ' ')"
+grep -q 'JAVA_OPTS: "-Xms256m -Xmx512m"' "$Y" && ok "管理界面的堆降到 512m" || bad "管理界面的堆没有跟着变"
+grep -q 'HEAP_OPTS="-Xms512m -Xmx512m -XX:MaxDirectMemorySize=256m"' "$S" && ok "Proxy：堆 512 + 堆外 256（容器 1024m 之内）" || bad "Proxy 的堆不对：$(grep HEAP_OPTS "$S" | tr '\n' ' ')"
+with MEM_LIMIT_MB=2048 "QIMEN_NODE_HOST=10.0.0.31" "QIMEN_NODE_ROLES=namesrv,broker" 'run remote/render.sh' >/dev/null 2>&1
+grep -q '堆：namesrv 1024MB、broker 8192MB、proxy 1024MB；内存上限' "$TMP/base/.incoming/rocketmq/namesrv.conf" "$TMP/base/incoming.log" 2>/dev/null || true
+if command -v ruby >/dev/null 2>&1; then
+  ruby -ryaml -e 's = File.read(ARGV[0]); begin; YAML.load(s, aliases: true); rescue ArgumentError; YAML.load(s); end' "$Y" 2>/dev/null && ok "带上限的 docker-compose.yml 是合法的 YAML" || bad "带上限的 docker-compose.yml 不是合法的 YAML"
+fi
+expect "手工填的堆超过上限的一半也压下来" 0 "" with MEM_LIMIT_MB=2048 BROKER_HEAP_MB=16000 'run remote/render.sh'
+grep -q 'HEAP_OPTS="-Xms1024m -Xmx1024m -XX:MaxDirectMemorySize=409m"' "$S" && ok "手工填的 16000 被压到 1024" || bad "手工填的堆没有压：$(heaps)"
+expect "机器比上限小：按机器算，上限照写" 0 "" with MEM_LIMIT_MB=8192 QIMEN_ASSUME_MEM_MB=4096 'run remote/render.sh'
+awk '/container_name: rmq-broker$/{getline; print}' "$Y" | grep -qx '    mem_limit: 8192m' && grep -q 'HEAP_OPTS="-Xms2048m -Xmx2048m' "$S" && ok "容器上限仍是填的那个数，堆按机器算（4G 的 25% 不到下限，取 2G）" || bad "机器小时的上限 / 堆不对"
+expect "不带 broker 的节点：没有 broker 的上限" 0 "" with MEM_LIMIT_MB=2048 "QIMEN_NODES=10.0.0.31 22 namesrv -" "QIMEN_NODE_HOST=10.0.0.31" "QIMEN_NODE_ROLES=namesrv" 'run remote/render.sh'
+[ "$(grep -c '^    mem_limit: ' "$Y")" = 1 ] && grep -qx '    mem_limit: 768m' "$Y" && ok "只有 NameServer 的节点上只有它的上限" || bad "只有 NameServer 的节点的上限不对：$(grep mem_limit "$Y")"
+expect "上限太小直接拒绝" 1 "至少 1024" with MEM_LIMIT_MB=512 'run remote/render.sh'
+expect "上限不是数字" 1 "要填数字" with MEM_LIMIT_MB=2g 'run remote/render.sh'
+awk '/^key = "MEM_LIMIT_MB"$/{f=1} f && /^default = /{print; exit}' "$PACK/pack.toml" | grep -qx 'default = "2048"' && ok "清单里内存上限默认 2048" || bad "清单里没有 MEM_LIMIT_MB 或默认值不对"
+
+echo "== 状态里的内存用量 =="
+base_env
+out=$(with "FAKE_PS=rmq-broker rmq-namesrv" 'run remote/status.sh' 2>&1)
+printf '%s' "$out" | grep -q 'rmq-broker：512MiB / 2GiB（25%）' && printf '%s' "$out" | grep -q 'rmq-namesrv：512MiB' && printf '%s' "$out" | grep -q '== Controller ==' && ok "列出每个容器用了多少 / 上限多少，别的照常" || bad "状态里没有内存用量：${out}"
+out=$(with "FAKE_PS=rmq-broker" FAKE_STATS_FAIL=1 'run remote/status.sh' 2>&1)
+printf '%s' "$out" | grep -q '查不出来（docker stats 失败）' && printf '%s' "$out" | grep -q '== Controller ==' && ok "docker stats 失败时说一声，不影响状态" || bad "docker stats 失败时没有说明"
+
+echo "== 修改账号密码：业务账号（每台 broker 各改一遍） =="
+NEWPW=New_Pass_67890; B31=10.0.0.31:10911; B32=10.0.0.32:10911; B33=10.0.0.33:10911; B34=10.0.0.34:10911
+pw_env() { base_env; render_env; export ACCOUNT=app NEW_PASSWORD=$NEWPW QIMEN_PASSWD_STEP=0 QIMEN_UI_WAIT_SECS=0; for a in $B31 $B32 $B33 $B34; do printf 'app %s\n' "$APP_PASSWORD" >"$STATE/users-$a"; done; }
+pw_env
+out=$(run remote/passwd.sh change 2>&1); rc=$?
+[ "$rc" = 0 ] && printf '%s' "$out" | grep -q "在 4 台 broker 上都用新密码认证通过" && [ "$(awk '{print $2}' "$STATE/users-$B34")" = "$NEWPW" ] && [ "$(awk '{print $2}' "$STATE/users-$B31")" = "$NEWPW" ] && ok "4 台 broker 上的密码都改了，并用新密码逐台认证过" || bad "改密码没有成功（退出码 ${rc}）：${out}"
+grep -q 'mqadmin brokerStatus' "$CALLS" && ok "真的用业务账号向 broker 发了请求（认证）" || bad "没有验证"
+if grep -qF "$NEWPW" "$CALLS" || grep -qF "App_Pass_12345" "$CALLS" || grep -qF "Admin_Pass_12345" "$CALLS"; then bad "密码出现在了命令行上"; else ok "新旧密码都没有出现在服务器上 docker 的命令行里（经环境变量进容器）"; fi
+if printf '%s' "$out" | grep -qF "$NEWPW"; then bad "新密码出现在了输出里"; else ok "新密码没有出现在输出里"; fi
+grep -q 'mqadmin createUser\|mqadmin createAcl' "$CALLS" && bad "账号本来就在，不该重新建 / 授权" || ok "账号本来就在：不动它"
+
+pw_env
+printf 'app %s\n' "$NEWPW" >"$STATE/users-$B33"
+# 第三台设成「改了但认不出来」：模拟设进去的和要的不一样
+cat >"$BIN/curl2" <<EOS
+EOS
+rm -f "$BIN/curl2"
+out=$(with FAKE_LOGIN_BROKEN=1 'run remote/passwd.sh change' 2>&1); rc=$?
+[ "$rc" = 1 ] && printf '%s' "$out" | grep -q "已经把动过的 broker 都恢复原样" && [ "$(awk '{print $2}' "$STATE/users-$B34")" = "$APP_PASSWORD" ] && [ "$(awk '{print $2}' "$STATE/users-$B31")" = "$APP_PASSWORD" ] && ok "有一台验证不过：改过的全部改回旧密码（并核对过旧密码能登录）" || bad "验证失败后没有回滚（退出码 ${rc}；34 号现在是 $(awk '{print $2}' "$STATE/users-$B34")）：${out}"
+pw_env
+out=$(with FAKE_LOGIN_ALL_BROKEN=1 'run remote/passwd.sh change' 2>&1); rc=$?
+[ "$rc" = 1 ] && printf '%s' "$out" | grep -q "有 broker 没能恢复原样" && printf '%s' "$out" | grep -q "把" && ok "旧密码也对不上（回滚失败）：如实说现在两边可能不一致、该怎么办" || bad "回滚失败时说得不清楚（退出码 ${rc}）：${out}"
+pw_env
+printf 'app %s\n' "$APP_PASSWORD" >"$STATE/fail-user-$B32"
+out=$(run remote/passwd.sh change 2>&1); rc=$?
+[ "$rc" = 1 ] && printf '%s' "$out" | grep -q "在 broker 10.0.0.32:10911 上改密码没有成功" && [ "$(awk '{print $2}' "$STATE/users-$B31")" = "$APP_PASSWORD" ] && ok "有一台 broker 改不了：说清是哪台，前面改过的都改回去" || bad "单台失败时处理不对（退出码 ${rc}）：${out}"
+pw_env
+out=$(with FAKE_CONTAINER=0 'run remote/passwd.sh change' 2>&1); rc=$?
+[ "$rc" = 1 ] && printf '%s' "$out" | grep -q "没有改任何东西" && ok "容器没在运行：什么都不改" || bad "容器没在运行时没有拒绝（${rc}）：${out}"
+expect "新密码里有不能用的字符" 1 "不能用的字符" with 'NEW_PASSWORD=bad"pw 123' 'run remote/passwd.sh change'
+expect "不认识的账号" 1 "只支持 app / ui" with ACCOUNT=admin 'run remote/passwd.sh change'
+expect "业务账号和管理员同名：拒绝" 1 "这里不改管理员" with "APP_USER=rocketmq" 'run remote/passwd.sh change'
+
+pw_env; rm -f "$STATE/users-$B31" "$STATE/users-$B34"; export APP_USER=orders
+printf 'orders %s\n' "$APP_PASSWORD" >"$STATE/users-$B32"; printf 'orders %s\n' "$APP_PASSWORD" >"$STATE/users-$B33"
+out=$(run remote/passwd.sh change 2>&1); rc=$?
+[ "$rc" = 0 ] && printf '%s' "$out" | grep -q "broker 10.0.0.31:10911 上没有账号 orders" && printf '%s' "$out" | grep -q "已新建业务账号 orders 并授权" && printf '%s' "$out" | grep -q "要手工删" && [ "$(awk '{print $2}' "$STATE/users-$B31")" = "$NEWPW" ] && ok "哪台没有这个账号就在哪台新建（改过账号名）：按新名字建好并授权" || bad "账号不存在时没有新建（退出码 ${rc}）：${out}"
+[ "$(grep -c 'mqadmin createAcl' "$CALLS")" = 2 ] && ok "只给缺账号的两台授权" || bad "授权次数不对：$(grep -c createAcl "$CALLS")"
+pw_env; rm -f "$STATE/users-$B31"; export APP_USER=orders
+out=$(with FAKE_ACL_FAIL=1 'run remote/passwd.sh change' 2>&1); rc=$?
+[ "$rc" = 1 ] && printf '%s' "$out" | grep -q "新建账号没有成功" && ! grep -qs '^orders ' "$STATE/users-$B31" && ok "新建后授权失败：把刚建的账号删掉" || bad "授权失败后处理不对（退出码 ${rc}；31 号还在吗 $(cat "$STATE/users-$B31" 2>/dev/null)）：${out}"
+
+echo "== 修改账号密码：节点上的配置文件 =="
+# 业务账号的密码只存在各台 broker 自己的账号库里，节点上没有哪个配置文件写着它：改完不用换文件、不用重启
+pw_env; export APP_PASSWORD=$NEWPW
+expect "重新生成配置" 0 "已生成配置" run remote/render.sh
+if grep -rqF "$NEWPW" "$TMP/base/.incoming"; then bad "业务账号的密码出现在了节点的配置文件里：$(grep -rlF "$NEWPW" "$TMP/base/.incoming" | tr '\n' ' ')"; else ok "生成的配置文件里没有业务账号的密码（所以改它不用动任何文件）"; fi
+expect "同步进部署目录" 0 "配置已同步" run remote/apply.sh
+grep -qx 'secretKey: Admin_Pass_12345' "$TMP/base/rocketmq/tools.yml" && grep -qF '"secretKey":"Admin_Pass_12345"' "$TMP/base/rocketmq/broker.conf" && ok "管理员的凭据（tools.yml、broker.conf）没有动" || bad "管理员的凭据被改了"
+
+echo "== 修改账号密码：管理界面账号 =="
+pw_env; export ACCOUNT=ui
+expect "第一步只做检查" 0 "后面的步骤重新生成配置" run remote/passwd.sh change
+grep -q 'mqadmin createUser\|mqadmin updateUser' "$CALLS" && bad "改管理界面账号时不该动 RocketMQ 里的账号" || ok "没有动 RocketMQ 里的账号"
+expect "部署里没有管理界面节点：拒绝" 1 "没有「管理界面」节点" with "QIMEN_NODES=10.0.0.31 22 namesrv,broker broker-a" 'run remote/passwd.sh change'
+pw_env; export ACCOUNT=ui
+( as 10.0.0.34 broker,grpc,dashboard >/dev/null )
+with "QIMEN_NODE_HOST=10.0.0.34" "QIMEN_NODE_ROLES=broker,grpc,dashboard" 'run remote/render.sh' >/dev/null 2>&1
+with "QIMEN_NODE_HOST=10.0.0.34" "QIMEN_NODE_ROLES=broker,grpc,dashboard" 'run remote/apply.sh' >/dev/null 2>&1
+( cd "$TMP/base" && docker compose up -d --force-recreate dashboard )
+[ "$(cat "$STATE/ui-pass" 2>/dev/null)" = "uiadmin=Ui_Pass_12345,1" ] || bad "测试准备：假的管理界面没有拿到旧密码（$(cat "$STATE/ui-pass" 2>/dev/null)）"
+export UI_PASSWORD=$NEWPW
+with "QIMEN_NODE_HOST=10.0.0.34" "QIMEN_NODE_ROLES=broker,grpc,dashboard" 'run remote/render.sh' >/dev/null 2>&1
+with "QIMEN_NODE_HOST=10.0.0.34" "QIMEN_NODE_ROLES=broker,grpc,dashboard" 'run remote/apply.sh' >/dev/null 2>&1
+: >"$CALLS"
+out=$(with "QIMEN_NODE_HOST=10.0.0.34" "QIMEN_NODE_ROLES=broker,grpc,dashboard" 'run remote/passwd.sh ui' 2>&1); rc=$?
+[ "$rc" = 0 ] && printf '%s' "$out" | grep -q "用新密码登录验证通过" && [ "$(cat "$STATE/ui-pass")" = "uiadmin=New_Pass_67890,1" ] && ok "管理界面：重建容器后用新密码登录验证通过" || bad "管理界面改密码没有成功（退出码 ${rc}）：${out}"
+grep -q '^docker compose up -d --force-recreate dashboard$' "$CALLS" && ok "只重建了管理界面" || bad "重建的范围不对：$(grep compose "$CALLS")"
+if grep -qF "$NEWPW" "$CALLS" || printf '%s' "$out" | grep -qF "$NEWPW"; then bad "管理界面的新密码出现在了命令行或输出里"; else ok "新密码没有出现在命令行和输出里（经标准输入交给 curl）"; fi
+: >"$CALLS"
+expect "改的是业务账号时，这一步什么都不做" 0 "这一步不用做" with ACCOUNT=app 'run remote/passwd.sh ui'
+[ ! -s "$CALLS" ] && ok "没有重建管理界面" || bad "改业务账号时不该重建管理界面"
+export UI_PASSWORD=Ui_Pass_12345
+with "QIMEN_NODE_HOST=10.0.0.34" "QIMEN_NODE_ROLES=broker,grpc,dashboard" 'run remote/render.sh' >/dev/null 2>&1
+with "QIMEN_NODE_HOST=10.0.0.34" "QIMEN_NODE_ROLES=broker,grpc,dashboard" 'run remote/apply.sh' >/dev/null 2>&1
+export UI_PASSWORD=$NEWPW
+expect "配置里不是新密码：登录验证失败，如实报" 1 "用新密码登录不了" with "QIMEN_NODE_HOST=10.0.0.34" "QIMEN_NODE_ROLES=broker,grpc,dashboard" 'run remote/passwd.sh ui'
+expect "界面一直起不来：说明没法验证、配置里已经是新密码" 1 "还连不上" with "QIMEN_NODE_HOST=10.0.0.34" "QIMEN_NODE_ROLES=broker,grpc,dashboard" FAKE_UI_DOWN=1 'run remote/passwd.sh ui'
+expect "重建容器失败" 1 "重建管理界面的容器没有成功" with "QIMEN_NODE_HOST=10.0.0.34" "QIMEN_NODE_ROLES=broker,grpc,dashboard" FAKE_COMPOSE_FAIL=1 'run remote/passwd.sh ui'
+
+echo "== 修改账号密码：清单 =="
+toml_cmd() { awk '/^id = "passwd"$/{seen++} seen == 2 {f=1} f && /^\[\[command\]\]$/{exit} f{print}' "$PACK/pack.toml"; }
+toml_cmd | grep -qx 'steps = \["passwd", "render", "localize", "apply", "passwd-ui"\]' && ok "步骤：改密码 → 生成配置 → 同步 → 管理界面换上" || bad "passwd 命令的步骤不对"
+toml_cmd | grep -qx 'after = "passwd"' && ok "改成之后当场保存，后面的步骤拿到的是新密码" || bad "saves.after 不对"
+opts=$(toml_cmd | sed -n 's/^options = \[\(.*\)\]$/\1/p' | tr -d '" ' | tr ',' '\n')
+miss=""; for o in $opts; do if ! toml_cmd | grep -q "^$o = \"[A-Z_]*_PASSWORD\"$"; then miss="$miss $o"; fi; done
+[ -n "$opts" ] && [ -z "$miss" ] && ok "每个可选的账号都对应一个保存的密码（$(echo $opts)）" || bad "saves.to 没有覆盖：${miss}"
+if printf '%s\n' "$opts" | grep -qx admin; then bad "管理员不该出现在可改的账号里"; else ok "管理员不在可改的账号里（broker 之间、Proxy、管理界面都拿它互相认证）"; fi
+awk '/^id = "passwd"$/{f=1} f && /^single = /{print; exit} f && /^\[\[/{exit}' "$PACK/pack.toml" | grep -qx 'single = true' && ok "业务账号只在一台上改（账号是整个集群共用的）" || bad "passwd 步骤应该只在一台上做"
 
 echo
 if [ "$failn" -eq 0 ]; then

@@ -23,10 +23,13 @@ use crate::tunnel::{TunnelLease, TunnelManager};
 
 pub mod clickhouse;
 pub mod design;
+pub mod dump;
 pub mod edit;
 pub mod guard;
+pub mod manage;
 pub mod mysql;
 pub mod pg;
+pub mod sqlfile;
 pub mod sqlite;
 pub mod transfer;
 pub mod mssql;
@@ -119,6 +122,9 @@ pub struct ResultSet {
     pub elapsed_ms: u64,
     /// 出错时的说明（前面的语句结果仍然返回）
     pub error: Option<String>,
+    /// 出错的原因是和服务器的连接断了：界面上据此提示「重新连接」
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub lost: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -146,6 +152,23 @@ pub struct Filter {
     pub op: String,
     pub value: Option<String>,
 }
+
+/// 长任务（转储、运行 SQL 文件）的进度。事件 `db://transfer` 里和 `jobId` 放在一起
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JobProgress {
+    /// 转储：已经写出的行数；运行 SQL 文件：已经执行成功的语句数
+    pub rows: u64,
+    /// 转储：做完了几张表；运行 SQL 文件：读到了文件的第几个字节
+    pub done: u64,
+    /// 转储：一共几张表；运行 SQL 文件：文件大小
+    pub total: u64,
+    /// 转储：正在处理的表
+    pub label: Option<String>,
+}
+
+/// 流式读取时接一批行的回调：列的信息 + 这一批的行。返回错误（比如取消）就不再读了
+pub type RowSink<'a> = &'a mut (dyn FnMut(&[Column], Vec<Vec<J>>) -> AppResult<()> + Send);
 
 // ---------------- 方言 ----------------
 
@@ -281,14 +304,63 @@ impl Driver {
     pub async fn cancel(&self) -> AppResult<bool> {
         dispatch!(self, d => d.cancel().await)
     }
+    /// 执行文件里的一条语句（不取结果），返回影响的行数。
+    /// SQLite 不走 `execute`：那边会再按分号拆一遍，而触发器的正文里本来就有分号
+    pub async fn execute_script(&self, sql: &str, schema: Option<&str>) -> AppResult<u64> {
+        match self {
+            Driver::Sqlite(d) => d.execute_batch(sql).await,
+            _ => Ok(self.execute(sql, schema, 1).await?.affected.unwrap_or(0)),
+        }
+    }
+    /// 这条连接上是不是还有没提交的事务。`None` = 问不出来（ClickHouse 没有事务）。
+    /// **只给「运行 SQL 文件」收尾时用**：MySQL 和 PostgreSQL 的问法会留下一点痕迹（见各分支），
+    /// 问完之后这条连接要么回滚、要么直接关掉，不能接着当普通会话用
+    pub async fn in_transaction(&self) -> Option<bool> {
+        match self {
+            // 事务进行中不允许改「下一个事务」的隔离级别（错误 1568）；不在事务里时这句只对下一个事务有效
+            Driver::Mysql(d) => match d.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ", None, 1).await {
+                Ok(_) => Some(false),
+                Err(AppError::Sql(m)) if m.starts_with("[1568]") => Some(true),
+                Err(_) => None,
+            },
+            // SAVEPOINT 只能在事务块里用：不在事务里报 25P01；事务因为前面出错已经作废时报 25P02
+            Driver::Pg(d) => match d.execute("SAVEPOINT qimen_probe", None, 1).await {
+                Ok(_) => Some(true),
+                Err(AppError::Sql(m)) if m.starts_with("[25P02]") => Some(true),
+                Err(AppError::Sql(m)) if m.starts_with("[25P01]") => Some(false),
+                Err(_) => None,
+            },
+            Driver::Mssql(d) => {
+                let r = d.execute("SELECT @@TRANCOUNT", None, 1).await.ok()?;
+                let v = r.rows.first()?.first()?;
+                Some(v.as_i64().or_else(|| v.as_str().and_then(|t| t.trim().parse().ok())).unwrap_or(0) > 0)
+            }
+            Driver::Sqlite(d) => d.in_transaction().await,
+            Driver::ClickHouse(_) => None,
+        }
+    }
+    /// 会话里可能被改过的状态作废（PostgreSQL 的 search_path）：下次执行时重新设置
+    pub fn forget_session_state(&self) {
+        if let Driver::Pg(d) = self {
+            d.forget_schema();
+        }
+    }
     pub async fn close(self) {
         dispatch!(self, d => d.close().await)
     }
 }
 
+/// 这个会话是怎么连上的：要再开一条同样的连接时用（密码只在内存里，随会话一起丢弃）
+struct Origin {
+    spec: DbSpec,
+    host: String,
+    port: u16,
+}
+
 /// 一个 Tauri 连接 = 一个会话
 pub struct Session {
     pub driver: Driver,
+    origin: Option<Origin>,
     _tunnel: Option<TunnelLease>,
     pub protected: bool,
     pub read_only: bool,
@@ -300,7 +372,19 @@ pub struct Session {
 
 impl Session {
     pub fn new(driver: Driver, tunnel: Option<TunnelLease>, protected: bool, read_only: bool, schema: Option<String>) -> Self {
-        Self { driver, _tunnel: tunnel, protected, read_only, schema: Mutex::new(schema), gate: tokio::sync::RwLock::new(()) }
+        Self { driver, origin: None, _tunnel: tunnel, protected, read_only, schema: Mutex::new(schema), gate: tokio::sync::RwLock::new(()) }
+    }
+    /// 记下这个会话是怎么连上的（`host` / `port` 是实际连的地址：经隧道时是本机的转发端口）
+    pub fn with_origin(mut self, spec: DbSpec, host: String, port: u16) -> Self {
+        self.origin = Some(Origin { spec, host, port });
+        self
+    }
+    /// 再开一条和这个会话一样的连接（同一个账号、同一条隧道），用完由调用的人关掉。
+    /// 给「运行 SQL 文件」用：文件里改的会话设置（时区、外键检查、锁着的表、没提交的事务）
+    /// 跟着那条连接一起结束，不会留在用户正在用的这个会话里
+    pub async fn fork(&self) -> AppResult<Driver> {
+        let o = self.origin.as_ref().ok_or_else(|| AppError::Internal("这个会话没有记下连接参数，不能另开连接".into()))?;
+        open_driver(&o.spec, &o.host, o.port).await
     }
     fn current_schema(&self) -> Option<String> {
         self.schema.lock().ok().and_then(|s| s.clone())
@@ -442,7 +526,30 @@ impl DbManager {
 
     /// 执行一段 SQL（可含多条语句）。只读连接拒绝写操作；生产连接的危险语句需 `confirmed`。
     /// 遇到错误就停止，前面的结果照常返回，最后一个结果集带 `error`。
+    /// 保活 / 探测：发一个最轻的请求。闲着的连接会被防火墙、SSH 隧道、服务器的空闲超时掐掉；
+    /// 报出传输层的错误（`AppError::Ssh`）= 连接已经断了
+    pub async fn ping(&self, conn_id: &str) -> AppResult<()> {
+        let s = self.get(conn_id)?;
+        // 正在提交行内编辑 / 转储（独占着连接）时不插进去：那本身就是活动
+        let Ok(_gate) = s.gate.try_read() else {
+            return Ok(());
+        };
+        meta(s.driver.ping()).await.map(|_| ())
+    }
+
+    /// 执行用户的 SQL，在会话记着的当前库里（`USE` 过会记住）。集成测试里用这个简短的写法
+    #[cfg(test)]
     pub async fn query(&self, conn_id: String, sql: String, limit: Option<usize>, confirmed: bool) -> AppResult<Vec<ResultSet>> {
+        self.query_in(conn_id, sql, None, limit, confirmed).await
+    }
+
+    /// 执行用户的 SQL。`schema` 是界面上这个查询页选的库 / 模式：给了就在它里面执行，
+    /// 这一批里的 `USE` 只管这一批后面的语句（各查询页各记各的，不会互相串）；
+    /// 没给就用会话记着的当前库。
+    ///
+    /// 原来界面上「在此库新建查询」只是把库名显示在查询页上，执行时用的却是会话的当前库：
+    /// 连接没设默认库时报 `No database selected`，设了的话语句会悄悄跑到另一个库里去
+    pub async fn query_in(&self, conn_id: String, sql: String, schema: Option<String>, limit: Option<usize>, confirmed: bool) -> AppResult<Vec<ResultSet>> {
         let s = self.get(&conn_id)?;
         let limit = limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
         let statements = guard::split_statements(&sql);
@@ -466,25 +573,30 @@ impl DbManager {
                 guard::Class::Dangerous(_) => {}
             }
         }
+        let explicit = schema.as_deref().is_some_and(|x| !x.trim().is_empty());
+        let mut current = if explicit { schema } else { s.current_schema() };
+        let flavor = edit::Flavor::of(&s.driver);
         let _gate = s.gate.read().await;
         let mut out = Vec::new();
         for st in statements {
-            let schema = s.current_schema();
-            let exec = tokio::time::timeout(QUERY_TIMEOUT, s.driver.execute(&st, schema.as_deref(), limit))
+            let exec = tokio::time::timeout(QUERY_TIMEOUT, s.driver.execute(&st, current.as_deref(), limit))
                 .await
                 .unwrap_or_else(|_| Err(AppError::Timeout(format!("语句执行超过 {} 秒，已放弃等待（可用「停止」取消服务端查询）", QUERY_TIMEOUT.as_secs()))));
             match exec {
                 Ok(set) => {
-                    // USE xxx 成功后记住当前库
-                    if let Some(rest) = st.trim().strip_prefix("USE ").or_else(|| st.trim().strip_prefix("use "))
-                        && let Ok(mut cur) = s.schema.lock()
-                    {
-                        *cur = Some(rest.trim().trim_matches('`').trim_matches('"').trim_end_matches(';').to_string());
+                    // USE xxx 成功：这一批后面的语句跟着换库；没有指定库的（老的调用方式）还要让会话记住
+                    if let Some(db) = sqlfile::use_target(flavor, st.trim()) {
+                        if !explicit && let Ok(mut cur) = s.schema.lock() {
+                            *cur = Some(db.clone());
+                        }
+                        current = Some(db);
                     }
                     out.push(set);
                 }
                 Err(e) => {
-                    out.push(ResultSet { statement: st, error: Some(e.to_string()), ..Default::default() });
+                    // 传输层的错误（连接断了 / 被重置）做个记号
+                    let lost = matches!(e, AppError::Ssh(_));
+                    out.push(ResultSet { statement: st, error: Some(e.to_string()), lost, ..Default::default() });
                     break;
                 }
             }
@@ -609,7 +721,7 @@ pub async fn db_connect(
     let read_only = c.options.get("readOnly").and_then(|v| v.as_bool()).unwrap_or(false);
     // PostgreSQL / Kingbase 一个连接绑定一个库，「当前 schema」由 ping 返回（通常 public），不能用库名
     let initial_schema = if matches!(c.kind, ConnectionKind::Postgres | ConnectionKind::Kingbase | ConnectionKind::Sqlite | ConnectionKind::SqlServer) { None } else { database };
-    mgr.put(&conn_id, Arc::new(Session::new(driver, tunnel, protected, read_only, initial_schema)))?;
+    mgr.put(&conn_id, Arc::new(Session::new(driver, tunnel, protected, read_only, initial_schema).with_origin(spec, host, port)))?;
     let info = mgr.server_info(&conn_id).await?;
     tracing::info!(conn = %conn_id, product = %info.product, version = %info.version, via_tunnel = info.via_tunnel, "数据库连接就绪");
     Ok(info)
@@ -656,6 +768,12 @@ pub async fn db_close(mgr: State<'_, DbManager>, conn_id: String) -> AppResult<(
     mgr.close(conn_id).await
 }
 
+/// 保活：见 `DbManager::ping`
+#[tauri::command]
+pub async fn db_ping(mgr: State<'_, DbManager>, conn_id: String) -> AppResult<()> {
+    mgr.ping(&conn_id).await
+}
+
 #[tauri::command]
 pub async fn db_schemas(mgr: State<'_, DbManager>, conn_id: String) -> AppResult<Vec<SchemaInfo>> {
     mgr.schemas(conn_id).await
@@ -687,10 +805,11 @@ pub async fn db_query(
     mgr: State<'_, DbManager>,
     conn_id: String,
     sql: String,
+    schema: Option<String>,
     limit: Option<usize>,
     confirmed: Option<bool>,
 ) -> AppResult<Vec<ResultSet>> {
-    let sets = mgr.query(conn_id.clone(), sql.clone(), limit, confirmed.unwrap_or(false)).await?;
+    let sets = mgr.query_in(conn_id.clone(), sql.clone(), schema, limit, confirmed.unwrap_or(false)).await?;
     // 记录历史（失败不影响结果）
     let ok = sets.iter().all(|s| s.error.is_none());
     let elapsed: u64 = sets.iter().map(|s| s.elapsed_ms).sum();
@@ -877,6 +996,101 @@ pub async fn db_import_csv(
     let r = mgr.import_csv(conn_id, schema, table, path, options, confirmed.unwrap_or(false), &cancel, &progress).await;
     mgr.job_end(&job_id);
     r
+}
+
+/// 转储 / 运行 SQL 文件的进度事件（也走 `db://transfer`，比上面那种多几个字段）
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct JobEvent<'a> {
+    job_id: &'a str,
+    #[serde(flatten)]
+    progress: JobProgress,
+}
+
+fn job_emitter(app: tauri::AppHandle, job_id: String) -> impl Fn(JobProgress) + Send + Sync {
+    use tauri::Emitter;
+    move |progress| {
+        let _ = app.emit("db://transfer", JobEvent { job_id: &job_id, progress });
+    }
+}
+
+/// 转储 SQL 文件：整个库，或者 `options.tables` 点名的几张表
+#[tauri::command]
+pub async fn db_dump(app: tauri::AppHandle, mgr: State<'_, DbManager>, job_id: String, conn_id: String, schema: String, path: String, options: Option<dump::DumpOptions>) -> AppResult<dump::DumpSummary> {
+    let cancel = mgr.job_begin(&job_id);
+    let progress = job_emitter(app, job_id.clone());
+    let r = mgr.dump(conn_id, schema, path, options.unwrap_or_default(), &cancel, &progress).await;
+    mgr.job_end(&job_id);
+    r
+}
+
+/// 运行 SQL 文件
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn db_run_sql_file(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    mgr: State<'_, DbManager>,
+    job_id: String,
+    conn_id: String,
+    path: String,
+    options: Option<sqlfile::RunFileOptions>,
+    confirmed: Option<bool>,
+) -> AppResult<sqlfile::RunFileSummary> {
+    let cancel = mgr.job_begin(&job_id);
+    let progress = job_emitter(app, job_id.clone());
+    let r = mgr.run_sql_file(conn_id.clone(), path, options.unwrap_or_default(), confirmed.unwrap_or(false), &cancel, &progress).await;
+    mgr.job_end(&job_id);
+    // 查询历史里留一笔：什么时候在这个连接上跑过哪个文件、结果怎样
+    if let (Ok(sum), Ok(store)) = (&r, state.store()) {
+        let line = format!("-- 运行 SQL 文件 {}：成功 {} 条，失败 {} 条{}", sum.path, sum.statements, sum.failed, if sum.cancelled { "（中途取消）" } else if sum.stopped { "（出错后停下）" } else { "" });
+        let _ = store.add_query_history(&conn_id, &line, sum.failed == 0 && !sum.cancelled, sum.elapsed_ms as i64, Some(sum.affected as i64));
+    }
+    r
+}
+
+#[tauri::command]
+pub async fn db_database_options(mgr: State<'_, DbManager>, conn_id: String) -> AppResult<manage::DatabaseOptions> {
+    mgr.database_options(conn_id).await
+}
+
+#[tauri::command]
+pub async fn db_database_create_preview(mgr: State<'_, DbManager>, conn_id: String, def: manage::DatabaseDef) -> AppResult<Vec<String>> {
+    mgr.database_create_preview(conn_id, def).await
+}
+
+#[tauri::command]
+pub async fn db_database_create(state: State<'_, AppState>, mgr: State<'_, DbManager>, conn_id: String, def: manage::DatabaseDef) -> AppResult<Vec<String>> {
+    let started = std::time::Instant::now();
+    let out = mgr.database_create(conn_id.clone(), def).await?;
+    record_ddl(&state, &conn_id, &out, started);
+    Ok(out)
+}
+
+#[tauri::command]
+pub async fn db_database_drop_preview(mgr: State<'_, DbManager>, conn_id: String, name: String) -> AppResult<Vec<String>> {
+    mgr.database_drop_preview(conn_id, name).await
+}
+
+#[tauri::command]
+pub async fn db_database_drop(state: State<'_, AppState>, mgr: State<'_, DbManager>, conn_id: String, name: String, typed: String) -> AppResult<Vec<String>> {
+    let started = std::time::Instant::now();
+    let out = mgr.database_drop(conn_id.clone(), name, typed).await?;
+    record_ddl(&state, &conn_id, &out, started);
+    Ok(out)
+}
+
+#[tauri::command]
+pub async fn db_table_op_preview(mgr: State<'_, DbManager>, conn_id: String, schema: String, table: String, op: manage::TableOp) -> AppResult<Vec<String>> {
+    mgr.table_op_preview(conn_id, schema, table, op).await
+}
+
+#[tauri::command]
+pub async fn db_table_op(state: State<'_, AppState>, mgr: State<'_, DbManager>, conn_id: String, schema: String, table: String, op: manage::TableOp, confirmed: Option<bool>) -> AppResult<Vec<String>> {
+    let started = std::time::Instant::now();
+    let out = mgr.table_op(conn_id.clone(), schema, table, op, confirmed.unwrap_or(false)).await?;
+    record_ddl(&state, &conn_id, &out, started);
+    Ok(out)
 }
 
 /// 取消正在跑的导出 / 导入；任务已经结束时返回 false

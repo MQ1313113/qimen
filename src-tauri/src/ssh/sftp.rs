@@ -196,11 +196,35 @@ pub async fn mkdir(h: &SftpHandle, path: &str) -> AppResult<()> {
 }
 
 pub async fn rename(h: &SftpHandle, from: &str, to: &str) -> AppResult<()> {
+    let (from_name, to_name) = (from, to);
     let (from, to) = (h.names.encode(from), h.names.encode(to));
+    // 新名字已经有东西占着：不改。下面的 posix-rename 会把目标原子地顶掉——把 a.conf 改名成已有的 b.conf，
+    // b.conf 就悄悄没了，界面上没有任何提示
+    if from_name != to_name && h.session.symlink_metadata(to.clone()).await.is_ok() && !only_case_differs(h, from_name, to_name).await {
+        let name = to_name.rsplit('/').next().unwrap_or(to_name);
+        return Err(AppError::Ssh(format!("这里已经有一个叫「{name}」的了，没有改名。要用这个名字，先把原来那个删掉或者改成别的名字")));
+    }
     // posix-rename 可原子覆盖目标；服务器不支持时退回普通 rename
     match h.session.posix_rename(from.clone(), to.clone()).await {
         Ok(true) => Ok(()),
         _ => h.session.rename(from, to).await.map_err(sftp_err),
+    }
+}
+
+/// 新名字查得到，其实就是这个文件自己：不分大小写的文件系统（macOS、Windows 上的服务器）上给文件改大小写。
+/// 判断：两个名字在同一个目录里、只差大小写，而且目录里并没有一项正好叫新名字——
+/// 有的话那是另一个文件（区分大小写的服务器上 a.txt 和 A.txt 可以同时存在），改过去会把它顶掉。
+async fn only_case_differs(h: &SftpHandle, from: &str, to: &str) -> bool {
+    let (Some((dir, a)), Some((dir_to, b))) = (from.rsplit_once('/'), to.rsplit_once('/')) else {
+        return false;
+    };
+    if dir != dir_to || a.to_lowercase() != b.to_lowercase() {
+        return false;
+    }
+    match h.session.read_dir(h.names.encode(if dir.is_empty() { "/" } else { dir })).await {
+        Ok(entries) => !entries.into_iter().any(|e| h.names.decode(e.file_name().as_bytes()) == b),
+        // 目录列不出来就没法确认：按「已经存在」处理，不冒顶掉别的文件的险
+        Err(_) => false,
     }
 }
 

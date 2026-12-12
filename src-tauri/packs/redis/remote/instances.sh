@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # 在每台主机上以 root 执行：拉镜像；为这台主机上的每个实例生成 redis.conf、下发、启动容器，并等它们就绪。可重复执行：
 # 容器在运行就不动它（配置有变化时提示要滚动重启），停着的启动，没有的新建。
-# 用法：instances.sh [up|conf]   conf = 只更新 redis.conf，不碰容器（「更新配置」用）
+# 用法：instances.sh [up|conf]   conf = 只更新 redis.conf，不碰容器（「更新配置」用）；conf passwd = 同上，是「修改账号密码」叫的（只是话不一样）
 set -euo pipefail
 info() { echo "$*"; }
 ok()   { echo "[ OK ] $*"; }
@@ -260,7 +260,8 @@ render_conf() {
   local h=$1 p=$2 out=$3 tpl c mm io save aof rename="" cmd
   tpl="$ROOT_DIR/templates/redis.conf.tpl"
   mm=$(node_maxmemory_mb "$h")
-  [[ $mm -ge 64 ]] || die "$h:$p 计算出的 maxmemory 只有 ${mm}MB，主机内存不足或实例过多"
+  mm=$(mem_capped_mm "$mm")
+  [[ $mm -ge 64 ]] || die "$h:$p 计算出的 maxmemory 只有 ${mm}MB，主机内存不足或实例过多（或者「内存上限（MB）」给得太小：至少要 100 左右）"
   io=$(node_io_threads "$h")
 
   case "$PERSISTENCE" in
@@ -291,6 +292,33 @@ render_conf() {
 node_mem_limit_mb() {
   local mm=$1
   awk -v m="$mm" -v f="$MEM_LIMIT_FACTOR" 'BEGIN{ printf "%d", m * f }'
+}
+
+# ---- 「内存上限（MB）」MEM_LIMIT_MB：每个实例最多用多少内存（Qimen 新加的，不是原脚本里的）----
+# 没填或 0 = 和原来完全一样。大于 0 且没有单独填「单实例内存上限」时：
+#   容器的硬上限不超过它；maxmemory 不超过「它 ÷ 容器内存上限系数」（系数不到 1.1 时按 1.5），
+#   留出来的给 fork 写时复制、复制缓冲区和连接。
+# 单独填了「单实例内存上限」（MAXMEMORY_PER_NODE）的以那个为准——那是用户明确给的数。
+: "${MEM_LIMIT_MB:=}"
+case "$MEM_LIMIT_MB" in *[!0-9]*) die "「内存上限（MB）」要填数字" ;; esac
+mem_cap_on() { [ -n "$MEM_LIMIT_MB" ] && [ "$MEM_LIMIT_MB" -gt 0 ] && [ -z "$MAXMEMORY_PER_NODE" ]; }
+mem_capped_mm() {
+  local mm=$1 cap
+  if ! mem_cap_on; then echo "$mm"; return 0; fi
+  cap=$(awk -v l="$MEM_LIMIT_MB" -v f="$MEM_LIMIT_FACTOR" 'BEGIN{ if (f < 1.1) f = 1.5; printf "%d", l / f }')
+  if [ "$mm" -gt "$cap" ]; then echo "$cap"; else echo "$mm"; fi
+}
+mem_capped_limit() {
+  local lim=$1
+  if ! mem_cap_on; then echo "$lim"; return 0; fi
+  if [ "$lim" -le 0 ] || [ "$lim" -gt "$MEM_LIMIT_MB" ]; then echo "$MEM_LIMIT_MB"; else echo "$lim"; fi
+}
+# 容器现在的内存上限（MB）：0 = 没有上限；查不出来输出空
+container_limit_mb() {
+  local out
+  out=$(docker inspect -f '{{.HostConfig.Memory}}' "$1" 2>/dev/null) || { echo ""; return 0; }
+  out=$(printf '%s' "$out" | tr -d '[:space:]')
+  case "$out" in '' | *[!0-9]*) echo "" ;; *) echo $((out / 1048576)) ;; esac
 }
 
 # redis.conf 模板（原 templates/redis.conf.tpl，只改了开头两行注释里的工具名）
@@ -595,6 +623,7 @@ for p in $ports; do
   tls_conf "$tmpf" "$p"
   mm=$(sed -n 's/^maxmemory \([0-9]*\)mb$/\1/p' "$tmpf")
   lim=$(node_mem_limit_mb "$mm")
+  lim=$(mem_capped_limit "$lim")
   if [ ! -f "$d/conf/redis.conf" ]; then changed=new
   elif [ "$(_sha256 "$d/conf/redis.conf")" = "$(_sha256 "$tmpf")" ]; then changed=no
   else changed=yes; fi
@@ -606,7 +635,9 @@ for p in $ports; do
   if [ "$mode" = conf ]; then
     case $changed in
       new) echo "$p: 已生成 redis.conf（实例还没有创建，执行「安装」创建）" ;;
-      yes) echo "$p: redis.conf 已更新，执行「滚动重启」生效" ;;
+      yes)
+        if [ "${2:-}" = passwd ]; then echo "$p: redis.conf 里的密码已换成新的（运行中的实例上一步已经改好，不用重启；别的参数如果也改过，要「滚动重启」才生效）"
+        else echo "$p: redis.conf 已更新，执行「滚动重启」生效"; fi ;;
       no)  echo "$p: redis.conf 没有变化" ;;
     esac
     continue
@@ -624,7 +655,13 @@ for p in $ports; do
   fi
   case $state in
     true)
-      if [ "$changed" = yes ]; then echo "$p: 运行中，配置已更新，执行「滚动重启」生效"; else echo "$p: 运行中"; fi ;;
+      if [ "$changed" = yes ]; then echo "$p: 运行中，配置已更新，执行「滚动重启」生效"; else echo "$p: 运行中"; fi
+      # 已经在运行的实例不为了换内存上限去重建它：只说一声，滚动重启时换上
+      cur=$(container_limit_mb "$name")
+      if [ -n "$cur" ] && [ "$lim" -gt 0 ] && [ "$cur" != "$lim" ]; then
+        if [ "$cur" = 0 ]; then echo "$p: 容器现在没有内存上限，按参数应该是 ${lim}MB：执行「滚动重启」时换上"
+        else echo "$p: 容器现在的内存上限是 ${cur}MB，按参数应该是 ${lim}MB：执行「滚动重启」时换上"; fi
+      fi ;;
     false)
       docker start "$name" >/dev/null; echo "$p: 已启动（已存在的容器）" ;;
     absent)

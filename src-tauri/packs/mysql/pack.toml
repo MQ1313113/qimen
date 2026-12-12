@@ -381,13 +381,22 @@ default = "7"
 min = 1
 
 [[param]]
+key = "MEM_LIMIT_MB"
+label = "内存上限（MB）"
+group = "资源"
+type = "int"
+default = "2048"
+min = 0
+hint = "这个服务最多用多少内存：既按它算 MySQL 自己的缓冲池 / 缓存，也是容器的硬上限（单节点；超了会被系统杀掉重启，不会拖垮整台机器）。同一台服务器上跑很多服务时不要给太大。0 = 不限制（单节点照旧按这台服务器内存的一半算，容器不设上限）。至少 512（MySQL 本身就要这么多）。单独填了下面的「每个实例可用内存」时以那个为准。单节点改了之后点「重新计算配置」→「重启」生效；集群只用来算 my.cnf（安装包 + systemd，没有容器上限），新配置要按提示手工换上并逐台重启"
+
+[[param]]
 key = "INSTANCE_MEM_MB"
 label = "每个实例可用内存（MB）"
 group = "数据库参数"
 type = "string"
 default = ""
 pattern = "([0-9]+)?"
-hint = "留空自动：集群是（总内存 - 系统预留）÷ 本机实例数；单节点按这台服务器内存的一半（它通常和别的服务挤在一台机器上）"
+hint = "留空用上面「内存上限（MB）」；两个都留空时自动：集群是（总内存 - 系统预留）÷ 本机实例数，单节点按这台服务器内存的一半"
 
 [[param]]
 key = "DISK_TYPE"
@@ -637,6 +646,37 @@ mode = "serial"
 timeout = 900
 
 [[step]]
+id = "smoke"
+layouts = ["local", "cluster"]
+label = "冒烟测试（在主节点上建临时库、写入、读回核对、删掉）"
+on = ["db"]
+single = true
+action = "run"
+script = "remote/agent.sh"
+args = ["smoke"]
+timeout = 300
+
+[[step]]
+id = "passwd"
+layouts = ["local", "cluster"]
+label = "在主节点上改账号密码（用新密码登一次验证）"
+action = "run"
+script = "remote/agent.sh"
+args = ["passwd"]
+on = ["db"]
+timeout = 900
+
+[[step]]
+id = "passwd-files"
+layouts = ["local", "cluster"]
+label = "各服务器等复制跟上、核对新密码、更新本机的 root 登录配置"
+action = "run"
+script = "remote/agent.sh"
+args = ["passwd-files"]
+on = ["db"]
+timeout = 900
+
+[[step]]
 id = "status"
 layouts = ["local", "cluster"]
 label = "集群状态"
@@ -854,6 +894,15 @@ args = ["accounts"]
 timeout = 300
 
 [[step]]
+id = "d-passwd"
+layouts = ["single"]
+label = "改账号密码（用新密码登一次验证）"
+action = "run"
+script = "remote/docker.sh"
+args = ["passwd"]
+timeout = 600
+
+[[step]]
 id = "d-status"
 layouts = ["single"]
 label = "状态"
@@ -870,6 +919,15 @@ action = "run"
 script = "remote/docker.sh"
 args = ["access"]
 timeout = 60
+
+[[step]]
+id = "d-smoke"
+layouts = ["single"]
+label = "冒烟测试（临时库里建表、写入、读回核对、删掉）"
+action = "run"
+script = "remote/docker.sh"
+args = ["smoke"]
+timeout = 300
 
 [[step]]
 id = "d-restart"
@@ -936,10 +994,83 @@ steps = ["d-status", "status", "router-status"]
 hint = "单节点：容器在不在运行、版本、连接数；起不来时带出它最后的输出。集群：成员、主节点、延迟，已注册的 Router，VIP 在哪台"
 
 [[command]]
+id = "smoke"
+label = "冒烟测试"
+steps = ["d-smoke", "smoke"]
+hint = "建一个临时库（qimen_smoke_…）→ 建表 → 写入 3 行 → 读回来核对 → 删掉，不动业务数据。单节点在容器里做；集群在清单里第一台数据库服务器上做：它上面有主节点就做写入测试并核对各成员都在线，没有就只做只读核对并说明"
+
+[[command]]
 id = "info"
 label = "连接信息"
 steps = ["d-access", "access"]
 hint = "应用该连哪个地址、哪个端口"
+
+[[command]]
+id = "passwd"
+label = "修改账号密码"
+layouts = ["single"]
+steps = ["d-passwd"]
+danger = true
+confirm = "会把 MySQL 的密码换成新的（不重启，正在用的连接不断开）。改完之后：业务系统里配的密码要跟着改，不然它重连时连不上；root 只能在这台服务器本机登录。确认继续？"
+hint = "单节点能改的是业务账号和 root。留空 = 自动生成一个强密码，改完在部署页面上点「复制」取用。改完立刻用新密码登一次验证，不对就把原来的改回去。在「编辑部署」里把业务账号名改了之后（账号还不存在）点这里：会按原来的权限新建这个账号，旧名字的账号不删（要删得在数据库里手工 DROP USER）"
+
+[command.saves]
+param = "NEW_PASSWORD"
+by = "ACCOUNT"
+after = "d-passwd"
+
+[command.saves.to]
+app = "APP_PASSWORD"
+root = "ROOT_PASSWORD"
+
+[[command.param]]
+key = "ACCOUNT"
+label = "改谁的密码"
+type = "enum"
+options = ["app", "root"]
+optionLabels = ["连接账号 ${APP_USER}（业务系统连数据库用）", "root（管理用，只能在服务器本机登录）"]
+default = "app"
+required = true
+
+[[command.param]]
+key = "NEW_PASSWORD"
+label = "新密码"
+type = "password"
+hint = "留空 = 自动生成一个强密码。改完在部署页面上点「复制」取用"
+
+[[command]]
+id = "passwd-cluster"
+label = "修改账号密码"
+layouts = ["local", "cluster"]
+steps = ["passwd", "passwd-files"]
+danger = true
+confirm = "会在主节点上把密码换成新的，由组复制带到所有实例（不重启，正在用的连接不断开）。改完之后：业务系统里配的密码要跟着改，不然它重连时连不上；经 Router 的读写连接不受影响。要求所有实例都在线、集群有主节点。确认继续？"
+hint = "能改的是业务账号、集群管理账号和 root（每个实例一个，只能在服务器本机登录，同步一起换）。留空 = 自动生成一个强密码。改完立刻验证，不对就把原来的改回去；每一步都会等复制跟上、确认每台服务器都能用新密码登录。Router 账号改不了（Router 的启动配置里存着它的密码，在这里改会让 Router 连不上集群）：需要的话在数据库里改了之后，重新点一次「安装 / 扩容」让 Router 重新 bootstrap"
+
+[command.saves]
+param = "NEW_PASSWORD"
+by = "ACCOUNT"
+after = "passwd"
+
+[command.saves.to]
+app = "APP_PASSWORD"
+admin = "CLUSTER_ADMIN_PASSWORD"
+root = "ROOT_PASSWORD"
+
+[[command.param]]
+key = "ACCOUNT"
+label = "改谁的密码"
+type = "enum"
+options = ["app", "admin", "root"]
+optionLabels = ["连接账号 ${APP_USER}（业务系统连数据库用）", "集群管理账号 ${CLUSTER_ADMIN_USER}（管理集群用，业务系统不用它）", "root（管理用，只能在服务器本机登录）"]
+default = "app"
+required = true
+
+[[command.param]]
+key = "NEW_PASSWORD"
+label = "新密码"
+type = "password"
+hint = "留空 = 自动生成一个强密码。改完在部署页面上点「复制」取用"
 
 [[command]]
 id = "restart"
@@ -1142,3 +1273,63 @@ kind = "exclusive"
 value = "keepalived（VIP）"
 on = ["router"]
 when = "VIP"
+
+# ---------------- 装好之后怎么连 ----------------
+# 给人看的：界面把它汇总成「连接信息」（外网地址 = 连接的主机地址，内网地址 = 服务器的「集群内地址」）。不影响执行。
+
+[[endpoint]]
+label = "MySQL"
+kind = "service"
+on = ["db"]
+layouts = ["single"]
+scheme = "mysql"
+port = "${MYSQL_PORT}"
+user = "${APP_USER}"
+password = "APP_PASSWORD"
+note = "应用直连。业务账号没填时还没有给应用用的账号（root 只能在服务器本机登录）：在参数里填「业务账号」「业务库」再点一次「安装」"
+
+[[endpoint]]
+label = "读写（始终到主节点）"
+kind = "service"
+on = ["router"]
+layouts = ["local", "cluster"]
+scheme = "mysql"
+port = "6446"
+user = "${APP_USER}"
+password = "APP_PASSWORD"
+vip = "VIP"
+note = "经 MySQL Router。主节点切换后应用不用改地址"
+
+[[endpoint]]
+label = "只读（轮询各从节点）"
+kind = "service"
+on = ["router"]
+layouts = ["local", "cluster"]
+scheme = "mysql"
+port = "6447"
+user = "${APP_USER}"
+password = "APP_PASSWORD"
+vip = "VIP"
+
+[[endpoint]]
+label = "自动读写分离（一个连接）"
+kind = "service"
+on = ["router"]
+layouts = ["local", "cluster"]
+scheme = "mysql"
+port = "6450"
+user = "${APP_USER}"
+password = "APP_PASSWORD"
+vip = "VIP"
+
+[[endpoint]]
+label = "集群管理（MySQL Shell）"
+kind = "console"
+on = ["router"]
+layouts = ["local", "cluster"]
+scheme = "mysql"
+port = "6446"
+user = "${CLUSTER_ADMIN_USER}"
+password = "CLUSTER_ADMIN_PASSWORD"
+vip = "VIP"
+note = "不是网页：用 mysqlsh 连上之后 dba.getCluster().status() 看集群"

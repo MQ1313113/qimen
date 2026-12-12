@@ -7,7 +7,7 @@ import { useConnections } from "../../stores/connections";
 import { useTabs } from "../../stores/tabs";
 
 /** ⌘K / Ctrl+K 快速打开：模糊匹配名称、主机、用户、类型、分组 */
-export function QuickOpen({ open, onClose }: { open: boolean; onClose: () => void }) {
+export function QuickOpen({ open, onClose, onOpened }: { open: boolean; onClose: () => void; onOpened?: () => void }) {
   const { connections, groups } = useConnections();
   const openTab = useTabs((s) => s.open);
   const [query, setQuery] = useState("");
@@ -30,6 +30,7 @@ export function QuickOpen({ open, onClose }: { open: boolean; onClose: () => voi
     const c = results[i];
     if (!c) return;
     openTab(c.id);
+    onOpened?.();
     close();
   };
   const close = () => {
