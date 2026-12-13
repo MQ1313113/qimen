@@ -339,6 +339,18 @@ impl Driver {
             Driver::ClickHouse(_) => None,
         }
     }
+    /// 这条连接上是不是有一个还没结束的事务（用户在查询页里 BEGIN 了，还没 COMMIT / ROLLBACK）。
+    /// 和 [`Self::in_transaction`] 不一样：不动连接上的任何东西，随时可以问。
+    /// MySQL / PostgreSQL 是照执行过的语句记的，拿不准时说「有」；`None` = 没有事务这回事，或者问不出来
+    pub async fn open_tx(&self) -> Option<bool> {
+        match self {
+            Driver::Mysql(d) => Some(d.in_tx()),
+            Driver::Pg(d) => Some(d.in_tx()),
+            // 这两家的问法本来就不留痕迹
+            Driver::Mssql(_) | Driver::Sqlite(_) => self.in_transaction().await,
+            Driver::ClickHouse(_) => None,
+        }
+    }
     /// 会话里可能被改过的状态作废（PostgreSQL 的 search_path）：下次执行时重新设置
     pub fn forget_session_state(&self) {
         if let Driver::Pg(d) = self {
@@ -371,6 +383,22 @@ pub struct Session {
 }
 
 impl Session {
+    /// 界面上的写操作（行内编辑、导入、改表结构、删表、建删库、转储）动手之前调：
+    /// 用户在查询页里开的事务还没结束时不做。
+    ///
+    /// 这些操作和查询页用的是同一条连接，自己还要开事务 / 执行 DDL：
+    /// MySQL 里一句 `START TRANSACTION`（或者任何一句 DDL）会把用户那个事务**顺手提交掉**——
+    /// 用户本想核对完再决定提交还是回滚；PostgreSQL 里我们的 `COMMIT` / `ROLLBACK` 会替用户提交 / 撤销；
+    /// SQL Server 里成了嵌套事务，界面说「已提交」其实还挂在用户的外层事务里
+    pub(crate) async fn refuse_inside_user_tx(&self, what: &str) -> AppResult<()> {
+        if self.driver.open_tx().await == Some(true) {
+            return Err(AppError::Invalid(format!(
+                "这个连接上有一个还没结束的事务（在查询页里执行过 BEGIN / START TRANSACTION，或者关掉了自动提交，还没有 COMMIT / ROLLBACK）。{what}用的是同一条连接，会把那个事务提前提交或者一起撤销。先到查询页里把它提交或回滚，再来做这件事（现在什么都没有执行）"
+            )));
+        }
+        Ok(())
+    }
+
     pub fn new(driver: Driver, tunnel: Option<TunnelLease>, protected: bool, read_only: bool, schema: Option<String>) -> Self {
         Self { driver, origin: None, _tunnel: tunnel, protected, read_only, schema: Mutex::new(schema), gate: tokio::sync::RwLock::new(()) }
     }
@@ -413,15 +441,21 @@ pub struct DbSpec {
 }
 
 pub async fn open_driver(spec: &DbSpec, host: &str, port: u16) -> AppResult<Driver> {
+    open_driver_as(spec, host, port, false).await
+}
+
+/// `read_only`：这个连接勾了「只读」。只对 SQLite 有区别——文件按只读打开，写操作在 SQLite 那一层就做不了
+/// （别的库的只读只靠拆语句把关那一层）；文件不存在时也不会顺手建一个空的出来
+pub async fn open_driver_as(spec: &DbSpec, host: &str, port: u16, read_only: bool) -> AppResult<Driver> {
     let fut = async {
         match spec.kind {
             ConnectionKind::Mysql => Ok(Driver::Mysql(Box::new(mysql::MysqlDriver::connect(spec, host, port).await?))),
             ConnectionKind::ClickHouse => Ok(Driver::ClickHouse(Box::new(clickhouse::ChDriver::connect(spec, host, port).await?))),
             ConnectionKind::Postgres | ConnectionKind::Kingbase => Ok(Driver::Pg(Box::new(pg::PgDriver::connect(spec, host, port).await?))),
             ConnectionKind::Sqlite => {
-                // filePath 在 DbSpec.database 里传过来；read_only 在 Session 创建时处理，这里先 false
+                // filePath 在 DbSpec.database 里传过来
                 let path = spec.database.as_deref().filter(|p| !p.trim().is_empty()).ok_or_else(|| AppError::Invalid("SQLite 数据库文件路径不能为空".into()))?;
-                Ok(Driver::Sqlite(Box::new(sqlite::SqliteDriver::connect(path, false).await?)))
+                Ok(Driver::Sqlite(Box::new(sqlite::SqliteDriver::connect(path, read_only).await?)))
             }
             ConnectionKind::SqlServer => Ok(Driver::Mssql(Box::new(mssql::MssqlDriver::connect(spec, host, port).await?))),
             other => Err(AppError::Invalid(format!("{} 的内置驱动将在后续版本提供", other.as_str()))),
@@ -552,13 +586,15 @@ impl DbManager {
     pub async fn query_in(&self, conn_id: String, sql: String, schema: Option<String>, limit: Option<usize>, confirmed: bool) -> AppResult<Vec<ResultSet>> {
         let s = self.get(&conn_id)?;
         let limit = limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
-        let statements = guard::split_statements(&sql);
+        // 按这个库自己的规矩拆（引号、注释、美元引号、DELIMITER、GO 各库不一样），每条语句顺带分好类
+        let flavor = edit::Flavor::of(&s.driver);
+        let statements = guard::parse(&sql, flavor)?;
         if statements.is_empty() {
             return Err(AppError::Invalid("没有可执行的语句".into()));
         }
         // 先整体检查，避免执行到一半才被拦
         for st in &statements {
-            match guard::classify(st) {
+            match st.class.clone() {
                 guard::Class::ReadOnly => {}
                 guard::Class::Write if s.read_only => {
                     return Err(AppError::Invalid("该连接是只读模式，不能执行写操作（可在连接设置里关闭只读）".into()));
@@ -575,10 +611,9 @@ impl DbManager {
         }
         let explicit = schema.as_deref().is_some_and(|x| !x.trim().is_empty());
         let mut current = if explicit { schema } else { s.current_schema() };
-        let flavor = edit::Flavor::of(&s.driver);
         let _gate = s.gate.read().await;
         let mut out = Vec::new();
-        for st in statements {
+        for st in statements.into_iter().map(|st| st.text) {
             let exec = tokio::time::timeout(QUERY_TIMEOUT, s.driver.execute(&st, current.as_deref(), limit))
                 .await
                 .unwrap_or_else(|_| Err(AppError::Timeout(format!("语句执行超过 {} 秒，已放弃等待（可用「停止」取消服务端查询）", QUERY_TIMEOUT.as_secs()))));
@@ -658,6 +693,67 @@ impl DbManager {
     }
 }
 
+/// 一条语句开头的几个词（转成大写）。前面的、词与词之间的空白和注释（`-- …`、`# …`、`/* … */`）跳过；遇到别的符号就到此为止
+pub(crate) fn leading_words(sql: &str, n: usize) -> Vec<String> {
+    let b = sql.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < b.len() && out.len() < n {
+        let c = b[i];
+        if c.is_ascii_whitespace() {
+            i += 1;
+        } else if (c == b'-' && b.get(i + 1) == Some(&b'-')) || c == b'#' {
+            i = sql[i..].find('\n').map_or(b.len(), |p| i + p + 1);
+        } else if c == b'/' && b.get(i + 1) == Some(&b'*') {
+            // 块注释可以嵌套
+            let mut depth = 0usize;
+            while i < b.len() {
+                if b[i] == b'/' && b.get(i + 1) == Some(&b'*') {
+                    depth += 1;
+                    i += 2;
+                } else if b[i] == b'*' && b.get(i + 1) == Some(&b'/') {
+                    depth -= 1;
+                    i += 2;
+                    if depth == 0 {
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+        } else if c.is_ascii_alphabetic() || c == b'_' {
+            let from = i;
+            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                i += 1;
+            }
+            out.push(sql[from..i].to_ascii_uppercase());
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+/// 界面那边（JS）的数字是双精度浮点：绝对值超过这个数的整数存不准
+const MAX_SAFE_INT: u64 = 9_007_199_254_740_991;
+
+/// 整数 → JSON。界面存不准的大整数给字符串，别的照旧是数字。
+///
+/// 雪花 ID 这种 19 位的数当成数字送过去，到界面上就被取整成另一个数
+/// （1765432109876543211 → 1765432109876543200）：显示、复制、导出的都是错的；改这一行时拿去定位的也是那个错的数——
+/// 报「这一行已经不存在」，万一表里正好有那个数，改到的是另一行
+pub(crate) fn i64_json(v: i64) -> J {
+    if v.unsigned_abs() <= MAX_SAFE_INT { J::from(v) } else { J::String(v.to_string()) }
+}
+
+/// 同 [`i64_json`]，给的是整数的文本写法（超出 64 位有符号范围的、不是整数的也原样给字符串）
+pub(crate) fn int_json(text: &str) -> J {
+    match text.parse::<i64>() {
+        Ok(v) if v.unsigned_abs() <= MAX_SAFE_INT => J::from(v),
+        _ => J::String(text.to_string()),
+    }
+}
+
 fn cell_u64(v: &J) -> Option<u64> {
     match v {
         J::Number(n) => n.as_u64().or_else(|| n.as_f64().map(|f| f as u64)),
@@ -716,9 +812,9 @@ pub async fn db_connect(
         Some(t) => ("127.0.0.1".to_string(), t.local_port),
         None => (spec.host.clone(), spec.port),
     };
-    let driver = open_driver(&spec, &host, port).await?;
-    let protected = c.env == Env::Prod;
     let read_only = c.options.get("readOnly").and_then(|v| v.as_bool()).unwrap_or(false);
+    let driver = open_driver_as(&spec, &host, port, read_only).await?;
+    let protected = c.env == Env::Prod;
     // PostgreSQL / Kingbase 一个连接绑定一个库，「当前 schema」由 ping 返回（通常 public），不能用库名
     let initial_schema = if matches!(c.kind, ConnectionKind::Postgres | ConnectionKind::Kingbase | ConnectionKind::Sqlite | ConnectionKind::SqlServer) { None } else { database };
     mgr.put(&conn_id, Arc::new(Session::new(driver, tunnel, protected, read_only, initial_schema).with_origin(spec, host, port)))?;
@@ -1132,6 +1228,25 @@ pub async fn db_history_clear(state: State<'_, AppState>, conn_id: String) -> Ap
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn integers_the_ui_cannot_hold_exactly_go_as_text() {
+        use serde_json::json;
+        // 界面（JS）存得准的照旧是数字
+        for v in [0i64, 42, -7, 9_007_199_254_740_991, -9_007_199_254_740_991] {
+            assert_eq!(i64_json(v), json!(v));
+            assert_eq!(int_json(&v.to_string()), json!(v));
+        }
+        // 存不准的给字符串，每一位都在（雪花 ID、无符号 64 位的最大值）
+        assert_eq!(i64_json(1_765_432_109_876_543_211), json!("1765432109876543211"));
+        assert_eq!(i64_json(9_007_199_254_740_992), json!("9007199254740992"));
+        assert_eq!(i64_json(-9_007_199_254_740_992), json!("-9007199254740992"));
+        assert_eq!(i64_json(i64::MIN), json!("-9223372036854775808"));
+        assert_eq!(int_json("1765432109876543211"), json!("1765432109876543211"));
+        assert_eq!(int_json("18446744073709551615"), json!("18446744073709551615"));
+        // 不是整数的原样给
+        assert_eq!(int_json("abc"), json!("abc"));
+    }
 
     #[test]
     fn backtick_dialect_quotes_and_pages() {

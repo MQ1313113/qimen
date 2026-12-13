@@ -147,3 +147,29 @@ test("连接被删掉后，恢复时跳过它，其余标签照常恢复", async
   await expect(page.getByRole("tab", { name: /stays/ })).toBeVisible();
   await expectTerm(page, "Welcome to stays.local", "stays");
 });
+
+test("后台的标签在等你输入时，标签上有「等输入」的标记（原来只有一个闪着的小点，3 分钟没人理就连接失败）", async ({ page }) => {
+  await newSshConn(page, "bg-a", "a.local");
+  await newSshConn(page, "bg-b", "b.local");
+  await openConn(page, "bg-a");
+  await expectTerm(page, "Welcome to a.local", "bg-a");
+  await openConn(page, "bg-b");
+  await expectTerm(page, "Welcome to b.local", "bg-b");
+  await expect.poll(async () => JSON.parse((await snapOf(page)) ?? "{}").tabs?.length).toBe(2);
+
+  // 重启：两个标签都重新握手、都要确认主机指纹。当前的那个（bg-b）弹出对话框；后台的 bg-a 也在等——标签上要看得出来
+  await page.reload();
+  const tab = (name: string) => page.locator('[role="tab"]').filter({ hasText: name });
+  await expect(page.getByRole("button", { name: "接受并保存" })).toBeVisible();
+  await expect(tab("bg-a").locator("[data-tab-waiting]")).toHaveText("等输入");
+  // 正看着的那个不用标（它的对话框就在眼前）
+  await expect(tab("bg-b").locator("[data-tab-waiting]")).toHaveCount(0);
+  await page.getByRole("button", { name: "接受并保存" }).click();
+  await expectTerm(page, "Welcome to b.local", "bg-b");
+  // 当前的答完了，后台那个还等着、还标着；点过去才弹它的提问，答完标记就没了
+  await expect(tab("bg-a").locator("[data-tab-waiting]")).toBeVisible();
+  await page.getByRole("tab", { name: /bg-a/ }).click();
+  await page.getByRole("button", { name: "接受并保存" }).click();
+  await expectTerm(page, "Welcome to a.local", "bg-a");
+  await expect(page.locator("[data-tab-waiting]")).toHaveCount(0);
+});

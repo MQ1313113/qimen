@@ -76,6 +76,8 @@ test("显示系统、内存、硬盘；CPU 和网速要等第二次取样才算�
   await expect(item(page, "users")).toContainText("2 人");
   // 交换分区没用就不显示
   await expect(item(page, "swap")).toHaveCount(0);
+  // 硬盘读得出来：没有「读不出来」那一项
+  await expect(item(page, "disk-stuck")).toHaveCount(0);
   // 第二次取样之后
   await expect(item(page, "cpu")).toContainText("75%", { timeout: 8000 });
   await expect(item(page, "cpu")).toContainText("8 核");
@@ -112,6 +114,32 @@ test("取不到的项不显示；整个取不到时说明原因；设置里可�
   await page.getByRole("button", { name: "设置" }).click();
   await dlg.getByLabel(/终端底部显示服务器状态/).check();
   await dlg.getByRole("button", { name: "完成" }).click();
-  await expect(page.locator("[data-monitor-bar]")).toContainText("服务器状态取不到：这台服务器不能执行命令");
+  // 原因说一遍就够（原来是「服务器状态取不到：…取不到运行状态」）
+  await expect(page.locator("[data-monitor-bar]")).toContainText("这台服务器不能执行命令（受限的 shell？），取不到运行状态");
+  await expect(page.locator("[data-monitor-bar]")).not.toContainText("服务器状态取不到：");
   await expect(item(page, "os")).toHaveCount(0);
+  // 这台服务器就是取不到的话，可以让这一栏在这次连接里不再占着一行
+  await page.locator("[data-monitor-bar]").getByRole("button", { name: "不再显示" }).click();
+  await expect(page.locator("[data-monitor-bar]")).toHaveCount(0);
+});
+
+test("硬盘用量读不出来（服务器上的 df 卡住了）时直说，别的照常显示；等到时限才回来的那一次之后放慢，不去催一台不对劲的服务器", async ({ page }) => {
+  // 服务器上挂着的网络盘断了：df 一直不回来。后端等到时限、把读到的那部分给过来（硬盘是空的，diskStuck / timedOut）
+  await page.evaluate((s) => {
+    (window as unknown as { __QIMEN_MOCK__: { monitor: unknown } }).__QIMEN_MOCK__.monitor = s;
+  }, sample({ disks: [], diskStuck: true, timedOut: true }));
+  await openTerminal(page, "mon-c");
+  await expect(item(page, "os")).toContainText("Rocky Linux 9.4");
+  await expect(item(page, "mem")).toContainText("12.0G / 16.0G（75%）");
+  await expect(item(page, "load")).toContainText("0.52");
+  // 硬盘那一项：不是悄悄不显示，而是说读不出来，悬停说明里有原因和怎么查
+  await expect(item(page, "disk")).toHaveCount(0);
+  await expect(item(page, "disk-stuck")).toHaveText("硬盘 读不出来");
+  expect(await item(page, "disk-stuck").getAttribute("title")).toContain("网络盘");
+  // 平时 3 秒取一次；这一次是等到时限才回来的，接下来放慢（30 秒）：3.6 秒里没有再取
+  const calls = () => page.evaluate(() => (window as unknown as { __QIMEN_MOCK__: { monitorCalls: number } }).__QIMEN_MOCK__.monitorCalls);
+  await page.waitForTimeout(400);
+  const before = await calls();
+  await page.waitForTimeout(3600);
+  expect(await calls()).toBe(before);
 });

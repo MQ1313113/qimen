@@ -9,6 +9,7 @@ import { useEffect, useImperativeHandle, useRef, forwardRef } from "react";
 
 import type { ConnectionKind } from "../../lib/ipc";
 import { formatShortcut } from "../../lib/shortcuts";
+import { statementAt } from "./statements";
 
 /** 编辑器自带的查找 / 替换面板里的文字 */
 const PHRASES: Record<string, string> = {
@@ -57,42 +58,6 @@ function dialectFor(kind: ConnectionKind): SQLDialect {
   }
 }
 
-/** 找光标所在的语句（按字符串外的分号切分） */
-export function statementAt(text: string, pos: number): string {
-  let quote: string | null = null;
-  let start = 0;
-  let lineComment = false;
-  let blockComment = false;
-  for (let i = 0; i < text.length; i++) {
-    const ch = text[i];
-    if (lineComment) {
-      if (ch === "\n") lineComment = false;
-      continue;
-    }
-    if (blockComment) {
-      if (ch === "*" && text[i + 1] === "/") {
-        blockComment = false;
-        i++;
-      }
-      continue;
-    }
-    if (quote) {
-      if (ch === "\\" && quote !== "`") i++;
-      else if (ch === quote) quote = null;
-      continue;
-    }
-    if (ch === "'" || ch === '"' || ch === "`") quote = ch;
-    else if (ch === "-" && text[i + 1] === "-") lineComment = true;
-    else if (ch === "#") lineComment = true;
-    else if (ch === "/" && text[i + 1] === "*") blockComment = true;
-    else if (ch === ";") {
-      if (pos <= i) return text.slice(start, i).trim();
-      start = i + 1;
-    }
-  }
-  return text.slice(start).trim();
-}
-
 export const SqlEditor = forwardRef<
   SqlEditorHandle,
   {
@@ -126,7 +91,7 @@ export const SqlEditor = forwardRef<
     const run = (v: EditorView, all: boolean) => {
       const sel = v.state.selection.main;
       const text = v.state.doc.toString();
-      const target = all ? text : sel.empty ? statementAt(text, sel.head) : v.state.sliceDoc(sel.from, sel.to);
+      const target = all ? text : sel.empty ? statementAt(text, sel.head, kind) : v.state.sliceDoc(sel.from, sel.to);
       if (target.trim()) runRef.current(target);
       return true;
     };
@@ -201,7 +166,7 @@ export const SqlEditor = forwardRef<
       if (!v) return "";
       const sel = v.state.selection.main;
       const text = v.state.doc.toString();
-      return sel.empty ? statementAt(text, sel.head) : v.state.sliceDoc(sel.from, sel.to);
+      return sel.empty ? statementAt(text, sel.head, kind) : v.state.sliceDoc(sel.from, sel.to);
     },
     focus: () => view.current?.focus(),
   }));

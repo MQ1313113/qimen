@@ -1,26 +1,29 @@
 // 部署工作区：左边是部署列表，右边是选中的部署（命令按钮、密码、执行进度和日志）。
 import * as ContextMenu from "@radix-ui/react-context-menu";
-import { AlertTriangle, Check, ChevronRight, CircleSlash, Copy, FolderOpen, FolderPlus, History, KeyRound, ListChecks, Loader2, Minus, Network, Pencil, Plus, RefreshCw, Rocket, Trash2, X } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { AlertTriangle, ArrowLeftRight, Cable, Check, ChevronDown, ChevronRight, ChevronUp, CircleSlash, Copy, FolderOpen, FolderPlus, History, KeyRound, ListChecks, Loader2, Minus, Network, Pencil, Plus, RefreshCw, Rocket, Trash2, X } from "lucide-react";
+import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 
 import { Button, Checkbox, ConfirmDialog, Field, FormError, Modal, PromptDialog, Select, TextInput } from "../../components/ui";
 import { deployApi, deployParamValue, errorMessage, type DeployCommand, type DeployPack, type DeployPackEntry, type DeployParam, type DeployParamOption, type DeployPlan, type DeployProject, type DeployRunStatus, type DeployRunSummary, type Deployment } from "../../lib/ipc";
 import { useConnections } from "../../stores/connections";
 import { useDeploy, type DeployRun, type FollowUpReminder, type PlanItem, type PlanRun, type RunNode, type RunStep } from "../../stores/deploy";
+import { ConnectionDialog } from "../connections/ConnectionDialog";
 import { PromptHost } from "../ssh/PromptDialogs";
+import { ConnInfoPanel, connRowsOf, copyText } from "./ConnInfo";
 import { DeployEditor, ParamInput } from "./DeployEditor";
 import { ProjectTopology } from "./ProjectTopology";
 
 /** 项目标题的右键菜单项（和连接树里的一样） */
-function ProjItem({ children, onSelect, danger, disabled, title }: { children: React.ReactNode; onSelect: () => void; danger?: boolean; disabled?: boolean; title?: string }) {
+/** reason：灰掉的原因，照常的颜色写在这一项后面（灰掉的菜单项收不到鼠标，悬停说明出不来；跟着一起变淡又看不清） */
+function ProjItem({ children, onSelect, danger, disabled, reason }: { children: React.ReactNode; onSelect: () => void; danger?: boolean; disabled?: boolean; reason?: string }) {
   return (
     <ContextMenu.Item
-      className={`flex cursor-default items-center rounded px-2 py-1 outline-none data-[highlighted]:bg-accent data-[highlighted]:text-white ${danger ? "text-danger" : ""} ${disabled ? "opacity-40 data-[disabled]:pointer-events-none" : ""}`}
+      className={`flex cursor-default items-center rounded px-2 py-1 outline-none data-[highlighted]:bg-accent data-[highlighted]:text-white ${danger ? "text-danger" : ""} ${disabled ? "data-[disabled]:pointer-events-none" : ""}`}
       disabled={disabled}
-      title={title}
       onSelect={onSelect}
     >
-      {children}
+      <span className={`flex items-center ${disabled ? "opacity-40" : ""}`}>{children}</span>
+      {disabled && reason && <span className="ml-2 text-[11px] text-muted">{reason}</span>}
     </ContextMenu.Item>
   );
 }
@@ -33,9 +36,36 @@ export function DeployWorkspace({ sidebarWidth, switcher }: { sidebarWidth: numb
   const moveProject = useDeploy((s) => s.moveProject);
   const [projDialog, setProjDialog] = useState<{ type: "new"; parentId?: string } | { type: "rename"; id: string; name: string } | { type: "delete"; id: string; name: string } | null>(null);
   const runs = useDeploy((s) => s.runs);
-  const [selected, setSelected] = useState<string | null>(null);
+  const reminders = useDeploy((s) => s.reminders);
+  const save = useDeploy((s) => s.save);
+  // 选中的是哪套部署、收起了哪些项目：记在本机。去「连接」那边改完设置再回来（这个页面是重新画的）、
+  // 重开 Qimen，都还停在原来那一套上——原来一回来就跳到排第一的那套，带着倒计时提醒的那套得重新找
+  const [selected, setSelectedId] = useState<string | null>(() => localStorage.getItem(SELECTED_KEY));
+  const setSelected = (id: string) => {
+    setSelectedId(id);
+    try {
+      localStorage.setItem(SELECTED_KEY, id);
+    } catch {
+      // 存不了只是下次不记得
+    }
+  };
   // 收起哪些项目（部署多了以后，按项目分开看）
-  const [folded, setFolded] = useState<Set<string>>(() => new Set());
+  const [folded, setFolded] = useState<Set<string>>(loadFolded);
+  const toggleFold = (name: string) =>
+    setFolded((s) => {
+      const next = new Set(s);
+      if (next.has(name)) next.delete(name);
+      else next.add(name);
+      try {
+        if (next.size === 0) localStorage.removeItem(FOLDED_KEY);
+        else localStorage.setItem(FOLDED_KEY, JSON.stringify([...next]));
+      } catch {
+        // 同上
+      }
+      return next;
+    });
+  const [removing, setRemoving] = useState<Deployment | null>(null);
+  const [listError, setListError] = useState<string | null>(null);
   const [editor, setEditor] = useState<{ editing: Deployment | null; project?: string } | null>(null);
   // 正在看哪个项目的架构拓扑图（项目 ID）
   const [topo, setTopoId] = useState<string | null>(null);
@@ -73,27 +103,86 @@ export function DeployWorkspace({ sidebarWidth, switcher }: { sidebarWidth: numb
   const broken = packs.filter((e) => e.error);
   const canCreate = packs.some((e) => e.pack);
 
+  // 把一套部署挪到别的项目（右键菜单）。别的都不动；那边有同名的，后端会自动加编号
+  const moveTo = async (d: Deployment, project: string) => {
+    setListError(null);
+    try {
+      await save(d.id, { name: d.name, project, packId: d.packId, params: d.params, nodes: d.nodes, prod: d.prod, layout: d.layout }, {});
+    } catch (e) {
+      setListError(`「${d.name}」没有挪成：${errorMessage(e)}`);
+    }
+  };
   const renderDeployment = (d: Deployment, depth: number) => {
     const pack = packs.find((e) => e.id === d.packId)?.pack;
     const run = runs[d.id];
+    const busy = run?.status === "running";
+    // 写明是哪几台服务器（原来只有「1 台」：两套「服务器准备」的两行一模一样，分不出各是哪台）
+    const names = d.nodes.map((n) => connections.find((c) => c.id === n.connId)?.name ?? "（连接已删除）");
+    const servers = names.length === 0 ? "还没选服务器" : names.length <= 2 ? names.join("、") : `${names.slice(0, 2).join("、")} 等 ${names.length} 台`;
+    const packName = pack?.meta.name ?? `包「${d.packId}」不可用`;
     return (
-      <button
-        key={d.id}
-        role="option"
-        aria-selected={d.id === current?.id}
-        className={`flex w-full items-center gap-2 rounded px-2 py-1.5 text-left ${d.id === current?.id ? "bg-selected" : "hover:bg-hover"}`}
-        style={{ paddingLeft: 16 + depth * 12 }}
-        onClick={() => setSelected(d.id)}
-      >
-        <span className="min-w-0 flex-1">
-          <span className="block truncate font-medium">{d.name}</span>
-          <span className="block truncate text-[11px] text-muted">
-            {pack?.meta.name ?? `包「${d.packId}」不可用`} · {d.nodes.length} 台
-          </span>
-        </span>
-        {run?.status === "running" && <Loader2 size={13} className="shrink-0 animate-spin text-accent" aria-label="正在执行" />}
-        {d.prod && <span className="shrink-0 rounded bg-env-prod px-1 text-[10px] text-white">生产</span>}
-      </button>
+      <ContextMenu.Root key={d.id}>
+        <ContextMenu.Trigger asChild>
+          <button
+            role="option"
+            aria-selected={d.id === current?.id}
+            className={`flex w-full items-center gap-2 rounded px-2 py-1.5 text-left ${d.id === current?.id ? "bg-selected" : "hover:bg-hover"}`}
+            style={{ paddingLeft: 16 + depth * 12 }}
+            // 名字、服务器长了会被截断：悬停看全的
+            title={`${d.name}\n${packName} · ${names.length > 0 ? names.join("、") : "还没选服务器"}`}
+            data-deploy-row={d.name}
+            onClick={() => setSelected(d.id)}
+          >
+            <span className="min-w-0 flex-1">
+              <span className="block truncate font-medium">{d.name}</span>
+              <span className="block truncate text-[11px] text-muted" data-row-servers>
+                {d.name === packName ? servers : `${packName} · ${servers}`}
+              </span>
+            </span>
+            {busy && <Loader2 size={13} className="shrink-0 animate-spin text-accent" aria-label="正在执行" />}
+            {/* 不点进去也看得出哪套还挂着「有一步没做」的提醒、哪套上一次执行失败了 */}
+            {!busy && reminders[d.id] && <span className="h-2 w-2 shrink-0 rounded-full bg-amber-500" role="img" aria-label="有一步还没做" data-row-reminder />}
+            {!busy && !reminders[d.id] && run?.status === "failed" && <span className="h-2 w-2 shrink-0 rounded-full bg-danger" role="img" aria-label="上一次执行失败" data-row-failed />}
+            {d.prod && <span className="shrink-0 rounded bg-env-prod px-1 text-[10px] text-white">生产</span>}
+          </button>
+        </ContextMenu.Trigger>
+        <ContextMenu.Portal>
+          <ContextMenu.Content className="min-w-[170px] rounded-md border border-line bg-bg p-1 text-[12px] shadow-lg">
+            <ProjItem
+              disabled={busy}
+              onSelect={() => {
+                setSelected(d.id);
+                setEditor({ editing: d });
+              }}
+            >
+              编辑部署…
+            </ProjItem>
+            <ContextMenu.Sub>
+              <ContextMenu.SubTrigger
+                disabled={busy}
+                className={`flex cursor-default items-center rounded px-2 py-1 outline-none data-[highlighted]:bg-accent data-[highlighted]:text-white data-[state=open]:bg-hover ${busy ? "opacity-40" : ""}`}
+              >
+                移到项目
+                <ChevronRight size={12} className="ml-auto" aria-hidden />
+              </ContextMenu.SubTrigger>
+              <ContextMenu.Portal>
+                <ContextMenu.SubContent className="max-h-[60vh] min-w-[150px] overflow-auto rounded-md border border-line bg-bg p-1 text-[12px] shadow-lg">
+                  {projects.map((p) => (
+                    <ProjItem key={p.id} disabled={p.name === (d.project || "默认")} onSelect={() => void moveTo(d, p.name)}>
+                      {p.name}
+                      {p.name === (d.project || "默认") && <span className="ml-2 text-[11px]">（现在在这）</span>}
+                    </ProjItem>
+                  ))}
+                </ContextMenu.SubContent>
+              </ContextMenu.Portal>
+            </ContextMenu.Sub>
+            <ContextMenu.Separator className="my-1 h-px bg-line" />
+            <ProjItem danger disabled={busy} onSelect={() => setRemoving(d)}>
+              删除部署…
+            </ProjItem>
+          </ContextMenu.Content>
+        </ContextMenu.Portal>
+      </ContextMenu.Root>
     );
   };
 
@@ -113,14 +202,7 @@ export function DeployWorkspace({ sidebarWidth, switcher }: { sidebarWidth: numb
                 style={{ paddingLeft: 8 + depth * 12 }}
                 aria-expanded={open}
                 title="点一下展开 / 收起；右键可以新建部署、新建子项目、改名、上移下移、删除"
-                onClick={() =>
-                  setFolded((s) => {
-                    const next = new Set(s);
-                    if (next.has(p.name)) next.delete(p.name);
-                    else next.add(p.name);
-                    return next;
-                  })
-                }
+                onClick={() => toggleFold(p.name)}
               >
                 <ChevronRight size={12} className={`shrink-0 transition-transform ${open ? "rotate-90" : ""}`} aria-hidden />
                 <span className="truncate">{p.name}</span>
@@ -147,13 +229,7 @@ export function DeployWorkspace({ sidebarWidth, switcher }: { sidebarWidth: numb
                 <ProjItem
                   danger
                   disabled={p.name === "默认" || subtreeDeployments(p) > 0}
-                  title={
-                    p.name === "默认"
-                      ? "「默认」不能删除"
-                      : subtreeDeployments(p) > 0
-                        ? `里面还有 ${subtreeDeployments(p)} 个部署（包括子项目里的），先把它们移走或删掉`
-                        : undefined
-                  }
+                  reason={p.name === "默认" ? "「默认」不能删" : `里面还有 ${subtreeDeployments(p)} 个部署，先移走或删掉`}
                   onSelect={() => setProjDialog({ type: "delete", id: p.id, name: p.name })}
                 >
                   删除项目
@@ -189,6 +265,14 @@ export function DeployWorkspace({ sidebarWidth, switcher }: { sidebarWidth: numb
             </Button>
           </span>
         </div>
+        {listError && (
+          <div className="flex shrink-0 items-start gap-1 border-b border-line bg-red-500/10 px-2 py-1 text-[11px] text-danger" role="alert" data-deploy-list-error>
+            <span className="selectable min-w-0 flex-1">{listError}</span>
+            <button className="shrink-0 rounded p-0.5 hover:bg-danger/10" title="知道了" aria-label="知道了" onClick={() => setListError(null)}>
+              <X size={11} />
+            </button>
+          </div>
+        )}
         <div className="min-h-0 flex-1 overflow-auto p-1" role="listbox" aria-label="部署列表">
           {loaded && deployments.length === 0 && <div className="px-2 py-6 text-center text-muted">还没有部署。点上面的「新建部署」开始</div>}
           {renderProject(null, 0)}
@@ -197,14 +281,7 @@ export function DeployWorkspace({ sidebarWidth, switcher }: { sidebarWidth: numb
               <button
                 className="flex w-full items-center gap-1 rounded px-2 py-1 text-left text-[11px] font-medium text-muted hover:bg-hover"
                 aria-expanded={!folded.has(name)}
-                onClick={() =>
-                  setFolded((s) => {
-                    const next = new Set(s);
-                    if (next.has(name)) next.delete(name);
-                    else next.add(name);
-                    return next;
-                  })
-                }
+                onClick={() => toggleFold(name)}
               >
                 <ChevronRight size={12} className={`shrink-0 transition-transform ${folded.has(name) ? "" : "rotate-90"}`} aria-hidden />
                 <span className="truncate">{name}</span>
@@ -234,7 +311,7 @@ export function DeployWorkspace({ sidebarWidth, switcher }: { sidebarWidth: numb
               <AlertTriangle size={12} /> {broken.length} 个部署包没有加载
             </div>
             {broken.map((e) => (
-              <div key={e.id} className="truncate" title={e.error ?? ""}>
+              <div key={e.id} className="selectable line-clamp-3 break-all" title={e.error ?? ""}>
                 {e.id}：{e.error}
               </div>
             ))}
@@ -265,13 +342,15 @@ export function DeployWorkspace({ sidebarWidth, switcher }: { sidebarWidth: numb
           label="项目名称"
           onClose={() => setProjDialog(null)}
           onSubmit={async (n) => {
+            // 项目名在整棵树里不能重复。后端遇到同名是直接把已有的那个交回来——原来框照常关掉，却什么也没多出来
+            if (projects.some((p) => p.name === n)) throw new Error(`已经有一个叫「${n}」的项目了（项目名不能重复，别的项目下面的子项目也算），换个名字`);
             await createProject(n, projDialog.parentId ?? null);
             setProjDialog(null);
           }}
         />
       )}
       {projDialog?.type === "rename" && (
-        <PromptDialog open title="重命名项目" label="项目名称" initial={projDialog.name} onClose={() => setProjDialog(null)} onSubmit={async (n) => { await renameProject(projDialog.id, n); setProjDialog(null); }} />
+        <PromptDialog open title="重命名项目" label="项目名称" initial={projDialog.name} onClose={() => setProjDialog(null)} onSubmit={async (n) => { if (n !== projDialog.name) await renameProject(projDialog.id, n); setProjDialog(null); }} />
       )}
       {projDialog?.type === "delete" && (
         <ConfirmDialog
@@ -303,6 +382,7 @@ export function DeployWorkspace({ sidebarWidth, switcher }: { sidebarWidth: numb
           }}
         />
       )}
+      {removing && <DeleteDeploymentDialog deployment={removing} onClose={() => setRemoving(null)} />}
       {editor && (
         <DeployEditor
           editing={editor.editing}
@@ -323,7 +403,6 @@ function DeploymentDetail({ deployment: d, entry, onEdit }: { deployment: Deploy
   const pack = entry?.pack ?? null;
   const run = useDeploy((s) => s.runs[d.id]);
   const start = useDeploy((s) => s.start);
-  const remove = useDeploy((s) => s.remove);
   const save = useDeploy((s) => s.save);
   const showHistory = useDeploy((s) => s.showHistory);
   const plan = useDeploy((s) => s.plans[d.id]);
@@ -374,19 +453,45 @@ function DeploymentDetail({ deployment: d, entry, onEdit }: { deployment: Deploy
   const conflicts = clash?.stamp === clashStamp ? clash.list : [];
 
   const [asking, setAsking] = useState<DeployCommand | null>(null);
-  const [confirm, setConfirm] = useState<{ cmd: DeployCommand; params: Record<string, string>; message: string } | null>(null);
+  const [confirm, setConfirm] = useState<{ cmd: DeployCommand; params: Record<string, string>; message: string; values: { label: string; value: string }[] } | null>(null);
   const [force, setForce] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [copied, setCopied] = useState<{ key: string; error?: string } | null>(null);
-
-  const launch = async (cmd: DeployCommand, params: Record<string, string>, opts: { force: boolean; confirmed: boolean }) => {
-    const message = await start(d.id, cmd.id, cmd.label, params, opts);
-    if (message) {
-      setForce(false);
-      setConfirm({ cmd, params, message });
+  // 一点就做的命令还没开始就被拒绝了：原因显示在命令按钮上方（有对话框的命令显示在对话框里）
+  const [refusal, setRefusal] = useState<{ label: string; message: string } | null>(null);
+  const [connInfo, setConnInfo] = useState(false);
+  // 从「还有一步没做」的提醒里直接打开某台服务器的连接设置
+  const [editingConn, setEditingConn] = useState<string | null>(null);
+  // 命令多的包（服务器准备有四十多条）可以把命令区收起来，把地方让给下面的进度和输出
+  const [cmdFolded, setCmdFolded] = useState(() => localStorage.getItem(COMMANDS_FOLDED_KEY) === "1");
+  const foldCommands = (on: boolean) => {
+    setCmdFolded(on);
+    try {
+      if (on) localStorage.setItem(COMMANDS_FOLDED_KEY, "1");
+      else localStorage.removeItem(COMMANDS_FOLDED_KEY);
+    } catch {
+      // 存不了只是下次不记得
     }
   };
-  const click = (cmd: DeployCommand) => (cmd.params.length > 0 || (pack && settingsOf(pack, d, cmd).length > 0) ? setAsking(cmd) : void launch(cmd, {}, { force: false, confirmed: false }));
+  const connections = useConnections((s) => s.connections);
+  const serverNames = d.nodes.map((n) => connections.find((c) => c.id === n.connId)?.name ?? "（连接已删除）");
+
+  /** 发起一条命令：真的开始了 / 转去让用户确认了 / 没有执行（带原因） */
+  const launch = async (cmd: DeployCommand, params: Record<string, string>, opts: { force: boolean; confirmed: boolean }, settings: Record<string, string> = {}): Promise<"started" | "confirm" | { refused: string }> => {
+    setRefusal(null);
+    const r = await start(d.id, cmd.id, cmd.label, params, opts);
+    if (r.kind === "started") return "started";
+    if (r.kind === "refused") return { refused: r.message };
+    setForce(false);
+    setConfirm({ cmd, params, message: r.message, values: pack ? chosenValues(pack, d, cmd, params, settings) : [] });
+    return "confirm";
+  };
+  const click = (cmd: DeployCommand) => {
+    if (cmd.params.length > 0 || (pack && settingsOf(pack, d, cmd).length > 0)) return setAsking(cmd);
+    void launch(cmd, {}, { force: false, confirmed: false }).then((r) => {
+      if (typeof r === "object") setRefusal({ label: cmd.label, message: r.refused });
+    });
+  };
   // 点命令时改过的设置存回部署（没改就不存）。存不成（值不合规）把原因交回对话框
   const saveSettings = async (changed: Record<string, string>): Promise<string | null> => {
     const dirty = Object.entries(changed).filter(([k, v]) => pack && shownValue(pack, d, k) !== v);
@@ -410,6 +515,16 @@ function DeploymentDetail({ deployment: d, entry, onEdit }: { deployment: Deploy
     }
   };
   const secretParams = pack?.params.filter((p) => p.type === "password" && (!d || p.layouts.length === 0 || p.layouts.includes(d.layout))) ?? [];
+  // 密码那一行放什么：别的服务连它用得上的那几个（按「连接信息」的顺序，写明是哪个入口、哪个账号）排在这里，
+  // 其余的（节点间的口令、状态页密码…）在「全部账号和密码」里。包没有声明连接点时照旧全列
+  const quickSecrets: { key: string; text: string }[] = [];
+  for (const r of pack ? connRowsOf(d, pack, connections) : []) {
+    if (r.passwordKey && !quickSecrets.some((q) => q.key === r.passwordKey)) quickSecrets.push({ key: r.passwordKey, text: r.user ? `${r.label}（账号 ${r.user}）` : r.label });
+  }
+  const shownSecrets = quickSecrets.length > 0 ? quickSecrets : secretParams.map((p) => ({ key: p.key, text: p.label }));
+  const labelOfSecret = (key: string) => secretParams.find((p) => p.key === key)?.label ?? key;
+  const hasEndpoints = (pack?.endpoints ?? []).length > 0;
+  const commands = pack ? commandsOf(pack, d.layout) : [];
 
   return (
     <div className="flex h-full flex-col" data-deployment={d.name}>
@@ -418,9 +533,18 @@ function DeploymentDetail({ deployment: d, entry, onEdit }: { deployment: Deploy
         {d.prod && <span className="rounded bg-env-prod px-1 text-[10px] text-white">生产</span>}
         <span className="text-muted">
           {pack ? `${pack.meta.name} ${pack.meta.version}` : `部署包「${d.packId}」不可用`}
-          {pack?.layouts.find((l) => l.id === d.layout) && ` · ${pack.layouts.find((l) => l.id === d.layout)!.label}`} · {d.nodes.length} 台服务器
+          {pack?.layouts.find((l) => l.id === d.layout) && ` · ${pack.layouts.find((l) => l.id === d.layout)!.label}`} ·{" "}
+          {/* 写明是哪几台（原来只有「1 台服务器」，两套「服务器准备」看不出各是哪台） */}
+          <span title={serverNames.length > 3 ? serverNames.join("、") : undefined} data-detail-servers>
+            {serverNames.length === 0 ? "还没有选服务器" : serverNames.length <= 3 ? serverNames.join("、") : `${serverNames.slice(0, 3).join("、")} 等 ${serverNames.length} 台`}
+          </span>
         </span>
         <span className="ml-auto flex gap-1">
+          {hasEndpoints && (
+            <button className="rounded p-1 text-muted hover:bg-hover" title="连接信息：别的服务连它用哪个地址、端口、账号" aria-label="连接信息" onClick={() => setConnInfo(true)}>
+              <Cable size={14} />
+            </button>
+          )}
           {secretParams.length > 0 && (
             <button className="rounded p-1 text-muted hover:bg-hover" title="账号和密码：这套部署的地址、账号、密码（给别的服务连接时用）" aria-label="账号和密码" onClick={() => setAccounts(true)}>
               <KeyRound size={14} />
@@ -446,7 +570,9 @@ function DeploymentDetail({ deployment: d, entry, onEdit }: { deployment: Deploy
               <AlertTriangle size={13} /> 还不能执行命令，先编辑部署把这些补齐：
             </div>
             {problems.map((p) => (
-              <div key={p}>· {p}</div>
+              <div key={p} className="selectable">
+                · {p}
+              </div>
             ))}
           </div>
         )}
@@ -456,26 +582,49 @@ function DeploymentDetail({ deployment: d, entry, onEdit }: { deployment: Deploy
               <AlertTriangle size={13} /> 和别的部署撞了（装上去多半会互相打架，建议编辑部署把端口 / 目录错开）：
             </div>
             {conflicts.map((c) => (
-              <div key={c}>· {c}</div>
+              <div key={c} className="selectable">
+                · {c}
+              </div>
             ))}
+          </div>
+        )}
+        {refusal && (
+          <div className="mb-2 flex items-start gap-2 rounded bg-red-500/10 px-2 py-1.5 text-danger" role="alert" data-deploy-refused>
+            <span className="selectable min-w-0 flex-1 whitespace-pre-wrap">
+              「{refusal.label}」没有执行：{refusal.message}
+            </span>
+            <button className="shrink-0 rounded p-0.5 hover:bg-danger/10" title="知道了" aria-label="知道了" onClick={() => setRefusal(null)}>
+              <X size={12} />
+            </button>
           </div>
         )}
         {pack && reminder && (
           <FollowUpBanner
             key={`${reminder.from}@${reminder.at}`}
             reminder={reminder}
-            commands={commandsOf(pack, d.layout)}
+            commands={commands}
+            servers={d.nodes.map((n) => connections.find((c) => c.id === n.connId)).filter((c) => !!c).map((c) => ({ id: c.id, name: c.name }))}
+            onEditConn={setEditingConn}
             disabled={running || !problems || problems.length > 0}
             onRun={click}
             onDismiss={() => dismissReminder(d.id)}
           />
         )}
-        {pack && (
+        {pack && commands.length > FOLDABLE_COMMANDS && (
+          <div className="mb-1 flex items-center gap-2 text-[11px] text-muted">
+            <button className="flex items-center gap-0.5 rounded px-1 hover:bg-hover" aria-expanded={!cmdFolded} data-commands-toggle onClick={() => foldCommands(!cmdFolded)}>
+              {cmdFolded ? <ChevronDown size={12} /> : <ChevronUp size={12} />}
+              {cmdFolded ? `展开命令（${commands.length} 条）` : "收起命令"}
+            </button>
+            {cmdFolded && <span>命令收起来了，下面的进度和输出能多看几行</span>}
+          </div>
+        )}
+        {pack && !(cmdFolded && commands.length > FOLDABLE_COMMANDS) && (
           <div className="flex flex-col gap-1.5" data-deploy-commands>
             {(pack.plans ?? []).length > 0 && (
               <div className="flex flex-wrap items-center gap-2">
                 {(pack.plans ?? []).map((p) => (
-                  <span key={p.id} title={p.hint ?? undefined}>
+                  <span key={p.id} data-tip title={p.hint ?? undefined}>
                     <Button variant="primary" disabled={running || !problems || problems.length > 0} onClick={() => setPlanning(p)}>
                       <ListChecks size={13} /> {p.label}…
                     </Button>
@@ -484,15 +633,26 @@ function DeploymentDetail({ deployment: d, entry, onEdit }: { deployment: Deploy
                 <span className="text-[11px] text-muted">排好了先后，勾上要做的一口气做完；下面的按钮是单独做某一件</span>
               </div>
             )}
-            {commandGroups(commandsOf(pack, d.layout)).map((g) => (
+            {commandGroups(commands).map((g) => (
               <div key={g.group ?? ""} className="flex flex-wrap items-center gap-2" data-command-group={g.group ?? undefined}>
                 {g.group && <span className="w-[76px] shrink-0 text-[11px] text-muted">{g.group}</span>}
                 {g.items.map((family) => {
                   const buttons = family.map((c, i) => (
-                    <span key={c.id} className="inline-flex items-center gap-1" title={c.hint ?? c.confirm ?? undefined}>
-                      {i > 0 && <ChevronRight size={12} className="text-muted" aria-hidden />}
+                    <span key={c.id} data-tip className="inline-flex items-center gap-1" title={c.hint ?? c.confirm ?? undefined}>
+                      {/* 两个按钮是什么关系：先后两步画「›」，反过来做的画「⇄」（原来一律是「›」，「挂载 › 卸载」读起来像先后两步） */}
+                      {i > 0 &&
+                        (c.pair === "reverse" ? (
+                          <ArrowLeftRight size={12} className="text-muted" aria-hidden data-pair="reverse" />
+                        ) : c.pair === "also" ? (
+                          <span className="px-0.5 text-[11px] text-muted" aria-hidden data-pair="also">
+                            或
+                          </span>
+                        ) : (
+                          <ChevronRight size={12} className="text-muted" aria-hidden data-pair="next" />
+                        ))}
                       <Button
-                        variant={c.danger ? "danger" : c.id === commandsOf(pack, d.layout)[0]?.id && (pack.plans ?? []).length === 0 ? "primary" : "default"}
+                        // 危险的命令是红字红边框：一排里常有好几条，都涂成实心红反而看不出轻重；实心红留给确认框里的「继续」
+                        variant={c.danger ? "danger-outline" : c.id === commands[0]?.id && (pack.plans ?? []).length === 0 ? "primary" : "default"}
                         disabled={running || !problems || problems.length > 0}
                         onClick={() => click(c)}
                       >
@@ -515,24 +675,29 @@ function DeploymentDetail({ deployment: d, entry, onEdit }: { deployment: Deploy
         )}
         {secretParams.length > 0 && (
           <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px]" data-deploy-secrets>
-            <span className="text-muted">密码（点一下复制；留空自动生成的也在这里）：</span>
-            {secretParams.map((p) =>
-              d.secretKeys.includes(p.key) ? (
-                <button key={p.key} className="flex items-center gap-1 rounded border border-line px-1.5 py-0.5 hover:bg-hover" title={`复制「${p.label}」到剪贴板`} onClick={() => void copy(p.key)}>
-                  <Copy size={11} /> {p.label}
+            <span className="text-muted">{quickSecrets.length > 0 ? "连接用的密码（点一下复制）：" : "密码（点一下复制；留空自动生成的也在这里）："}</span>
+            {shownSecrets.map((q) =>
+              d.secretKeys.includes(q.key) ? (
+                <button key={q.key} className="flex items-center gap-1 rounded border border-line px-1.5 py-0.5 hover:bg-hover" title={`复制「${labelOfSecret(q.key)}」到剪贴板`} data-secret={q.key} onClick={() => void copy(q.key)}>
+                  <Copy size={11} /> {q.text}
                 </button>
               ) : (
-                <span key={p.key} className="text-muted" title="还没有保存这个密码">
-                  {p.label}（未设置）
+                <span key={q.key} className="text-muted" title="还没有保存这个密码">
+                  {q.text}（未设置）
                 </span>
               ),
             )}
             <button className="text-accent hover:underline" onClick={() => setAccounts(true)}>
-              全部账号和密码…
+              全部账号和密码{quickSecrets.length > 0 && secretParams.length > quickSecrets.length ? `（${secretParams.length} 个）` : ""}…
             </button>
+            {hasEndpoints && (
+              <button className="text-accent hover:underline" onClick={() => setConnInfo(true)}>
+                连接信息…
+              </button>
+            )}
             {copied && (
               <span className={copied.error ? "text-danger" : "text-green-600"} role="status">
-                {copied.error ?? `已复制「${secretParams.find((p) => p.key === copied.key)?.label}」，30 秒后自动清空剪贴板`}
+                {copied.error ?? `已复制「${labelOfSecret(copied.key)}」，30 秒后自动清空剪贴板`}
               </span>
             )}
           </div>
@@ -540,7 +705,7 @@ function DeploymentDetail({ deployment: d, entry, onEdit }: { deployment: Deploy
       </div>
 
       {plan && <PlanStrip plan={plan} deployId={d.id} />}
-      <div className="min-h-0 flex-1">{run ? <RunPanel run={run} deployment={d} /> : <div className="flex h-full items-center justify-center text-muted">点上面的命令开始。执行过程和每台服务器的输出会显示在这里</div>}</div>
+      <div className="min-h-0 flex-1">{run ? <RunPanel key={run.runId} run={run} deployment={d} /> : <div className="flex h-full items-center justify-center text-muted">点上面的命令开始。执行过程和每台服务器的输出会显示在这里</div>}</div>
 
       {accounts && pack && <AccountsDialog deployment={d} pack={pack} onClose={() => setAccounts(false)} />}
       {planning && pack && (
@@ -572,9 +737,13 @@ function DeploymentDetail({ deployment: d, entry, onEdit }: { deployment: Deploy
           onRun={async (params, settings) => {
             const failed = await saveSettings(settings);
             if (failed) return failed;
-            const cmd = asking;
-            setAsking(null);
-            void launch(cmd, params, { force: false, confirmed: false });
+            // 框先留着，真的开始执行了才关：
+            // · 还没开始就被拒绝的（格式不对、文件找不到…）：原因显示在框里，填的东西都还在
+            // · 要先确认的：确认框叠在上面，在那边点「取消」就回到这个填好的框
+            // （原来是先关框再校验、再确认：一个字填错，整框重填，上一次执行的输出也被一条「失败」顶掉）
+            const r = await launch(asking, params, { force: false, confirmed: false }, settings);
+            if (typeof r === "object") return r.refused;
+            if (r === "started") setAsking(null);
             return null;
           }}
         />
@@ -584,9 +753,22 @@ function DeploymentDetail({ deployment: d, entry, onEdit }: { deployment: Deploy
           open
           title={`${confirm.cmd.label}`}
           confirmText="继续"
+          width={confirm.message.length > 160 || confirm.values.length > 0 ? 480 : undefined}
           message={
             <span className="block">
-              <span className="block whitespace-pre-wrap">{confirm.message}</span>
+              <span className="selectable block whitespace-pre-wrap">{confirm.message}</span>
+              {confirm.values.length > 0 && (
+                // 这次填了什么（密码不列）：点「继续」之前能核对一眼——确认的话里写着「请确认填的是你要的那块盘」，框里总得看得到是哪块
+                <span className="mt-2 block rounded bg-panel px-2 py-1.5" data-confirm-values>
+                  <span className="mb-0.5 block text-[11px] text-muted">这次填的：</span>
+                  {confirm.values.map((v) => (
+                    <span key={v.label} className="block">
+                      <span className="text-muted">{v.label}：</span>
+                      <span className="selectable font-mono break-all">{v.value}</span>
+                    </span>
+                  ))}
+                </span>
+              )}
               {canForce(confirm.cmd) && (
                 <span className="mt-2 block border-t border-line pt-1">
                   <Checkbox label="跳过开始前的检查（有节点不健康也继续，风险自负）" checked={force} onChange={setForce} />
@@ -596,29 +778,96 @@ function DeploymentDetail({ deployment: d, entry, onEdit }: { deployment: Deploy
           }
           onClose={() => setConfirm(null)}
           onConfirm={async () => {
-            // 不等它跑完：确认框关掉，进度在下面看
-            void launch(confirm.cmd, confirm.params, { force, confirmed: true });
+            // 等到知道「开始了没有」就行（不等它跑完）：开始了，确认框和下面的命令框一起关，进度在下面看
+            const r = await launch(confirm.cmd, confirm.params, { force, confirmed: true });
+            // 到这一步才被拒绝（比如别的命令抢先开始了）：原因显示在确认框里
+            if (typeof r === "object") throw new Error(r.refused);
+            setAsking(null);
           }}
         />
       )}
-      {deleting && (
-        <ConfirmDialog
-          open
-          title="删除部署"
-          confirmText="删除"
-          message={
-            <span>
-              删除「{d.name}」？<span className="mt-1 block text-muted">只会删掉 Qimen 里的这条记录和保存的密码；服务器上已经部署的东西不会动（要停掉集群请先执行「停止」）。密码删了就找不回来，需要的话先复制出来。</span>
-            </span>
-          }
-          onClose={() => setDeleting(false)}
-          onConfirm={() => remove(d.id)}
-        />
+      {deleting && <DeleteDeploymentDialog deployment={d} onClose={() => setDeleting(false)} />}
+      {editingConn &&
+        (() => {
+          const conn = connections.find((c) => c.id === editingConn);
+          return conn ? <ConnectionDialog target={{ editing: conn, kind: conn.kind, groupId: conn.groupId ?? null }} onClose={() => setEditingConn(null)} /> : null;
+        })()}
+      {connInfo && entry && (
+        <Modal open onOpenChange={(o) => !o && setConnInfo(false)} title={`「${d.name}」的连接信息`} width={760} footer={<Button onClick={() => setConnInfo(false)}>关闭</Button>}>
+          <ConnInfoPanel project={d.name} deployments={[d]} packs={[entry]} connections={connections} onPick={() => setConnInfo(false)} />
+        </Modal>
       )}
       {history && <HistoryDialog deployment={d} running={running} onClose={() => setHistory(false)} />}
       {/* 执行过程中的提问（sudo 密码、主机指纹…）不在这里挂：见 App 里的 DeployPrompts——切到别处时也要弹得出来 */}
     </div>
   );
+}
+
+const SELECTED_KEY = "qimen.deploy.selected";
+const FOLDED_KEY = "qimen.deploy.folded";
+function loadFolded(): Set<string> {
+  try {
+    const v: unknown = JSON.parse(localStorage.getItem(FOLDED_KEY) ?? "[]");
+    return new Set(Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : []);
+  } catch {
+    return new Set();
+  }
+}
+const COMMANDS_FOLDED_KEY = "qimen.deploy.commandsFolded";
+/** 命令比这个数多的包，命令区才给「收起」的开关 */
+const FOLDABLE_COMMANDS = 12;
+
+/** 删除一套部署前的确认（详情标题栏的删除按钮、左侧列表的右键菜单都用它） */
+function DeleteDeploymentDialog({ deployment: d, onClose }: { deployment: Deployment; onClose: () => void }) {
+  const remove = useDeploy((s) => s.remove);
+  return (
+    <ConfirmDialog
+      open
+      title="删除部署"
+      confirmText="删除"
+      message={
+        <span>
+          删除「{d.name}」？<span className="mt-1 block text-muted">只会删掉 Qimen 里的这条记录和保存的密码；服务器上已经部署的东西不会动（要停掉集群请先执行「停止」）。密码删了就找不回来，需要的话先复制出来。</span>
+        </span>
+      }
+      onClose={onClose}
+      onConfirm={() => remove(d.id)}
+    />
+  );
+}
+
+/** 确认框里列出这次填的东西（密码不列）。命令自己的参数用这次填的；命令用到的设置用对话框里的（刚存回部署，手上的 d 可能还是旧的） */
+function chosenValues(pack: DeployPack, d: Deployment, cmd: DeployCommand, params: Record<string, string>, settings: Record<string, string>): { label: string; value: string }[] {
+  const show = (p: DeployParam, raw: string): string | null => {
+    if (p.type === "password") return null;
+    if (p.type === "bool") return raw === "true" ? "是" : "否";
+    const v = raw.trim();
+    if (!v) return null;
+    if (p.type === "enum") {
+      const label = p.optionLabels?.[p.options.indexOf(v)];
+      return label ? label.replace(/\$\{([A-Za-z0-9_]+)\}/g, (_, k: string) => shownValue(pack, d, k) || "（没填）") : v;
+    }
+    // 多选：勾中的几项的名字（括号里的说明不用再念一遍）
+    if (p.type === "multi")
+      return v
+        .split(/\s+/)
+        .map((o) => (p.optionLabels?.[p.options.indexOf(o)] || o).replace(/（.*）$/, ""))
+        .join("、");
+    // 文件只说文件名（本机的目录不用给人看）
+    if (p.type === "file") return v.split(/[\\/]/).pop() || v;
+    const lines = v.split("\n");
+    return lines.length > 1 ? `${lines[0]} …（共 ${lines.length} 行）` : v;
+  };
+  const out: { label: string; value: string }[] = [];
+  for (const p of cmd.params) {
+    const v = show(p, params[p.key] ?? "");
+    if (v !== null) out.push({ label: p.label, value: v });
+  }
+  for (const p of settingsOf(pack, d, cmd)) {
+    const v = show(p, settings[p.key] ?? shownValue(pack, d, p.key));
+    if (v !== null) out.push({ label: p.label, value: v });
+  }
+  return out;
 }
 
 const STATUS_TEXT: Record<DeployRunStatus, string> = { ok: "完成", failed: "失败", cancelled: "已取消", interrupted: "中断（结果未知）" };
@@ -667,7 +916,9 @@ function HistoryDialog({ deployment: d, running, onClose }: { deployment: Deploy
           {list?.map((r) => (
             <button key={r.runId} className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left hover:bg-hover disabled:opacity-50" disabled={running} data-run-record={r.status} onClick={() => void open(r.runId)}>
               <span className="w-[150px] shrink-0 text-muted">{when(r.startedAt)}</span>
-              <span className="w-[110px] shrink-0 truncate font-medium">{r.label}</span>
+              <span className="w-[110px] shrink-0 truncate font-medium" title={r.label}>
+                {r.label}
+              </span>
               <span className={`shrink-0 ${r.status === "failed" ? "text-danger" : r.status === "ok" ? "text-green-600" : "text-muted"}`}>{STATUS_TEXT[r.status]}</span>
               <span className="shrink-0 text-muted">{took(r.startedAt, r.endedAt)}</span>
               <span className="min-w-0 flex-1 truncate text-[11px] text-muted" title={r.error ?? undefined}>
@@ -767,7 +1018,16 @@ function AccountsDialog({ deployment: d, pack, onClose }: { deployment: Deployme
 }
 
 /** 「还有一步没做」：常驻在命令按钮上方，带着去做那一步的按钮；限时的显示还剩多久，过了时限换一句话 */
-function FollowUpBanner(props: { reminder: FollowUpReminder; commands: DeployCommand[]; disabled: boolean; onRun: (c: DeployCommand) => void; onDismiss: () => void }) {
+function FollowUpBanner(props: {
+  reminder: FollowUpReminder;
+  commands: DeployCommand[];
+  /** 这套部署的服务器（连接）：提醒要用户去改连接设置时，给直接打开的按钮 */
+  servers: { id: string; name: string }[];
+  onEditConn: (connId: string) => void;
+  disabled: boolean;
+  onRun: (c: DeployCommand) => void;
+  onDismiss: () => void;
+}) {
   const { reminder, commands } = props;
   const from = commands.find((c) => c.id === reminder.from);
   const next = reminder.command ? commands.find((c) => c.id === reminder.command) : undefined;
@@ -794,7 +1054,15 @@ function FollowUpBanner(props: { reminder: FollowUpReminder; commands: DeployCom
         )}
       </div>
       <div className="whitespace-pre-wrap">{late ? (follow.expired ?? follow.text) : follow.text}</div>
-      <div className="mt-1.5 flex gap-2">
+      <div className="mt-1.5 flex flex-wrap gap-2">
+        {/* 要去改连接设置的：直接在这里打开（原来得切到「连接」那边找到这台、改完再切回来找这套部署） */}
+        {follow.connection &&
+          !late &&
+          props.servers.slice(0, 3).map((sv) => (
+            <Button key={sv.id} onClick={() => props.onEditConn(sv.id)}>
+              <Pencil size={12} /> 改「{sv.name}」的连接设置…
+            </Button>
+          ))}
         {next && (
           <Button variant="primary" disabled={props.disabled} onClick={() => props.onRun(next)}>
             {next.label}
@@ -960,7 +1228,7 @@ function PlanDialog(props: { plan: DeployPlan; pack: DeployPack; deployment: Dep
                   {open.has(c.id) || !needsMet(c, values) ? (
                     <div className="mt-1 rounded border border-line/60 px-2 pt-2">
                       {settingsOf(pack, d, c).map((p) => (
-                        <Field key={p.key} label={p.label} hint={p.type === "bool" ? undefined : (p.hint ?? undefined)}>
+                        <Field key={p.key} label={p.label} group={p.type === "multi"} hint={p.type === "bool" ? undefined : (p.hint ?? undefined)}>
                           <ParamInput param={p} value={values[p.key] ?? ""} onChange={(v) => setValues((s) => ({ ...s, [p.key]: v }))} />
                         </Field>
                       ))}
@@ -1084,10 +1352,11 @@ function CommandDialog({ deployment: d, pack, command, onClose, onRun }: { deplo
       onOpenChange={(o) => !o && onClose()}
       title={command.label}
       width={settings.length > 4 ? 560 : 460}
+      confirmDiscard
       footer={
         <>
           <Button onClick={onClose}>取消</Button>
-          <span title={unmet ? `${needsText(pack, command)}，填了才能执行` : undefined}>
+          <span data-tip title={unmet ? `${needsText(pack, command)}，填了才能执行` : undefined}>
             <Button variant="primary" type="submit" form="deploy-command-form" disabled={missing || busy}>
               执行
             </Button>
@@ -1111,7 +1380,7 @@ function CommandDialog({ deployment: d, pack, command, onClose, onRun }: { deplo
         {command.hint && <div className="mb-3 text-muted">{command.hint}</div>}
         {error && <FormError>{error}</FormError>}
         {command.params.map((p) => (
-          <Field key={p.key} label={p.label} hint={p.type === "bool" ? undefined : (p.hint ?? undefined)}>
+          <Field key={p.key} label={p.label} group={p.type === "multi"} hint={p.type === "bool" ? undefined : (p.hint ?? undefined)}>
             {p.optionsFrom ? (
               <RemoteParamInput deployId={deployId} command={command.id} param={p} value={values[p.key] ?? ""} onChange={(v) => setValues((s) => ({ ...s, [p.key]: v }))} />
             ) : (
@@ -1126,7 +1395,7 @@ function CommandDialog({ deployment: d, pack, command, onClose, onRun }: { deplo
           </div>
         )}
         {settings.map((p) => (
-          <Field key={p.key} label={command.needs?.includes(p.key) ? `${p.label} *` : p.label} hint={p.type === "bool" ? undefined : (p.hint ?? undefined)}>
+          <Field key={p.key} label={command.needs?.includes(p.key) ? `${p.label} *` : p.label} group={p.type === "multi"} hint={p.type === "bool" ? undefined : (p.hint ?? undefined)}>
             <ParamInput param={p} value={shared[p.key] ?? ""} onChange={(v) => setShared((s) => ({ ...s, [p.key]: v }))} />
           </Field>
         ))}
@@ -1142,8 +1411,13 @@ function CommandDialog({ deployment: d, pack, command, onClose, onRun }: { deplo
 
 const STATE_TEXT: Record<RunNode["state"], string> = { running: "进行中", ok: "完成", failed: "失败", skipped: "没有动" };
 
+/** 这一步其实没做事（这次的参数用不到、没有这种角色的节点、可选的文件没选）：引擎报的是「成了、没有节点」 */
+const stepSkipped = (s: RunStep) => s.ok === true && s.nodes.length === 0;
+
 function StepIcon({ step }: { step: RunStep }) {
   if (step.ok === null) return <Loader2 size={13} className="shrink-0 animate-spin text-accent" aria-label="进行中" />;
+  // 没做事的步骤不打绿勾：十几步里夹着一半「用不到」的，都是绿勾的话看着像证书真传了、VIP 真配了
+  if (stepSkipped(step)) return <Minus size={13} className="shrink-0 text-muted" aria-label="没有做（这次用不到）" />;
   if (step.ok) return <Check size={13} className="shrink-0 text-green-600" aria-label="完成" />;
   return <X size={13} className="shrink-0 text-danger" aria-label="失败" />;
 }
@@ -1170,8 +1444,22 @@ function RunPanel({ run, deployment }: { run: DeployRun; deployment: Deployment 
   // 可以按哪些节点筛输出：以这次执行里实际出现的节点为准（单机集群时一台服务器上有好几个节点）
   const seen = [...new Set(run.steps.flatMap((st) => st.nodes))];
   const nodeIds = past ? Object.keys(past.nodeNames) : seen.length > 0 ? seen : deployment.nodes.map((n) => n.connId);
+  // 输出的三种筛法：只看某台、只看报错（标准错误）、包含某些字。换一次执行就都清掉（这个组件按执行 ID 重新挂载）
   const [only, setOnly] = useState("");
-  const lines = only ? run.lines.filter((l) => l.node === only) : run.lines;
+  const [errOnly, setErrOnly] = useState(false);
+  const [find, setFind] = useState("");
+  const needle = find.trim().toLowerCase();
+  const lines = useMemo(
+    () => (only || errOnly || needle ? run.lines.filter((l) => (!only || l.node === only) && (!errOnly || l.stream === "err") && (!needle || l.text.toLowerCase().includes(needle))) : run.lines),
+    [run.lines, only, errOnly, needle],
+  );
+  const stepLabels = useMemo(() => new Map(run.steps.map((st) => [st.id, st.label])), [run.steps]);
+  const [copied, setCopied] = useState(false);
+  const copyShown = () => {
+    void copyText(lines.map((l) => `[${nameOf(l.node)}] ${l.text}`).join("\n") + "\n");
+    setCopied(true);
+    window.setTimeout(() => setCopied(false), 2000);
+  };
 
   // 停在底部时跟着新输出往下滚；用户往上翻了就不打扰
   const box = useRef<HTMLDivElement>(null);
@@ -1179,31 +1467,79 @@ function RunPanel({ run, deployment }: { run: DeployRun; deployment: Deployment 
   useEffect(() => {
     const el = box.current;
     if (el && pinned.current) el.scrollTop = el.scrollHeight;
-  }, [lines.length, only]);
+  }, [lines.length, only, errOnly, needle]);
+  // 点左边某一步的名字：输出跳到这一步开始的地方
+  const jump = (stepId: string) => {
+    const el = box.current?.querySelector(`[data-log-step="${CSS.escape(stepId)}"]`);
+    if (!el) return;
+    pinned.current = false;
+    el.scrollIntoView({ block: "start" });
+  };
 
-  const elapsed = Math.max(0, Math.round(((run.endedAt ?? run.startedAt) - run.startedAt) / 1000));
-  const summary =
-    run.status === "running"
-      ? run.cancelling
-        ? "正在取消…"
-        : "执行中…"
-      : run.status === "ok"
-        ? `已完成（${elapsed} 秒）`
-        : run.status === "cancelled"
-          ? "已取消（已经做完的步骤不会撤销）"
-          : run.status === "interrupted"
-            ? "中断：执行到一半 Qimen 退出了，结果未知"
-            : "失败";
+  // 已用时间：执行中每秒走一下（传几个 GB 的文件、滚动重启要好几分钟，原来只有一句不动的「执行中…」）
+  const live = run.status === "running";
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!live) return;
+    const t = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(t);
+  }, [live]);
+  const spent = took(run.startedAt, run.endedAt ?? (live ? Math.max(now, run.startedAt) : null));
+  const summary = live
+    ? run.cancelling
+      ? "正在取消…"
+      : "执行中…"
+    : run.status === "ok"
+      ? `已完成（${spent}）`
+      : run.status === "cancelled"
+        ? "已取消（已经做完的步骤不会撤销）"
+        : run.status === "interrupted"
+          ? "中断：执行到一半 Qimen 退出了，结果未知"
+          : "失败";
+
+  // 左边的步骤列表跟着走：正在做的（或者失败的）那一步滚进视野。用户自己翻过就不再替他滚
+  const stepsBox = useRef<HTMLDivElement>(null);
+  const stepsTouched = useRef(false);
+  const focusStep = run.steps.find((st) => st.ok === false)?.id ?? [...run.steps].reverse().find((st) => st.ok === null)?.id ?? null;
+  useEffect(() => {
+    if (!focusStep || stepsTouched.current) return;
+    stepsBox.current?.querySelector(`[data-step="${CSS.escape(focusStep)}"]`)?.scrollIntoView({ block: "nearest" });
+  }, [focusStep]);
+
+  // 失败的节点：把它在这一步最后几行报错直接摆在下面。
+  // 「脚本 remote/agent.sh 失败（退出码 1）」只说了没成，为什么没成是脚本自己打出来的那一行，原来得去右边的流水里翻
+  const tails = useMemo(() => {
+    const out = new Map<string, string[]>();
+    for (const st of run.steps) {
+      for (const id of st.nodes) {
+        if (st.states[id]?.state !== "failed") continue;
+        const mine = run.lines.filter((l) => l.step === st.id && l.node === id);
+        const err = mine.filter((l) => l.stream === "err");
+        // 报错一般打在标准错误里；一行都没有的话给最后两行输出，总比什么都没有强
+        const last = (err.length > 0 ? err.slice(-3) : mine.slice(-2)).map((l) => l.text);
+        if (last.length > 0) out.set(`${st.id}\n${id}`, last);
+      }
+    }
+    return out;
+  }, [run.steps, run.lines]);
 
   return (
     <div className="flex h-full" data-deploy-run={run.status}>
       <div className="flex w-[340px] shrink-0 flex-col border-r border-line">
         <div className="flex h-8 shrink-0 items-center gap-2 border-b border-line px-3">
-          <span className="font-medium">{run.label}</span>
-          <span className={run.status === "failed" ? "text-danger" : run.status === "ok" ? "text-green-600" : "text-muted"} role="status">
+          <span className="truncate font-medium" title={run.label}>
+            {run.label}
+          </span>
+          <span className={`shrink-0 ${run.status === "failed" ? "text-danger" : run.status === "ok" ? "text-green-600" : "text-muted"}`} role="status">
             {summary}
           </span>
-          {run.status === "running" && (
+          {/* 做成了的，用时已经写在「已完成（…）」里 */}
+          {spent && run.status !== "ok" && (
+            <span className="shrink-0 text-[11px] text-muted" data-run-elapsed>
+              {live ? `已用 ${spent}` : `用了 ${spent}`}
+            </span>
+          )}
+          {live && (
             <span className="ml-auto">
               <Button disabled={run.cancelling} onClick={() => void cancel(deployment.id)}>
                 <CircleSlash size={12} /> 取消
@@ -1221,59 +1557,119 @@ function RunPanel({ run, deployment }: { run: DeployRun; deployment: Deployment 
           </div>
         )}
         {run.error && (
-          <div className="shrink-0 border-b border-line bg-red-500/10 px-3 py-1.5 whitespace-pre-wrap text-danger" role="alert" data-run-error>
+          <div className="selectable shrink-0 border-b border-line bg-red-500/10 px-3 py-1.5 whitespace-pre-wrap text-danger" role="alert" data-run-error>
             {run.error}
           </div>
         )}
-        <div className="min-h-0 flex-1 overflow-auto p-2" data-run-steps>
-          {run.steps.map((s) => (
-            <div key={s.id} className="mb-2" data-step={s.id} data-step-ok={s.ok === null ? "running" : String(s.ok)}>
-              <div className="flex items-center gap-1.5">
-                <StepIcon step={s} />
-                <span className={s.ok === false ? "text-danger" : ""}>{s.label}</span>
-                {s.nodes.length === 0 && s.ok !== null && <span className="text-[11px] text-muted">{s.message ?? "没有需要做的节点"}</span>}
-              </div>
-              <div className="mt-1 ml-5 flex flex-wrap gap-1">
+        <div
+          ref={stepsBox}
+          className="min-h-0 flex-1 overflow-auto p-2"
+          data-run-steps
+          onWheel={() => {
+            stepsTouched.current = true;
+          }}
+          onTouchMove={() => {
+            stepsTouched.current = true;
+          }}
+        >
+          {run.steps.map((s) => {
+            const skipped = stepSkipped(s);
+            const hasOutput = run.lines.some((l) => l.step === s.id);
+            return (
+              <div key={s.id} className={skipped ? "mb-1" : "mb-2"} data-step={s.id} data-step-ok={s.ok === null ? "running" : String(s.ok)} data-step-skipped={skipped ? "" : undefined}>
+                <div className="flex items-center gap-1.5">
+                  <StepIcon step={s} />
+                  {hasOutput ? (
+                    // 不做成 button：命令按钮和步骤常常同名（「状态」），按名字找按钮时会分不清
+                    <span
+                      role="link"
+                      tabIndex={0}
+                      className={`cursor-pointer hover:underline ${s.ok === false ? "text-danger" : ""}`}
+                      title="跳到这一步的输出"
+                      onClick={() => jump(s.id)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") jump(s.id);
+                      }}
+                    >
+                      {s.label}
+                    </span>
+                  ) : (
+                    <span className={s.ok === false ? "text-danger" : skipped ? "text-muted" : ""}>{s.label}</span>
+                  )}
+                  {s.nodes.length === 0 && s.ok !== null && <span className="min-w-0 truncate text-[11px] text-muted" title={s.message ?? undefined}>{s.message ?? "没有需要做的节点"}</span>}
+                </div>
+                {s.nodes.length > 0 && (
+                  <div className="mt-1 ml-5 flex flex-wrap gap-1">
+                    {s.nodes.map((id) => {
+                      const st = s.states[id];
+                      const why = st?.message ?? (st?.health && st.health.state !== "healthy" ? `${st.health.state === "unhealthy" ? "不健康" : "查不出来"}：${st.health.reason}` : null);
+                      const tone = !st ? "border-line text-muted" : st.state === "failed" ? "border-danger text-danger" : st.state === "ok" ? "border-green-600/50 text-green-700" : st.state === "skipped" ? "border-line text-muted line-through" : "border-accent text-accent";
+                      return (
+                        <button
+                          key={id}
+                          className={`rounded border px-1.5 text-[11px] ${tone} ${only === id ? "bg-selected" : ""}`}
+                          title={`${nameOf(id)}：${st ? STATE_TEXT[st.state] : "等待"}${why ? `——${why}` : ""}（点一下只看它的输出）`}
+                          data-node-state={st?.state ?? "waiting"}
+                          onClick={() => setOnly(only === id ? "" : id)}
+                        >
+                          {nameOf(id)}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
                 {s.nodes.map((id) => {
                   const st = s.states[id];
-                  const why = st?.message ?? (st?.health && st.health.state !== "healthy" ? `${st.health.state === "unhealthy" ? "不健康" : "查不出来"}：${st.health.reason}` : null);
-                  const tone = !st ? "border-line text-muted" : st.state === "failed" ? "border-danger text-danger" : st.state === "ok" ? "border-green-600/50 text-green-700" : st.state === "skipped" ? "border-line text-muted line-through" : "border-accent text-accent";
-                  return (
-                    <button
-                      key={id}
-                      className={`rounded border px-1.5 text-[11px] ${tone} ${only === id ? "bg-selected" : ""}`}
-                      title={`${nameOf(id)}：${st ? STATE_TEXT[st.state] : "等待"}${why ? `——${why}` : ""}（点一下只看它的输出）`}
-                      data-node-state={st?.state ?? "waiting"}
-                      onClick={() => setOnly(only === id ? "" : id)}
-                    >
-                      {nameOf(id)}
-                    </button>
-                  );
+                  const why = st?.state === "failed" ? st.message : st?.state === "running" && st.health && st.health.state !== "healthy" ? `${st.health.state === "unhealthy" ? "还不健康" : "查不出来"}：${st.health.reason}` : null;
+                  const last = st?.state === "failed" ? tails.get(`${s.id}\n${id}`) : undefined;
+                  return why || last ? (
+                    <Fragment key={id}>
+                      {why && (
+                        <div className={`selectable mt-0.5 ml-5 text-[11px] ${st?.state === "failed" ? "text-danger" : "text-muted"}`}>
+                          {nameOf(id)}：{why}
+                        </div>
+                      )}
+                      {last && (
+                        <div className="selectable mt-0.5 ml-5 rounded bg-red-500/5 px-1.5 py-1 font-mono text-[11px] leading-[16px] break-all whitespace-pre-wrap text-danger" data-node-stderr={nameOf(id)}>
+                          {last.join("\n")}
+                        </div>
+                      )}
+                    </Fragment>
+                  ) : null;
                 })}
               </div>
-              {s.nodes.map((id) => {
-                const st = s.states[id];
-                const why = st?.state === "failed" ? st.message : st?.state === "running" && st.health && st.health.state !== "healthy" ? `${st.health.state === "unhealthy" ? "还不健康" : "查不出来"}：${st.health.reason}` : null;
-                return why ? (
-                  <div key={id} className={`mt-0.5 ml-5 text-[11px] ${st?.state === "failed" ? "text-danger" : "text-muted"}`}>
-                    {nameOf(id)}：{why}
-                  </div>
-                ) : null;
-              })}
-            </div>
-          ))}
+            );
+          })}
         </div>
       </div>
 
       <div className="flex min-w-0 flex-1 flex-col">
         <div className="flex h-8 shrink-0 items-center gap-2 border-b border-line px-3 text-muted">
-          <span>输出</span>
-          <span className="w-44">
+          <span className="shrink-0">输出</span>
+          <span className="w-36 shrink">
             <Select value={only} onChange={setOnly} options={[{ value: "", label: "全部服务器" }, ...nodeIds.map((id) => ({ value: id, label: nameOf(id) }))]} />
           </span>
-          <span className="ml-auto text-[11px]">
-            {lines.length} 行{run.dropped > 0 && `（更早的 ${run.dropped} 行已省略）`}
-            {past?.capped && "（输出太多，后面的当时没有记）"}
+          <input
+            aria-label="筛选输出"
+            placeholder="筛选：包含这些字"
+            spellCheck={false}
+            className="h-6 w-32 min-w-0 shrink rounded border border-line bg-bg px-1.5 text-[11px] text-fg outline-none focus:border-accent"
+            value={find}
+            onChange={(e) => setFind(e.target.value)}
+          />
+          <label className="flex shrink-0 items-center gap-1 text-[11px]">
+            <input type="checkbox" checked={errOnly} onChange={(e) => setErrOnly(e.target.checked)} />
+            只看报错
+          </label>
+          <span className="ml-auto flex shrink-0 items-center gap-1.5 text-[11px]">
+            <span data-log-count>
+              {lines.length} 行{lines.length !== run.lines.length && `（共 ${run.lines.length} 行）`}
+              {run.dropped > 0 && `（更早的 ${run.dropped} 行已省略）`}
+              {past?.capped && "（输出太多，后面的当时没有记）"}
+            </span>
+            <button className="rounded p-1 hover:bg-hover disabled:opacity-40" title={copied ? "已复制" : "复制现在显示的这些输出"} aria-label="复制输出" disabled={lines.length === 0} onClick={copyShown}>
+              {copied ? <Check size={12} className="text-green-600" /> : <Copy size={12} />}
+            </button>
           </span>
         </div>
         <div
@@ -1286,12 +1682,20 @@ function RunPanel({ run, deployment }: { run: DeployRun; deployment: Deployment 
             pinned.current = el.scrollHeight - el.scrollTop - el.clientHeight < 24;
           }}
         >
-          {lines.length === 0 && <div className="text-muted">{run.status === "running" ? "还没有输出" : "没有输出"}</div>}
-          {lines.map((l) => (
-            <div key={l.seq} className={`break-all whitespace-pre-wrap ${l.stream === "err" ? "text-danger" : ""}`}>
-              <span className="text-muted">[{nameOf(l.node)}] </span>
-              {l.text}
-            </div>
+          {lines.length === 0 && <div className="text-muted">{run.lines.length > 0 ? "没有符合筛选条件的输出" : live ? "还没有输出" : "没有输出"}</div>}
+          {lines.map((l, i) => (
+            <Fragment key={l.seq}>
+              {/* 换了一步就插一行步骤名：十几步的输出连在一起时，看得出哪一段是哪一步的 */}
+              {(i === 0 || lines[i - 1].step !== l.step) && (
+                <div className={`${i === 0 ? "" : "mt-2"} text-muted select-none`} data-log-step={l.step}>
+                  ── {stepLabels.get(l.step) ?? l.step} ──
+                </div>
+              )}
+              <div className={`break-all whitespace-pre-wrap ${l.stream === "err" ? "text-danger" : ""}`}>
+                <span className="text-muted">[{nameOf(l.node)}] </span>
+                {l.text}
+              </div>
+            </Fragment>
           ))}
         </div>
       </div>

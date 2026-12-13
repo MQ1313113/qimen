@@ -139,7 +139,7 @@ export function connInfoText(project: string, groups: ConnGroup[]): string {
   return out.join("\n").trimEnd() + "\n";
 }
 
-async function copyText(text: string): Promise<void> {
+export async function copyText(text: string): Promise<void> {
   try {
     const { writeText } = await import("@tauri-apps/plugin-clipboard-manager");
     await writeText(text);

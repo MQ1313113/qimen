@@ -43,6 +43,9 @@ export function formatShortcut(combo: string, terminal = false): string {
 function keyOf(e: KeyboardEvent): string {
   if (/^Key[A-Z]$/.test(e.code)) return e.code.slice(3).toLowerCase();
   if (/^Digit[0-9]$/.test(e.code)) return e.code.slice(5);
+  // 放大 / 缩小字号用的两个键：按住 Shift 时 key 是「+」「_」，按键位认才对得上
+  if (e.code === "Equal") return "=";
+  if (e.code === "Minus") return "-";
   return e.key.toLowerCase();
 }
 

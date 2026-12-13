@@ -304,7 +304,8 @@ async fn mysql_end_to_end() {
     assert_eq!(row[0], json!(1));
     assert_eq!(row[1], json!("苹果"));
     assert_eq!(row[2], json!("3.50"), "DECIMAL 保持字符串");
-    assert_eq!(row[3], json!(18446744073709551615u64));
+    // 界面（JS）存不准的大整数给字符串，每一位都在（原来给的是数字，到界面上变成 18446744073709552000）
+    assert_eq!(row[3], json!("18446744073709551615"));
     assert_eq!(row[4], json!(0.25));
     assert_eq!(row[5], json!({ "$hex": "05" }));
     assert_eq!(row[6], json!({ "$hex": "deadbeef" }));
@@ -579,7 +580,8 @@ async fn sqlite_end_to_end() {
     assert_eq!(row[0], json!(1));
     assert_eq!(row[1], json!("苹果"));
     assert_eq!(row[2], json!(3.5));
-    assert_eq!(row[3], json!(9223372036854775807i64));
+    // 界面（JS）存不准的大整数给字符串，每一位都在
+    assert_eq!(row[3], json!("9223372036854775807"));
     assert_eq!(row[4], json!(1));
     assert_eq!(row[5], json!({ "$hex": "deadbeef" }));
     assert_eq!(row[6], json!("hello"));
@@ -745,7 +747,8 @@ async fn postgres_end_to_end() {
     assert_eq!(row[0], json!(1));
     assert_eq!(row[1], json!("苹果"));
     assert_eq!(row[2], json!("3.50"), "numeric 保持字符串");
-    assert_eq!(row[3], json!(9223372036854775807i64));
+    // 界面（JS）存不准的大整数给字符串，每一位都在
+    assert_eq!(row[3], json!("9223372036854775807"));
     assert_eq!(row[4], json!(0.25));
     assert_eq!(row[5], json!(true));
     assert_eq!(row[6], json!({ "$hex": "deadbeef" }));
@@ -2798,4 +2801,473 @@ async fn query_tabs_run_in_their_own_database() {
     assert_eq!(last_cell(&query_in_db(&c, Some("qb"), "SELECT v FROM t").await), "in-b");
     assert_eq!(last_cell(&query_in_db(&c, Some("qa"), "USE qb; SELECT v FROM t").await), "in-b");
     assert_eq!(last_cell(&query_in_db(&c, Some("qa"), "SELECT v FROM t").await), "in-a");
+}
+
+/// 查询页拆语句、把关（只读 / 生产确认）按 PostgreSQL 自己的规矩来。
+/// 原来用的是按 MySQL 写的拆法（反斜杠是转义、# 是注释）：`SELECT 'C:\'; DROP TABLE t` 整段被当成一条只读的 SELECT，
+/// 只读连接上表真的被删了；`#>>` 之后的内容被当成注释丢掉；函数体被里面的分号拆断
+#[tokio::test]
+#[ignore]
+async fn postgres_query_page_splits_and_guards_by_postgres_rules() {
+    let srv = postgres();
+    let sp = spec(ConnectionKind::Postgres, srv.port, "postgres", None, Some("postgres"));
+    let (m, _) = session(&sp, false, false).await;
+    sql_ok(&m, "CREATE TABLE t1 (a int, note text); CREATE TABLE t2 (a int); INSERT INTO t1 VALUES (1, 'x'), (2, 'y'); INSERT INTO t2 VALUES (1)").await;
+    let ok = |sets: &[super::ResultSet]| sets.iter().all(|s| s.error.is_none());
+
+    // 只读连接：反斜杠结尾的字符串后面的 DROP 是另一条语句——整批拒绝，表还在
+    let (ro, id) = session(&sp, false, true).await;
+    let e = ro.query(id.clone(), r"SELECT 'C:\' AS p; DROP TABLE t1".into(), None, false).await.unwrap_err();
+    assert!(matches!(e, AppError::Invalid(ref m) if m.contains("只读")), "{e}");
+    assert_eq!(one(&m, "SELECT count(*) FROM pg_tables WHERE tablename = 't1'").await, "1", "只读连接上表被删了");
+    // 别的会改数据的写法也拦：EXPLAIN ANALYZE 会真的执行一遍；CTE 里面改数据；SELECT … INTO 建表；注释里的 WHERE 不算
+    for sql in ["EXPLAIN ANALYZE DELETE FROM t1", "WITH d AS (DELETE FROM t1 RETURNING *) SELECT count(*) FROM d", "SELECT * INTO t3 FROM t1", "DELETE FROM t1 -- WHERE a = 1"] {
+        let e = ro.query(id.clone(), sql.into(), None, false).await.unwrap_err();
+        assert!(matches!(e, AppError::Invalid(ref m) if m.contains("只读")), "{sql} → {e}");
+    }
+    assert_eq!(one(&m, "SELECT count(*) FROM t1").await, "2");
+    // 只读的照常执行：不带 ANALYZE 的 EXPLAIN、分析 SELECT、# 开头的运算符（原来从 # 起被当成注释丢掉）、带反斜杠和分号的字符串
+    let sets = ro
+        .query(id.clone(), r#"EXPLAIN DELETE FROM t1; EXPLAIN ANALYZE SELECT * FROM t1; SELECT '{"a":{"b":"深"}}'::jsonb #>> '{a,b}' AS v; SELECT 'C:\' || ';' AS p"#.into(), None, false)
+        .await
+        .unwrap();
+    assert!(sets.len() == 4 && ok(&sets), "{:?}", sets.iter().map(|s| (&s.statement, &s.error)).collect::<Vec<_>>());
+    assert_eq!(cell_str(&sets[2].rows[0][0]), "深");
+    assert_eq!(cell_str(&sets[3].rows[0][0]), r"C:\;");
+    assert_eq!(one(&m, "SELECT count(*) FROM t1").await, "2", "EXPLAIN 不该真的删");
+
+    // 生产连接：同样的写法要先确认；确认之前这一批一条都不执行
+    let (p, pid) = session(&sp, true, false).await;
+    for sql in [
+        r"SELECT 'C:\' AS p; DROP TABLE t2",
+        "DELETE FROM t1 -- WHERE a = 1",
+        "UPDATE t1 SET note = 'where'",
+        "EXPLAIN ANALYZE DELETE FROM t1",
+        "WITH d AS (DELETE FROM t1 RETURNING *) SELECT count(*) FROM d",
+        r"INSERT INTO t2 VALUES (9); UPDATE t1 SET note = E'it\'s' /* WHERE a = 1 */",
+    ] {
+        let e = p.query(pid.clone(), sql.into(), None, false).await.unwrap_err();
+        assert!(matches!(e, AppError::NeedsConfirm(_)), "{sql} → {e}");
+    }
+    assert_eq!(one(&m, "SELECT count(*) FROM pg_tables WHERE tablename = 't2'").await, "1");
+    assert_eq!(one(&m, "SELECT count(*) FROM t2").await, "1", "被拦下的那一批里前面的 INSERT 不应该执行");
+    // 带 WHERE 的不问
+    let sets = p.query(pid.clone(), r"UPDATE t1 SET note = 'C:\' WHERE a = 1; SELECT note FROM t1 WHERE a = 1".into(), None, false).await.unwrap();
+    assert!(sets.len() == 2 && ok(&sets));
+    assert_eq!(cell_str(&sets[1].rows[0][0]), r"C:\");
+    // 确认之后放行
+    let sets = p.query(pid.clone(), r"SELECT 'C:\' AS p; DROP TABLE t2".into(), None, true).await.unwrap();
+    assert!(sets.len() == 2 && ok(&sets));
+    assert_eq!(one(&m, "SELECT count(*) FROM pg_tables WHERE tablename = 't2'").await, "0");
+
+    // DO 块、带正文的函数：美元引号里的分号不拆（原来在查询页里执行不了）；函数的正文原样存进去，注释还在
+    let sets = m
+        .query("c".into(), "DO $$ BEGIN PERFORM 1; PERFORM 2; END $$; CREATE FUNCTION f1(n int) RETURNS int AS $body$\nBEGIN\n  -- 加一\n  RETURN n + 1;\nEND;\n$body$ LANGUAGE plpgsql; SELECT f1(41) AS v".into(), None, true)
+        .await
+        .unwrap();
+    assert!(sets.len() == 3 && ok(&sets), "{:?}", sets.iter().map(|s| (&s.statement, &s.error)).collect::<Vec<_>>());
+    assert_eq!(cell_str(&sets[2].rows[0][0]), "42");
+    assert!(one(&m, "SELECT prosrc FROM pg_proc WHERE proname = 'f1'").await.contains("-- 加一"));
+    // 语句里的注释不发给服务器（和原来一样），提示留着
+    let sets = m.query("c".into(), "SELECT /*+ SeqScan(t1) */ count(*) /* 行数 */ FROM t1 -- 尾巴".into(), None, true).await.unwrap();
+    assert_eq!(sets[0].statement, "SELECT /*+ SeqScan(t1) */ count(*)   FROM t1");
+
+    // 库上把 standard_conforming_strings 关了（老系统会这么配）：我们的连接照样按「反斜杠不是转义」来。
+    // 不然服务器会把 'a\' ' 读成一个字符串，后面的 DROP 就成了一条真的语句——而我们看到的它在字符串里，只读连接也拦不住
+    sql_ok(&m, "CREATE TABLE t9 (a int); ALTER DATABASE postgres SET standard_conforming_strings = off").await;
+    let (ro2, rid2) = session(&sp, false, true).await;
+    assert_eq!(cell_str(&ro2.query(rid2.clone(), "SHOW standard_conforming_strings".into(), None, false).await.unwrap()[0].rows[0][0]), "on");
+    let sets = ro2.query(rid2.clone(), r"SELECT 'a\' ' ; DROP TABLE t9 ; SELECT ''".into(), None, false).await.unwrap();
+    assert!(sets.len() == 1 && sets[0].error.is_some(), "{:?}", sets.iter().map(|s| (&s.statement, &s.error)).collect::<Vec<_>>());
+    assert_eq!(one(&m, "SELECT count(*) FROM pg_tables WHERE tablename = 't9'").await, "1", "只读连接上表被删了");
+    // 带反斜杠的值照原样写进去、读出来
+    let (w2, wid2) = session(&sp, false, false).await;
+    let sets = w2.query(wid2.clone(), r"INSERT INTO t9 VALUES (1); SELECT 'C:\new\' || 'x' AS p".into(), None, false).await.unwrap();
+    assert_eq!(cell_str(&sets[1].rows[0][0]), r"C:\new\x");
+
+    // psql 的命令、后面跟着数据的 COPY：整批拒绝并说明，前面的语句也不执行
+    let e = m.query("c".into(), "INSERT INTO t1 VALUES (5, 'z');\n\\d t1".into(), None, true).await.unwrap_err();
+    assert!(e.to_string().contains("psql") && e.to_string().contains("\\d t1"), "{e}");
+    let e = m.query("c".into(), "INSERT INTO t1 VALUES (5, 'z'); COPY t1 FROM stdin;\n7\tq\n\\.\n".into(), None, true).await.unwrap_err();
+    assert!(e.to_string().contains("运行 SQL 文件"), "{e}");
+    assert_eq!(one(&m, "SELECT count(*) FROM t1 WHERE a = 5").await, "0");
+}
+
+/// 同一件事在 MySQL 上：注释、字符串里的 where 不算 WHERE；会被执行的注释（`/*! … */`）里的语句也要把关、也真的会执行；
+/// `DELIMITER`、`1--1`、给优化器的提示按 MySQL 的规矩来
+#[tokio::test]
+#[ignore]
+async fn mysql_query_page_splits_and_guards_by_mysql_rules() {
+    let srv = mysqld();
+    let sp = spec(ConnectionKind::Mysql, srv.port, "root", None, None);
+    let (m, _) = session(&sp, false, false).await;
+    sql_ok(&m, "CREATE DATABASE g2; USE g2; CREATE TABLE t (a INT, note VARCHAR(40)); INSERT INTO t VALUES (1, 'x'), (2, 'y')").await;
+
+    let (p, pid) = session(&sp, true, false).await;
+    p.query(pid.clone(), "USE g2".into(), None, false).await.unwrap();
+    for sql in [
+        "DELETE FROM t -- where a = 1",
+        "UPDATE t SET a = 0 /* where */",
+        "UPDATE t SET note = 'where'",
+        r"UPDATE t SET note = 'x\' where '",
+        "/*!50003 DROP TABLE t */",
+        "DELETE FROM t /*!99999 WHERE a = 1 */",
+        "UPDATE t SET a = (SELECT 1 FROM dual WHERE 1 = 1)",
+        "INSERT INTO t VALUES (9, 'z'); /* 清空 */ TRUNCATE t",
+    ] {
+        let e = p.query(pid.clone(), sql.into(), None, false).await.unwrap_err();
+        assert!(matches!(e, AppError::NeedsConfirm(_)), "{sql} → {e}");
+    }
+    assert_eq!(one(&m, "SELECT COUNT(*) FROM g2.t").await, "2", "没确认之前什么都不该执行");
+    // 不危险的不问：WHERE 在字符串后面、反斜杠转义的引号
+    let sets = p.query(pid.clone(), r"UPDATE t SET note = 'it\'s; ok' WHERE a = 1; SELECT note FROM t WHERE a = 1".into(), None, false).await.unwrap();
+    assert!(sets.len() == 2 && sets.iter().all(|s| s.error.is_none()));
+    assert_eq!(cell_str(&sets[1].rows[0][0]), "it's; ok");
+
+    // 只读连接：会被执行的注释里的写操作、改全局设置都拦；mysqldump 开头那种只管会话的照常
+    let (ro, rid) = session(&sp, false, true).await;
+    for sql in ["/*!50003 DROP TABLE g2.t */", "/*!40000 ALTER TABLE g2.t DISABLE KEYS */", "SET GLOBAL max_connections = 300", "SELECT * FROM g2.t INTO OUTFILE '/tmp/qimen-should-not-exist'"] {
+        let e = ro.query(rid.clone(), sql.into(), None, false).await.unwrap_err();
+        assert!(matches!(e, AppError::Invalid(ref m) if m.contains("只读")), "{sql} → {e}");
+    }
+    let sets = ro.query(rid.clone(), "/*!40101 SET NAMES utf8mb4 */; SELECT /*!40001 SQL_NO_CACHE */ COUNT(*) FROM g2.t; SELECT 1--1 AS v; SELECT /*+ MAX_EXECUTION_TIME(5000) */ 2 AS h # 尾巴".into(), None, false).await.unwrap();
+    assert!(sets.len() == 4 && sets.iter().all(|s| s.error.is_none()), "{:?}", sets.iter().map(|s| (&s.statement, &s.error)).collect::<Vec<_>>());
+    assert_eq!(cell_str(&sets[1].rows[0][0]), "2");
+    // 1--1 是算式（原来 --1 被当成注释，结果是 1）
+    assert_eq!(cell_str(&sets[2].rows[0][0]), "2");
+    assert_eq!(sets[3].statement, "SELECT /*+ MAX_EXECUTION_TIME(5000) */ 2 AS h");
+
+    // 会被执行的注释真的会执行（原来被当成普通注释整个丢掉，这种语句等于没执行）
+    sql_ok(&m, "USE g2; /*!50003 CREATE TABLE ec (a INT) */; CREATE TABLE eng (a INT) /*!50100 ENGINE=MyISAM */").await;
+    assert_eq!(one(&m, "SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA = 'g2' AND TABLE_NAME = 'ec'").await, "1");
+    assert_eq!(one(&m, "SELECT ENGINE FROM information_schema.TABLES WHERE TABLE_SCHEMA = 'g2' AND TABLE_NAME = 'eng'").await, "MyISAM");
+    // DELIMITER：存储过程整个是一条（原来被正文里的分号拆断），正文里的注释存得进去
+    sql_ok(&m, "USE g2;\nDELIMITER //\nCREATE PROCEDURE bump(IN n INT)\nBEGIN\n  -- 先加一\n  UPDATE t SET a = a + n WHERE a = 1;\n  SELECT COUNT(*) FROM t;\nEND//\nDELIMITER ;\nCALL bump(10)").await;
+    assert_eq!(one(&m, "SELECT COUNT(*) FROM g2.t WHERE a = 11").await, "1");
+    assert!(one(&m, "SELECT ROUTINE_DEFINITION FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA = 'g2' AND ROUTINE_NAME = 'bump'").await.contains("-- 先加一"));
+}
+
+/// SQLite：触发器在查询页里整个是一条（原来被正文里的分号拆断）；反斜杠不是转义，后面的 DROP 逃不过确认
+#[tokio::test]
+#[ignore]
+async fn sqlite_query_page_keeps_triggers_whole_and_guards_by_sqlite_rules() {
+    let (_dir, path) = sqlite_temp();
+    let sp = spec(ConnectionKind::Sqlite, 0, "", None, Some(&path));
+    let (m, _) = session(&sp, false, false).await;
+    let sets = m
+        .query(
+            "c".into(),
+            "CREATE TABLE t (a INTEGER); CREATE TABLE log (n INTEGER);\n\
+             CREATE TRIGGER tr AFTER INSERT ON t BEGIN\n  -- 记两笔\n  INSERT INTO log VALUES (NEW.a);\n  INSERT INTO log VALUES (NEW.a * 10);\nEND;\n\
+             INSERT INTO t VALUES (7); SELECT group_concat(n) FROM (SELECT n FROM log ORDER BY n)"
+                .into(),
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+    assert!(sets.len() == 5 && sets.iter().all(|s| s.error.is_none()), "{:?}", sets.iter().map(|s| (&s.statement, &s.error)).collect::<Vec<_>>());
+    assert_eq!(cell_str(&sets[4].rows[0][0]), "7,70");
+    assert!(one(&m, "SELECT sql FROM sqlite_master WHERE name = 'tr'").await.contains("-- 记两笔"));
+
+    let (p, pid) = session(&sp, true, false).await;
+    for sql in [r"SELECT 'C:\' AS p; DROP TABLE t", "DELETE FROM t -- WHERE a = 7", "UPDATE t SET a = 'where'"] {
+        let e = p.query(pid.clone(), sql.into(), None, false).await.unwrap_err();
+        assert!(matches!(e, AppError::NeedsConfirm(_)), "{sql} → {e}");
+    }
+    assert_eq!(one(&m, "SELECT count(*) FROM t").await, "1");
+    let sets = p.query(pid.clone(), r"SELECT 'C:\' || ';' AS p; SELECT 2".into(), None, false).await.unwrap();
+    assert_eq!((sets.len(), cell_str(&sets[0].rows[0][0])), (2, r"C:\;".to_string()));
+}
+
+/// 结果超过行数上限时只取前面的——不能因此把用户的事务、把这条语句本身悄悄作废。
+///
+/// 原来一到上限就请服务器「取消」这条语句。①在事务里：取消让整个事务进入失败状态，那个报错又被吞掉了，
+/// 之后的 COMMIT 服务器回的是 ROLLBACK（不算出错）——界面上一路都是成功，改动其实没了；
+/// ②`DELETE … RETURNING` 这类会改数据又返回很多行的：语句被取消、整条回滚，界面上却是「前 500 行，成功」
+#[tokio::test]
+#[ignore]
+async fn postgres_truncating_a_result_never_quietly_undoes_the_users_work() {
+    let srv = postgres();
+    let sp = spec(ConnectionKind::Postgres, srv.port, "postgres", None, Some("postgres"));
+    let (m, id) = session(&sp, false, false).await;
+    sql_ok(
+        &m,
+        "CREATE TABLE big (id int PRIMARY KEY, pad text); INSERT INTO big SELECT g, repeat('x', 200) FROM generate_series(1, 300000) g; \
+         CREATE TABLE acct (id int PRIMARY KEY, n int); INSERT INTO acct VALUES (1, 0); \
+         CREATE TABLE par (id int PRIMARY KEY, pad text); INSERT INTO par SELECT g, repeat('x', 100) FROM generate_series(1, 200000) g; \
+         CREATE TABLE kid (pid int REFERENCES par DEFERRABLE INITIALLY DEFERRED)",
+    )
+    .await;
+    let q = |sql: &str| m.query(id.clone(), sql.to_string(), Some(500), true);
+    let fine = |sets: &[super::ResultSet]| sets.iter().all(|s| s.error.is_none());
+    // 另一条连接：看提交了的数据
+    let (other, _) = session(&sp, false, false).await;
+
+    // ① 事务里改了数据，再看一张大表（被截断），然后提交：改动要在
+    let sets = q("BEGIN; UPDATE acct SET n = 7 WHERE id = 1").await.unwrap();
+    assert!(fine(&sets), "{:?}", sets.iter().map(|s| &s.error).collect::<Vec<_>>());
+    let sets = q("SELECT * FROM big").await.unwrap();
+    assert!(fine(&sets) && sets[0].truncated && sets[0].rows.len() == 500, "{:?}", sets[0].error);
+    let sets = q("COMMIT").await.unwrap();
+    assert!(fine(&sets), "{:?}", sets[0].error);
+    assert_eq!(one(&other, "SELECT n FROM acct WHERE id = 1").await, "7", "事务里看了一眼大表，提交之后改动没了");
+
+    // ② 不在事务里：DELETE … RETURNING 返回的行超过上限。界面上说成功，那就要真的删掉。
+    //    服务器是先整条做完、再把结果发回来的，发的途中不理会取消；但提交时还有活要干的（这里是延迟检查的外键，
+    //    每删一行查一次）会被那个还挂着的取消打断——整条 DELETE 回滚，界面上却是「前 500 行，成功」
+    let sets = q("DELETE FROM par RETURNING *").await.unwrap();
+    assert!(fine(&sets) && sets[0].truncated && sets[0].rows.len() == 500, "{:?}", sets[0].error);
+    assert_eq!(one(&other, "SELECT count(*) FROM par").await, "0", "说是成功了，行却还在");
+
+    // ③ 不在事务里的纯查询：照旧请服务器停下，不用把读不完的结果读完（两张表交叉连接，九百亿行）；之后连接照常能用
+    let t0 = std::time::Instant::now();
+    let sets = q("SELECT a.id FROM big a, big b").await.unwrap();
+    assert!(fine(&sets) && sets[0].truncated && sets[0].rows.len() == 500, "{:?}", sets[0].error);
+    assert!(t0.elapsed() < Duration::from_secs(20), "{:?}", t0.elapsed());
+    assert_eq!(one(&m, "SELECT n FROM acct WHERE id = 1").await, "7");
+
+    // ④ 事务里只是「读完丢掉」的途中用户点了停止：这条语句没做成，要照实报出来（原来截断之后的报错一律吞掉）
+    assert!(fine(&q("BEGIN").await.unwrap()));
+    let (res, _) = tokio::join!(q("SELECT a.id FROM big a, big b"), async {
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        m.cancel(id.clone()).await
+    });
+    let sets = res.unwrap();
+    assert!(sets[0].error.is_some(), "被停下来的语句不能算成功");
+    assert!(fine(&q("ROLLBACK").await.unwrap()));
+
+    // ⑤ 事务里换过模式、事务又出了错：ROLLBACK 要发得出去（原来先发的那句 SET search_path 自己就报错，ROLLBACK 永远发不出去）；
+    //    事务里设的 search_path 跟着回滚掉了，之后要重新设（原来以为还是上次设的那个，语句悄悄跑到另一个模式里）
+    sql_ok(&m, "CREATE SCHEMA s1; CREATE SCHEMA s2; CREATE TABLE s1.t (v text); CREATE TABLE s2.t (v text); INSERT INTO s1.t VALUES ('one'); INSERT INTO s2.t VALUES ('two')").await;
+    let qin = |sql: &str, schema: &str| m.query_in(id.clone(), sql.to_string(), Some(schema.to_string()), Some(500), true);
+    assert_eq!(cell_str(&qin("SELECT v FROM t", "s1").await.unwrap()[0].rows[0][0]), "one");
+    assert!(fine(&qin("BEGIN", "s1").await.unwrap()));
+    assert_eq!(cell_str(&qin("SELECT v FROM t", "s2").await.unwrap()[0].rows[0][0]), "two");
+    assert!(qin("SELECT 1/0", "s2").await.unwrap()[0].error.is_some());
+    let sets = qin("ROLLBACK", "s1").await.unwrap();
+    assert!(fine(&sets), "事务作废之后换了模式，ROLLBACK 发不出去：{:?}", sets[0].error);
+    assert_eq!(cell_str(&qin("SELECT v FROM t", "s2").await.unwrap()[0].rows[0][0]), "two", "回滚之后语句跑到了另一个模式里");
+
+    // ⑥ COPY … TO STDOUT：服务器会把数据直接流回来，这里的查询通道接不住——原来发过去之后连接当场就断了，要重新连接。
+    //    查询页里整批拒绝（一条都不执行），连接照常能用
+    let e = q("CREATE TABLE never_made (a int); COPY (SELECT 1) TO STDOUT").await.unwrap_err();
+    assert!(matches!(e, AppError::Invalid(ref t) if t.contains("COPY … TO STDOUT") && t.contains("都没有执行")), "{e}");
+    assert_eq!(one(&m, "SELECT count(*) FROM pg_tables WHERE tablename = 'never_made'").await, "0");
+    //    SQL 文件里的：跳过并提醒，后面的语句照常执行（原来那条连接断了，后面的全都执行不了）
+    let dir = tempfile::tempdir().unwrap();
+    let f = dir.path().join("copy.sql");
+    std::fs::write(&f, "CREATE TABLE cp (a int);\nCOPY cp TO STDOUT WITH (FORMAT csv, DELIMITER ';');\nINSERT INTO cp VALUES (1);\n").unwrap();
+    let sum = run_file(&m, &f, None, false).await;
+    assert_eq!((sum.statements, sum.failed), (2, 0), "{:?}", sum.errors);
+    assert!(sum.notes.iter().any(|n| n.contains("COPY … TO STDOUT")), "{:?}", sum.notes);
+    assert_eq!(one(&m, "SELECT count(*) FROM cp").await, "1");
+}
+
+/// 大整数（雪花 ID）每一位都在；表格里改那一行，改到的就是它
+#[tokio::test]
+#[ignore]
+async fn mysql_big_ids_keep_every_digit() {
+    let srv = mysqld();
+    let (m, id) = session(&spec(ConnectionKind::Mysql, srv.port, "root", None, None), false, false).await;
+    sql_ok(
+        &m,
+        "CREATE DATABASE big; CREATE TABLE big.t (id BIGINT PRIMARY KEY, u BIGINT UNSIGNED, n INT, name VARCHAR(20)); \
+         INSERT INTO big.t VALUES (1765432109876543211, 18446744073709551615, 7, 'a'), (1765432109876543200, 9007199254740991, 8, 'b'), (-9007199254740993, 5, 9, 'c')",
+    )
+    .await;
+    let sets = m.query(id.clone(), "SELECT id, u, n FROM big.t ORDER BY name".into(), None, true).await.unwrap();
+    // 界面存不准的给字符串；存得准的照旧是数字
+    assert_eq!(
+        sets[0].rows,
+        vec![
+            vec![json!("1765432109876543211"), json!("18446744073709551615"), json!(7)],
+            vec![json!("1765432109876543200"), json!(9_007_199_254_740_991u64), json!(8)],
+            vec![json!("-9007199254740993"), json!(5), json!(9)],
+        ]
+    );
+    // 原来界面拿到的是 1765432109876543200（被取整了）：改 a 这一行，实际改到的是 b
+    let edits = vec![RowEdit::Update { key: vec![cv("id", json!("1765432109876543211"))], set: vec![cv("name", json!("changed"))] }];
+    m.edit_apply(id.clone(), "big".into(), "t".into(), edits, false).await.unwrap();
+    assert_eq!(one(&m, "SELECT GROUP_CONCAT(name ORDER BY n) FROM big.t").await, "changed,b,c");
+}
+
+/// 主键列名要带引号的表（名字里有大写字母、是保留字、是中文）也认得出主键；大整数每一位都在
+#[tokio::test]
+#[ignore]
+async fn postgres_quoted_key_names_and_big_ids() {
+    let srv = postgres();
+    let sp = spec(ConnectionKind::Postgres, srv.port, "postgres", None, Some("postgres"));
+    let (m, id) = session(&sp, false, false).await;
+    // EF Core、TypeORM 建的表就是这样
+    sql_ok(
+        &m,
+        r#"CREATE TABLE "Users" ("Id" bigint PRIMARY KEY, "userName" text NOT NULL, "order" int UNIQUE NOT NULL, "备注" text);
+           INSERT INTO "Users" VALUES (1765432109876543211, 'a', 1, NULL), (1765432109876543200, 'b', 2, NULL), (42, 'c', 3, NULL);
+           CREATE INDEX users_lower ON "Users" (lower("userName"), "备注")"#,
+    )
+    .await;
+    let idx = m.indexes(id.clone(), "public".into(), "Users".into()).await.unwrap();
+    // 原来给的是 "Id"（带着双引号），和列清单里的 Id 对不上，这张表被当成「没有主键」
+    assert_eq!(idx.iter().find(|i| i.kind == "primary").map(|i| i.columns.clone()), Some(vec!["Id".to_string()]), "{idx:?}");
+    assert!(idx.iter().any(|i| i.unique && i.columns == ["order"]), "{idx:?}");
+    // 表达式索引的那一项还是表达式的写法，普通列是列自己的名字
+    assert_eq!(idx.iter().find(|i| i.name == "users_lower").map(|i| i.columns.clone()), Some(vec![r#"lower("userName")"#.to_string(), "备注".to_string()]), "{idx:?}");
+
+    let sets = m.query(id.clone(), r#"SELECT "Id" FROM "Users" ORDER BY "order""#.into(), None, true).await.unwrap();
+    assert_eq!(sets[0].rows, vec![vec![json!("1765432109876543211")], vec![json!("1765432109876543200")], vec![json!(42)]]);
+    // 表格里改 a 这一行：认得出主键，改到的就是它
+    let edits = vec![RowEdit::Update { key: vec![cv("Id", json!("1765432109876543211"))], set: vec![cv("userName", json!("changed"))] }];
+    m.edit_apply(id.clone(), "public".into(), "Users".into(), edits, false).await.unwrap();
+    assert_eq!(one(&m, r#"SELECT string_agg("userName", ',' ORDER BY "order") FROM "Users""#).await, "changed,b,c");
+}
+
+/// 大整数每一位都在；勾了「只读」的连接，文件真的按只读打开
+#[tokio::test]
+#[ignore]
+async fn sqlite_big_integers_and_read_only_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.db");
+    let sp = spec(ConnectionKind::Sqlite, 0, "", None, Some(path.to_str().unwrap()));
+    let (m, id) = session(&sp, false, false).await;
+    sql_ok(&m, "CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT); INSERT INTO t VALUES (1765432109876543211, 'a'), (5, 'b')").await;
+    let sets = m.query(id.clone(), "SELECT id FROM t ORDER BY name".into(), None, true).await.unwrap();
+    assert_eq!(sets[0].rows, vec![vec![json!("1765432109876543211")], vec![json!(5)]]);
+    let edits = vec![RowEdit::Update { key: vec![cv("id", json!("1765432109876543211"))], set: vec![cv("name", json!("changed"))] }];
+    m.edit_apply(id.clone(), "main".into(), "t".into(), edits, false).await.unwrap();
+    assert_eq!(one(&m, "SELECT group_concat(name) FROM (SELECT name FROM t ORDER BY id)").await, "b,changed");
+
+    // 只读：绕过「拆语句把关」那一层直接让驱动去写，SQLite 自己就不让（原来文件是按读写打开的，只读全靠那一层）
+    let ro = super::open_driver_as(&sp, "", 0, true).await.unwrap();
+    assert!(ro.execute("INSERT INTO t VALUES (6, 'c')", None, 10).await.is_err());
+    assert!(ro.execute("DROP TABLE t", None, 10).await.is_err());
+    assert_eq!(cell_str(&ro.execute("SELECT count(*) FROM t", None, 10).await.unwrap().rows[0][0]), "2");
+    // 路径写错了：只读的连接不会顺手建一个空文件出来
+    let missing = dir.path().join("nope.db");
+    let sp2 = spec(ConnectionKind::Sqlite, 0, "", None, Some(missing.to_str().unwrap()));
+    assert!(super::open_driver_as(&sp2, "", 0, true).await.is_err());
+    assert!(!missing.exists());
+}
+
+/// 用户在查询页里开的事务还没结束：界面上的写操作不做（原来行内编辑的那句 START TRANSACTION 会把用户的事务顺手提交掉）
+#[tokio::test]
+#[ignore]
+async fn mysql_ui_writes_wait_for_the_users_transaction() {
+    let srv = mysqld();
+    let (m, id) = session(&spec(ConnectionKind::Mysql, srv.port, "root", None, None), false, false).await;
+    sql_ok(&m, "CREATE DATABASE shop; CREATE TABLE shop.orders (id INT PRIMARY KEY, note VARCHAR(20)); INSERT INTO shop.orders VALUES (1, 'a'), (2, 'b'), (3, 'c')").await;
+    let edit = || vec![RowEdit::Update { key: vec![cv("id", json!(1))], set: vec![cv("note", json!("x"))] }];
+    let refused = |e: AppError| assert!(matches!(e, AppError::Invalid(ref t) if t.contains("还没结束的事务") && t.contains("什么都没有执行")), "{e}");
+    let never = AtomicBool::new(false);
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("d.sql");
+
+    // 在查询页里开了事务、删了一行，还没决定是提交还是回滚
+    sql_ok(&m, "START TRANSACTION; DELETE FROM shop.orders WHERE id = 3").await;
+    refused(m.edit_apply(id.clone(), "shop".into(), "orders".into(), edit(), false).await.unwrap_err());
+    refused(m.table_op(id.clone(), "shop".into(), "orders".into(), TableOp::Rename { to: "o2".into() }, true).await.unwrap_err());
+    refused(m.design_apply(id.clone(), "shop".into(), "orders".into(), vec![DesignOp::DropColumn { name: "note".into() }], true).await.unwrap_err());
+    refused(m.database_create(id.clone(), DatabaseDef { name: "other".into(), ..Default::default() }).await.unwrap_err());
+    refused(m.dump(id.clone(), "shop".into(), file.to_str().unwrap().into(), DumpOptions::default(), &never, &quiet).await.unwrap_err());
+    assert!(!file.exists());
+    let import = ImportOptions { csv: CsvOptions { header: true, ..Default::default() }, mapping: vec![Some("id".into()), Some("note".into())], empty_as_null: true };
+    refused(m.import_csv(id.clone(), "shop".into(), "orders".into(), dir.path().join("in.csv").to_str().unwrap().into(), import, true, &never, &|_| {}).await.unwrap_err());
+    // 回滚：删掉的那一行回来了——上面那些要是做了，这个事务早就被提交掉了，回滚不回来
+    sql_ok(&m, "ROLLBACK").await;
+    assert_eq!(one(&m, "SELECT COUNT(*) FROM shop.orders").await, "3");
+    // 事务结束之后照常
+    m.edit_apply(id.clone(), "shop".into(), "orders".into(), edit(), false).await.unwrap();
+    assert_eq!(one(&m, "SELECT note FROM shop.orders WHERE id = 1").await, "x");
+
+    // 关掉了自动提交：每条语句都在事务里，也不做；打开之后照常
+    sql_ok(&m, "SET autocommit = 0").await;
+    refused(m.edit_apply(id.clone(), "shop".into(), "orders".into(), edit(), false).await.unwrap_err());
+    sql_ok(&m, "COMMIT").await;
+    refused(m.edit_apply(id.clone(), "shop".into(), "orders".into(), edit(), false).await.unwrap_err());
+    sql_ok(&m, "SET autocommit = 1").await;
+    m.edit_apply(id.clone(), "shop".into(), "orders".into(), edit(), false).await.unwrap();
+    // 回滚到保存点不算结束；COMMIT 才算
+    sql_ok(&m, "BEGIN; SAVEPOINT a; ROLLBACK TO a").await;
+    refused(m.edit_apply(id.clone(), "shop".into(), "orders".into(), edit(), false).await.unwrap_err());
+    sql_ok(&m, "COMMIT").await;
+    m.dump(id.clone(), "shop".into(), file.to_str().unwrap().into(), DumpOptions::default(), &never, &quiet).await.unwrap();
+    // 转储自己开的快照事务收了尾：之后照常
+    m.edit_apply(id.clone(), "shop".into(), "orders".into(), edit(), false).await.unwrap();
+}
+
+/// 同上，PostgreSQL：原来行内编辑的 COMMIT 会替用户把事务提交掉
+#[tokio::test]
+#[ignore]
+async fn postgres_ui_writes_wait_for_the_users_transaction() {
+    let srv = postgres();
+    let sp = spec(ConnectionKind::Postgres, srv.port, "postgres", None, Some("postgres"));
+    let (m, id) = session(&sp, false, false).await;
+    let (other, _) = session(&sp, false, false).await;
+    sql_ok(
+        &m,
+        "CREATE TABLE orders (id int PRIMARY KEY, note text); INSERT INTO orders VALUES (1, 'a'), (2, 'b'), (3, 'c'); \
+         CREATE TABLE p (id int PRIMARY KEY); CREATE TABLE ch (pid int REFERENCES p DEFERRABLE INITIALLY DEFERRED)",
+    )
+    .await;
+    let edit = || vec![RowEdit::Update { key: vec![cv("id", json!(1))], set: vec![cv("note", json!("x"))] }];
+    let apply = || m.edit_apply(id.clone(), "public".into(), "orders".into(), edit(), false);
+    let refused = |e: AppError| assert!(matches!(e, AppError::Invalid(ref t) if t.contains("还没结束的事务") && t.contains("什么都没有执行")), "{e}");
+    let never = AtomicBool::new(false);
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("d.sql");
+
+    sql_ok(&m, "BEGIN; DELETE FROM orders WHERE id = 3").await;
+    refused(apply().await.unwrap_err());
+    refused(m.table_op(id.clone(), "public".into(), "orders".into(), TableOp::Truncate, true).await.unwrap_err());
+    refused(m.design_apply(id.clone(), "public".into(), "orders".into(), vec![DesignOp::DropColumn { name: "note".into() }], true).await.unwrap_err());
+    refused(m.dump(id.clone(), "public".into(), file.to_str().unwrap().into(), DumpOptions::default(), &never, &quiet).await.unwrap_err());
+    // 别的连接上看：没有被替用户提交
+    assert_eq!(one(&other, "SELECT count(*) FROM orders").await, "3");
+    sql_ok(&m, "ROLLBACK").await;
+    apply().await.unwrap();
+    assert_eq!(one(&other, "SELECT note FROM orders WHERE id = 1").await, "x");
+
+    // 事务因为出错作废了：还在事务块里，ROLLBACK 之后才算结束
+    sql_ok(&m, "BEGIN").await;
+    sql_err(&m, "SELECT 1/0").await;
+    refused(apply().await.unwrap_err());
+    sql_ok(&m, "ROLLBACK").await;
+    apply().await.unwrap();
+    // 提交的时候才出错的（延迟检查的外键）：事务也结束了，不会一直说「还没结束」
+    sql_ok(&m, "BEGIN; INSERT INTO ch VALUES (99)").await;
+    let e = sql_err(&m, "COMMIT").await;
+    assert!(e.contains("23503"), "{e}");
+    apply().await.unwrap();
+    // 事务里可以照常转储之外的只读操作；提交之后转储照常
+    m.dump(id.clone(), "public".into(), file.to_str().unwrap().into(), DumpOptions::default(), &never, &quiet).await.unwrap();
+    apply().await.unwrap();
+}
+
+/// 运行 SQL 文件：不是 UTF-8 的文件
+#[tokio::test]
+#[ignore]
+async fn mysql_sql_files_in_other_encodings() {
+    let srv = mysqld();
+    let (m, id) = session(&spec(ConnectionKind::Mysql, srv.port, "root", None, None), false, false).await;
+    sql_ok(&m, "CREATE DATABASE dst").await;
+    let dir = tempfile::tempdir().unwrap();
+    let file = |name: &str| dir.path().join(name);
+    let never = AtomicBool::new(false);
+    // GBK 的文件开头写着 SET NAMES gbk（老工具导出的常这样）：内容已经转成 UTF-8 发了，这一句不能再执行——
+    // 原来执行了，服务器把后面的字节又当成 GBK 读一遍，中文存成乱码，结果还是「成功」
+    let (gbk, _, _) = encoding_rs::GB18030.encode("SET NAMES gbk;\n/*!40101 SET character_set_client = gbk */;\nCREATE TABLE zh2 (名称 VARCHAR(20));\nINSERT INTO zh2 VALUES ('誠意数据');\n");
+    std::fs::write(file("gbk2.sql"), &gbk).unwrap();
+    let s = run_clean(&m, &file("gbk2.sql"), Some("dst")).await;
+    assert_eq!(s.statements, 2, "{:?}", s.notes);
+    assert!(s.notes.iter().any(|n| n.contains("SET NAMES") && n.contains("GBK")), "{:?}", s.notes);
+    assert_eq!(one(&m, "SELECT 名称 FROM dst.zh2").await, "誠意数据");
+    assert_eq!(one(&m, "SELECT HEX(名称) FROM dst.zh2").await, "E8AAA0E6848FE695B0E68DAE");
+    // 夹着二进制数据的 UTF-8 文件（mysqldump 不带 --hex-blob）：不执行，说清原因
+    let mut raw = "CREATE TABLE never_bin (a VARCHAR(20), b BLOB);\nINSERT INTO never_bin VALUES ('中文', _binary '".as_bytes().to_vec();
+    raw.extend_from_slice(&[0x89, 0xFF, 0x00, 0x80, 0xFE]);
+    raw.extend_from_slice("');\n".as_bytes());
+    std::fs::write(file("rawbin.sql"), &raw).unwrap();
+    let e = m.run_sql_file(id.clone(), file("rawbin.sql").to_str().unwrap().into(), RunFileOptions { schema: Some("dst".into()), ..Default::default() }, true, &never, &quiet).await.unwrap_err();
+    assert!(matches!(&e, AppError::Invalid(t) if t.contains("--hex-blob")), "{e}");
+    assert_eq!(one(&m, "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = 'dst' AND table_name = 'never_bin'").await, "0");
 }

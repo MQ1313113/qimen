@@ -17,6 +17,8 @@ export interface TerminalSettings {
   copyOnSelect: boolean;
   /** 右键粘贴；关闭时右键选词 */
   rightClickPaste: boolean;
+  /** 粘贴的内容带换行、终端里的程序又会把每个换行当回车（没开整段粘贴）时，先给用户看一眼再贴 */
+  confirmMultilinePaste: boolean;
   /** 关闭已连接的标签前确认 */
   confirmClose: boolean;
   /** 重启后恢复上次打开的标签（只恢复标签和连接，不恢复终端里的历史输出） */
@@ -31,6 +33,10 @@ export const FONT_PRESETS = isMac
   ? ['"SF Mono", Menlo, Monaco, "PingFang SC", monospace', 'Menlo, "PingFang SC", monospace', '"JetBrains Mono", Menlo, "PingFang SC", monospace', '"Fira Code", Menlo, "PingFang SC", monospace']
   : ['"Cascadia Mono", Consolas, "Microsoft YaHei UI", monospace', 'Consolas, "Microsoft YaHei UI", monospace', '"JetBrains Mono", Consolas, "Microsoft YaHei UI", monospace', '"Fira Code", Consolas, "Microsoft YaHei UI", monospace'];
 
+/** 字号能调的范围（设置里的滑块、⌘+ / ⌘− 都按这个来） */
+export const FONT_SIZE_MIN = 9;
+export const FONT_SIZE_MAX = 24;
+
 export const DEFAULT_SETTINGS: TerminalSettings = {
   fontFamily: FONT_PRESETS[0],
   fontSize: isMac ? 13 : 14,
@@ -40,6 +46,7 @@ export const DEFAULT_SETTINGS: TerminalSettings = {
   cursorBlink: true,
   copyOnSelect: false,
   rightClickPaste: false,
+  confirmMultilinePaste: true,
   confirmClose: true,
   restoreSessions: true,
   monitorBar: true,

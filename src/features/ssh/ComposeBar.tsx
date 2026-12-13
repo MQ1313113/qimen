@@ -9,6 +9,8 @@ import { errorMessage, snippetApi, type Snippet } from "../../lib/ipc";
 import { useConnections } from "../../stores/connections";
 import { useTabs } from "../../stores/tabs";
 import { focusedPaneId, isConnected, panesInScope, sendToPanes, toWire, useBroadcast, type Scope } from "./broadcast";
+import { FOCUS_TERMINAL } from "./TerminalView";
+
 
 const SCOPES: { value: Scope; label: string }[] = [
   { value: "pane", label: "当前窗格" },
@@ -28,12 +30,16 @@ function useProdCounter() {
 }
 
 export function ComposeBar() {
-  const { scope, live, setScope, setLive, setOpen } = useBroadcast();
+  // text：写了一半没发的命令放在 store 里——撰写栏关掉再打开还在（原来按一下 Esc、切一下标签就没了）
+  const { scope, live, setScope, setLive, setOpen, draft: text, setDraft: setText, sent, noteSent } = useBroadcast();
+  /** 正看着发过的第几条（↑ ↓ 翻）；null = 没在翻，框里是自己正在写的 */
+  const [at, setAt] = useState<number | null>(null);
+  /** 开始翻之前框里写了一半的那一条：翻回最下面时还回来 */
+  const stash = useRef("");
   // 标签 / 窗格变化时重算「会发到几个终端」
   useTabs((s) => s.tabs);
   useTabs((s) => s.activeId);
   const prodCount = useProdCounter();
-  const [text, setText] = useState("");
   const [note, setNote] = useState<{ text: string; bad?: boolean } | null>(null);
   const [confirm, setConfirm] = useState<{ title: string; message: string; run: () => void } | null>(null);
   const [snippets, setSnippets] = useState<Snippet[]>([]);
@@ -42,6 +48,10 @@ export function ComposeBar() {
 
   useEffect(() => {
     input.current?.focus();
+    // 撰写栏关掉（Esc、叉、快捷键）之后键盘回到终端：原来要再点一下终端才能接着打字
+    return () => {
+      window.dispatchEvent(new Event(FOCUS_TERMINAL));
+    };
   }, []);
 
   const loadSnippets = () =>
@@ -62,6 +72,8 @@ export function ComposeBar() {
     const run = () => {
       const n = sendToPanes(ids, toWire(content));
       setNote({ text: n === 1 ? "已发送到 1 个终端" : `已发送到 ${n} 个终端` });
+      noteSent(content.trim());
+      setAt(null);
       done?.();
     };
     const prod = prodCount(ids);
@@ -161,13 +173,16 @@ export function ComposeBar() {
           value={text}
           rows={Math.min(5, Math.max(1, text.split("\n").length))}
           spellCheck={false}
-          placeholder="写一条命令，回车发送（Shift+回车换行）"
+          placeholder="写一条命令，回车发送（Shift+回车换行，↑ 翻以前发过的）"
           className="block w-full resize-none rounded border border-line bg-bg px-2 py-1 font-mono text-[12px] leading-[18px] outline-none focus:border-accent"
           onChange={(e) => {
             setText(e.target.value);
             setNote(null);
+            // 自己动手改了：不算在翻历史了
+            setAt(null);
           }}
           onKeyDown={(e) => {
+            const el = e.currentTarget;
             // 输入法正在组字时的回车是确认候选词，不是发送
             if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
               e.preventDefault();
@@ -175,6 +190,20 @@ export function ComposeBar() {
             } else if (e.key === "Escape") {
               e.preventDefault();
               setOpen(false);
+            } else if (e.key === "ArrowUp" && !e.nativeEvent.isComposing && !el.value.slice(0, el.selectionStart).includes("\n")) {
+              // ↑：上一条发过的命令。光标在第一行时才翻（多行的命令里 ↑ 先是在行与行之间走）
+              const cur = at ?? sent.length;
+              if (cur === 0) return;
+              e.preventDefault();
+              if (at === null) stash.current = text;
+              setAt(cur - 1);
+              setText(sent[cur - 1]);
+            } else if (e.key === "ArrowDown" && at !== null && !e.nativeEvent.isComposing && !el.value.slice(el.selectionEnd).includes("\n")) {
+              // ↓：往回翻；翻过最后一条，回到刚才写了一半的那一条
+              e.preventDefault();
+              const next = at + 1 < sent.length ? at + 1 : null;
+              setAt(next);
+              setText(next === null ? stash.current : sent[next]);
             }
           }}
         />
@@ -219,6 +248,7 @@ function SnippetManager({ initial, onClose }: { initial?: { id: number | null; n
   const [draft, setDraft] = useState<{ id: number | null; name: string; content: string } | null>(initial ?? null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [removing, setRemoving] = useState<Snippet | null>(null);
 
   const load = () =>
     snippetApi
@@ -307,12 +337,8 @@ function SnippetManager({ initial, onClose }: { initial?: { id: number | null; n
                     className="rounded p-1 text-muted hover:bg-hover hover:text-danger"
                     title={`删除「${s.name}」`}
                     aria-label={`删除「${s.name}」`}
-                    onClick={() =>
-                      void snippetApi
-                        .remove(s.id)
-                        .then(load)
-                        .catch((e) => setError(errorMessage(e)))
-                    }
+                    // 删了找不回来：先问一句（原来点一下就没了）
+                    onClick={() => setRemoving(s)}
                   >
                     <Trash2 size={13} />
                   </button>
@@ -322,6 +348,23 @@ function SnippetManager({ initial, onClose }: { initial?: { id: number | null; n
           </>
         )}
       </div>
+      {removing && (
+        <ConfirmDialog
+          open
+          title="删除片段"
+          message={
+            <>
+              删除片段「{removing.name}」？删了找不回来。
+              <pre className="selectable mt-2 max-h-32 overflow-auto rounded bg-panel p-2 font-mono text-[11px] break-all whitespace-pre-wrap">{removing.content}</pre>
+            </>
+          }
+          onClose={() => setRemoving(null)}
+          onConfirm={async () => {
+            await snippetApi.remove(removing.id);
+            await load();
+          }}
+        />
+      )}
     </Modal>
   );
 }

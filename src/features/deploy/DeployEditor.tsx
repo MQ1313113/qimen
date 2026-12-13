@@ -1,11 +1,12 @@
 // 新建 / 编辑一个部署：选包、填参数、从连接树里挑服务器并指派角色。
-import { Plus, Trash2 } from "lucide-react";
+import { Eye, EyeOff, Plus, Trash2 } from "lucide-react";
 import { useMemo, useState } from "react";
 
 import { Button, Checkbox, Field, FileInput, FormError, Modal, Select, TextInput } from "../../components/ui";
 import { deployParamValue, errorMessage, type DeployNode, type DeployPack, type DeployPackEntry, type DeployParam, type Deployment } from "../../lib/ipc";
 import { useConnections } from "../../stores/connections";
 import { useDeploy } from "../../stores/deploy";
+import { ConnectionDialog } from "../connections/ConnectionDialog";
 
 /** 新建时默认的部署方式：有「多机集群」就选它，否则选包里写的第一种 */
 function defaultLayout(pack: DeployPack | null | undefined): string {
@@ -32,6 +33,31 @@ function grouped(params: DeployParam[]): { group: string; items: DeployParam[] }
   return out;
 }
 
+/**
+ * 密码框：打了字之后右边有个小眼睛，点一下看看刚打的对不对（密码只打一遍，打错了自己不知道，改完就登不上了）。
+ * 只是把这个框里正打着的字显示出来；已经保存的密码不在框里（框是空的），看不到
+ */
+function PasswordInput({ label, value, placeholder, onChange }: { label: string; value: string; placeholder: string; onChange: (v: string) => void }) {
+  const [shown, setShown] = useState(false);
+  return (
+    <span className="relative block">
+      <TextInput aria-label={label} type={shown && value ? "text" : "password"} autoComplete="new-password" value={value} placeholder={placeholder} style={{ paddingRight: value ? 28 : undefined }} onChange={(e) => onChange(e.target.value)} />
+      {value && (
+        <button
+          type="button"
+          className="absolute top-1/2 right-1 -translate-y-1/2 rounded p-1 text-muted hover:bg-hover"
+          title={shown ? "不显示" : "显示刚打的内容，核对有没有打错"}
+          // 名字里不带这一项的标签：按标签找输入框时不能把这个按钮也找出来
+          aria-label={shown ? "不显示刚打的内容" : "显示刚打的内容"}
+          onClick={() => setShown(!shown)}
+        >
+          {shown ? <EyeOff size={13} /> : <Eye size={13} />}
+        </button>
+      )}
+    </span>
+  );
+}
+
 export function ParamInput({ param, value, onChange, saved }: { param: DeployParam; value: string; onChange: (v: string) => void; saved?: boolean }) {
   const label = param.label;
   switch (param.type) {
@@ -39,6 +65,26 @@ export function ParamInput({ param, value, onChange, saved }: { param: DeployPar
       return <Checkbox label={param.hint ?? "启用"} checked={value === "true"} onChange={(v) => onChange(v ? "true" : "false")} />;
     case "enum":
       return <Select value={value} onChange={onChange} options={param.options.map((o, i) => ({ value: o, label: param.optionLabels?.[i] ?? o }))} />;
+    case "multi": {
+      // 一组勾选框（原来是个文本框，要照着说明手打 basic、troubleshoot 这种英文词）。值 = 勾中的几个，用空格隔开
+      const picked = new Set(value.split(/\s+/).filter(Boolean));
+      const toggle = (o: string, on: boolean) => {
+        const next = new Set(picked);
+        if (on) next.add(o);
+        else next.delete(o);
+        // 按清单里的先后排；清单里已经没有的旧值留在最后，不悄悄丢掉（后端会说它不认识）
+        onChange([...param.options.filter((x) => next.has(x)), ...[...next].filter((x) => !param.options.includes(x))].join(" "));
+      };
+      // 名字写成空的选项是旧写法 / 别名：已经勾着的才摆出来
+      const shown = [...param.options.filter((o, i) => param.optionLabels?.[i] !== "" || picked.has(o)), ...[...picked].filter((x) => !param.options.includes(x))];
+      return (
+        <span className={`grid gap-x-4 ${shown.length > 6 ? "grid-cols-2" : ""}`} data-multi={param.key}>
+          {shown.map((o) => (
+            <Checkbox key={o} label={param.optionLabels?.[param.options.indexOf(o)] || o} checked={picked.has(o)} onChange={(on) => toggle(o, on)} />
+          ))}
+        </span>
+      );
+    }
     case "text":
       return (
         <textarea
@@ -53,16 +99,7 @@ export function ParamInput({ param, value, onChange, saved }: { param: DeployPar
     case "file":
       return <FileInput label={label} title={`选择${label}`} value={value} onChange={onChange} placeholder="这台电脑上的文件（不选 = 不上传）" />;
     case "password":
-      return (
-        <TextInput
-          aria-label={label}
-          type="password"
-          autoComplete="new-password"
-          value={value}
-          placeholder={saved ? "已保存（留空 = 保持不变）" : param.generate ? "留空 = 自动生成" : ""}
-          onChange={(e) => onChange(e.target.value)}
-        />
-      );
+      return <PasswordInput label={label} value={value} placeholder={saved ? "已保存（留空 = 保持不变）" : param.generate ? "留空 = 自动生成" : ""} onChange={onChange} />;
     default:
       return <TextInput aria-label={label} inputMode={param.type === "int" ? "numeric" : undefined} value={value} onChange={(e) => onChange(e.target.value)} />;
   }
@@ -73,11 +110,15 @@ export function DeployEditor({ editing, packs, defaultProject, onClose, onSaved 
   const connections = useConnections((s) => s.connections);
   const save = useDeploy((s) => s.save);
   const deployments = useDeploy((s) => s.deployments);
+  const projectRows = useDeploy((s) => s.projects);
+  // 在这个框上面直接新建 SSH 连接（要用的服务器还不在连接里时，不用先取消、丢掉填了一半的东西）
+  const [newConn, setNewConn] = useState(false);
 
   const [packId, setPackId] = useState(editing?.packId ?? usable[0]?.id ?? "");
   const pack = usable.find((e) => e.id === packId)?.pack ?? null;
   const [name, setName] = useState(editing?.name ?? "");
-  const projects = [...new Set([defaultProject, ...deployments.map((x) => x.project)])].filter(Boolean).sort((a, b) => a.localeCompare(b, "zh"));
+  // 可以选的项目：项目表里的都算（刚建的空项目也在里面——原来只列已经有部署的，想放进新项目只能手打，打错一个字就多出一个项目）
+  const projects = [...new Set([defaultProject, ...projectRows.map((x) => x.name), ...deployments.map((x) => x.project)])].filter(Boolean).sort((a, b) => a.localeCompare(b, "zh"));
   const [prod, setProd] = useState(editing?.prod ?? false);
   const [layoutId, setLayoutId] = useState(editing?.layout ?? defaultLayout(pack));
   const layout = pack?.layouts.find((l) => l.id === layoutId) ?? null;
@@ -103,12 +144,9 @@ export function DeployEditor({ editing, packs, defaultProject, onClose, onSaved 
     setNodes((ns) => ns.map((n) => ({ ...n, roles: [], fields: {} })));
   };
 
-  const chooseLayout = (id: string) => {
-    setLayoutId(id);
-    const next = pack?.layouts.find((l) => l.id === id);
-    // 换到只用一台服务器的方式：留下第一台，角色交给预设
-    if (next && next.nodes.length > 0) setNodes((ns) => ns.slice(0, 1).map((n) => ({ ...n, roles: [], fields: {} })));
-  };
+  // 换部署方式不动已经选好的服务器和角色：点一下「单节点」看看再点回「多机集群」，原来选的几台、勾的角色都还在。
+  // 只用一台服务器的方式下用的是第一台，角色照预设来（保存时才整理，见 submit）
+  const chooseLayout = (id: string) => setLayoutId(id);
   const sshConns = connections.filter((c) => c.kind === "ssh");
   const free = sshConns.filter((c) => !nodes.some((n) => n.connId === c.id));
   const picked = free.some((c) => c.id === pick) ? pick : (free[0]?.id ?? "");
@@ -146,6 +184,7 @@ export function DeployEditor({ editing, packs, defaultProject, onClose, onSaved 
       onOpenChange={(o) => !o && onClose()}
       title={editing ? `编辑部署「${editing.name}」` : "新建部署"}
       width={900}
+      confirmDiscard
       footer={
         <>
           <Button onClick={onClose}>取消</Button>
@@ -208,19 +247,26 @@ export function DeployEditor({ editing, packs, defaultProject, onClose, onSaved 
               <Field label="装在哪台" hint="从连接树里的 SSH 连接里挑一台">
                 <Select
                   value={nodes[0]?.connId ?? ""}
-                  onChange={(id) => setNodes(id ? [{ connId: id, address: nodes[0]?.address ?? null, roles: [], fields: {} }] : [])}
+                  // 只换第一台；在「多机集群」下选好的其余几台留着（切回去还在）
+                  onChange={(id) => setNodes((ns) => (id ? [{ connId: id, address: ns[0]?.address ?? null, roles: [], fields: {} }, ...ns.slice(1).filter((n) => n.connId !== id)] : []))}
                   options={[{ value: "", label: sshConns.length ? "（还没有选）" : "连接树里还没有 SSH 连接" }, ...sshConns.map((c) => ({ value: c.id, label: `${c.name}（${c.host}）` }))]}
                 />
               </Field>
-              <Field label="对外地址" hint="别的机器访问它用的地址。经公网连接、实际走内网时填内网地址；不填就用连接的主机地址">
+              <Field label="服务地址" hint="别的机器连这个服务用的地址。不填就是连接的主机地址；Qimen 是经公网连它、别的机器走内网时，填它的内网地址">
                 <TextInput
-                  aria-label="对外地址"
+                  aria-label="服务地址"
                   disabled={!nodes[0]}
                   value={nodes[0]?.address ?? ""}
                   placeholder={connections.find((c) => c.id === nodes[0]?.connId)?.host ?? ""}
                   onChange={(e) => patchNode(0, { address: e.target.value })}
                 />
               </Field>
+            </div>
+            <div className="mb-1 ml-[104px] text-[11px] text-muted">
+              要用的服务器还不在连接里？
+              <button type="button" className="ml-1 text-accent hover:underline" onClick={() => setNewConn(true)}>
+                新建 SSH 连接…
+              </button>
             </div>
             <div className="mb-1 ml-[104px] text-[11px] text-muted" data-preset-roles>
               {layout && layout.nodes.length > 1 ? (
@@ -315,6 +361,9 @@ export function DeployEditor({ editing, packs, defaultProject, onClose, onSaved 
               <Button disabled={!picked} onClick={() => setNodes((ns) => [...ns, { connId: picked, address: null, roles: [], fields: {} }])}>
                 <Plus size={13} /> 添加服务器
               </Button>
+              <button type="button" className="text-[11px] text-accent hover:underline" title="要用的服务器还不在连接里：在这里直接建，不用先关掉这个框" onClick={() => setNewConn(true)}>
+                新建 SSH 连接…
+              </button>
               <span className="ml-auto flex flex-wrap justify-end gap-x-3 text-[11px]" data-role-counts>
                 {pack.roles.map((r) => {
                   const n = nodes.filter((x) => x.roles.includes(r.id)).length;
@@ -348,7 +397,7 @@ export function DeployEditor({ editing, packs, defaultProject, onClose, onSaved 
                 <h3 className="mt-4 mb-2 font-semibold">{group}</h3>
                 <div className="grid grid-cols-2 gap-x-6">
                   {items.map((p) => (
-                    <Field key={p.key} label={p.label} hint={p.type === "bool" ? undefined : (p.hint ?? undefined)}>
+                    <Field key={p.key} label={p.label} group={p.type === "multi"} hint={p.type === "bool" ? undefined : (p.hint ?? undefined)}>
                       {p.type === "password" ? (
                         <ParamInput param={p} value={secrets[p.key] ?? ""} saved={editing?.secretKeys.includes(p.key)} onChange={(v) => setSecrets((s) => ({ ...s, [p.key]: v }))} />
                       ) : (
@@ -362,6 +411,7 @@ export function DeployEditor({ editing, packs, defaultProject, onClose, onSaved 
           </>
         )}
       </form>
+      {newConn && <ConnectionDialog target={{ editing: null, kind: "ssh", groupId: null }} onClose={() => setNewConn(false)} />}
     </Modal>
   );
 }

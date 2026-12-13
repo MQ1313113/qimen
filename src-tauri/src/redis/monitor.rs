@@ -27,6 +27,14 @@ pub struct NodeInfo {
     pub sections: Vec<InfoSection>,
 }
 
+/// 一个库里有多少个键
+#[derive(Debug, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct DbKeys {
+    pub db: i64,
+    pub keys: u64,
+}
+
 #[derive(Debug, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct SlowEntry {
@@ -63,6 +71,18 @@ fn text(v: &Value) -> String {
         Value::Int(n) => n.to_string(),
         _ => String::new(),
     }
+}
+
+/// `INFO keyspace` 的文本 →（库号, 键数）。一行形如 `db0:keys=7,expires=1,avg_ttl=0`，别的行不管
+pub fn parse_keyspace(raw: &str) -> Vec<(i64, u64)> {
+    raw.lines()
+        .filter_map(|line| {
+            let (name, rest) = line.trim().split_once(':')?;
+            let db = name.strip_prefix("db")?.parse::<i64>().ok()?;
+            let keys = rest.split(',').find_map(|kv| kv.trim().strip_prefix("keys="))?.parse::<u64>().ok()?;
+            Some((db, keys))
+        })
+        .collect()
 }
 
 /// `INFO` 的文本 → 分节的键值对
@@ -150,6 +170,25 @@ impl RedisManager {
         .await
     }
 
+    /// 每个库里各有多少个键（`INFO keyspace`；空库不在里面；集群把各主节点的加起来）。界面上的库下拉框和键数用。
+    /// 有一个节点问不出来就整个报错，不给一个少算了的数
+    pub async fn keyspace(&self, conn_id: String) -> AppResult<Vec<DbKeys>> {
+        with_conn(self, &conn_id, |c| {
+            Box::pin(async move {
+                let mut q = cmd("INFO");
+                q.arg("keyspace");
+                let mut sum = std::collections::BTreeMap::<i64, u64>::new();
+                for (_, r) in c.on_each_node(&q).await {
+                    for (db, keys) in parse_keyspace(&text(&r?)) {
+                        *sum.entry(db).or_default() += keys;
+                    }
+                }
+                Ok(sum.into_iter().map(|(db, keys)| DbKeys { db, keys }).collect())
+            })
+        })
+        .await
+    }
+
     /// 各节点最近的慢日志（每个节点最多 `count` 条），合并后新的在前
     pub async fn slowlog(&self, conn_id: String, count: u32) -> AppResult<SlowLog> {
         let count = count.clamp(1, 1000);
@@ -210,6 +249,11 @@ pub async fn redis_info(mgr: State<'_, RedisManager>, conn_id: String) -> AppRes
 }
 
 #[tauri::command]
+pub async fn redis_keyspace(mgr: State<'_, RedisManager>, conn_id: String) -> AppResult<Vec<DbKeys>> {
+    mgr.keyspace(conn_id).await
+}
+
+#[tauri::command]
 pub async fn redis_slowlog(mgr: State<'_, RedisManager>, conn_id: String, count: Option<u32>) -> AppResult<SlowLog> {
     mgr.slowlog(conn_id, count.unwrap_or(128)).await
 }
@@ -235,6 +279,16 @@ mod tests {
         // 没有小节标题的也收下
         assert_eq!(parse_info("a:1\n")[0], InfoSection { name: String::new(), items: vec![("a".into(), "1".into())] });
         assert!(parse_info("").is_empty());
+    }
+
+    #[test]
+    fn parses_the_keyspace_section() {
+        let raw = "# Keyspace\r\ndb0:keys=12,expires=1,avg_ttl=0\r\ndb3:keys=1,expires=0,avg_ttl=0,subexpiry=0\r\n";
+        assert_eq!(parse_keyspace(raw), [(0, 12), (3, 1)]);
+        // 整份 INFO 里也只认 dbN 那几行；一个库都没有键时是空的
+        assert_eq!(parse_keyspace("# Server\r\nredis_version:7.2.4\r\ndbfilename:keys=9\r\n# Keyspace\r\ndb15:expires=0,keys=4\r\n"), [(15, 4)]);
+        assert!(parse_keyspace("# Keyspace\r\n").is_empty());
+        assert!(parse_keyspace("db0:expires=1\ndbx:keys=1\ndb1:keys=many\n").is_empty());
     }
 
     #[test]

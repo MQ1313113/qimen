@@ -44,7 +44,7 @@ test("设置：改字号立即生效并持久化；恢复默认；打开日志�
   await dlg.getByLabel("字号").fill("20");
   await expect.poll(fontSize).toBe(20);
   expect(before).not.toBe(20);
-  await dlg.getByLabel("选中文字后自动复制到剪贴板（Xshell / MobaXterm 习惯）").check();
+  await dlg.getByLabel(/选中文字后自动复制到剪贴板/).check();
   await dlg.getByRole("button", { name: "打开日志文件夹" }).click();
   await expect.poll(async () => (await mock(page)).revealed).toContain("Logs");
   await page.screenshot({ path: "e2e/shots/12-settings.png" });
@@ -55,7 +55,9 @@ test("设置：改字号立即生效并持久化；恢复默认；打开日志�
   expect(JSON.parse(await page.evaluate(() => localStorage.getItem("qimen.terminal") ?? "{}"))).toMatchObject({ fontSize: 20, copyOnSelect: true });
   await page.getByRole("button", { name: "设置" }).click();
   await page.getByRole("button", { name: "恢复默认" }).click();
-  await expect(page.getByRole("dialog", { name: "设置" }).getByLabel("字号")).not.toHaveValue("20");
+  // 一点就全改回去、不能撤销：先问一句
+  await page.getByRole("dialog", { name: "恢复默认设置" }).getByRole("button", { name: "恢复默认" }).click();
+  await expect(page.getByRole("dialog", { name: "设置", exact: true }).getByLabel("字号")).not.toHaveValue("20");
 });
 
 test("快速连接可保存为正式连接，标签随之关联", async ({ page }) => {
@@ -207,10 +209,11 @@ test("分屏：把已打开的标签并进来（不重连），焦点切换，�
   await expect.poll(() => termText(page, "a.local")).toContain("FROM-A");
   expect((await mock(page)).sessionIds.length).toBe(sessionsBefore + 1);
 
-  // 回到 b 标签：⌘W 只关当前窗格；最后一个窗格时关标签（已连接要确认）
+  // 回到 b 标签：⌘W 只关当前窗格（会话还连着，先问一句——和关标签一样会把会话断掉）；最后一个窗格时关标签（已连接要确认）
   await page.getByRole("tab", { name: /b\.local/ }).click();
   await expect(page.locator("[data-pane-id]:visible")).toHaveCount(2);
   await page.keyboard.press("Meta+w");
+  await page.getByRole("dialog", { name: "关闭窗格" }).getByText("关闭", { exact: true }).click();
   await expect(page.locator("[data-pane-id]:visible")).toHaveCount(1);
   await expect(page.getByRole("button", { name: "关闭此窗格" })).toHaveCount(0);
   await page.keyboard.press("Meta+w");
@@ -521,13 +524,13 @@ test("Redis 浏览器：连接、键树、各类型查看与编辑、切库、�
   await expect(item("rank")).toHaveCount(0);
 
   // 模式过滤
-  await page.getByPlaceholder("匹配模式，如 user:*").fill("user:*");
+  await page.getByPlaceholder("搜索键：order 或 user:*").fill("user:*");
   await page.keyboard.press("Enter");
   await expect(item("queue")).toHaveCount(0);
   await expect(item("user:1")).toBeVisible();
 
   // 切库
-  await page.getByPlaceholder("匹配模式，如 user:*").fill("");
+  await page.getByPlaceholder("搜索键：order 或 user:*").fill("");
   await page.keyboard.press("Enter");
   await page.locator("select").selectOption("1");
   await expect(item("other")).toBeVisible();
@@ -703,6 +706,9 @@ test("Redis 进阶：JSON 格式化、新建键、大 key 提示与筛选、右�
   await expect(bulk.locator("[data-bulk-list]")).toContainText("user:1");
   await expect(bulk.locator("[data-bulk-list]")).toContainText("user:3");
   await bulk.getByRole("button", { name: /删除这 3 个键/ }).click();
+  // 删了多少就写在对话框里（原来对话框直接关掉，数字只记在命令行的输出里）
+  await expect(bulk.locator("[data-bulk-result]")).toContainText("已删除 3 个键");
+  await bulk.getByText("关闭", { exact: true }).click();
   await expect(bulk).toBeHidden();
   await expect(item("user")).toHaveCount(0);
   await expect(item("queue")).toBeVisible();
@@ -713,7 +719,8 @@ test("Redis 进阶：JSON 格式化、新建键、大 key 提示与筛选、右�
   await page.getByRole("button", { name: "按模式批量删除" }).click();
   await bulk.getByPlaceholder(/如 session/).fill("*");
   await bulk.getByRole("button", { name: "预览" }).click();
-  await expect(page.getByText(/不允许用空模式或 \*/)).toBeVisible();
+  // 原因显示在对话框里（原来写在被对话框遮住的页面上）
+  await expect(bulk.getByRole("alert")).toContainText("不允许用空模式或 *");
   await bulk.getByRole("button", { name: "取消" }).click();
 
   // 键右键菜单：删除键
@@ -750,7 +757,7 @@ test("Redis 生产保护：危险命令先确认再执行", async ({ page }) => 
   await expect(page.getByText("OK", { exact: true })).toBeVisible();
   m = await page.evaluate(() => (window as unknown as { __QIMEN_MOCK__: { redisFlushed?: number } }).__QIMEN_MOCK__);
   expect(m.redisFlushed).toBe(1);
-  await expect(page.getByRole("tree", { name: "Redis 键" })).toContainText("没有匹配的键");
+  await expect(page.getByRole("tree", { name: "Redis 键" })).toContainText("这个库是空的");
 });
 
 test("图标按钮：悬停 250ms 显示描述（不依赖系统的慢提示）", async ({ page }) => {
@@ -957,9 +964,11 @@ test("Redis 值解码：二进制值不能当文本改、解码查看（自动 /
   await tree.getByRole("treeitem", { name: "blob", exact: true }).click();
   const bin = page.locator("[data-binary-value]");
   await expect(bin).toContainText("这个值是二进制（8 字节）");
+  await expect(page.getByTitle(/MEMORY USAGE/)).toHaveText("占用 192 B");
   await expect(page.locator("textarea")).toHaveCount(0);
-  // 只剩「保存 TTL」那一个（只改过期时间，不碰值）；保存值的按钮没有了
-  await expect(page.getByRole("button", { name: "保存" })).toHaveCount(1);
+  // 保存值的按钮没有了（设过期时间的那个叫「应用」，只改过期时间，不碰值）
+  await expect(page.getByRole("button", { name: "保存" })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "应用", exact: true })).toHaveCount(1);
   await bin.getByRole("button", { name: "解码查看" }).click();
   const dec = page.locator("[data-decode]");
   // 自动识别：gzip 里包着 JSON
@@ -986,7 +995,7 @@ test("Redis 值解码：二进制值不能当文本改、解码查看（自动 /
   await tree.getByRole("treeitem", { name: "user", exact: true }).click();
   await tree.getByRole("treeitem", { name: "user:1", exact: true }).click();
   await expect(page.locator("textarea")).toBeVisible();
-  await expect(page.getByRole("button", { name: "保存" })).toHaveCount(2);
+  await expect(page.getByRole("button", { name: "保存" })).toHaveCount(1);
   await page.getByRole("button", { name: "解码查看" }).click();
   await expect(dec.locator("[data-decode-steps]")).toContainText("JSON");
   await expect(dec.locator("pre")).toContainText('"name": "张三"');
@@ -1106,6 +1115,11 @@ test("Redis 发布 / 订阅：订阅频道和模式、实时消息、点开解�
   await expect(ps.locator("[data-pubsub-closed]")).toHaveCount(0);
 
   // 关掉面板：订阅随之停止
+  expect(await subs()).toHaveLength(1);
+  // 还订阅着：第一下 Esc 只提醒（关掉 = 停止订阅，收到的消息也没了），订阅还在
+  await page.keyboard.press("Escape");
+  await expect(page.locator("[data-close-armed]")).toContainText("还订阅着");
+  await expect(ps).toBeVisible();
   expect(await subs()).toHaveLength(1);
   await page.keyboard.press("Escape");
   await expect(ps).toBeHidden();
@@ -1387,6 +1401,11 @@ test("命令片段：新建 / 重名 / 编辑 / 删除；点一下填进输入�
   await expect(mgr.locator("[data-snippet]")).toHaveCount(3);
   // 删除
   await mgr.getByRole("button", { name: "删除「看日志」" }).click();
+  // 删了找不回来：先问一句（原来点一下就没了）
+  const delSnippet = page.getByRole("dialog", { name: "删除片段" });
+  await expect(delSnippet).toContainText("删除片段「看日志」？");
+  await delSnippet.getByRole("button", { name: "删除" }).click();
+  await expect(delSnippet).toBeHidden();
   await expect(mgr.locator("[data-snippet]")).toHaveCount(2);
   await page.screenshot({ path: "e2e/shots/35-snippets.png" });
   await dlg.getByRole("button", { name: "完成" }).click();
@@ -1541,7 +1560,7 @@ test("Redis：保存 String 不改写大数字、不动过期时间，按原来�
   await expect(ta).toHaveValue(SHOWN.replace("0.10", "0.75"));
   // 只设 TTL（值没保存）：文本框里改的内容还在（原来会被服务器上的值冲掉）
   await page.getByLabel("TTL 秒").fill("600");
-  await page.getByRole("button", { name: "保存", exact: true }).first().click();
+  await page.getByRole("button", { name: "应用", exact: true }).click();
   await expect.poll(async () => (await m()).redisDb[0].orderjson.ttl).toBe(600);
   await expect(ta).toHaveValue(SHOWN.replace("0.10", "0.75"));
   await expect(page.locator("[data-redis-dirty]")).toBeVisible();
@@ -1568,7 +1587,7 @@ test("Redis：保存 String 不改写大数字、不动过期时间，按原来�
   const edit = page.getByRole("dialog", { name: "修改列表元素" });
   await expect(edit).toContainText("第 3 项");
   await edit.getByRole("textbox").fill("B2");
-  await edit.getByRole("button", { name: "确定" }).click();
+  await edit.getByRole("button", { name: "保存" }).click();
   await expect.poll(async () => (await m()).redisDb[0].qlist.value).toEqual(["a", "b1", "c", "B2"]);
   await expect(rows).toHaveCount(2);
   await rows.nth(0).getByTitle("删除此项").click();
@@ -1667,4 +1686,309 @@ test("Redis：改名不顶掉已有的键；改完右边还是这个键、没保
   await expect(del).toBeHidden();
   await expect(item("user:9")).toHaveCount(0);
   await expect(ta).toHaveCount(0);
+});
+
+test("分屏：从菜单分屏后键盘就在新窗格里；焦点框盖在内容上面看得见；点完文件面板的按钮接着打字不用再点终端；关还连着的窗格先问；有窗格断开了标签上看得出", async ({ page }) => {
+  type Log = { sshWriteLog?: { sessionId: string; data: string }[]; dropLatest: () => void };
+  const wrote = (pane: string) =>
+    page.evaluate(
+      (p) =>
+        ((window as unknown as { __QIMEN_MOCK__: Log }).__QIMEN_MOCK__.sshWriteLog ?? [])
+          .filter((x) => x.sessionId.startsWith(`${p}:`))
+          .map((x) => x.data)
+          .join(""),
+      pane,
+    );
+  const keyboardIn = (pane: string) => page.locator(`[data-pane-id="${pane}"] .xterm-helper-textarea`);
+  await quickConnect(page, "a.local");
+  const first = (await page.locator("[data-pane-id]:visible").getAttribute("data-pane-id"))!;
+
+  // 打开文件面板。点完按钮键盘回到终端，接着打字就行（原来要再点一下终端）
+  await page.getByRole("button", { name: "显示文件面板（SFTP）" }).click();
+  await expect(page.getByRole("listbox", { name: "远程文件" })).toHaveCount(1);
+  await expect(keyboardIn(first)).toBeFocused();
+  await page.keyboard.type("echo AFTER-SFTP");
+  await expect.poll(() => wrote(first)).toContain("echo AFTER-SFTP");
+
+  // 从菜单分屏：同一连接再开一个
+  await page.locator('[data-pane-id]:visible button[aria-label="左右分屏"]').click();
+  await page.getByRole("menu").getByText("同一连接再开一个会话").click();
+  await expect(page.locator("[data-pane-id]:visible")).toHaveCount(2);
+  await expect(connectedVisible(page)).toHaveCount(2);
+  const second = (await page.locator(`[data-pane-id]:visible:not([data-pane-id="${first}"])`).getAttribute("data-pane-id"))!;
+  // 焦点窗格是新开的那个，键盘也在它里面（原来菜单一关，焦点回到原窗格的那个小按钮上）
+  await expect(page.locator(`[data-pane-id="${second}"]`)).toHaveAttribute("data-focused", "true");
+  await expect(keyboardIn(second)).toBeFocused();
+  await page.keyboard.type("echo IN-NEW");
+  await expect.poll(() => wrote(second)).toContain("echo IN-NEW");
+  expect(await wrote(first)).not.toContain("IN-NEW");
+  // 分屏里新开的窗格先不带文件面板（半个窗口宽，再占 300 像素终端没法看）；原来那个的还在
+  await expect(page.locator(`[data-pane-id="${second}"]`).getByRole("listbox", { name: "远程文件" })).toHaveCount(0);
+  await expect(page.locator(`[data-pane-id="${first}"]`).getByRole("listbox", { name: "远程文件" })).toHaveCount(1);
+
+  // 焦点框是盖在内容上面的一层（原来画在底下，被终端和标题栏的底色整个盖住，看不出键盘在哪个窗格）
+  const ring = page.locator(`[data-pane-id="${second}"] [data-pane-ring="focus"]`);
+  await expect(ring).toBeVisible();
+  await expect(page.locator(`[data-pane-id="${first}"] [data-pane-ring]`)).toHaveCount(0);
+  const onTop = await ring.evaluate((el) => {
+    const style = document.createElement("style");
+    style.textContent = "* { pointer-events: auto !important; }";
+    document.head.append(style);
+    const r = el.getBoundingClientRect();
+    const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+    style.remove();
+    return hit === el;
+  });
+  expect(onTop, "焦点框被窗格里的内容盖住了").toBe(true);
+
+  // ⌘W 关当前窗格：会话还连着，先问（和关标签一样会把会话断掉；原来一按就关）
+  await page.keyboard.press("Meta+w");
+  const ask = page.getByRole("dialog", { name: "关闭窗格" });
+  await expect(ask).toContainText("SSH 会话还连着");
+  await ask.getByRole("button", { name: "取消" }).click();
+  await expect(page.locator("[data-pane-id]:visible")).toHaveCount(2);
+  // 窗格上的叉也一样
+  await page.locator(`[data-pane-id="${second}"]`).getByRole("button", { name: "关闭此窗格" }).click();
+  await expect(ask).toBeVisible();
+  await ask.getByRole("button", { name: "取消" }).click();
+
+  // 有一个窗格断开了、另一个还连着：标签上的点不再是一个绿点（原来断了的那个被它盖住）
+  await expect(page.getByRole("tab").locator('[data-tab-status="connected"]')).toBeVisible();
+  await page.evaluate(() => (window as unknown as { __QIMEN_MOCK__: Log }).__QIMEN_MOCK__.dropLatest());
+  await expect(page.getByRole("tab").locator('[data-tab-status="partial"]')).toBeVisible();
+  await expect(page.getByRole("tab")).toHaveAttribute("title", /2 个窗格，其中 1 个断开了/);
+  // 已经断开的窗格关的时候不用问
+  await page.keyboard.press("Meta+w");
+  await expect(page.locator("[data-pane-id]:visible")).toHaveCount(1);
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+});
+
+test("粘贴带换行的文字：会被逐行执行时先给看一眼，程序自己能整段收下的不问；「选中即复制」开着时查找、右键不动剪贴板；查找说得出找到几处", async ({ page }) => {
+  type M = { clipboard?: string; sshWrites: string[] };
+  const setClip = (text: string) => page.evaluate((t) => void ((window as unknown as { __QIMEN_MOCK__: M }).__QIMEN_MOCK__.clipboard = t), text);
+  const clip = () => page.evaluate(() => (window as unknown as { __QIMEN_MOCK__: M }).__QIMEN_MOCK__.clipboard);
+  const wrote = () => page.evaluate(() => (window as unknown as { __QIMEN_MOCK__: M }).__QIMEN_MOCK__.sshWrites.join(""));
+  const feed = (data: string) => page.evaluate((d) => (document.querySelector("[aria-label$=' 终端']") as HTMLElement & { feed: (s: string) => Promise<void> }).feed(d), data);
+  await quickConnect(page, "p.local");
+  await page.locator(".xterm").click();
+  const ask = page.getByRole("dialog", { name: "粘贴带换行的文字" });
+  // 对话框关掉后键盘回到终端（要一小会儿）；等它回来再按粘贴
+  const pasteKey = async () => {
+    await expect(page.locator(".xterm-helper-textarea")).toBeFocused();
+    await page.keyboard.press("Meta+v");
+  };
+
+  // 两行：先给看一眼。取消就什么都不贴
+  await setClip("rm -rf /tmp/x\nreboot\n");
+  await pasteKey();
+  await expect(ask).toContainText("要粘贴的内容有 2 行");
+  await expect(ask.locator("pre")).toHaveText("rm -rf /tmp/x\nreboot");
+  await ask.getByRole("button", { name: "取消" }).click();
+  await expect(ask).toBeHidden();
+  expect(await wrote()).not.toContain("reboot");
+  // 确认了才贴进去
+  await pasteKey();
+  await ask.getByRole("button", { name: "粘贴" }).click();
+  await expect.poll(wrote).toContain("rm -rf /tmp/x\rreboot\r");
+  // 一行、末尾带换行：贴进去就执行，也问
+  await setClip("shutdown now\n");
+  await pasteKey();
+  await expect(ask).toContainText("末尾带着换行");
+  await ask.getByRole("button", { name: "取消" }).click();
+  // 不带换行的不问
+  await setClip("uptime");
+  await pasteKey();
+  await expect.poll(wrote).toContain("uptime");
+  await expect(ask).toHaveCount(0);
+  // 终端里的程序开了「整段粘贴」（新一点的 bash / zsh、vim）：它整段收下、等你自己回车，不用问
+  await feed("\x1b[?2004h");
+  await setClip("line-a\nline-b");
+  await pasteKey();
+  await expect.poll(wrote).toContain("\x1b[200~line-a\rline-b\x1b[201~");
+  await expect(ask).toHaveCount(0);
+  // 关掉之后又会问；勾了「以后不再问」就不问了（设置里能改回来）
+  await feed("\x1b[?2004l");
+  await setClip("x1\ny1");
+  await pasteKey();
+  await ask.getByLabel(/以后不再问/).check();
+  await ask.getByRole("button", { name: "粘贴" }).click();
+  await expect.poll(wrote).toContain("x1\ry1");
+  await setClip("x2\ny2");
+  await pasteKey();
+  await expect.poll(wrote).toContain("x2\ry2");
+  await expect(ask).toHaveCount(0);
+  await page.getByRole("button", { name: "设置" }).click();
+  const dlg = page.getByRole("dialog", { name: "设置" });
+  await expect(dlg.getByLabel(/粘贴带换行的文字前先确认/)).not.toBeChecked();
+
+  // 「选中即复制」开着：查找时终端会把找到的那一处选中、右键会选中一个词——这些不是用户选的，不该把剪贴板里原来的东西顶掉
+  await dlg.getByLabel(/选中文字后自动复制/).check();
+  await dlg.getByRole("button", { name: "完成" }).click();
+  await page.locator(".xterm").click();
+  // （先回车换一行干净的：前面贴进去的东西还停在这一行上）
+  await page.keyboard.press("Enter");
+  await page.keyboard.type("echo FROM-A");
+  await page.keyboard.press("Enter");
+  await expect.poll(() => termText(page)).toContain("echo FROM-A\nFROM-A\n");
+  await setClip("KEEP-ME");
+  await page.getByTitle(/^查找/).click();
+  const find = page.getByPlaceholder("在终端输出中查找");
+  await find.fill("FROM-A");
+  await page.keyboard.press("Enter");
+  // 找到几处、现在是第几处
+  await expect(page.locator("[data-find-result]")).toHaveText(/^\d+ \/ 2$/);
+  await page.keyboard.press("Enter");
+  await page.waitForTimeout(150);
+  expect(await clip()).toBe("KEEP-ME");
+  // 一处都没有：说出来（原来按了回车什么反应都没有）
+  await find.fill("no-such-text-here");
+  await page.keyboard.press("Enter");
+  await expect(page.locator("[data-find-result]")).toHaveText("没有匹配");
+  await page.keyboard.press("Escape");
+  await expect(find).toHaveCount(0);
+  // 右键（没开「右键粘贴」）：不选词，剪贴板不动
+  // （点在第一行的「正在连接」上：原来这一下会把这四个字选中并放进剪贴板）
+  await page.locator(".xterm-screen").click({ button: "right", position: { x: 40, y: 8 } });
+  await page.waitForTimeout(150);
+  expect(await clip()).toBe("KEEP-ME");
+});
+
+test("标签栏：标签多到一排放不下时，当前的那个滚进看得到的地方；右键可以复制标签、左移右移；⌘+ / ⌘− 调终端字号", async ({ page }) => {
+  // 要开十几个连接，比别的测试慢
+  test.setTimeout(90_000);
+  for (let i = 1; i <= 12; i++) await quickConnect(page, `t${i}.local`);
+  await expect(page.getByRole("tab")).toHaveCount(12);
+  const inView = () =>
+    page.evaluate(() => {
+      const tab = document.querySelector('[role="tab"][aria-selected="true"]')!;
+      const a = tab.getBoundingClientRect();
+      const b = tab.parentElement!.getBoundingClientRect();
+      return a.left >= b.left - 1 && a.right <= b.right + 1;
+    });
+  // 刚开的第 12 个在最右边：标签栏跟着滚过去（原来它在看不到的地方）
+  await expect(page.getByRole("tab", { selected: true })).toHaveText(/t12\.local/);
+  await expect.poll(inView).toBe(true);
+  // ⌘1 切到第一个：滚回来
+  await page.keyboard.press("Meta+1");
+  await expect(page.getByRole("tab", { selected: true })).toHaveText(/t1\.local/);
+  await expect.poll(inView).toBe(true);
+  // 悬停说明里写着连的是哪、什么状态（名字被截短、几个会话连同一台时靠它分辨）
+  await expect(page.getByRole("tab").first()).toHaveAttribute("title", "t1.local\nroot@t1.local\n已连接");
+  // 标签栏不显示滚动条：它会盖住标签的下半截（点上去点到的是滚动条——这条测试以前时好时坏就是因为它）。鼠标滚轮直接左右滚
+  const strip = page.getByRole("tablist");
+  expect(await strip.evaluate((el) => [getComputedStyle(el, "::-webkit-scrollbar").display, el.scrollLeft])).toEqual(["none", 0]);
+  await strip.hover();
+  await page.mouse.wheel(0, 240);
+  await expect.poll(() => strip.evaluate((el) => el.scrollLeft)).toBeGreaterThan(100);
+
+  // 右键：复制标签 = 同一连接再开一个会话，就放在它右边
+  await page.getByRole("tab").first().click({ button: "right" });
+  await page.getByRole("menuitem", { name: "复制标签（同一连接再开一个会话）" }).click();
+  await expect(page.getByRole("tab")).toHaveCount(13);
+  const names = () => page.getByRole("tab").evaluateAll((els) => els.slice(0, 4).map((e) => e.querySelector("span.truncate")?.textContent));
+  expect(await names()).toEqual(["t1.local", "t1.local", "t2.local", "t3.local"]);
+  await expect(page.getByRole("tab").nth(1)).toHaveAttribute("aria-selected", "true");
+  // 左移 / 右移（⌘1–9 按的就是这个顺序）
+  await page.getByRole("tab").nth(2).click({ button: "right" });
+  await page.getByRole("menuitem", { name: "左移" }).click();
+  expect(await names()).toEqual(["t1.local", "t2.local", "t1.local", "t3.local"]);
+  await page.getByRole("tab").first().click({ button: "right" });
+  await expect(page.getByRole("menuitem", { name: "左移" })).toHaveAttribute("data-disabled");
+  await page.getByRole("menuitem", { name: "右移" }).click();
+  expect(await names()).toEqual(["t2.local", "t1.local", "t1.local", "t3.local"]);
+
+  // 终端字号：⌘+ 放大、⌘− 缩小、⌘0 回到默认（和设置里的「字号」是同一个值）
+  const fontSize = () => page.evaluate(() => (document.querySelector("[data-pane-id]:not([style*='hidden']) [aria-label$=' 终端']") as HTMLElement & { readOptions: () => { fontSize: number } }).readOptions().fontSize);
+  const base = await fontSize();
+  await page.keyboard.press("Meta+Equal");
+  await expect.poll(fontSize).toBe(base + 1);
+  await page.keyboard.press("Meta+Shift+Equal");
+  await expect.poll(fontSize).toBe(base + 2);
+  await page.keyboard.press("Meta+Minus");
+  await expect.poll(fontSize).toBe(base + 1);
+  await page.keyboard.press("Meta+0");
+  await expect.poll(fontSize).toBe(base);
+});
+
+test("撰写栏：写了一半没发的命令，关掉再打开还在；关掉之后键盘回到终端", async ({ page }) => {
+  type M = { sshWrites: string[] };
+  const wrote = () => page.evaluate(() => (window as unknown as { __QIMEN_MOCK__: M }).__QIMEN_MOCK__.sshWrites.join(""));
+  await quickConnect(page, "c.local");
+  await page.locator(".xterm").click();
+  await page.keyboard.press("Meta+Shift+b");
+  const box = page.getByLabel("要发送的命令");
+  await box.fill("df -h /data");
+  // 按 Esc 关掉：键盘回到终端，接着打字就进终端（原来要再点一下终端）
+  await page.keyboard.press("Escape");
+  await expect(box).toHaveCount(0);
+  await expect(page.locator("[data-pane-id]:visible .xterm-helper-textarea")).toBeFocused();
+  await page.keyboard.type("echo BACK");
+  await expect.poll(wrote).toContain("echo BACK");
+  expect(await wrote()).not.toContain("df -h");
+  // 再打开：刚才写的还在（原来 Esc 一下就没了）
+  await page.keyboard.press("Meta+Shift+b");
+  await expect(box).toHaveValue("df -h /data");
+  // 发出去之后清空
+  await page.keyboard.press("Enter");
+  await expect.poll(wrote).toContain("df -h /data\r");
+  await expect(box).toHaveValue("");
+});
+
+test("收尾的几处：快速连接登不上时说下一步怎么办；标签右键能「重新连接」；撰写栏 ↑ ↓ 翻以前发过的命令", async ({ page }) => {
+  // 快速连接是拿密码登录的：登不上时说一句该怎么办（原来只有一句「认证失败」）
+  await page.getByPlaceholder("快速连接：user@host:port").fill("denied.local");
+  await page.keyboard.press("Enter");
+  await page.getByRole("button", { name: "接受并保存" }).click();
+  await expect.poll(() => termText(page)).toContain("认证失败：密码错误次数过多");
+  await expect.poll(() => termText(page)).toContain("快速连接是用密码登录的");
+  await expect.poll(() => termText(page)).toContain("保存为连接");
+  // 保存过的连接登不上：那句话是说快速连接的，这里不出现
+  await page.getByTitle("新建连接").click();
+  const dlg = page.getByRole("dialog", { name: "新建连接" });
+  await dlg.getByPlaceholder("例如：生产-订单库").fill("srv");
+  await dlg.getByPlaceholder("IP 或域名").fill("denied-too.local");
+  await dlg.getByRole("button", { name: "保存" }).click();
+  await expect(dlg).toBeHidden();
+  await page.getByRole("treeitem", { name: /srv/ }).dblclick();
+  await page.getByRole("button", { name: "接受并保存" }).click();
+  await expect.poll(() => termText(page, "srv")).toContain("认证失败：密码错误次数过多");
+  expect(await termText(page, "srv")).not.toContain("快速连接是用密码登录的");
+
+  // 标签右键：没有断开的会话时「重新连接」点不了；断开了就能从这里连回去（原来要先切过去再按回车）
+  await quickConnect(page, "a.local");
+  const tab = page.getByRole("tab", { name: /a\.local/ });
+  await tab.click({ button: "right" });
+  await expect(page.getByRole("menuitem", { name: "重新连接" })).toBeDisabled();
+  await page.keyboard.press("Escape");
+  await page.evaluate(() => (window as unknown as { __QIMEN_MOCK__: MockDb }).__QIMEN_MOCK__.dropLatest());
+  await expect.poll(() => termText(page, "a.local")).toContain("按回车重新连接");
+  await tab.click({ button: "right" });
+  await page.getByRole("menuitem", { name: "重新连接" }).click();
+  await expect(connectedVisible(page)).toBeVisible();
+
+  // 撰写栏：↑ 翻以前发过的命令，正写着的那一条翻回来还在（原来没有历史，发过的要重打）
+  await page.locator(".xterm:visible").first().click();
+  await page.keyboard.press("Meta+Shift+b");
+  const box = page.locator("[data-compose-bar] textarea");
+  await box.fill("echo one");
+  await box.press("Enter");
+  await expect(page.locator("[data-compose-note]")).toContainText("已发送到 1 个终端");
+  await box.fill("echo two");
+  await box.press("Enter");
+  await expect(box).toHaveValue("");
+  await box.fill("ec");
+  await box.press("ArrowUp");
+  await expect(box).toHaveValue("echo two");
+  await box.press("ArrowUp");
+  await expect(box).toHaveValue("echo one");
+  await box.press("ArrowUp");
+  await expect(box).toHaveValue("echo one");
+  await box.press("ArrowDown");
+  await expect(box).toHaveValue("echo two");
+  await box.press("ArrowDown");
+  await expect(box).toHaveValue("ec");
+  // 多行的命令里，光标不在第一行时 ↑ 是在行与行之间走，不翻历史
+  await box.fill("line1\nline2");
+  await box.press("ArrowUp");
+  await expect(box).toHaveValue("line1\nline2");
 });

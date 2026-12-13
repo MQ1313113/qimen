@@ -375,7 +375,8 @@ group = "可靠性与存储"
 type = "enum"
 default = "false"
 options = ["false", "true"]
-hint = "生产环境建议 false，用管理工具显式建 topic"
+optionLabels = ["不自动建", "自动建"]
+hint = "生产环境建议不自动建，用管理工具显式建 topic"
 
 [[param]]
 key = "BROKER_HEAP_MB"
@@ -795,6 +796,10 @@ label = "更新配置"
 steps = ["inventory", "fetch-jmx", "cert-upload", "key-upload", "ca-upload", "certs", "render", "localize", "apply"]
 hint = "改了参数或节点后用：重新生成并分发配置。要再点「滚动重启」才生效"
 
+[command.followUp]
+command = "restart"
+text = "配置已经分发到各节点，还没有生效：点下面的「滚动重启」才会用上新配置。这次其实没有改动（只是重发了一遍）的话点「不用提醒了」。"
+
 [[command]]
 id = "status"
 label = "状态"
@@ -806,7 +811,7 @@ id = "passwd"
 label = "修改账号密码"
 steps = ["passwd", "fetch-jmx", "render", "localize", "apply", "passwd-ui"]
 danger = true
-confirm = "会把选的那个账号的密码改掉。业务账号：直接到 Kafka 里改，马上生效、不用重启——正在用旧密码的业务系统下次连接时会被拒绝，要跟着改成新密码。管理界面账号：重新生成配置并重建管理界面的容器（界面会断一下，Kafka 本身不受影响）。新密码验证能用之后才更新 Qimen 里保存的密码；随后会重新生成并同步各节点的配置（等于顺带做了一次「更新配置」）。确认继续？"
+confirm = "会把选的那个账号的密码改掉。\n· 业务账号：直接到 Kafka 里改，马上生效、不用重启——正在用旧密码的业务系统下次连接时会被拒绝，要跟着改成新密码\n· 管理界面账号：重新生成配置并重建管理界面的容器（界面会断一下，Kafka 本身不受影响）\n\n新密码验证能用之后才更新 Qimen 里保存的密码；随后会重新生成并同步各节点的配置（等于顺带做了一次「更新配置」）。确认继续？"
 hint = "业务账号（Kafka 里的 SCRAM 账号）或管理界面的登录账号。改完在部署页面上点「复制」取新密码。在「编辑部署」里改过业务账号名的话，这里会按新名字新建账号。管理员账号不支持改（它同时是节点之间互相认证用的）"
 [command.saves]
 param = "NEW_PASSWORD"

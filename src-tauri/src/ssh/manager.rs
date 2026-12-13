@@ -95,11 +95,18 @@ fn remote_forward_specs(c: &Connection) -> Vec<crate::tunnel::RemoteForwardSpec>
 }
 
 fn socks_spec(c: &Connection) -> Option<crate::tunnel::SocksSpec> {
-    let v = c.options.get("socks")?;
+    socks_of(&c.options)
+}
+
+/// 连接设置里的动态转发（options.socks：没启用是 null）
+fn socks_of(options: &serde_json::Value) -> Option<crate::tunnel::SocksSpec> {
+    let v = options.get("socks")?;
     if v.is_null() || v == &serde_json::Value::Bool(false) {
         return None;
     }
-    serde_json::from_value(v.clone()).ok().filter(|s: &crate::tunnel::SocksSpec| s.bind_port != 0)
+    // 端口是 0（界面上留空）= 让系统挑一个，实际用的端口在状态里显示。
+    // 原来这里把 0 滤掉了：勾了「启用 SOCKS5 代理」、端口留空（界面上写着「留空则由系统分配」），结果是根本没启动、也不报错
+    serde_json::from_value(v.clone()).ok()
 }
 
 fn forward_specs(c: &Connection) -> Vec<ForwardSpec> {
@@ -495,4 +502,26 @@ pub async fn ssh_detect_cwd(ssh: State<'_, SshManager>, session_id: String) -> A
 pub async fn ssh_monitor(ssh: State<'_, SshManager>, session_id: String) -> AppResult<super::monitor::Sample> {
     let link = ssh.link(&session_id)?;
     super::monitor::sample(&link).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn socks_with_the_port_left_empty_still_starts() {
+        // 没启用
+        assert_eq!(socks_of(&json!({})), None);
+        assert_eq!(socks_of(&json!({ "socks": null })), None);
+        assert_eq!(socks_of(&json!({ "socks": false })), None);
+        // 填了端口
+        let s = socks_of(&json!({ "socks": { "bindHost": "0.0.0.0", "bindPort": 1080 } })).unwrap();
+        assert_eq!((s.bind_host.as_str(), s.bind_port), ("0.0.0.0", 1080));
+        // 勾了、端口留空（界面上写着「留空则由系统分配」）：端口是 0，照样启动——原来被当成没启用
+        let s = socks_of(&json!({ "socks": { "bindHost": "127.0.0.1", "bindPort": 0 } })).unwrap();
+        assert_eq!((s.bind_host.as_str(), s.bind_port), ("127.0.0.1", 0));
+        // 写得不对的不启动
+        assert_eq!(socks_of(&json!({ "socks": { "bindPort": "abc" } })), None);
+    }
 }

@@ -27,6 +27,9 @@ export interface Transfer {
   finishedAt: number | null;
 }
 
+/** 会话 ID 是「窗格 ID:这次连接的随机串」：断线重连后会话 ID 换了，窗格 ID 不变 */
+export const paneOf = (sessionId: string) => sessionId.split(":")[0];
+
 /** 同时进行的传输数；SFTP 本身已并发多块，再多只会互相抢带宽 */
 const MAX_RUNNING = 2;
 
@@ -35,7 +38,8 @@ interface TransfersState {
   enqueue: (t: Pick<Transfer, "sessionId" | "direction" | "local" | "remote" | "onExists">) => void;
   cancel: (id: string) => void;
   remove: (id: string) => void;
-  clearFinished: (sessionId: string) => void;
+  /** 清掉这个窗格名下已经结束的（包括断线之前那几次连接留下的） */
+  clearFinished: (pane: string) => void;
   /** 会话结束：取消它的传输 */
   cancelSession: (sessionId: string) => void;
   /** 某个会话的传输完成后触发（刷新目录用） */
@@ -152,9 +156,9 @@ export const useTransfers = create<TransfersState>((set, get) => {
 
     remove: (id) => set((s) => ({ items: s.items.filter((t) => t.id !== id) })),
 
-    clearFinished: (sessionId) =>
+    clearFinished: (pane) =>
       set((s) => ({
-        items: s.items.filter((t) => t.sessionId !== sessionId || t.status === "queued" || t.status === "running"),
+        items: s.items.filter((t) => paneOf(t.sessionId) !== pane || t.status === "queued" || t.status === "running"),
       })),
 
     cancelSession: (sessionId) => {

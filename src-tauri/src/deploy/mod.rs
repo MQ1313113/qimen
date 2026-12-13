@@ -176,7 +176,7 @@ impl DeployManager {
     fn begin(&self, deploy_id: &str, run_id: &str, cancel: CancellationToken) -> AppResult<RunGuard> {
         let mut runs = self.runs.lock().map_err(|_| AppError::Internal("部署任务表锁已损坏".into()))?;
         if runs.contains_key(deploy_id) {
-            return Err(AppError::Invalid("这个部署正在执行另一条命令，等它结束（或先取消）再试".into()));
+            return Err(AppError::NotStarted("这个部署正在执行另一条命令，等它结束（或先取消）再试".into()));
         }
         runs.insert(deploy_id.to_string(), ActiveRun { run_id: run_id.to_string(), cancel });
         Ok(RunGuard { runs: self.runs.clone(), deploy_id: deploy_id.to_string() })
@@ -690,23 +690,28 @@ pub struct RunRequest {
 
 /// 执行一条命令，直到跑完 / 失败 / 被取消。过程经 `emit` 送出
 pub async fn run(state: &AppState, mgr: &DeployManager, known_hosts: Arc<KnownHosts>, asker: Arc<dyn Asker>, req: RunRequest, emit: Emit) -> AppResult<()> {
-    let prepared = prepare(state, mgr, &req.deploy_id, Some(&req.command), &req.params)?;
+    // 到真正开始（连接节点）之前出的错——参数不对、包不在了、文件找不到——都算「没有执行」（`NotStarted`）：
+    // 界面把原因显示在命令的对话框里，填的东西留着；不顶掉上一次执行的输出，也不记成一次失败
+    let prepared = prepare(state, mgr, &req.deploy_id, Some(&req.command), &req.params).map_err(not_started)?;
     let command = prepared.pack.command(&req.command).expect("prepare 已经确认过命令存在");
     if !req.confirmed {
-        // 要用户先确认的两种情况：危险命令；安装类的命令和同一台服务器上别的部署撞了
+        // 要用户先确认的几种情况：危险命令；安装类的命令和同一台服务器上别的部署撞了；生产环境上的安装类命令
         let mut ask: Vec<String> = Vec::new();
         if command.check_conflicts {
-            let clash = conflicts(state, mgr, &req.deploy_id)?;
+            let clash = conflicts(state, mgr, &req.deploy_id).map_err(not_started)?;
             if !clash.is_empty() {
                 ask.push(format!("和 Qimen 里别的部署撞了，装上去多半会互相打架：\n{}\n\n建议先取消，编辑部署把端口 / 目录错开。确认不要紧（比如那套部署已经不用了）再继续。", clash.iter().map(|c| format!("· {c}")).collect::<Vec<_>>().join("\n")));
             }
         }
         if command.danger {
             ask.push(command.confirm.clone().unwrap_or_else(|| format!("确认执行「{}」？", command.label)));
+        } else if command.check_conflicts && prepared.deployment.prod && ask.is_empty() {
+            // 生产环境上的「安装」这类命令一点就跑几十步：手滑点到也先问一句（不是生产环境的照旧直接做）
+            ask.push(format!("这套部署标着「生产环境」。确认执行「{}」？", command.label));
         }
         if !ask.is_empty() {
             let prefix = if prepared.deployment.prod { "【生产环境】" } else { "" };
-            return Err(AppError::NeedsConfirm(format!("{prefix}{}（{} 台节点）\n\n{}", prepared.deployment.name, prepared.nodes.len(), ask.join("\n\n"))));
+            return Err(AppError::NeedsConfirm(format!("{prefix}{}（{}）\n\n{}", prepared.deployment.name, servers_text(&prepared.nodes), ask.join("\n\n"))));
         }
     }
     let deploy_id = req.deploy_id.clone();
@@ -715,6 +720,32 @@ pub async fn run(state: &AppState, mgr: &DeployManager, known_hosts: Arc<KnownHo
         state.store()?.set_deploy_secret(&vault, &deploy_id, key, value)
     };
     execute_saving(mgr, known_hosts, asker, prepared, &req, emit, Some(&saver)).await
+}
+
+/// 还没开始就被拒绝的错误统一成 `NotStarted`（要用户确认、已取消的原样留着）
+fn not_started(e: AppError) -> AppError {
+    match e {
+        AppError::NeedsConfirm(_) | AppError::NotStarted(_) | AppError::Cancelled => e,
+        other => AppError::NotStarted(other.to_string()),
+    }
+}
+
+/// 确认框里写明要动的是哪几台服务器（只写「3 台」的话，点「继续」之前没法核对是不是想动的那几台）。
+/// 同一台服务器上的几个节点（单机集群）只算一台；多了只列前 4 台
+fn servers_text(nodes: &[Node]) -> String {
+    let mut seen: Vec<&str> = Vec::new();
+    let mut names: Vec<&str> = Vec::new();
+    for n in nodes {
+        let conn = runner::conn_of(&n.id);
+        if seen.contains(&conn) {
+            continue;
+        }
+        seen.push(conn);
+        // 「连接名 #序号」只留连接名
+        names.push(if runner::instance_of(&n.id).is_some() { n.name.rsplit_once(" #").map_or(n.name.as_str(), |(a, _)| a) } else { n.name.as_str() });
+    }
+    let shown = names.iter().take(4).copied().collect::<Vec<_>>().join("、");
+    format!("{} 台服务器：{shown}{}", names.len(), if names.len() > 4 { " 等" } else { "" })
 }
 
 /// sudo 密码最多试几次（记住的、保存的登录密码、用户现输的都算）：再多，服务器可能把这个账号锁住
@@ -895,7 +926,7 @@ pub async fn execute(mgr: &DeployManager, known_hosts: Arc<KnownHosts>, asker: A
 /// 这些步骤再失败，密码也已经是新的了，报错里要说清楚
 pub async fn execute_saving(mgr: &DeployManager, known_hosts: Arc<KnownHosts>, asker: Arc<dyn Asker>, prepared: Prepared, req: &RunRequest, emit: Emit, saver: Option<Saver<'_>>) -> AppResult<()> {
     let cancel = CancellationToken::new();
-    let _guard = mgr.begin(&req.deploy_id, &req.run_id, cancel.clone())?;
+    let _guard = mgr.begin(&req.deploy_id, &req.run_id, cancel.clone()).map_err(not_started)?;
 
     // 执行记录：送给界面的每个事件同时记到本机文件里。先统一打码，文件和界面拿到的是同一份
     // 这张表执行中还会加东西：连上节点后问到的 sudo 密码也要打码

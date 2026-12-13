@@ -47,6 +47,15 @@ const SOURCES: { value: ImportSource; label: string; hint: string; pick: "file" 
 
 const ENV_BADGE: Record<string, string> = { prod: "生产" };
 
+/** 每一条都有的那句提醒（底下统一说了一遍）；别的提醒才值得单独摆出来 */
+const GENERIC_NOTE = "密码未导入，首次连接时输入并勾选记住";
+/** 这一条自己的注意事项（「只导入了第一个主机」「TNS 解析不了」这类）。原来只有鼠标停在那一行上才看得到，导入之后哪儿都没有 */
+const noteOf = (it: ImportItem) =>
+  (it.note ?? "")
+    .split("；")
+    .filter((s) => s && s !== GENERIC_NOTE)
+    .join("；");
+
 const AUTH_LABEL: Record<ImportItem["auth"], string> = {
   password: "密码",
   key: "私钥",
@@ -56,7 +65,7 @@ const AUTH_LABEL: Record<ImportItem["auth"], string> = {
 };
 
 export function ImportDialog({ onClose }: { onClose: () => void }) {
-  const { groups, load, setToast } = useConnections();
+  const { groups, connections, load, setToast } = useConnections();
   const [source, setSource] = useState<ImportSource>("ssh_config");
   const [path, setPath] = useState("");
   const [preview, setPreview] = useState<ImportPreview | null>(null);
@@ -67,6 +76,18 @@ export function ImportDialog({ onClose }: { onClose: () => void }) {
   const [result, setResult] = useState<ImportResult | null>(null);
 
   const meta = SOURCES.find((s) => s.value === source)!;
+  /**
+   * 本机已经有的：类型、地址、端口、用户都一样的连接（SQLite 比文件路径）。
+   * 同一份文件过几天再导一次时，这些默认不勾——原来全部默认勾着，一导就是每个连接多出一份
+   */
+  const existing = (it: ImportItem) =>
+    connections.find(
+      (c) =>
+        c.kind === it.kind &&
+        (it.kind === "sqlite"
+          ? String(c.options.filePath ?? "") === String(it.options.filePath ?? "")
+          : c.host === it.host && (c.port ?? KINDS[c.kind].defaultPort ?? 0) === it.port && c.username === it.username),
+    );
 
   const pick = async () => {
     const { open } = await import("@tauri-apps/plugin-dialog");
@@ -87,23 +108,31 @@ export function ImportDialog({ onClose }: { onClose: () => void }) {
                   ? [{ name: "DataGrip 数据源", extensions: ["xml"] }]
                   : undefined,
     }).catch(() => null);
-    if (typeof r === "string") setPath(r);
+    // 选好了就直接读出来（原来选完还要再点一下「读取」）
+    if (typeof r === "string") {
+      setPath(r);
+      void scan(r);
+    }
   };
   const pickDir = async () => {
     const { open } = await import("@tauri-apps/plugin-dialog");
     const r = await open({ multiple: false, directory: true, title: "选择 Sessions 文件夹" }).catch(() => null);
-    if (typeof r === "string") setPath(r);
+    if (typeof r === "string") {
+      setPath(r);
+      void scan(r);
+    }
   };
 
-  const scan = async () => {
+  const needsPath = meta.pick === "file" || meta.pick === "dir-or-file";
+  const scan = async (from: string = path) => {
     setBusy(true);
     setError(null);
     setResult(null);
     try {
-      const p = await importApi.scan(source, meta.pick === "none" ? (path.trim() || null) : path.trim() || null);
+      const p = await importApi.scan(source, from.trim() || null);
       setPreview(p);
-      // 默认全选能导入的条目（22 端口以外的 telnet 之类已被后端跳过；这里只排除 auth 未知且无用户名的可疑项）
-      setChecked(new Set(p.items.map((_, i) => i)));
+      // 默认勾上能导入的；本机已经有的不勾
+      setChecked(new Set(p.items.flatMap((it, i) => (existing(it) ? [] : [i]))));
     } catch (e) {
       setPreview(null);
       setError(errorMessage(e));
@@ -183,11 +212,17 @@ export function ImportDialog({ onClose }: { onClose: () => void }) {
               <TextInput
                 value={path}
                 onChange={(e) => setPath(e.target.value)}
+                // 粘贴了路径之后按回车就读取
+                onKeyDown={(e) => {
+                  if (e.key !== "Enter" || e.nativeEvent.isComposing || e.keyCode === 229) return;
+                  e.preventDefault();
+                  if (!busy && !(needsPath && !path.trim())) void scan();
+                }}
                 placeholder={meta.pick === "none" ? "留空使用 ~/.ssh/config" : meta.pick === "file-optional" ? "留空使用默认位置，或选择文件" : "选择或粘贴路径"}
               />
               {meta.pick !== "none" && <Button onClick={pick}>选文件…</Button>}
               {meta.pick === "dir-or-file" && <Button onClick={pickDir}>选文件夹…</Button>}
-              <Button variant="primary" disabled={busy || ((meta.pick === "file" || meta.pick === "dir-or-file") && !path.trim())} onClick={scan}>
+              <Button variant="primary" disabled={busy || (needsPath && !path.trim())} onClick={() => void scan()}>
                 读取
               </Button>
             </span>
@@ -200,6 +235,9 @@ export function ImportDialog({ onClose }: { onClose: () => void }) {
               <div className="mb-1 flex items-center text-[12px] text-muted">
                 <span>
                   找到 {preview.items.length} 条，已选 {checked.size} 条
+                  {preview.items.some(existing) && (
+                    <span data-import-dup>（有 {preview.items.filter(existing).length} 条本机已经有了，默认没勾）</span>
+                  )}
                 </span>
                 <span className="flex-1" />
                 <button className="hover:text-fg" onClick={() => toggleAll(true)}>
@@ -250,6 +288,16 @@ export function ImportDialog({ onClose }: { onClose: () => void }) {
                         <td className="selectable px-2 py-1">
                           {it.name}
                           {it.env && ENV_BADGE[it.env] && <span className="ml-1 rounded bg-danger/15 px-1 text-[10px] text-danger">{ENV_BADGE[it.env]}</span>}
+                          {existing(it) && (
+                            <span className="ml-1 rounded border border-line px-1 text-[10px] text-muted" title={`本机已经有一个类型、地址、端口、用户都一样的连接：「${existing(it)!.name}」。再导入就多出一份`} data-import-exists>
+                              已有
+                            </span>
+                          )}
+                          {noteOf(it) && (
+                            <div className="text-[11px] leading-snug text-amber-700" data-import-note>
+                              {noteOf(it)}
+                            </div>
+                          )}
                         </td>
                         <td className="selectable px-2 py-1 font-mono">
                           {it.kind === "sqlite" ? (

@@ -25,7 +25,13 @@ pub fn run() {
     let builder = tauri::Builder::default();
     // macOS 默认菜单把 ⌘W 绑定为关闭窗口，会和"关闭标签"冲突，所以自定义菜单
     #[cfg(target_os = "macos")]
-    let builder = builder.menu(macos_menu);
+    let builder = builder.menu(macos_menu).on_menu_event(|app, event| {
+        // 「Qimen → 设置…」：让界面把设置对话框打开
+        if event.id().as_ref() == "settings" {
+            use tauri::Emitter;
+            let _ = app.emit("qimen://open-settings", ());
+        }
+    });
     builder
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
@@ -111,11 +117,13 @@ pub fn run() {
             redis::redis_zset_add,
             redis::redis_zset_remove,
             redis::redis_exec,
+            redis::redis_ping,
             redis::decode::redis_decode,
             redis::pubsub::redis_subscribe,
             redis::pubsub::redis_unsubscribe,
             redis::pubsub::redis_publish,
             redis::monitor::redis_info,
+            redis::monitor::redis_keyspace,
             redis::monitor::redis_slowlog,
             redis::monitor::redis_slowlog_reset,
             db::db_connect,
@@ -179,9 +187,13 @@ pub fn run() {
 
 #[cfg(target_os = "macos")]
 fn macos_menu(app: &tauri::AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
-    use tauri::menu::{MenuBuilder, SubmenuBuilder};
+    use tauri::menu::{MenuBuilder, MenuItemBuilder, SubmenuBuilder};
+    // 「设置…」放在应用菜单里：macOS 上找设置都先到这里来（原来只有窗口右下角的小齿轮）。⌘, 由菜单接管
+    let settings = MenuItemBuilder::with_id("settings", "设置…").accelerator("Cmd+,").build(app)?;
     let app_menu = SubmenuBuilder::new(app, "Qimen")
         .about(None)
+        .separator()
+        .item(&settings)
         .separator()
         .services()
         .separator()

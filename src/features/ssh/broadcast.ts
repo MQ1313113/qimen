@@ -30,15 +30,25 @@ interface BroadcastState {
   scope: Scope;
   /** 同步键盘输入：在一个终端里敲的键同时发给范围内的其他终端 */
   live: boolean;
+  /** 撰写栏里写了一半没发的命令：撰写栏关掉（Esc、切到数据库标签）再打开还在；发出去之后清空 */
+  draft: string;
+  /** 撰写栏发过的命令（新的在后，最多 50 条）：↑ ↓ 翻。只在内存里——命令里可能带着密码，不落盘 */
+  sent: string[];
+  noteSent: (command: string) => void;
   setOpen: (open: boolean) => void;
   setScope: (scope: Scope) => void;
   setLive: (live: boolean) => void;
+  setDraft: (draft: string) => void;
 }
 
 export const useBroadcast = create<BroadcastState>((set) => ({
   open: false,
   scope: "tab",
   live: false,
+  draft: "",
+  setDraft: (draft) => set({ draft }),
+  sent: [],
+  noteSent: (command) => set((s) => ({ sent: [...s.sent.filter((x) => x !== command), command].slice(-50) })),
   // 撰写栏关掉时一定停止同步：不能让用户在看不到开关的情况下还在往别的终端发东西
   setOpen: (open) => set(open ? { open } : { open, live: false }),
   setScope: (scope) => set((s) => ({ scope, live: scope === "pane" ? false : s.live })),

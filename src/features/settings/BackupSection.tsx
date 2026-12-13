@@ -22,8 +22,11 @@ export function BackupSection() {
           <Button onClick={() => setMode("import")}>从备份恢复…</Button>
         </div>
         <div className="text-[11px] text-muted">
-          备份包含全部分组、连接、已保存的密码 / 私钥口令、部署（连同它们的密码）、查询收藏和命令片段，用你设置的口令加密（Argon2id + AES-256-GCM）。换电脑时在新电脑上恢复即可；口令忘记无法找回。
-          查询历史不在备份里；部署里选的本机文件（离线镜像包、安装包）只记了路径，换电脑后要重新选。
+          备份包含全部分组、连接、已保存的密码 / 私钥口令、部署（连同它们的密码）、查询收藏和命令片段，用你设置的口令加密；口令忘了没法找回。换电脑时在新电脑上恢复即可。
+          <br />
+          <span data-backup-excluded>
+            不在备份里的：<b>私钥文件本身</b>（连接里只记了它的路径——要自己拷到新电脑的同一个位置，或者恢复后在连接设置里重新选）、部署里选的本机文件（离线镜像包、安装包，同样只记了路径）、查询历史。
+          </span>
         </div>
       </div>
       {mode === "export" && <ExportDialog onClose={() => setMode(null)} />}

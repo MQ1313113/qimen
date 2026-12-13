@@ -2,6 +2,7 @@
 // 学 Xshell 的「转移规则」：打开终端时建立，关闭终端时停止。
 import { Plus, Trash2 } from "lucide-react";
 
+import { Checkbox } from "../../components/ui";
 import type { RemoteForwardSpec, SocksSpec } from "../../lib/ipc";
 
 const cell = "h-7 w-full rounded border border-line bg-bg px-2 text-[12px] outline-none focus:border-accent";
@@ -58,10 +59,12 @@ export function RemoteForwardsEditor({ value, onChange }: { value: RemoteForward
 export function SocksEditor({ value, onChange }: { value: SocksSpec | null; onChange: (v: SocksSpec | null) => void }) {
   return (
     <div className="flex flex-col gap-1">
-      <label className="flex items-center gap-1.5 text-[12px]">
-        <input type="checkbox" checked={!!value} onChange={(e) => onChange(e.target.checked ? { bindHost: "127.0.0.1", bindPort: 1080 } : null)} />
-        启用 SOCKS5 代理（浏览器、数据库工具等填这个地址就能经服务器访问它那边的网络）
-      </label>
+      <Checkbox
+        label="启用 SOCKS5 代理"
+        hint="浏览器、数据库工具填这个代理地址，就能经这台服务器访问它那边的网络"
+        checked={!!value}
+        onChange={(on) => onChange(on ? { bindHost: "127.0.0.1", bindPort: 1080 } : null)}
+      />
       {value && (
         <div className="grid grid-cols-[92px_64px_1fr] items-center gap-1">
           <select className={cell} value={value.bindHost} onChange={(e) => onChange({ ...value, bindHost: e.target.value })}>

@@ -149,7 +149,7 @@ impl Ctx<'_> {
         self.put(";\n")
     }
     fn banner(&mut self, title: &str) -> AppResult<()> {
-        self.put(&format!("\n-- ----------------------------\n-- {title}\n-- ----------------------------\n"))
+        self.put(&banner_text(title))
     }
     fn note(&mut self, text: String) {
         if !self.sum.notes.contains(&text) {
@@ -237,6 +237,19 @@ fn now_utc() -> String {
     format!("{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02} UTC", rem / 3600, rem % 3600 / 60, rem % 60)
 }
 
+/// 写进注释行里的文字：换行（和别的控制字符）换成空格。
+///
+/// 表名、库名是服务器上的人起的，名字里可以有换行。原样写进 `-- 表结构：名字` 的话，换行后面的那半截
+/// 就不在注释里了——名字是「x⏎DROP TABLE users; --」的表会让转储出来的文件里多出一行真的 DROP，
+/// 以后谁运行这个文件谁就执行了它（mysqldump 当年有过同样的毛病）
+pub(super) fn one_line(text: &str) -> String {
+    text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect()
+}
+
+fn banner_text(title: &str) -> String {
+    format!("\n-- ----------------------------\n-- {}\n-- ----------------------------\n", one_line(title))
+}
+
 fn header(c: &mut Ctx<'_>, server: &str, what: &str, opts: &DumpOptions) -> AppResult<()> {
     let content = match opts.content {
         Content::All => "结构和数据",
@@ -247,7 +260,7 @@ fn header(c: &mut Ctx<'_>, server: &str, what: &str, opts: &DumpOptions) -> AppR
         None => "整个库".to_string(),
         Some(t) => format!("{} 张表 / 视图", t.len()),
     };
-    c.put(&format!("-- Qimen 转储 SQL 文件\n-- 来源：{what}（{server}）\n-- 范围：{scope}，{content}\n-- 时间：{}\n\n", now_utc()))
+    c.put(&format!("-- Qimen 转储 SQL 文件\n-- 来源：{}（{}）\n-- 范围：{scope}，{content}\n-- 时间：{}\n\n", one_line(what), one_line(server), now_utc()))
 }
 
 fn opt(row: &[Option<String>], i: usize) -> Option<&str> {
@@ -1322,6 +1335,8 @@ impl DbManager {
         let started = Instant::now();
         // 独占这条连接：转储期间会话里的设置（时区、search_path、事务）不能被别的语句打乱
         let _gate = s.gate.write().await;
+        // 转储要在这条连接上开快照事务、改会话设置：用户的事务还开着的话会被提前提交
+        s.refuse_inside_user_tx("转储").await?;
         let (product, version, _) = s.driver.ping().await?;
         let server = format!("{product} {version}");
         let file = File::create(&part).map_err(|e| AppError::Invalid(format!("无法写入 {}：{e}", dest.display())))?;
@@ -1361,6 +1376,18 @@ impl DbManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_with_line_breaks_stay_inside_the_comment() {
+        // 表名里带换行：后半截不能跑到注释外面去变成一条语句
+        let text = banner_text("表结构：x\nDROP TABLE users; --\r\nSELECT 1");
+        for line in text.lines().filter(|l| !l.is_empty()) {
+            assert!(line.starts_with("-- "), "这一行不在注释里：{line:?}");
+        }
+        assert!(text.contains("-- 表结构：x DROP TABLE users; --  SELECT 1\n"), "{text}");
+        assert_eq!(one_line("普通的名字 a_b"), "普通的名字 a_b");
+        assert_eq!(one_line("a\tb\u{0}c"), "a b c");
+    }
 
     #[test]
     fn definer_is_stripped_from_the_head_only() {

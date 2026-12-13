@@ -721,6 +721,7 @@ fn ddl_tx(flavor: Flavor) -> Option<(&'static str, &'static str, &'static str)> 
 async fn run_ddl(s: &Session, schema: &str, statements: &[String]) -> AppResult<()> {
     let tx = ddl_tx(Flavor::of(&s.driver));
     let _gate = s.gate.write().await;
+    s.refuse_inside_user_tx("改表结构").await?;
     if let Some((begin, _, _)) = tx {
         edit::run(s, begin, schema).await.map_err(|e| AppError::Sql(format!("无法开始事务，没有做任何修改：{e}")))?;
     }

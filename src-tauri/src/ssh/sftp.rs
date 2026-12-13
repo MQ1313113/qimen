@@ -11,7 +11,6 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use encoding_rs::Encoding;
-use russh::ChannelMsg;
 use russh_sftp::client::SftpSession;
 use russh_sftp::protocol::{FileAttributes, FileType, OpenFlags, SftpString, StatusCode};
 use serde::{Deserialize, Serialize};
@@ -143,6 +142,23 @@ fn kind_of(t: FileType) -> &'static str {
     }
 }
 
+/// 服务器给的一个名字是不是「一个文件名」。
+///
+/// 目录列表里的名字是服务器说了算的。正常的服务器不会给出带 `/` 的名字，但被人动过手脚的服务器可以：
+/// 这个名字后面会拼进本机的路径（下载到文件夹、下载整个文件夹），`x/../../.ssh/authorized_keys`
+/// 就写到用户选的文件夹外面去了——scp 当年的 CVE-2019-6111 是同一类问题。
+/// 看的是原始字节：GBK 的第二个字节可以是 `\`，不会是 `/`
+fn remote_name_ok(raw: &[u8]) -> bool {
+    !raw.is_empty() && raw != b"." && raw != b".." && !raw.contains(&b'/') && !raw.contains(&0)
+}
+
+/// 这个名字在本机上是不是正好一段路径（Windows 上 `a\b`、`..\x`、`D:x` 都不是）
+fn local_name_ok(name: &str) -> bool {
+    use std::path::Component;
+    let mut parts = Path::new(name).components();
+    !name.contains('\0') && matches!((parts.next(), parts.next()), (Some(Component::Normal(one)), None) if one == std::ffi::OsStr::new(name))
+}
+
 fn join(dir: &SftpString, name: &SftpString) -> SftpString {
     if dir.as_bytes().ends_with(b"/") {
         let mut p = dir.clone();
@@ -165,6 +181,11 @@ pub async fn list(h: &SftpHandle, path: &str) -> AppResult<Listing> {
     let mut entries = Vec::new();
     for e in dir {
         let name = e.file_name();
+        if !remote_name_ok(name.as_bytes()) {
+            // 不是一个文件名（见 remote_name_ok）：不列出来——界面会拿它去拼本机路径
+            tracing::warn!(name = %h.names.decode(name.as_bytes()), "SFTP：服务器给的名字不是一个文件名，没有列出");
+            continue;
+        }
         let full = join(&canonical, &name);
         let meta = e.metadata();
         let kind = kind_of(e.file_type());
@@ -467,8 +488,17 @@ async fn expand_remote(h: &SftpHandle, remote: SftpString, local: PathBuf) -> Ap
         tokio::fs::create_dir_all(&ldir).await?;
         for e in h.session.read_dir(rdir.clone()).await.map_err(sftp_err)? {
             let name = e.file_name();
+            let shown = h.names.decode(name.as_bytes());
+            // 这个名字要拼进本机的路径：不是一个文件名的话（带路径分隔符、是 ..）会写到用户选的文件夹外面去。
+            // 整个文件夹都不下载，说清是哪个名字——悄悄跳过的话用户不知道少了东西
+            if !remote_name_ok(name.as_bytes()) || !local_name_ok(&shown) {
+                return Err(AppError::Invalid(format!(
+                    "服务器上「{}」里有一项的名字是「{shown}」，它不能当成本机的文件名（里面有路径分隔符，或者是 ..）。为了不把文件写到你选的文件夹外面去，这个文件夹没有下载",
+                    h.names.decode(rdir.as_bytes())
+                )));
+            }
             let rp = join(&rdir, &name);
-            let lp = ldir.join(h.names.decode(name.as_bytes()));
+            let lp = ldir.join(&shown);
             match e.file_type() {
                 FileType::Dir => stack.push((rp, lp)),
                 FileType::File => items.push(Item {
@@ -599,20 +629,15 @@ pub async fn detect_cwd(link: &Link, names: Names, session_tag: &str) -> AppResu
         "for p in /proc/[0-9]*; do if tr '\\0' '\\n' < \"$p/environ\" 2>/dev/null | grep -qx 'LC_QIMEN_SID={session_tag}'; \
          then printf '%s %s %s\\n' \"${{p#/proc/}}\" \"$(cut -d' ' -f4 \"$p/stat\" 2>/dev/null)\" \"$(readlink \"$p/cwd\" 2>/dev/null)\"; fi; done 2>/dev/null"
     );
-    let mut ch = link.target().channel_open_session().await?;
-    ch.exec(true, script).await?;
-    let mut out = Vec::new();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        let msg =
-            tokio::time::timeout_at(deadline, ch.wait()).await.map_err(|_| AppError::Timeout("查询目录超时".into()))?;
-        match msg {
-            Some(ChannelMsg::Data { data }) => out.extend_from_slice(&data),
-            Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => break,
-            _ => {}
-        }
+    // 到时限、被拒绝的时候通道也会关掉（原来到时限就直接返回，通道一直开着）
+    let got = link.capture(&script, Duration::from_secs(10), 4 * 1024 * 1024).await?;
+    if got.timed_out {
+        return Err(AppError::Timeout("查询目录超时".into()));
     }
-    Ok(pick_cwd(&names.decode(&out)))
+    if got.refused {
+        return Err(AppError::Ssh("这台服务器不能执行命令（受限的 shell？），查不到终端所在的目录".into()));
+    }
+    Ok(pick_cwd(&names.decode(&got.out)))
 }
 
 /// 从「pid ppid cwd」行里选出最内层的 shell（不是其他匹配进程的父进程），多个时取 pid 最大的
@@ -661,6 +686,31 @@ impl Transfers {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_from_the_server_must_be_single_file_names() {
+        // 正常的名字：中文、空格、点开头、带反斜杠 / 冒号的（Linux 上是合法的文件名）
+        for ok in ["a.txt", "报表 2026.xlsx", ".bashrc", "..hidden", "a..b", "x:y", "2026-12-13T10:00:00.log"] {
+            assert!(remote_name_ok(ok.as_bytes()), "{ok}");
+            assert!(local_name_ok(ok), "{ok}");
+        }
+        // GBK 的「功」第二个字节是反斜杠：不是路径分隔符
+        assert!(remote_name_ok(&[0xb9, 0x5c, b'.', b't', b'x', b't']));
+        // 不是一个文件名：会被拼成别处的路径
+        for bad in ["", ".", "..", "../x", "x/../../.ssh/authorized_keys", "/etc/passwd", "a/b", "a\0b", "dir/"] {
+            assert!(!remote_name_ok(bad.as_bytes()), "{bad:?}");
+        }
+        for bad in ["", ".", "..", "../x", "/etc/passwd", "a/b", "a\0b", "dir/"] {
+            assert!(!local_name_ok(bad), "{bad:?}");
+        }
+        // Windows 上反斜杠是分隔符、X: 是盘符
+        #[cfg(windows)]
+        for bad in ["a\\b", "..\\..\\x", "D:evil"] {
+            assert!(!local_name_ok(bad), "{bad:?}");
+        }
+        #[cfg(not(windows))]
+        assert!(local_name_ok("a\\b"));
+    }
 
     #[test]
     fn names_roundtrip_gbk() {

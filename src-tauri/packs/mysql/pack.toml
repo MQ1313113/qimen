@@ -67,7 +67,8 @@ group = "安装"
 type = "enum"
 default = "online"
 options = ["online", "offline"]
-hint = "online = 服务器上没有安装包时自己联网下载；offline = 绝不联网，只用下面选的安装包（或已经放在服务器「软件目录/packages」下的）"
+optionLabels = ["在线（服务器自己下载）", "离线（绝不联网）"]
+hint = "在线 = 服务器上没有安装包时自己联网下载；离线 = 只用下面选的安装包（或已经放在服务器「软件目录/packages」下的）"
 
 [[param]]
 key = "SERVER_PKG"
@@ -180,6 +181,7 @@ type = "string"
 default = "/data/mysqlrouter"
 required = true
 pattern = "/[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*"
+hint = "服务器上的完整路径，只能有字母、数字和 . _ -，如 /data/mysqlrouter"
 
 [[param]]
 key = "ROOT_PASSWORD"
@@ -335,7 +337,8 @@ group = "数据库参数"
 type = "enum"
 default = "0"
 options = ["0", "1"]
-hint = "0 = 区分，1 = 不区分。只能在初始化时定，之后不能改"
+optionLabels = ["区分大小写", "不区分大小写"]
+hint = "只能在初始化时定，之后不能改"
 
 [[param]]
 key = "DEFAULT_TIME_ZONE"
@@ -344,6 +347,7 @@ group = "数据库参数"
 type = "string"
 default = "+08:00"
 pattern = "([+-][0-9]{2}:[0-9]{2}|[A-Za-z_/]+)?"
+hint = "写成 +08:00 这种偏移，或者 Asia/Shanghai 这种时区名"
 
 [[param]]
 key = "CHARACTER_SET"
@@ -480,7 +484,8 @@ group = "系统"
 type = "enum"
 default = "open"
 options = ["open", "skip"]
-hint = "open = 在 firewalld / ufw 里放行需要的端口；skip = 不动"
+optionLabels = ["放行需要的端口", "不动"]
+hint = "在 firewalld / ufw 里放行"
 
 [[param]]
 key = "SELINUX_ACTION"
@@ -490,7 +495,7 @@ group = "系统"
 type = "enum"
 default = "permissive"
 options = ["permissive", "skip"]
-hint = "permissive = 改为宽容模式；skip = 不动"
+optionLabels = ["改为宽容模式", "不动"]
 
 [[param]]
 key = "ALLOW_SMALL_CLUSTER"
@@ -1164,9 +1169,10 @@ id = "uninstall-legacy"
 label = "卸载旧的安装包版"
 layouts = ["single"]
 after = "uninstall"
+pair = "also"
 steps = ["uninstall-legacy"]
 danger = true
-confirm = "单节点以前是用安装包直接装在系统里的（一个实例 + Router），现在改成了在 Docker 里运行。这条命令把以前那一套停掉并卸载；现在 Docker 里的 MySQL 不受影响。默认保留旧的数据目录；勾选「同时删除数据」后不可恢复。这台服务器上从来没有那样装过的话不用点。确认继续？"
+confirm = "单节点以前是用安装包直接装在系统里的（一个实例 + Router），现在改成了在 Docker 里运行。这条命令把以前那一套停掉并卸载；现在 Docker 里的 MySQL 不受影响。\n\n默认保留旧的数据目录；勾选「同时删除数据」后不可恢复。\n\n这台服务器上从来没有那样装过的话不用点。确认继续？"
 [[command.param]]
 key = "PURGE"
 label = "同时删除数据"

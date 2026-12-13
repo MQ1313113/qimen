@@ -410,6 +410,7 @@ group = "调优"
 type = "string"
 default = "1MB"
 pattern = "[0-9]+(KB|MB)"
+hint = "数字加单位，如 1MB、512KB"
 
 [[param]]
 key = "SESSION_EXPIRY"
@@ -418,6 +419,7 @@ group = "调优"
 type = "string"
 default = "2h"
 pattern = "[0-9]+(s|m|h|d)"
+hint = "数字加单位（s 秒 / m 分 / h 小时 / d 天），如 2h"
 
 [[param]]
 key = "MAX_MQUEUE_LEN"
@@ -444,7 +446,7 @@ label = "EMQX 节点"
 min = 1
 [[role.field]]
 key = "type"
-label = "类型"
+label = "类型（core / replicant）"
 type = "string"
 
 [[role]]
@@ -863,6 +865,10 @@ label = "更新配置"
 steps = ["inventory", "hw", "cert-upload", "key-upload", "ca-upload", "certs", "render", "localize", "vip-check", "apply", "vip-install"]
 hint = "改了参数或节点后用：重新生成并分发配置。要再点「滚动重启」才生效"
 
+[command.followUp]
+command = "restart"
+text = "配置已经分发到各节点，还没有生效：点下面的「滚动重启」才会用上新配置。这次其实没有改动（只是重发了一遍）的话点「不用提醒了」。"
+
 [[command]]
 id = "status"
 label = "状态"
@@ -893,7 +899,7 @@ id = "passwd"
 label = "修改账号密码"
 steps = ["inventory", "passwd", "hw", "cert-upload", "key-upload", "ca-upload", "certs", "render", "localize", "apply", "passwd-lb"]
 danger = true
-confirm = "会到运行中的 EMQX 集群里把选的那个账号的密码改掉。MQTT 连接账号：已经连着的设备不断开，但下次重连要用新密码——业务系统、设备里配的密码要跟着改。Dashboard：已经登录着的会被退出。状态页：只让入口平滑 reload。改成了才更新 Qimen 里保存的密码，然后把各节点配置文件里的也换掉（EMQX 不用重启，客户端连接不受影响）。确认继续？"
+confirm = "会到运行中的 EMQX 集群里把选的那个账号的密码改掉。\n· MQTT 连接账号：已经连着的设备不断开，但下次重连要用新密码——业务系统、设备里配的密码要跟着改\n· Dashboard：已经登录着的会被退出\n· 状态页：只让入口平滑 reload\n\n改成了才更新 Qimen 里保存的密码，然后把各节点配置文件里的也换掉（EMQX 不用重启，客户端连接不受影响）。确认继续？"
 hint = "默认改的是业务系统、设备连 MQTT 用的那个账号的密码（不重启，已经连着的不断开）。也可以改管理界面（Dashboard）和入口状态页的登录密码。新密码留空 = 自动生成"
 [command.saves]
 param = "NEW_PASSWORD"

@@ -13,7 +13,26 @@ export function Modal(props: {
   width?: number;
   children: ReactNode;
   footer?: ReactNode;
+  /**
+   * 要填不少东西的表单用：里面的东西动过之后，按 Esc 不直接关，先提示一句，再按一次才关
+   * （点「取消」、右上角的叉是明摆着要关，不拦）。没动过的照旧一按就关
+   */
+  confirmDiscard?: boolean;
+  /**
+   * 给了这句话：按 Esc 不直接关，先把这句话显示出来，再按一次才关。给「关掉就会停掉什么」的窗口用
+   * （发布 / 订阅：关掉 = 停止订阅、收到的消息也没了）。不用的时候传 null
+   */
+  escGuard?: string | null;
 }) {
+  // 里面的输入框、下拉框、勾选框有没有动过
+  const [touched, setTouched] = useState(false);
+  // 已经提示过一次「再按一次 Esc 才关」：提示的那句话
+  const [armed, setArmed] = useState<string | null>(null);
+  useEffect(() => {
+    if (!armed) return;
+    const t = setTimeout(() => setArmed(null), 4000);
+    return () => clearTimeout(t);
+  }, [armed]);
   return (
     <Dialog.Root open={props.open} onOpenChange={props.onOpenChange}>
       <Dialog.Portal>
@@ -24,6 +43,18 @@ export function Modal(props: {
           aria-describedby={undefined}
           // 点对话框外面不关：手滑点到旁边的灰色区域，填了半天的表单就没了。要关用右上角的叉、「取消」或者 Esc
           onInteractOutside={(e) => e.preventDefault()}
+          onEscapeKeyDown={(e) => {
+            // 输入法正在选字：这一下 Esc 是不要候选词，不是要关对话框
+            if (e.isComposing || e.keyCode === 229) {
+              e.preventDefault();
+              return;
+            }
+            const guard = props.escGuard || (props.confirmDiscard && touched ? "填的内容还没保存。再按一次 Esc 就放弃并关闭；接着填的话不用管这句话" : null);
+            if (guard && !armed) {
+              e.preventDefault();
+              setArmed(guard);
+            }
+          }}
         >
           <div className="flex items-center justify-between border-b border-line px-4 py-2.5">
             <Dialog.Title className="text-[13px] font-semibold">{props.title}</Dialog.Title>
@@ -31,7 +62,14 @@ export function Modal(props: {
               <X size={14} />
             </Dialog.Close>
           </div>
-          <div className="min-h-0 flex-1 overflow-y-auto px-4 py-3">{props.children}</div>
+          <div className="min-h-0 flex-1 overflow-y-auto px-4 py-3" onChange={props.confirmDiscard ? () => setTouched(true) : undefined}>
+            {props.children}
+          </div>
+          {armed && (
+            <div className="border-t border-line bg-amber-500/15 px-4 py-1.5 text-[12px] text-amber-700" role="status" data-close-armed>
+              {armed}
+            </div>
+          )}
           {props.footer && <div className="flex justify-end gap-2 border-t border-line px-4 py-2.5">{props.footer}</div>}
         </Dialog.Content>
       </Dialog.Portal>
@@ -42,10 +80,13 @@ export function Modal(props: {
 export function Button(props: {
   children: ReactNode;
   onClick?: () => void;
-  variant?: "primary" | "default" | "danger";
+  /** danger-outline：红字红边框——「这个要小心」，但不像实心红那样抢眼（一排按钮里有好几个时用它） */
+  variant?: "primary" | "default" | "danger" | "danger-outline";
   type?: "button" | "submit";
   disabled?: boolean;
   form?: string;
+  /** 悬停说明（全局的 TooltipLayer 显示） */
+  title?: string;
 }) {
   const v = props.variant ?? "default";
   const cls =
@@ -53,13 +94,16 @@ export function Button(props: {
       ? "bg-accent text-white hover:opacity-90"
       : v === "danger"
         ? "bg-danger text-white hover:opacity-90"
-        : "border border-line bg-panel hover:bg-hover";
+        : v === "danger-outline"
+          ? "border border-danger/50 bg-panel text-danger hover:bg-danger/10"
+          : "border border-line bg-panel hover:bg-hover";
   return (
     <button
       type={props.type ?? "button"}
       form={props.form}
       disabled={props.disabled}
       onClick={props.onClick}
+      title={props.title}
       className={`inline-flex h-7 shrink-0 items-center justify-center gap-1 rounded px-3 text-[12px] whitespace-nowrap disabled:opacity-50 ${cls}`}
     >
       {props.children}
@@ -68,22 +112,39 @@ export function Button(props: {
 }
 
 /** 表单行：左侧标签、右侧控件 */
-export function Field(props: { label: string; children: ReactNode; hint?: string }) {
-  return (
-    <label className="mb-2.5 grid grid-cols-[96px_1fr] items-start gap-2">
+export function Field(props: {
+  label: string;
+  children: ReactNode;
+  hint?: string;
+  /**
+   * 里面是一组控件（几个勾选框）：不用 label 元素包——包了的话，第一个勾选框的名字会被整段文字顶掉，
+   * 点左边的标题还会把它勾上 / 去掉。换成一个带名字的分组
+   */
+  group?: boolean;
+}) {
+  const body = (
+    <>
       <span className="pt-1.5 text-right text-[12px] text-muted">{props.label}</span>
       <span className="flex flex-col gap-1">
         {props.children}
-        {props.hint && <span className="text-[11px] text-muted">{props.hint}</span>}
+        {props.hint && <span className="selectable text-[11px] text-muted">{props.hint}</span>}
       </span>
-    </label>
+    </>
+  );
+  const cls = "mb-2.5 grid grid-cols-[96px_1fr] items-start gap-2";
+  return props.group ? (
+    <div className={cls} role="group" aria-label={props.label}>
+      {body}
+    </div>
+  ) : (
+    <label className={cls}>{body}</label>
   );
 }
 
 const inputCls =
   "h-7 w-full rounded border border-line bg-bg px-2 text-[12px] outline-none focus:border-accent disabled:opacity-60";
 
-export function TextInput(props: React.InputHTMLAttributes<HTMLInputElement>) {
+export function TextInput(props: React.ComponentProps<"input">) {
   return <input spellCheck={false} autoCorrect="off" autoCapitalize="off" {...props} className={inputCls} />;
 }
 
@@ -146,12 +207,19 @@ export function Select<T extends string>(props: {
   );
 }
 
-export function Checkbox(props: { checked: boolean; onChange: (v: boolean) => void; label: string }) {
+export function Checkbox(props: { checked: boolean; onChange: (v: boolean) => void; label: string; /** 补充说明：另起一行、小一号的灰字（原来都塞在括号里，和标题挤成一长串） */ hint?: string }) {
   // label 元素：点文字也能切换，且辅助技术 / 测试能按文字找到它
   return (
-    <label className="flex h-7 items-center gap-1.5 text-[12px]">
-      <input type="checkbox" checked={props.checked} onChange={(e) => props.onChange(e.target.checked)} />
-      {props.label}
+    <label className="flex min-h-7 items-start gap-1.5 py-1.5 text-[12px] leading-4">
+      <input type="checkbox" className="mt-px shrink-0" checked={props.checked} onChange={(e) => props.onChange(e.target.checked)} />
+      <span className="min-w-0">
+        {props.label}
+        {props.hint && (
+          <span className="mt-0.5 block text-[11px] leading-snug text-muted" data-checkbox-hint>
+            {props.hint}
+          </span>
+        )}
+      </span>
     </label>
   );
 }
@@ -176,7 +244,7 @@ export function FormError({ children, className }: { children: ReactNode; classN
     ref.current?.scrollIntoView({ block: "start", behavior: "auto" });
   }, [children]);
   return (
-    <div ref={ref} className={`rounded bg-red-500/10 px-2 py-1.5 whitespace-pre-wrap text-danger ${className ?? "mb-3"}`} role="alert">
+    <div ref={ref} className={`selectable rounded bg-red-500/10 px-2 py-1.5 whitespace-pre-wrap text-danger ${className ?? "mb-3"}`} role="alert">
       {children}
     </div>
   );
@@ -188,6 +256,8 @@ export function PromptDialog(props: {
   title: string;
   label: string;
   initial?: string;
+  /** 输入框下面的一句说明 */
+  hint?: string;
   onClose: () => void;
   onSubmit: (value: string) => Promise<void>;
 }) {
@@ -226,7 +296,7 @@ export function PromptDialog(props: {
     >
       <form id="prompt-form" onSubmit={submit}>
         {error && <FormError className="mb-3 text-[12px]">{error}</FormError>}
-        <Field label={props.label}>
+        <Field label={props.label} hint={props.hint}>
           <TextInput autoFocus value={value} onChange={(e) => setValue(e.target.value)} />
         </Field>
       </form>
@@ -239,6 +309,8 @@ export function ConfirmDialog(props: {
   title: string;
   message: ReactNode;
   confirmText?: string;
+  /** 默认 380；说明长的时候给宽一点 */
+  width?: number;
   onClose: () => void;
   onConfirm: () => Promise<void>;
 }) {
@@ -249,7 +321,7 @@ export function ConfirmDialog(props: {
       open={props.open}
       onOpenChange={(o) => !o && props.onClose()}
       title={props.title}
-      width={380}
+      width={props.width ?? 380}
       footer={
         <>
           <Button onClick={props.onClose}>取消</Button>

@@ -30,6 +30,21 @@ function ProdBanner() {
 }
 
 /** 「新建数据库 / 新建模式」 */
+/**
+ * 这几个对话框底栏左边的按钮。没在执行时是「取消」；执行中换成「停止」——请服务器中断正在执行的这条语句。
+ * 原来执行中「取消」照样能点，可它只是把对话框关掉：表上有别人没结束的事务时，TRUNCATE / DROP 还在服务器上排队，
+ * 前面的事务一结束表就被清空了，而界面上早就看不出还有这回事
+ */
+function LeftButton({ connId, busy, onClose }: { connId: string; busy: boolean; onClose: () => void }) {
+  return busy ? (
+    <Button onClick={() => void dbApi.cancel(connId).catch(() => {})} title="请数据库中断正在执行的这条语句">
+      停止
+    </Button>
+  ) : (
+    <Button onClick={onClose}>取消</Button>
+  );
+}
+
 export function CreateDatabaseDialog({ connId, onClose, onDone }: { connId: string; onClose: () => void; onDone: (name: string, kind: DbNamespaceKind) => void }) {
   const [opts, setOpts] = useState<DbDatabaseOptions | null>(null);
   const [kind, setKind] = useState<DbNamespaceKind | null>(null);
@@ -83,7 +98,8 @@ export function CreateDatabaseDialog({ connId, onClose, onDone }: { connId: stri
   const elsewhere = kind === "database" && opts?.kinds[0] === "schema";
 
   const submit = async () => {
-    if (!kind) return;
+    // 和按钮灰不灰是同一个条件：回车提交表单时也要过一遍
+    if (busy || !kind || !name.trim()) return;
     setBusy(true);
     setError(null);
     try {
@@ -103,9 +119,9 @@ export function CreateDatabaseDialog({ connId, onClose, onDone }: { connId: stri
       width={460}
       footer={
         <>
-          <Button onClick={onClose}>取消</Button>
+          <LeftButton connId={connId} busy={busy} onClose={onClose} />
           <Button variant="primary" type="submit" form="db-create-form" disabled={busy || !kind || !name.trim()}>
-            创建
+            {busy ? "正在创建…" : "创建"}
           </Button>
         </>
       }
@@ -196,6 +212,7 @@ export function DropDatabaseDialog({ connId, name, label, protectedConn, onClose
   }, [connId, name]);
 
   const submit = async () => {
+    if (busy || !sql || typed !== name) return;
     setBusy(true);
     setError(null);
     try {
@@ -215,9 +232,9 @@ export function DropDatabaseDialog({ connId, name, label, protectedConn, onClose
       width={440}
       footer={
         <>
-          <Button onClick={onClose}>取消</Button>
+          <LeftButton connId={connId} busy={busy} onClose={onClose} />
           <Button variant="danger" type="submit" form="db-drop-form" disabled={busy || !sql || typed !== name}>
-            删除{label}
+            {busy ? "正在删除…" : `删除${label}`}
           </Button>
         </>
       }
@@ -302,6 +319,7 @@ export function TableOpDialog({
   const shown = preview?.key === key && ready ? preview : null;
 
   const submit = async () => {
+    if (busy || !ready || !shown || "error" in shown) return;
     setBusy(true);
     setError(null);
     try {
@@ -323,9 +341,9 @@ export function TableOpDialog({
       width={440}
       footer={
         <>
-          <Button onClick={onClose}>取消</Button>
+          <LeftButton connId={connId} busy={busy} onClose={onClose} />
           <Button variant={op === "rename" ? "primary" : "danger"} type="submit" form="db-table-op-form" disabled={busy || !ready || !shown || "error" in shown}>
-            {op === "drop" ? `删除${what}` : op === "truncate" ? "清空" : "重命名"}
+            {busy ? "正在执行…" : op === "drop" ? `删除${what}` : op === "truncate" ? "清空" : "重命名"}
           </Button>
         </>
       }

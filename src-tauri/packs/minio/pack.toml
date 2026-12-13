@@ -490,6 +490,10 @@ label = "更新配置"
 steps = ["inventory", "render", "localize", "apply"]
 hint = "改了参数后用：重新生成并分发配置。要再点「滚动重启」才生效。节点和每台的硬盘数装好之后不能改"
 
+[command.followUp]
+command = "restart"
+text = "配置已经分发到各节点，还没有生效：点下面的「滚动重启」才会用上新配置。这次其实没有改动（只是重发了一遍）的话点「不用提醒了」。"
+
 [[command]]
 id = "status"
 label = "状态"
@@ -501,7 +505,7 @@ id = "passwd"
 label = "修改账号密码"
 steps = ["passwd", "passwd-root", "wait-cluster", "passwd-verify"]
 danger = true
-confirm = "业务账号：到 MinIO 里把它的密码（S3 的 Secret Key）改掉并用新密码连一次验证，不重启；账号不存在就新建。正在用旧密码的应用会连不上，要跟着改。管理员：各台 MinIO 要一起换密码并重建容器（节点之间也靠它互相认证，不能一台一台来），期间服务会中断十几秒到一两分钟。改成了才更新 Qimen 里保存的密码。确认继续？"
+confirm = "会把选的那个账号的密码改掉。\n· 业务账号：到 MinIO 里把它的密码（S3 的 Secret Key）改掉并用新密码连一次验证，不重启；账号不存在就新建。正在用旧密码的应用会连不上，要跟着改\n· 管理员：各台 MinIO 要一起换密码并重建容器（节点之间也靠它互相认证，不能一台一台来），期间服务会中断十几秒到一两分钟\n\n改成了才更新 Qimen 里保存的密码。确认继续？"
 hint = "业务账号（不重启）/ 管理员（各台一起重建，会短暂中断）。新密码留空 = 自动生成。在「编辑部署」里改了业务账号的名字之后点这条：按新名字建出来，原来那个名字的账号不会删"
 [command.saves]
 param = "NEW_PASSWORD"

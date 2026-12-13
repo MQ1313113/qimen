@@ -70,6 +70,9 @@ pub struct Rules {
     psql: bool,
     /// 独占一行的 `GO` 结束一批（SQL Server），分号不拆
     go_batches: bool,
+    /// 和 `go_batches` 一起用：分号也拆（查询页里的 SQL Server——一条语句一个结果）。
+    /// `CREATE / ALTER PROCEDURE | FUNCTION | TRIGGER` 例外：按 T-SQL 的规矩，它的正文一直到这一批结束
+    go_and_semi: bool,
     /// `CREATE TRIGGER` 要到 `; END ;` 才结束（SQLite）
     sqlite_trigger: bool,
 }
@@ -84,6 +87,25 @@ impl Rules {
             Flavor::Mssql => Rules { bracket: true, nested_comment: true, go_batches: true, ..Default::default() },
         }
     }
+
+    /// 查询页里拆语句用的规矩：和文件的一样，只是 SQL Server 的分号也拆
+    /// （文件里一批是一批；查询页里历来是一条语句一个结果，`GO` 另外也认）
+    pub fn for_query(f: Flavor) -> Self {
+        Rules { go_and_semi: f == Flavor::Mssql, ..Rules::of(f) }
+    }
+}
+
+/// 把一段 SQL 按这个库的规矩拆成一条条语句（语句原样，只丢掉语句之间的注释和空白；psql 的 `\命令` 不算语句）
+pub fn split_all(sql: &str, rules: Rules) -> Vec<String> {
+    let mut sp = Splitter::new(sql.as_bytes(), UTF_8, rules);
+    let mut out = Vec::new();
+    // 从内存里读不会出错；真出错了就到此为止
+    while let Ok(Some(item)) = sp.next_item() {
+        if let Item::Statement { text, .. } = item {
+            out.push(text);
+        }
+    }
+    out
 }
 
 // ---------------- 读文件 ----------------
@@ -120,10 +142,44 @@ pub fn detect_encoding(path: &Path) -> AppResult<(&'static Encoding, u64)> {
                 let keep = carry.split_off(e.valid_up_to());
                 carry = keep;
             }
-            Err(_) => return Ok((GB18030, size)),
+            Err(_) => return gbk_or_refuse(path, size),
         }
     }
-    Ok((if carry.is_empty() { UTF_8 } else { GB18030 }, size))
+    if carry.is_empty() { Ok((UTF_8, size)) } else { gbk_or_refuse(path, size) }
+}
+
+/// 不是 UTF-8 的文件：是规规矩矩的 GBK 才按 GBK 读，不然不执行。
+///
+/// 原来只要有一个字节不是合法的 UTF-8，整个文件就按 GBK 读、读不出来的字节换成 �。
+/// UTF-8 的文件里夹着没转成十六进制的二进制数据时（mysqldump 不带 `--hex-blob` 导出的 BLOB / BINARY 列就是这样）
+/// 就中招了：文件里的「中文」被读成「涓枃」发给服务器，语句大多还是合法的，所以一路成功——数据存成了乱码
+fn gbk_or_refuse(path: &Path, size: u64) -> AppResult<(&'static Encoding, u64)> {
+    let mut f = File::open(path).map_err(|e| AppError::Invalid(format!("打不开 {}：{e}", path.display())))?;
+    let mut decoder = GB18030.new_decoder_without_bom_handling();
+    let mut buf = vec![0u8; CHUNK];
+    let mut out = String::with_capacity(CHUNK * 4);
+    loop {
+        let n = f.read(&mut buf)?;
+        let last = n == 0;
+        let mut rest = &buf[..n];
+        loop {
+            out.clear();
+            let (result, read, had_errors) = decoder.decode_to_string(rest, &mut out, last);
+            if had_errors {
+                return Err(AppError::Invalid(
+                    "这个文件读不出来：它不是 UTF-8，按 GBK 读也有读不出来的字节——多半是里面有没转成十六进制的二进制数据（mysqldump 不带 --hex-blob 导出的 BLOB / BINARY 列就是这样）。硬着头皮按 GBK 执行，文件里的中文会被悄悄存成乱码，所以没有执行。mysqldump 导出的文件请加上 --hex-blob 重新导出"
+                        .into(),
+                ));
+            }
+            rest = &rest[read..];
+            if result == encoding_rs::CoderResult::InputEmpty {
+                break;
+            }
+        }
+        if last {
+            return Ok((GB18030, size));
+        }
+    }
 }
 
 fn encoding_label(e: &'static Encoding) -> String {
@@ -190,6 +246,18 @@ pub enum Item {
     Meta { text: String, line: u64 },
 }
 
+/// 一条语句的另外几种写法：查询页把关（只读 / 生产确认）用。[`Splitter::tracking`] 打开之后才有
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Extra {
+    /// 去掉了注释的：字符串、美元引号里的内容原样；`/*+ 提示 */` 和 MySQL 会被执行的 `/*! … */` 留着
+    pub clean: String,
+    /// 只剩代码骨架的：注释去掉、带引号的东西都掏空（`'…'` → `''`）。
+    /// 判断「这是什么语句」「有没有 WHERE」看它——不会被字符串、注释里的字骗到
+    pub bare: String,
+    /// MySQL 会被执行的注释（`/*!50003 … */`）里面的内容：也是要执行的 SQL，把关时要一起看
+    pub exec: Vec<String>,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tok {
     Semi,
@@ -203,6 +271,9 @@ pub struct Splitter<R: Read> {
     delimiter: Vec<char>,
     line: u64,
     in_copy: bool,
+    /// 要不要顺带算出 [`Extra`]（文件里的语句可能有几十 MB，用不着的时候不算）
+    track: bool,
+    extra: Extra,
 }
 
 fn is_word_start(c: char) -> bool {
@@ -211,7 +282,18 @@ fn is_word_start(c: char) -> bool {
 
 impl<R: Read> Splitter<R> {
     pub fn new(reader: R, encoding: &'static Encoding, rules: Rules) -> Self {
-        Self { src: Source::new(reader, encoding), rules, delimiter: vec![';'], line: 1, in_copy: false }
+        Self { src: Source::new(reader, encoding), rules, delimiter: vec![';'], line: 1, in_copy: false, track: false, extra: Extra::default() }
+    }
+
+    /// 每读出一条语句，顺带算出它的另外几种写法（见 [`Extra`]）
+    pub fn tracking(mut self) -> Self {
+        self.track = true;
+        self
+    }
+
+    /// 刚读出来的那条语句的另外几种写法（要先 [`Self::tracking`]）
+    pub fn extra(&self) -> &Extra {
+        &self.extra
     }
 
     /// 已经从文件读走的字节数
@@ -437,6 +519,10 @@ impl<R: Read> Splitter<R> {
         let mut words: Vec<String> = Vec::new();
         let mut trigger = false;
         let mut routine = false;
+        // SQL Server：CREATE / ALTER PROCEDURE | FUNCTION | TRIGGER 的正文一直到这一批结束，里面的分号不拆
+        let mut tsql_routine = false;
+        let track = self.track;
+        let mut x = Extra::default();
         let mut hist = [Tok::Other, Tok::Other];
         let mut paren = 0usize;
         let mut begin = 0usize;
@@ -445,13 +531,13 @@ impl<R: Read> Splitter<R> {
         let semicolon = self.delimiter == [';'];
         loop {
             let Some(c) = self.src.peek(0)? else { break };
-            if !r.go_batches && self.at_delimiter()? {
+            if (!r.go_batches || r.go_and_semi) && self.at_delimiter()? {
                 let closes = if !semicolon {
                     true
                 } else if trigger {
                     hist == [Tok::Semi, Tok::End]
                 } else {
-                    paren == 0 && begin == 0
+                    paren == 0 && begin == 0 && !tsql_routine
                 };
                 if closes {
                     for _ in 0..self.delimiter.len() {
@@ -461,6 +547,10 @@ impl<R: Read> Splitter<R> {
                 }
                 self.take()?;
                 out.push(';');
+                if track {
+                    x.clean.push(';');
+                    x.bare.push(';');
+                }
                 hist = [hist[1], Tok::Semi];
                 line_blank = false;
                 continue;
@@ -472,16 +562,42 @@ impl<R: Read> Splitter<R> {
                         let mut it = out.chars().rev();
                         matches!(it.next(), Some('e' | 'E')) && !it.next().is_some_and(|p| p.is_alphanumeric() || p == '_')
                     };
+                    let from = out.len();
                     self.copy_quoted(&mut out, '\'', r.backslash || e)?;
+                    if track {
+                        x.clean.push_str(&out[from..]);
+                        x.bare.push_str("''");
+                    }
                 }
-                '"' => self.copy_quoted(&mut out, '"', r.dq_backslash)?,
-                '`' if r.backtick => self.copy_quoted(&mut out, '`', false)?,
-                '[' if r.bracket => self.copy_quoted(&mut out, ']', false)?,
+                '"' | '`' | '[' if c == '"' || (c == '`' && r.backtick) || (c == '[' && r.bracket) => {
+                    let (close, backslash, empty) = match c {
+                        '"' => ('"', r.dq_backslash, "\"\""),
+                        '`' => ('`', false, "``"),
+                        _ => (']', false, "[]"),
+                    };
+                    let from = out.len();
+                    self.copy_quoted(&mut out, close, backslash)?;
+                    if track {
+                        x.clean.push_str(&out[from..]);
+                        x.bare.push_str(empty);
+                    }
+                }
                 '$' if r.dollar_quote && !out.chars().next_back().is_some_and(|p| p.is_alphanumeric() || p == '_') => match self.dollar_tag()? {
-                    Some(tag) => self.copy_dollar(&mut out, &tag)?,
+                    Some(tag) => {
+                        let from = out.len();
+                        self.copy_dollar(&mut out, &tag)?;
+                        if track {
+                            x.clean.push_str(&out[from..]);
+                            x.bare.push_str("''");
+                        }
+                    }
                     None => {
                         self.take()?;
                         out.push('$');
+                        if track {
+                            x.clean.push('$');
+                            x.bare.push('$');
+                        }
                     }
                 },
                 '-' | '#' if self.line_comment_here()? => {
@@ -496,19 +612,43 @@ impl<R: Read> Splitter<R> {
                     continue;
                 }
                 '/' if self.src.peek(1)? == Some('*') => {
+                    let from = out.len();
                     self.block_comment(Some(&mut out))?;
+                    if track {
+                        let comment = &out[from..];
+                        if r.exec_comment && (comment.starts_with("/*!") || comment.starts_with("/*M!")) {
+                            // 会被执行的注释：发给服务器时留着；里面的内容单独记下（去掉开头的记号和版本号、结尾的 */）
+                            x.clean.push_str(comment);
+                            let inner = comment.trim_start_matches("/*M!").trim_start_matches("/*!").trim_start_matches(|d: char| d.is_ascii_digit());
+                            x.exec.push(inner.strip_suffix("*/").unwrap_or(inner).to_string());
+                        } else if comment.starts_with("/*+") {
+                            // 给优化器的提示：留着
+                            x.clean.push_str(comment);
+                        } else {
+                            x.clean.push(' ');
+                        }
+                        x.bare.push(' ');
+                    }
                     line_blank = false;
                     continue;
                 }
                 '\n' => {
                     self.take()?;
                     out.push('\n');
+                    if track {
+                        x.clean.push('\n');
+                        x.bare.push('\n');
+                    }
                     line_blank = true;
                     continue;
                 }
                 c if c.is_whitespace() => {
                     self.take()?;
                     out.push(c);
+                    if track {
+                        x.clean.push(c);
+                        x.bare.push(c);
+                    }
                     continue;
                 }
                 c if is_word_start(c) || ((c == '@' || c == '#') && r.go_batches) => {
@@ -522,12 +662,20 @@ impl<R: Read> Splitter<R> {
                         self.take()?;
                     }
                     out.push_str(&w);
+                    if track {
+                        x.clean.push_str(&w);
+                        x.bare.push_str(&w);
+                    }
                     let up = w.to_ascii_uppercase();
                     if words.len() < 4 {
                         words.push(up.clone());
                         let w: Vec<&str> = words.iter().map(String::as_str).collect();
                         if r.sqlite_trigger {
                             trigger = trigger || matches!(w.as_slice(), ["CREATE", "TRIGGER"] | ["CREATE", "TEMP" | "TEMPORARY", "TRIGGER"]);
+                        }
+                        if r.go_and_semi {
+                            tsql_routine = tsql_routine
+                                || matches!(w.as_slice(), ["CREATE" | "ALTER", "PROC" | "PROCEDURE" | "FUNCTION" | "TRIGGER"] | ["CREATE", "OR", "ALTER", "PROC" | "PROCEDURE" | "FUNCTION" | "TRIGGER"]);
                         }
                         if r.psql {
                             routine = routine || matches!(w.as_slice(), ["CREATE", "FUNCTION" | "PROCEDURE"] | ["CREATE", "OR", "REPLACE", "FUNCTION" | "PROCEDURE"]);
@@ -545,27 +693,25 @@ impl<R: Read> Splitter<R> {
                     line_blank = false;
                     continue;
                 }
-                '(' => {
-                    if r.psql {
+                _ => {
+                    if r.psql && c == '(' {
                         paren += 1;
-                    }
-                    self.take()?;
-                    out.push(c);
-                }
-                ')' => {
-                    if r.psql {
+                    } else if r.psql && c == ')' {
                         paren = paren.saturating_sub(1);
                     }
                     self.take()?;
                     out.push(c);
-                }
-                _ => {
-                    self.take()?;
-                    out.push(c);
+                    if track {
+                        x.clean.push(c);
+                        x.bare.push(c);
+                    }
                 }
             }
             hist = [hist[1], Tok::Other];
             line_blank = false;
+        }
+        if track {
+            self.extra = x;
         }
         Ok(out)
     }
@@ -662,6 +808,13 @@ pub struct RunFileSummary {
 }
 
 static COPY_STDIN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?is)^COPY\s.*\sFROM\s+STDIN\b").expect("regex"));
+/// 改客户端编码的语句（`SET NAMES gbk`、`SET character_set_client = …`、PostgreSQL 的 `SET client_encoding`）。
+/// 文件不是 UTF-8 的时候，内容是先转成 UTF-8 再发给服务器的；再照文件里说的让服务器按 GBK 去读，中文就又成了乱码——跳过并提醒
+static SET_CHARSET: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?is)^(/\*!\d+\s+)?SET\s+(NAMES\b|CHARACTER\s+SET\b|CHARSET\b|(@@)?(SESSION\.)?CHARACTER_SET_(CLIENT|CONNECTION|RESULTS)\s*=|CLIENT_ENCODING\b)").expect("regex")
+});
+/// 开头是 COPY 的语句（再细看是不是 `COPY … TO STDOUT`：那种是把数据输出给客户端的，这里接不住）
+static COPY_HEAD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^COPY\s").expect("regex"));
 /// mysqldump 在开了 GTID 的服务器上会写这一句（给搭主从用的）。普通导入用不着，而且多半执行不了
 /// （要求目标库从来没有执行过事务、还要管理员权限）——执行不了的话整个导入一开头就停了
 static GTID_PURGED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?is)^SET\s+@@GLOBAL\.GTID_PURGED\s*=").expect("regex"));
@@ -842,6 +995,20 @@ impl DbManager {
                 }
                 continue;
             }
+            if encoding != UTF_8 && SET_CHARSET.is_match(&text) {
+                let note = format!("跳过了文件里改客户端编码的语句（SET NAMES 这类）：文件是按 {} 读出来、转成 UTF-8 发给服务器的，不能再让服务器按别的编码去读", encoding_label(encoding));
+                if !sum.notes.contains(&note) {
+                    sum.notes.push(note);
+                }
+                continue;
+            }
+            if flavor == Flavor::Pg && COPY_HEAD.is_match(&text) && super::guard::is_copy_to_stdout(&text) {
+                let note = "跳过了文件里的 COPY … TO STDOUT（它是把数据输出到屏幕上的，这里接不住）".to_string();
+                if !sum.notes.contains(&note) {
+                    sum.notes.push(note);
+                }
+                continue;
+            }
             let result = if flavor == Flavor::Pg && COPY_STDIN.is_match(&text) {
                 if let Err(e) = sp.begin_copy() {
                     fatal = Some(e);
@@ -920,6 +1087,52 @@ impl DbManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn query_rules_also_give_the_comment_free_and_bare_forms() {
+        let parse = |flavor: Flavor, sql: &str| {
+            let mut sp = Splitter::new(sql.as_bytes(), UTF_8, Rules::for_query(flavor)).tracking();
+            let mut out = Vec::new();
+            while let Some(Item::Statement { text, .. }) = sp.next_item().unwrap() {
+                out.push((text, sp.extra().clone()));
+            }
+            out
+        };
+        // PostgreSQL：反斜杠不是转义，'C:\' 到第二个引号就结束了——后面的 DROP 是另一条语句
+        let v = parse(Flavor::Pg, "SELECT 'C:\\' AS p; DROP TABLE t -- 删掉\n; SELECT doc #>> '{a,b}' /* 取值 */ FROM \"T;1\" WHERE x = $q$it's; -- 不是注释$q$");
+        let texts: Vec<&str> = v.iter().map(|(t, _)| t.as_str()).collect();
+        assert_eq!(texts, ["SELECT 'C:\\' AS p", "DROP TABLE t -- 删掉", "SELECT doc #>> '{a,b}' /* 取值 */ FROM \"T;1\" WHERE x = $q$it's; -- 不是注释$q$"]);
+        assert_eq!(v[0].1.clean, "SELECT 'C:\\' AS p");
+        assert_eq!(v[0].1.bare, "SELECT '' AS p");
+        assert_eq!(v[1].1.clean.trim(), "DROP TABLE t");
+        assert_eq!(v[2].1.clean, "SELECT doc #>> '{a,b}'   FROM \"T;1\" WHERE x = $q$it's; -- 不是注释$q$");
+        assert_eq!(v[2].1.bare, "SELECT doc #>> ''   FROM \"\" WHERE x = ''");
+        // MySQL：会被执行的注释留着，里面的内容单独给出来；提示留着；别的注释去掉；# 是注释
+        let v = parse(Flavor::Mysql, "/*!50003 DROP TABLE `a;b` */; SELECT /*+ MAX_EXECUTION_TIME(9) */ 'x\\'; where' /* c */ # 尾巴\n FROM t /*M!100100 WHERE 1 */");
+        assert_eq!(v.len(), 2, "{v:?}");
+        assert_eq!((v[0].1.clean.as_str(), v[0].1.bare.trim()), ("/*!50003 DROP TABLE `a;b` */", ""));
+        assert_eq!(v[0].1.exec, [" DROP TABLE `a;b` "]);
+        assert_eq!(v[1].1.clean, "SELECT /*+ MAX_EXECUTION_TIME(9) */ 'x\\'; where'   \n FROM t /*M!100100 WHERE 1 */");
+        assert_eq!(v[1].1.bare, "SELECT   ''   \n FROM t  ");
+        assert_eq!(v[1].1.exec, [" WHERE 1 "]);
+        // SQL Server：查询页里分号也拆；# 是临时表不是注释；[ ] 里的分号、引号不算；GO 另外也认
+        let v = parse(Flavor::Mssql, "SELECT * FROM #tmp; SELECT 'a\\'; UPDATE [we;ird'] SET a = 1\nGO\nSELECT 2");
+        let texts: Vec<&str> = v.iter().map(|(t, _)| t.as_str()).collect();
+        assert_eq!(texts, ["SELECT * FROM #tmp", "SELECT 'a\\'", "UPDATE [we;ird'] SET a = 1", "SELECT 2"]);
+        assert_eq!(v[2].1.bare, "UPDATE [] SET a = 1\n");
+        // 存储过程的正文一直到这一批结束（GO），里面的分号不拆
+        let v = parse(Flavor::Mssql, "CREATE OR ALTER PROCEDURE p AS BEGIN SELECT 1; SELECT 2; END\nGO\nSELECT 3; SELECT 4");
+        let texts: Vec<&str> = v.iter().map(|(t, _)| t.as_str()).collect();
+        assert_eq!(texts, ["CREATE OR ALTER PROCEDURE p AS BEGIN SELECT 1; SELECT 2; END", "SELECT 3", "SELECT 4"]);
+        // 文件里的规矩没变：SQL Server 一批是一批
+        assert_eq!(split(Flavor::Mssql, "SELECT 1; SELECT 2\nGO\nSELECT 3"), ["SELECT 1; SELECT 2", "SELECT 3"]);
+        // 不开 tracking 的时候什么都不算
+        let mut sp = Splitter::new("SELECT 'a' -- x".as_bytes(), UTF_8, Rules::for_query(Flavor::Pg));
+        assert!(sp.next_item().unwrap().is_some());
+        assert_eq!(sp.extra(), &Extra::default());
+        // split_all：只要语句
+        assert_eq!(split_all("\\d t\nSELECT 1; -- x\nSELECT 2", Rules::of(Flavor::Pg)), ["SELECT 1", "SELECT 2"]);
+    }
 
     fn split(flavor: Flavor, sql: &str) -> Vec<String> {
         let mut sp = Splitter::new(sql.as_bytes(), UTF_8, Rules::of(flavor));
@@ -1006,6 +1219,13 @@ mod tests {
         assert_eq!(sp.next_item().unwrap(), Some(Item::Statement { text: "SELECT 2".into(), line: 9 }));
         assert_eq!(sp.next_item().unwrap(), None);
         assert!(!COPY_STDIN.is_match("COPY t TO stdout"));
+        use super::super::guard::is_copy_to_stdout;
+        for yes in ["COPY t TO stdout", "copy (select 1)\n to STDOUT with (format csv, delimiter ';')", "COPY t (a, b) TO STDOUT"] {
+            assert!(COPY_HEAD.is_match(yes) && is_copy_to_stdout(yes), "{yes}");
+        }
+        for no in ["COPY t TO '/tmp/a.csv'", "COPY (SELECT ' TO STDOUT') TO '/tmp/a.csv'", "COPY t FROM stdin", "SELECT 'COPY t TO STDOUT'"] {
+            assert!(!is_copy_to_stdout(no), "{no}");
+        }
         assert!(!COPY_STDIN.is_match("INSERT INTO t VALUES ('COPY x FROM stdin')"));
     }
 
@@ -1086,6 +1306,29 @@ mod tests {
         assert_eq!(detect_encoding(&write("e.sql", &long)).unwrap().0, UTF_8);
         // 半个字符结尾：不是合法的 UTF-8
         assert_eq!(detect_encoding(&write("f.sql", b"abc\xE4\xB8")).unwrap().0, GB18030);
+        // UTF-8 的文件里夹着二进制数据（mysqldump 不带 --hex-blob）：既不是 UTF-8 也不是规规矩矩的 GBK——不执行。
+        // 原来整个文件按 GBK 读，里面的中文被悄悄存成乱码
+        let mut dump = "INSERT INTO t VALUES ('中文', _binary '".as_bytes().to_vec();
+        dump.extend_from_slice(&[0x89, b'P', b'N', b'G', 0xFF, 0x00, 0x80, 0xFE, b'\'']);
+        dump.extend_from_slice(");\nINSERT INTO t VALUES ('文', NULL);".as_bytes());
+        let e = detect_encoding(&write("g.sql", &dump)).unwrap_err();
+        assert!(e.to_string().contains("--hex-blob") && e.to_string().contains("没有执行"), "{e}");
+        // 只是中文的 UTF-8 文件里坏了一个字节：同样不执行（按 GBK 读会成乱码）
+        let mut broken = "INSERT INTO t VALUES ('中文一二三', '四五六七');\n".repeat(50).into_bytes();
+        broken[30] = 0xFF;
+        assert!(detect_encoding(&write("h.sql", &broken)).is_err());
+        // 大的 GBK 文件（跨好几次读取）照常认得
+        let text = "INSERT INTO t VALUES ('中文数据');\n".repeat(20_000);
+        let (big, _, _) = GB18030.encode(&text);
+        assert!(big.len() > CHUNK * 2);
+        assert_eq!(detect_encoding(&write("i.sql", &big)).unwrap().0, GB18030);
+        // 改客户端编码的语句认得出来；保存 / 恢复变量的、别的 SET 不算
+        for yes in ["SET NAMES gbk", "set names 'utf8mb4' collate utf8mb4_general_ci", "/*!40101 SET NAMES gbk */", "/*!50503 SET character_set_client = utf8mb4 */", "SET CHARACTER SET gbk", "SET @@session.character_set_results = NULL", "SET client_encoding = 'GBK'", "SET CLIENT_ENCODING TO 'UTF8'"] {
+            assert!(SET_CHARSET.is_match(yes), "{yes}");
+        }
+        for no in ["/*!40101 SET @OLD_CHARACTER_SET_CLIENT=@@CHARACTER_SET_CLIENT */", "SET sql_mode = ''", "SET NAMESPACE x", "SELECT 'SET NAMES gbk'", "SET foreign_key_checks = 0"] {
+            assert!(!SET_CHARSET.is_match(no), "{no}");
+        }
         // GBK 文件读出来的是对的字
         let mut sp = Splitter::new(File::open(dir.path().join("c.sql")).unwrap(), GB18030, Rules::of(Flavor::Mysql));
         assert_eq!(sp.next_item().unwrap(), Some(Item::Statement { text: "SELECT '中文'".into(), line: 1 }));

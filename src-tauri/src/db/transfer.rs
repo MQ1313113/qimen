@@ -199,7 +199,7 @@ impl Writer {
                 Sink::Csv(w)
             }
             Format::Sql => {
-                writeln!(w, "-- 由 Qimen 导出：{sheet}")?;
+                writeln!(w, "-- 由 Qimen 导出：{}", super::dump::one_line(sheet))?;
                 if let Some(d) = ddl {
                     writeln!(w, "\n{};\n", d.trim().trim_end_matches(';'))?;
                 }
@@ -749,6 +749,7 @@ impl DbManager {
         if s.read_only {
             return Err(AppError::Invalid("该连接是只读模式，不能导入数据（可在连接设置里关闭只读）".into()));
         }
+        s.refuse_inside_user_tx("导入").await?;
         let parsed = {
             let (p, o) = (path.clone(), opts.csv.clone());
             tokio::task::spawn_blocking(move || load_csv(&p, &o)).await.map_err(|e| AppError::Internal(format!("读取文件失败：{e}")))??

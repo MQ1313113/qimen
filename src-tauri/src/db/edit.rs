@@ -325,6 +325,8 @@ impl DbManager {
     /// 执行整批修改。生产连接需 `confirmed`（前端在预览框里确认后带上）。
     pub async fn edit_apply(&self, conn_id: String, schema: String, table: String, edits: Vec<RowEdit>, confirmed: bool) -> AppResult<EditOutcome> {
         let s = self.get(&conn_id)?;
+        // 放在最前面：事务已经因为出错作废的时候，下面读表结构的查询自己就会报错，轮不到说这句话
+        s.refuse_inside_user_tx("提交表格里的修改").await?;
         let p = plan(&s, &schema, &table, &edits).await?;
         if s.protected && !confirmed {
             return Err(AppError::NeedsConfirm(format!("生产环境：将对 {schema}.{table} 执行 {} 条修改语句", p.statements.len())));

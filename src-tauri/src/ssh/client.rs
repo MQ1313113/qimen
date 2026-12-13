@@ -1,6 +1,7 @@
 //! 建立 SSH 连接：算法协商、主机指纹、四种认证、多级跳板。
 
 use std::borrow::Cow;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -17,6 +18,13 @@ use crate::error::{AppError, AppResult, io_to_app};
 use crate::model::SecretField;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// TCP 接上之后，对方多久不按 SSH 协议往下走就算连不上（等用户确认指纹的时间不算，见 [`handshake`]）。
+/// 测试里短一些，不然「对方不说话」的用例要干等
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 5 } else { 20 });
+/// 握手走到哪一步了（[`Client`] 报、[`handshake`] 看）：还没见到对方的主机密钥 / 正在等用户确认指纹 / 指纹这一关过完了
+const STAGE_WAITING: u8 = 0;
+const STAGE_USER: u8 = 1;
+const STAGE_KEY_DONE: u8 = 2;
 /// 认证阶段（含等待用户输入）的总时限由 prompt 自己控制；这里只限制单次网络往返
 const AUTH_STEP_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_PASSWORD_TRIES: usize = 3;
@@ -124,6 +132,8 @@ pub struct Client {
     asker: Arc<dyn Asker>,
     rejected: Arc<Mutex<Option<AppError>>>,
     banner: Arc<Mutex<Option<String>>>,
+    /// 握手走到哪一步了（`STAGE_*`）
+    stage: Arc<AtomicU8>,
 }
 
 impl client::Handler for Client {
@@ -155,6 +165,16 @@ impl client::Handler for Client {
     }
 
     async fn check_server_key(&mut self, server_key: &PublicKeyOrCertificate) -> Result<bool, Self::Error> {
+        // 对方出示了主机密钥：它确实在按 SSH 协议说话。下面可能要等用户确认指纹——这段时间不算在握手的时限里
+        self.stage.store(STAGE_USER, Ordering::Relaxed);
+        let ok = self.judge_server_key(server_key).await;
+        self.stage.store(STAGE_KEY_DONE, Ordering::Relaxed);
+        ok
+    }
+}
+
+impl Client {
+    async fn judge_server_key(&mut self, server_key: &PublicKeyOrCertificate) -> Result<bool, russh::Error> {
         let PublicKeyOrCertificate::PublicKey { key, .. } = server_key else {
             self.reject(AppError::Ssh("服务器出示了主机证书，Qimen 暂不支持主机证书校验".into()));
             return Ok(false);
@@ -194,9 +214,7 @@ impl client::Handler for Client {
             }
         }
     }
-}
 
-impl Client {
     fn reject(&self, e: AppError) {
         if let Ok(mut r) = self.rejected.lock() {
             *r = Some(e);
@@ -230,6 +248,65 @@ impl Link {
             let _ = h.disconnect(russh::Disconnect::ByApplication, "", "zh-CN").await;
         }
     }
+
+    /// 在目标服务器上**另开一个通道**执行一条命令（不经过用户的 shell），读回它的标准输出。
+    ///
+    /// 不管结果如何，通道都会关掉。原来几处各写各的，到时限就直接返回、通道一直开着
+    /// （russh 的通道丢掉的时候不会自己关）：服务器上那条卡住的命令、它占着的会话名额
+    /// （sshd 默认一条连接 10 个）都留着，重试十来次之后这条连接上再也开不了新通道——文件面板也跟着打不开
+    pub async fn capture(&self, command: &str, limit: Duration, max_bytes: usize) -> AppResult<Captured> {
+        let mut ch = self.target().channel_open_session().await?;
+        let mut got = Captured::default();
+        let deadline = tokio::time::Instant::now() + limit;
+        match tokio::time::timeout_at(deadline, ch.exec(true, command)).await {
+            Err(_) => got.timed_out = true,
+            Ok(Err(e)) => {
+                let _ = ch.close().await;
+                return Err(e.into());
+            }
+            Ok(Ok(())) => loop {
+                match tokio::time::timeout_at(deadline, ch.wait()).await {
+                    Err(_) => {
+                        got.timed_out = true;
+                        break;
+                    }
+                    Ok(Some(russh::ChannelMsg::Data { data })) => {
+                        got.out.extend_from_slice(&data);
+                        if got.out.len() > max_bytes {
+                            break;
+                        }
+                    }
+                    // 服务器不让执行命令（只许 SFTP 的账号、受限的 shell）：马上就知道，不用等到时限
+                    Ok(Some(russh::ChannelMsg::Failure)) => {
+                        got.refused = true;
+                        break;
+                    }
+                    Ok(Some(russh::ChannelMsg::Eof | russh::ChannelMsg::Close)) | Ok(None) => break,
+                    Ok(Some(_)) => {}
+                }
+            },
+        }
+        // 收尾也设个上限：连接已经不行了的时候别卡在这里
+        let _ = tokio::time::timeout(Duration::from_secs(2), async {
+            if got.timed_out {
+                // 命令还没结束：请服务器把它结束掉（OpenSSH 7.9 起认这个请求，更老的不理会）
+                let _ = ch.signal(russh::Sig::KILL).await;
+            }
+            let _ = ch.close().await;
+        })
+        .await;
+        Ok(got)
+    }
+}
+
+/// [`Link::capture`] 的结果
+#[derive(Debug, Default)]
+pub struct Captured {
+    pub out: Vec<u8>,
+    /// 到时限了命令还没结束（`out` 里是到那时为止的输出）
+    pub timed_out: bool,
+    /// 服务器不让执行命令
+    pub refused: bool,
 }
 
 /// 依次连接每一跳：第一跳走 TCP，之后每跳经上一跳的 direct-tcpip 通道
@@ -243,6 +320,8 @@ pub async fn connect_chain(hops: &[HopSpec], ctx: &ConnectCtx) -> AppResult<Link
         (ctx.progress)(format!("正在连接 {}:{}{via} …", hop.host, hop.port));
         let rejected = Arc::new(Mutex::new(None));
         let banner = Arc::new(Mutex::new(None));
+        let stage = Arc::new(AtomicU8::new(STAGE_WAITING));
+        let who = format!("{}:{}", hop.host, hop.port);
         let handler = Client {
             host: hop.host.clone(),
             port: hop.port,
@@ -253,10 +332,11 @@ pub async fn connect_chain(hops: &[HopSpec], ctx: &ConnectCtx) -> AppResult<Link
             asker: ctx.asker.clone(),
             rejected: rejected.clone(),
             banner: banner.clone(),
+            stage: stage.clone(),
         };
         let cfg = config(hop.keepalive_secs);
         let result = match link.hops.last() {
-            None => connect_tcp(cfg, hop, handler).await,
+            None => connect_tcp(cfg, hop, handler, &stage).await,
             Some(prev) => {
                 let ch = tokio::time::timeout(
                     CONNECT_TIMEOUT,
@@ -273,7 +353,7 @@ pub async fn connect_chain(hops: &[HopSpec], ctx: &ConnectCtx) -> AppResult<Link
                     )),
                     other => other.into(),
                 })?;
-                handshake(client::connect_stream(cfg, ch.into_stream(), handler)).await
+                handshake(client::connect_stream(cfg, ch.into_stream(), handler), &stage, &who).await
             }
         };
         let mut handle = match result {
@@ -293,12 +373,42 @@ pub async fn connect_chain(hops: &[HopSpec], ctx: &ConnectCtx) -> AppResult<Link
     Ok(link)
 }
 
-async fn handshake(fut: impl Future<Output = Result<Handle<Client>, russh::Error>>) -> AppResult<Handle<Client>> {
-    // 握手时间包含等待用户确认主机指纹，由 prompt 的 3 分钟超时兜底；这里不另设上限
-    fut.await.map_err(AppError::from)
+/// 握手。对方接上之后一直不按 SSH 协议往下走（端口开着但不是 SSH 服务、被防火墙吞掉了、服务器卡死了），
+/// 到 [`HANDSHAKE_TIMEOUT`] 就放弃。原来这里不设上限：终端里是一直「连接中…」；经 SSH 隧道的数据库 / Redis 更糟——
+/// 建隧道的时候占着一把锁，这里不返回，之后所有经这条隧道的连接都卡住，只能重启 Qimen。
+///
+/// 等用户确认主机指纹的时间不算（提问自己有 3 分钟的时限）：`stage` 是 [`Client`] 那边报的进度，
+/// 正在等用户、或者这一轮里有进展的，接着等下一轮
+async fn handshake<T>(fut: impl Future<Output = Result<T, russh::Error>>, stage: &AtomicU8, who: &str) -> AppResult<T> {
+    handshake_within(fut, stage, who, HANDSHAKE_TIMEOUT).await
 }
 
-async fn connect_tcp(cfg: Arc<client::Config>, hop: &HopSpec, handler: Client) -> AppResult<Handle<Client>> {
+async fn handshake_within<T>(
+    fut: impl Future<Output = Result<T, russh::Error>>,
+    stage: &AtomicU8,
+    who: &str,
+    limit: Duration,
+) -> AppResult<T> {
+    tokio::pin!(fut);
+    loop {
+        let before = stage.load(Ordering::Relaxed);
+        tokio::select! {
+            r = &mut fut => return r.map_err(AppError::from),
+            _ = tokio::time::sleep(limit) => {
+                let now = stage.load(Ordering::Relaxed);
+                if now == STAGE_USER || now != before {
+                    continue;
+                }
+                return Err(AppError::Timeout(format!(
+                    "{who} 接上了，但 {} 秒里没有按 SSH 协议回应（这个端口开着但不是 SSH 服务，或者服务器卡住了）",
+                    limit.as_secs()
+                )));
+            }
+        }
+    }
+}
+
+async fn connect_tcp(cfg: Arc<client::Config>, hop: &HopSpec, handler: Client, stage: &AtomicU8) -> AppResult<Handle<Client>> {
     let addrs: Vec<_> = tokio::time::timeout(CONNECT_TIMEOUT, tokio::net::lookup_host((hop.host.as_str(), hop.port)))
         .await
         .map_err(|_| AppError::Timeout(format!("解析域名 {} 超时", hop.host)))?
@@ -310,7 +420,7 @@ async fn connect_tcp(cfg: Arc<client::Config>, hop: &HopSpec, handler: Client) -
         match tokio::time::timeout(CONNECT_TIMEOUT, tokio::net::TcpStream::connect(addr)).await {
             Ok(Ok(stream)) => {
                 let _ = stream.set_nodelay(true);
-                return handshake(client::connect_stream(cfg, stream, handler)).await;
+                return handshake(client::connect_stream(cfg, stream, handler), stage, &format!("{}:{}", hop.host, hop.port)).await;
             }
             Ok(Err(e)) => last_err = Some(io_to_app(&e)),
             Err(_) => last_err = Some(AppError::Timeout(format!("连接 {addr} 超过 15 秒无响应"))),
@@ -319,7 +429,22 @@ async fn connect_tcp(cfg: Arc<client::Config>, hop: &HopSpec, handler: Client) -
     Err(last_err.unwrap_or_else(|| AppError::Ssh(format!("域名解析失败：{}", hop.host))))
 }
 
+/// 私钥文件读不出来：说清是哪个文件、为什么、该怎么办（原来只有系统给的一句英文）
+fn key_read_problem(full: &std::path::Path, e: &std::io::Error) -> String {
+    use std::io::ErrorKind as K;
+    let why = match e.kind() {
+        K::NotFound => "这个文件不存在".to_string(),
+        K::PermissionDenied => "没有权限读它".to_string(),
+        K::InvalidData => "它不是文本格式的私钥文件".to_string(),
+        _ => e.to_string(),
+    };
+    format!("无法读取私钥文件 {}：{why}。到这个连接的设置里重新选一下私钥文件", full.display())
+}
+
 fn expand_tilde(path: &str) -> std::path::PathBuf {
+    // 从 MobaXterm 导入的连接里，用户目录下的路径是 `_ProfileDir_/…` 这种占位写法（早先导入时没换掉的也在这里认）
+    let path = crate::importer::moba_path(path);
+    let path = path.as_str();
     match (path.strip_prefix("~/").or(path.strip_prefix("~\\")), std::env::home_dir()) {
         (Some(rest), Some(home)) => home.join(rest),
         _ if path == "~" => std::env::home_dir().unwrap_or_default(),
@@ -449,10 +574,7 @@ async fn auth_key(
         return Err(AppError::AuthFailed("没有设置私钥文件".into()));
     }
     let full = expand_tilde(path.trim());
-    let text = Zeroizing::new(
-        std::fs::read_to_string(&full)
-            .map_err(|e| AppError::AuthFailed(format!("无法读取私钥文件 {}：{e}", full.display())))?,
-    );
+    let text = Zeroizing::new(std::fs::read_to_string(&full).map_err(|e| AppError::AuthFailed(key_read_problem(&full, &e)))?);
     let encrypted = is_encrypted_key(&text);
     let mut pass = passphrase;
     let mut remember = false;
@@ -656,6 +778,66 @@ mod tests {
         let home = std::env::home_dir().unwrap();
         assert_eq!(expand_tilde("~/.ssh/id_rsa"), home.join(".ssh/id_rsa"));
         assert_eq!(expand_tilde("/abs/key"), std::path::PathBuf::from("/abs/key"));
+        // MobaXterm 的占位写法（早先导入、存在连接里的也认）
+        assert_eq!(expand_tilde("_ProfileDir_/Downloads/前端开发.pem"), home.join("Downloads/前端开发.pem"));
+        assert_eq!(expand_tilde("_ProfileDir_\\Downloads\\k.pem"), home.join("Downloads/k.pem"));
+    }
+
+    #[test]
+    fn an_unreadable_key_file_says_why_and_what_to_do() {
+        let p = std::path::Path::new("/nowhere/前端开发.pem");
+        let e = std::fs::read_to_string(p).unwrap_err();
+        let text = key_read_problem(p, &e);
+        assert_eq!(text, "无法读取私钥文件 /nowhere/前端开发.pem：这个文件不存在。到这个连接的设置里重新选一下私钥文件");
+        let binary = std::io::Error::new(std::io::ErrorKind::InvalidData, "stream did not contain valid UTF-8");
+        assert!(key_read_problem(p, &binary).contains("它不是文本格式的私钥文件"));
+    }
+
+    /// 握手的时限：对方不说话就放弃；等用户确认指纹的时间不算
+    #[tokio::test]
+    async fn handshake_gives_up_on_a_silent_peer_but_not_while_the_user_is_deciding() {
+        use std::future::pending;
+        use std::time::Instant;
+        type R = Result<(), russh::Error>;
+        // 测试里的时限短一些；下面的「用户看了多久」都比它长得多
+        let limit = Duration::from_millis(300);
+        // 对方接上之后一个字都不说：到时限就放弃，说清是哪台、可能是什么原因
+        let stage = AtomicU8::new(STAGE_WAITING);
+        let t0 = Instant::now();
+        let e = handshake_within(pending::<R>(), &stage, "10.0.0.9:22", limit).await.unwrap_err();
+        assert!(matches!(e, AppError::Timeout(_)), "{e}");
+        assert!(e.to_string().contains("10.0.0.9:22 接上了") && e.to_string().contains("没有按 SSH 协议回应"), "{e}");
+        assert!(t0.elapsed() >= limit && t0.elapsed() < limit * 4, "{:?}", t0.elapsed());
+
+        // 用户看了 1.5 秒（5 个时限）才确认指纹：这段时间不算。确认之后对方又不说话了：从那以后再等满一个时限才放弃
+        let stage = Arc::new(AtomicU8::new(STAGE_WAITING));
+        let s = stage.clone();
+        let t0 = Instant::now();
+        let fut = async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            s.store(STAGE_USER, Ordering::Relaxed);
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            s.store(STAGE_KEY_DONE, Ordering::Relaxed);
+            pending::<R>().await
+        };
+        let e = handshake_within(fut, &stage, "h:22", limit).await.unwrap_err();
+        assert!(matches!(e, AppError::Timeout(_)), "{e}");
+        assert!(t0.elapsed() >= Duration::from_millis(1550) + limit, "确认指纹之后还要再等满一个时限：{:?}", t0.elapsed());
+
+        // 用户确认得慢、之后正常走完：不算超时，握手的结果原样返回
+        let stage = Arc::new(AtomicU8::new(STAGE_WAITING));
+        let s = stage.clone();
+        let fut = async move {
+            s.store(STAGE_USER, Ordering::Relaxed);
+            tokio::time::sleep(Duration::from_millis(1000)).await;
+            s.store(STAGE_KEY_DONE, Ordering::Relaxed);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            R::Ok(())
+        };
+        handshake_within(fut, &stage, "h:22", limit).await.unwrap();
+        // 握手自己出的错原样带出来，不是「超时」
+        let e = handshake_within(async { R::Err(russh::Error::Disconnect) }, &AtomicU8::new(STAGE_WAITING), "h:22", limit).await.unwrap_err();
+        assert!(!matches!(e, AppError::Timeout(_)), "{e}");
     }
 
     use crate::ssh::testkeys;

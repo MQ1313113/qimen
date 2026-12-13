@@ -255,6 +255,7 @@ impl DbManager {
         }
         let stmts = create_database_sql(Flavor::of(&s.driver), s.driver.dialect(), &def)?;
         let _gate = s.gate.read().await;
+        s.refuse_inside_user_tx("新建").await?;
         for sql in &stmts {
             s.driver.execute(sql, None, 1).await?;
         }
@@ -278,6 +279,7 @@ impl DbManager {
         }
         // 删的时候不能有别的语句在这条连接上跑
         let _gate = s.gate.write().await;
+        s.refuse_inside_user_tx("删除").await?;
         for sql in &stmts {
             s.driver.execute(sql, None, 1).await?;
         }
@@ -309,6 +311,7 @@ impl DbManager {
         if s.read_only {
             return Err(AppError::Invalid("该连接是只读模式，不能修改（可在连接设置里关闭只读）".into()));
         }
+        s.refuse_inside_user_tx("这个操作").await?;
         let stmts = self.table_op_statements(&conn_id, &schema, &table, &op).await?;
         if s.protected && !confirmed {
             return Err(AppError::NeedsConfirm(format!("生产环境：{}", stmts.join("；"))));

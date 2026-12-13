@@ -33,6 +33,8 @@ export const useConnections = create<ConnectionsState>((set, get) => {
       return r;
     } catch (e) {
       set({ toast: errorMessage(e) });
+      // 做到一半失败的（连接建好了、密码没存上）：树里已经多了东西，照样刷新
+      void get().load();
       throw e;
     }
   }
@@ -60,8 +62,14 @@ export const useConnections = create<ConnectionsState>((set, get) => {
     saveConnection: (id, input, secrets) =>
       mutate(async () => {
         const conn = id ? await api.updateConnection(id, input) : await api.createConnection(input);
-        for (const [field, value] of Object.entries(secrets) as [SecretField, string | null | undefined][]) {
-          if (value !== undefined) await api.setSecret(conn.id, field, value);
+        try {
+          for (const [field, value] of Object.entries(secrets) as [SecretField, string | null | undefined][]) {
+            if (value !== undefined) await api.setSecret(conn.id, field, value);
+          }
+        } catch (e) {
+          // 连接本身已经建好 / 改好了，是密码没存上（比如系统钥匙串没授权）：把连接带在错误里。
+          // 对话框要靠它知道「已经建过了」——不然再点一次保存，就又建出一条一样的
+          throw { code: (e as { code?: string })?.code ?? "internal", message: errorMessage(e), saved: conn };
         }
         return conn;
       }),

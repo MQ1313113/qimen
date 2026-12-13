@@ -1728,3 +1728,199 @@ test("数据库：开着两个连接时，藏在后面的那个连接的表头�
   await page.getByRole("tab", { name: /shop-db/ }).click();
   await expect(page.getByRole("columnheader", { name: /^email/ })).toBeVisible();
 });
+
+test("数据库：⌘Enter 执行的是光标所在的那一条——按这种数据库自己的规矩找（原来一律按 MySQL 的：PostgreSQL 里 # 后面、SQL Server 里反斜杠后面的语句会跟着一起执行）；光标在最后一个分号后面时执行前面那条", async ({ page }) => {
+  await page.getByTitle("新建连接").click();
+  const dlg = page.getByRole("dialog");
+  await dlg.locator("select").first().selectOption("postgres");
+  await dlg.getByPlaceholder("例如：生产-订单库").fill("pg-db");
+  await dlg.getByPlaceholder("IP 或域名").fill("pg.local");
+  await dlg.getByRole("button", { name: "保存" }).click();
+  await expect(dlg).toBeHidden();
+  await page.getByRole("treeitem", { name: /pg-db/ }).dblclick();
+  await page.getByRole("button", { name: /新建查询/ }).click();
+  const q = page.locator("[data-query-tab]");
+  await q.locator(".cm-content").click();
+  const last = async () => (await mock(page)).dbQueries.at(-1);
+  await page.keyboard.insertText("SELECT doc #>> '{a}' AS v FROM users;\nSELECT 'C:\\' AS p;\nDELETE FROM users WHERE id = 1;\n");
+  // 光标在最后一个分号后面（后面只有一个换行）：执行的是前面那条。原来这时候按执行什么都不发生
+  await page.keyboard.press("Meta+Enter");
+  await expect.poll(last).toBe("DELETE FROM users WHERE id = 1");
+  // 光标回到第一条上：只执行这一条（原来 # 之后被当成注释，后面的分号不算数，三条一起执行了）
+  await page.keyboard.press("Meta+ArrowUp");
+  await page.keyboard.press("Meta+Enter");
+  await expect.poll(last).toBe("SELECT doc #>> '{a}' AS v FROM users");
+  // 第二条：PostgreSQL 里 'C:\' 是一个完整的字符串（原来被当成还没结束，把下一条也带上了）
+  await page.keyboard.press("ArrowDown");
+  await page.keyboard.press("Meta+Enter");
+  await expect.poll(last).toBe("SELECT 'C:\\' AS p");
+  // 「执行」按钮走的是同一套
+  await page.keyboard.press("Meta+ArrowUp");
+  await q.getByRole("button", { name: "执行", exact: true }).click();
+  await expect.poll(last).toBe("SELECT doc #>> '{a}' AS v FROM users");
+
+  // 各种数据库的规矩（「|」是光标的位置）
+  const got = await page.evaluate(async () => {
+    const { statementAt } = (await import("/src/features/db/statements.ts" as string)) as typeof import("../src/features/db/statements");
+    const at = (kind: string, text: string) => statementAt(text.replace("|", ""), text.indexOf("|"), kind as never);
+    return {
+      pgHash: at("postgres", "SELECT doc #>> |'{a}' FROM t;\nDELETE FROM t WHERE id = 1;"),
+      pgBackslash: at("postgres", "SELECT 'C:\\'| AS p;\nDROP TABLE t;"),
+      pgEString: at("postgres", "SELECT E'it\\'s; ok'|; SELECT 2"),
+      pgDollar: at("postgres", "SELECT 1;\nCREATE FUNCTION f() RETURNS int AS $$ BEGIN RETURN 1;| END; $$ LANGUAGE plpgsql;\nSELECT 2"),
+      pgParen: at("postgres", "CREATE RULE r AS ON INSERT TO t DO (INSERT INTO a VALUES (1);| INSERT INTO b VALUES (2)); SELECT 4"),
+      pgAtomic: at("kingbase", "CREATE FUNCTION g() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT 1;| SELECT 2; END; SELECT 3"),
+      pgNested: at("postgres", "SELECT 1 /* 外 /* 内 ; */ 还在 ; */|, 2; SELECT 3"),
+      myBackslash: at("mysql", "SELECT 'it\\'s; here'|; SELECT 2"),
+      myHash: at("mysql", "SELECT 1 # a; b\n|, 2; SELECT 3"),
+      myDash: at("mysql", "SELECT 1--1|; SELECT 2"),
+      myDelimiter: at("mysql", "SELECT 0;\nDELIMITER //\nCREATE PROCEDURE p()\nBEGIN\n  SELECT 1;| SELECT 2;\nEND//\nDELIMITER ;\nSELECT 3;"),
+      myAfterDelimiter: at("mysql", "DELIMITER //\nCREATE PROCEDURE p() BEGIN SELECT 1; END//\nDELIMITER ;\nSELECT |3;"),
+      msBackslash: at("sql_server", "SELECT 'C:\\dir\\'|;\nDELETE FROM t;"),
+      msTemp: at("sql_server", "SELECT * FROM #tmp|; SELECT 2"),
+      msBracket: at("sql_server", "SELECT [a;b']| FROM t; SELECT 2"),
+      msGo: at("sql_server", "SELECT 1\nGO\nSELECT |2\ngo\nSELECT 3"),
+      msProc: at("sql_server", "CREATE PROCEDURE p AS BEGIN SELECT 1;| SELECT 2; END\nGO\nSELECT 3"),
+      liteTrigger: at("sqlite", "CREATE TRIGGER tr AFTER INSERT ON t BEGIN UPDATE c SET n = n + 1;| INSERT INTO log VALUES (1); END; SELECT 1"),
+      liteBackslash: at("sqlite", "SELECT 'C:\\'|; DROP TABLE t"),
+      chHeredoc: at("click_house", "SELECT $x$a;b$x$|; SELECT 2"),
+      // 光标在哪条上
+      between: at("mysql", "SELECT 1;\n|\nSELECT 2;"),
+      afterLast: at("mysql", "SELECT 1;\nSELECT 2;\n  -- 完\n|"),
+      onSemicolon: at("mysql", "SELECT 1|; SELECT 2"),
+      justAfter: at("mysql", "SELECT 1;| SELECT 2"),
+      onlyComment: at("mysql", "  -- 只有注释|"),
+      empty: at("postgres", "|"),
+    };
+  });
+  expect(got).toEqual({
+    pgHash: "SELECT doc #>> '{a}' FROM t",
+    pgBackslash: "SELECT 'C:\\' AS p",
+    pgEString: "SELECT E'it\\'s; ok'",
+    pgDollar: "CREATE FUNCTION f() RETURNS int AS $$ BEGIN RETURN 1; END; $$ LANGUAGE plpgsql",
+    pgParen: "CREATE RULE r AS ON INSERT TO t DO (INSERT INTO a VALUES (1); INSERT INTO b VALUES (2))",
+    pgAtomic: "CREATE FUNCTION g() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT 1; SELECT 2; END",
+    pgNested: "SELECT 1 /* 外 /* 内 ; */ 还在 ; */, 2",
+    myBackslash: "SELECT 'it\\'s; here'",
+    myHash: "SELECT 1 # a; b\n, 2",
+    myDash: "SELECT 1--1",
+    // 用了自己的结束符的：连 DELIMITER 一起交给后端（后端靠它才知道正文里的分号不是结束）
+    myDelimiter: "DELIMITER //\nCREATE PROCEDURE p()\nBEGIN\n  SELECT 1; SELECT 2;\nEND\n//\nDELIMITER ;",
+    myAfterDelimiter: "SELECT 3",
+    msBackslash: "SELECT 'C:\\dir\\'",
+    msTemp: "SELECT * FROM #tmp",
+    msBracket: "SELECT [a;b'] FROM t",
+    msGo: "SELECT 2",
+    msProc: "CREATE PROCEDURE p AS BEGIN SELECT 1; SELECT 2; END",
+    liteTrigger: "CREATE TRIGGER tr AFTER INSERT ON t BEGIN UPDATE c SET n = n + 1; INSERT INTO log VALUES (1); END",
+    liteBackslash: "SELECT 'C:\\'",
+    chHeredoc: "SELECT $x$a;b$x$",
+    between: "SELECT 2",
+    afterLast: "SELECT 2",
+    onSemicolon: "SELECT 1",
+    justAfter: "SELECT 2",
+    onlyComment: "",
+    empty: "",
+  });
+});
+
+test("数据库查询页：上一条还在执行时再按 ⌘Enter 不会再发一次；选中几条点「解释」每一条都只是看计划；表设计器按 Esc 先提醒、预览页按 Esc 是回上一步", async ({ page }) => {
+  const set = (patch: Record<string, unknown>) => page.evaluate((p) => void Object.assign((window as unknown as { __QIMEN_MOCK__: Record<string, unknown> }).__QIMEN_MOCK__, p), patch);
+  const sent = async () => (await mock(page)).dbQueries ?? [];
+  await openMysql(page, { database: "shop" });
+  await page.getByRole("button", { name: /新建查询/ }).click();
+  const q = page.locator("[data-query-tab]");
+  await q.locator(".cm-content").click();
+  await page.keyboard.insertText("UPDATE users SET score = 0 WHERE id = 1");
+
+  // 服务器慢：「执行」按钮已经灰了，再按 ⌘Enter 不该再发一次（原来同一条 UPDATE 会排着队执行两遍）
+  await set({ dbQueryDelay: 500 });
+  const before = (await sent()).length;
+  await page.keyboard.press("Meta+Enter");
+  await expect(q.getByRole("button", { name: "执行", exact: true })).toBeDisabled();
+  await page.keyboard.press("Meta+Enter");
+  await page.keyboard.press("Meta+Enter");
+  await expect(q.locator("[data-result-status]")).toHaveText(/影响 1234 行/);
+  await page.waitForTimeout(700);
+  expect((await sent()).length).toBe(before + 1);
+  // 跑完之后照常能再执行
+  await set({ dbQueryDelay: 0 });
+  await page.keyboard.press("Meta+Enter");
+  await expect.poll(async () => (await sent()).length).toBe(before + 2);
+
+  // 「解释」：选中两条语句时两条都加上 EXPLAIN（原来只加在最前面，后面那条 DELETE 被真的执行了）
+  await page.keyboard.press("Meta+a");
+  await page.keyboard.insertText("SELECT 1;\nDELETE FROM users WHERE id = 1;");
+  await page.keyboard.press("Meta+a");
+  await q.getByRole("button", { name: "解释", exact: true }).click();
+  await expect.poll(async () => (await sent()).at(-1)).toBe("EXPLAIN SELECT 1;\nEXPLAIN DELETE FROM users WHERE id = 1");
+  // 没选中时还是只解释光标所在的那一条
+  await q.locator(".cm-content").click();
+  await page.keyboard.press("Meta+ArrowUp");
+  await q.getByRole("button", { name: "解释", exact: true }).click();
+  await expect.poll(async () => (await sent()).at(-1)).toBe("EXPLAIN SELECT 1");
+  // 存储过程这类正文里带分号的：不发，说明原因
+  await page.keyboard.press("Meta+a");
+  await page.keyboard.insertText("DELIMITER //\nCREATE PROCEDURE p() BEGIN SELECT 1; DELETE FROM users; END//\nDELIMITER ;");
+  await page.keyboard.press("Meta+a");
+  const count = (await sent()).length;
+  await q.getByRole("button", { name: "解释", exact: true }).click();
+  await expect(page.getByText(/正文里带分号的语句，解释不了/)).toBeVisible();
+  expect((await sent()).length).toBe(count);
+
+  // 表设计器：填过东西之后第一次 Esc 只提醒，再按才关（原来按一下十几列白填）
+  const tree = page.getByRole("tree", { name: "数据库对象" });
+  await tree.getByRole("treeitem", { name: "shop", exact: true }).click({ button: "right" });
+  await page.getByRole("menuitem", { name: "新建表…" }).click();
+  const dlg = page.getByRole("dialog");
+  await expect(dlg).toContainText("新建表 · shop");
+  await dlg.getByLabel("表名").fill("tags");
+  await page.keyboard.press("Escape");
+  await expect(dlg.locator("[data-close-armed]")).toContainText("再按一次 Esc");
+  await expect(dlg.getByLabel("表名")).toHaveValue("tags");
+  // 预览页上按 Esc = 回到上一步，填的东西都在（原来整个设计器关掉）
+  await dlg.getByRole("button", { name: "预览 SQL…" }).click();
+  await expect(dlg.locator("[data-design-review]")).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(dlg.locator("[data-design-review]")).toHaveCount(0);
+  await expect(dlg.getByLabel("表名")).toHaveValue("tags");
+  // 那句提醒过几秒自己消失；之后还是要按两次 Esc 才真的关掉
+  await expect(dlg.locator("[data-close-armed]")).toHaveCount(0, { timeout: 8000 });
+  await page.keyboard.press("Escape");
+  await expect(dlg.locator("[data-close-armed]")).toContainText("再按一次 Esc");
+  await page.keyboard.press("Escape");
+  await expect(dlg).toBeHidden();
+});
+
+test("数据库：清空 / 删表执行中写明正在执行，左边的按钮是真的「停止」（原来「取消」只是把对话框关掉，语句照样在服务器上等着执行）", async ({ page }) => {
+  const set = (patch: Record<string, unknown>) => page.evaluate((p) => void Object.assign((window as unknown as { __QIMEN_MOCK__: Record<string, unknown> }).__QIMEN_MOCK__, p), patch);
+  await openMysql(page, { database: "shop" });
+  const tree = page.getByRole("tree", { name: "数据库对象" });
+  await tree.getByRole("treeitem", { name: "shop", exact: true }).click();
+  // 表被别的事务锁着：TRUNCATE 一直等
+  await set({ dbTableOpHang: true });
+  await tree.getByRole("treeitem", { name: "shop.orders", exact: true }).click({ button: "right" });
+  await page.getByRole("menuitem", { name: "清空表…" }).click();
+  const dlg = page.getByRole("dialog", { name: "清空表" });
+  await expect(dlg.getByRole("button", { name: "取消" })).toBeVisible();
+  await dlg.getByRole("button", { name: "清空", exact: true }).click();
+  // 执行中：说明在执行；没有「取消」，换成「停止」；Esc 关不掉
+  await expect(dlg.getByRole("button", { name: "正在执行…" })).toBeDisabled();
+  await expect(dlg.getByRole("button", { name: "取消" })).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  await expect(dlg).toBeVisible();
+  expect((await mock(page)).dbCancelled ?? 0).toBe(0);
+  // 点「停止」：真的去中断那条语句；对话框留着，写明没做成
+  await dlg.getByRole("button", { name: "停止", exact: true }).click();
+  await expect(dlg).toContainText("已取消");
+  expect((await mock(page)).dbCancelled).toBe(1);
+  await expect(dlg.getByRole("button", { name: "取消" })).toBeVisible();
+  await expect(dlg.getByRole("button", { name: "清空", exact: true })).toBeEnabled();
+  // 表没被清空
+  expect(((await mock(page)).sql.shop.orders as { rows: unknown[] }).rows.length).toBeGreaterThan(0);
+  // 不卡的时候照常做得成
+  await set({ dbTableOpHang: false });
+  await dlg.getByRole("button", { name: "清空", exact: true }).click();
+  await expect(dlg).toBeHidden();
+  expect(((await mock(page)).sql.shop.orders as { rows: unknown[] }).rows.length).toBe(0);
+});

@@ -27,6 +27,49 @@ pub struct MysqlDriver {
     thread_id: u32,
     /// 服务端版本（用来判断 MariaDB 和老版本语法）
     version_comment: String,
+    /// 这条连接上是不是有一个还没结束的事务（BEGIN / START TRANSACTION 之后还没 COMMIT / ROLLBACK）。
+    /// 照经过 [`Self::execute`] 的语句记的（MySQL 没有不留痕迹的问法），拿不准时记成「有」
+    in_tx: std::sync::atomic::AtomicBool,
+    /// 关掉了自动提交（`SET autocommit = 0`）：每条语句都在事务里，一直算「有」
+    autocommit_off: std::sync::atomic::AtomicBool,
+}
+
+/// 和事务有关的语句
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TxWord {
+    Begin,
+    End,
+    AutocommitOff,
+    AutocommitOn,
+    Other,
+}
+
+static EXEC_COMMENT_OPEN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"/\*M?!\d*").expect("regex"));
+static AUTOCOMMIT: std::sync::LazyLock<regex::Regex> =
+    std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)\bautocommit\s*:?=\s*(0|off|false|1|on|true)\b").expect("regex"));
+
+fn tx_word(sql: &str) -> TxWord {
+    // 会被执行的注释（/*!40101 SET autocommit=0 */）里面的也是语句：把记号去掉再看
+    let text = if sql.contains("/*!") || sql.contains("/*M!") { EXEC_COMMENT_OPEN.replace_all(sql, " ").replace("*/", " ") } else { sql.to_string() };
+    let words = super::leading_words(&text, 5);
+    let w: Vec<&str> = words.iter().map(String::as_str).collect();
+    match w.as_slice() {
+        // BEGIN 后面还有别的词的是复合语句（BEGIN NOT ATOMIC …），不是开事务
+        ["BEGIN"] | ["BEGIN", "WORK"] | ["START", "TRANSACTION", ..] | ["XA", "START" | "BEGIN", ..] => TxWord::Begin,
+        // ROLLBACK TO [SAVEPOINT] x 只是退回保存点
+        ["ROLLBACK", "TO", ..] | ["ROLLBACK", "WORK", "TO", ..] => TxWord::Other,
+        ["COMMIT" | "ROLLBACK", rest @ ..] => {
+            // … AND CHAIN：这个结束了马上又开一个（AND NO CHAIN 不是）
+            if rest.windows(2).any(|p| p == ["AND", "CHAIN"]) { TxWord::Other } else { TxWord::End }
+        }
+        ["XA", "COMMIT" | "ROLLBACK", ..] => TxWord::End,
+        ["SET", ..] => match AUTOCOMMIT.captures(&text).map(|c| c[1].to_ascii_lowercase()) {
+            Some(v) if matches!(v.as_str(), "0" | "off" | "false") => TxWord::AutocommitOff,
+            Some(_) => TxWord::AutocommitOn,
+            None => TxWord::Other,
+        },
+        _ => TxWord::Other,
+    }
 }
 
 pub fn map_err(e: mysql_async::Error) -> AppError {
@@ -134,7 +177,14 @@ impl MysqlDriver {
                 Ok(mut conn) => {
                     let thread_id = conn.id();
                     let vc: Option<Option<String>> = conn.query_first("SELECT @@version_comment").await.map_err(map_err)?;
-                    return Ok(Self { opts, conn: AsyncMutex::new(conn), thread_id, version_comment: vc.flatten().unwrap_or_default() });
+                    return Ok(Self {
+                        opts,
+                        conn: AsyncMutex::new(conn),
+                        thread_id,
+                        version_comment: vc.flatten().unwrap_or_default(),
+                        in_tx: Default::default(),
+                        autocommit_off: Default::default(),
+                    });
                 }
                 Err(raw) => {
                     // 「优先使用」：加密这一步没走通就退回不加密再连一次；和加密无关的错误（地址不通、密码不对）直接报。
@@ -262,7 +312,37 @@ impl MysqlDriver {
         Ok(row.as_ref(1).map(value_text).unwrap_or_default())
     }
 
+    /// 这条连接上是不是有一个还没结束的事务（照执行过的语句记的，拿不准时说「有」）
+    pub fn in_tx(&self) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.in_tx.load(Relaxed) || self.autocommit_off.load(Relaxed)
+    }
+
     pub async fn execute(&self, sql: &str, schema: Option<&str>, limit: usize) -> AppResult<ResultSet> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let word = tx_word(sql);
+        // 要开事务的先记上（这次执行被中途丢下的话，宁可记成「有」）
+        if word == TxWord::Begin {
+            self.in_tx.store(true, Relaxed);
+        }
+        let r = self.execute_one(sql, schema, limit).await;
+        // 做成了才算数：没做成的 COMMIT / SET autocommit 什么都没改
+        if r.is_ok() {
+            match word {
+                TxWord::End => self.in_tx.store(false, Relaxed),
+                TxWord::AutocommitOff => self.autocommit_off.store(true, Relaxed),
+                TxWord::AutocommitOn => {
+                    // 打开自动提交的那一刻，开着的事务也被提交了
+                    self.autocommit_off.store(false, Relaxed);
+                    self.in_tx.store(false, Relaxed);
+                }
+                TxWord::Begin | TxWord::Other => {}
+            }
+        }
+        r
+    }
+
+    async fn execute_one(&self, sql: &str, schema: Option<&str>, limit: usize) -> AppResult<ResultSet> {
         let mut c = self.conn.lock().await;
         // 会话库与前端认为的当前库不一致时同步一下（USE 过别的库）
         if let Some(s) = schema {
@@ -479,8 +559,8 @@ fn value_json(v: &Value, c: &MyColumn) -> J {
         }
         Value::Bytes(b) => match c.column_type() {
             MYSQL_TYPE_TINY | MYSQL_TYPE_SHORT | MYSQL_TYPE_INT24 | MYSQL_TYPE_LONG | MYSQL_TYPE_LONGLONG | MYSQL_TYPE_YEAR => {
-                let s = String::from_utf8_lossy(b);
-                s.parse::<i64>().map(J::from).or_else(|_| s.parse::<u64>().map(J::from)).unwrap_or_else(|_| J::String(s.into_owned()))
+                // 界面存不准的大整数（BIGINT 里的雪花 ID…）给字符串，见 int_json
+                super::int_json(&String::from_utf8_lossy(b))
             }
             MYSQL_TYPE_FLOAT | MYSQL_TYPE_DOUBLE => {
                 let s = String::from_utf8_lossy(b);
@@ -513,6 +593,46 @@ fn row_json(row: Row, cols: &[MyColumn]) -> Vec<J> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn knows_which_statements_open_and_close_a_transaction() {
+        use TxWord::{AutocommitOff, AutocommitOn, Begin, End, Other};
+        for (sql, want) in [
+            ("BEGIN", Begin),
+            ("begin work", Begin),
+            ("START TRANSACTION WITH CONSISTENT SNAPSHOT", Begin),
+            ("START TRANSACTION /*!40100 WITH CONSISTENT SNAPSHOT */", Begin),
+            ("# 先开事务\n-- 再说\n/* x */ start transaction read only", Begin),
+            ("XA START 'x'", Begin),
+            ("COMMIT", End),
+            ("commit work", End),
+            ("ROLLBACK", End),
+            ("ROLLBACK AND NO CHAIN", End),
+            ("XA COMMIT 'x'", End),
+            // 做完之后还在事务里
+            ("ROLLBACK TO SAVEPOINT a", Other),
+            ("ROLLBACK WORK TO a", Other),
+            ("COMMIT AND CHAIN", Other),
+            ("XA END 'x'", Other),
+            // 自动提交
+            ("SET autocommit = 0", AutocommitOff),
+            ("set AUTOCOMMIT=OFF", AutocommitOff),
+            ("SET @@session.autocommit := 0", AutocommitOff),
+            ("SET SESSION autocommit = false, sql_mode = ''", AutocommitOff),
+            ("/*!40101 SET autocommit=0 */", AutocommitOff),
+            ("SET autocommit = 1", AutocommitOn),
+            ("SET @@autocommit = ON", AutocommitOn),
+            // 不是
+            ("SET sql_mode = ''", Other),
+            ("SELECT 'BEGIN'", Other),
+            ("SELECT @@autocommit", Other),
+            ("BEGIN NOT ATOMIC SELECT 1; END", Other),
+            ("INSERT INTO t VALUES ('SET autocommit = 0')", Other),
+            ("", Other),
+        ] {
+            assert_eq!(tx_word(sql), want, "{sql}");
+        }
+    }
     use crate::model::ConnectionKind;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};

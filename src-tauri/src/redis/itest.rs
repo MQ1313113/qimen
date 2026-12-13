@@ -143,8 +143,17 @@ async fn direct_connect_and_all_types() {
     // 切库后互不可见
     m.select(id.clone(), 3).await.unwrap();
     assert_eq!(m.dbsize(id.clone()).await.unwrap(), 0);
+    // 各库的键数（界面的库下拉框用）：空的库不在里面；不管现在选的是哪个库，问到的都是全部
+    let counts = m.keyspace(id.clone()).await.unwrap();
+    assert!(counts.iter().all(|c| c.db != 3), "{counts:?}");
+    m.exec(id.clone(), "SET only-in-3 1".into(), false).await.unwrap();
     m.select(id.clone(), 0).await.unwrap();
-    assert!(m.dbsize(id.clone()).await.unwrap() >= 4);
+    let size0 = m.dbsize(id.clone()).await.unwrap();
+    assert!(size0 >= 4);
+    let counts = m.keyspace(id.clone()).await.unwrap();
+    assert_eq!(counts.iter().find(|c| c.db == 0).map(|c| c.keys), Some(size0), "{counts:?}");
+    assert_eq!(counts.iter().find(|c| c.db == 3).map(|c| c.keys), Some(1), "{counts:?}");
+    assert!(matches!(m.keyspace("nope".into()).await, Err(AppError::NotFound(_))));
 
     // 命令行：引号、二进制、错误
     let r = m.exec(id.clone(), "SET q \"a b\"".into(), false).await.unwrap();
@@ -197,6 +206,211 @@ async fn direct_connect_and_all_types() {
     assert_eq!(m.keys_preview(id.clone(), "n:*".into(), 100).await.unwrap()["keys"].as_array().unwrap().len(), 0);
 }
 
+/// 名字不是 UTF-8 文本的键（Java 的序列化器、带二进制前缀的键…）：扫得出来、打得开、改得了、删得掉。
+/// 原来键名一律按 UTF-8 转成字符串，转不了的字节变成 �，名字回不到服务器上去——界面上读出来是「键不存在」
+#[tokio::test]
+#[ignore]
+async fn keys_whose_names_are_not_text_can_be_opened_changed_and_deleted() {
+    let srv = redis_server(None);
+    let (session, _) = open_session(&spec(srv.port, None), None).await.unwrap();
+    let (m, id) = manager_with(session).await;
+
+    // 命令行里双引号中的 \xHH 是一个字节：写进去两个名字不是文本的键
+    assert_eq!(m.exec(id.clone(), r#"SET "\xff\xfecache:1" v1"#.into(), false).await.unwrap(), "OK");
+    m.exec(id.clone(), r#"HSET "\xff\xfecache:h" f v"#.into(), false).await.unwrap();
+    m.exec(id.clone(), "SET plain 1".into(), false).await.unwrap();
+    // 服务器上确实是那几个字节（redis-cli 自己把读不出来的字节写成 \xHH）
+    let listed = cli(srv.port, &["--no-raw", "KEYS", "*cache:1"]);
+    assert!(listed.contains(r"\xff\xfecache:1"), "{listed}");
+    assert_eq!(m.exec(id.clone(), r#"GET "\xff\xfecache:1""#.into(), false).await.unwrap(), "v1");
+
+    // 扫出来的是编号：文本的键就是它自己，不是文本的带着标记；拿编号能原样找回那个键
+    let bin = super::key_out(b"\xff\xfecache:1");
+    let bin_h = super::key_out(b"\xff\xfecache:h");
+    let mut keys = m.scan(id.clone(), 0, "*".into(), 100).await.unwrap().keys;
+    keys.sort();
+    let mut want = vec![bin.clone(), bin_h.clone(), "plain".to_string()];
+    want.sort();
+    assert_eq!(keys, want);
+    assert!(!bin.contains('\u{fffd}'), "编号里不该有 �：{bin:?}");
+
+    // 打开：类型、值、长度都读得到
+    assert_eq!(m.key_info(id.clone(), bin.clone()).await.unwrap().kind, "string");
+    assert_eq!(m.key_value(id.clone(), bin.clone(), None).await.unwrap()["value"], "v1");
+    // 改值（过期时间不动）、设过期时间
+    m.key_expire(id.clone(), bin.clone(), Some(300)).await.unwrap();
+    m.string_set_keep_ttl(id.clone(), bin.clone(), "v2".into()).await.unwrap();
+    let v = m.key_value(id.clone(), bin.clone(), None).await.unwrap();
+    assert_eq!(v["value"], "v2");
+    assert!((1..=300).contains(&v["ttl"].as_i64().unwrap()), "{v}");
+    m.string_set(id.clone(), bin.clone(), "v3".into(), None).await.unwrap();
+    assert_eq!(m.key_info(id.clone(), bin.clone()).await.unwrap().ttl, -1);
+    // 集合类：加一项、删一项
+    m.hash_set(id.clone(), bin_h.clone(), "g".into(), "w".into()).await.unwrap();
+    assert_eq!(m.key_info(id.clone(), bin_h.clone()).await.unwrap().len, Some(2));
+    m.hash_del(id.clone(), bin_h.clone(), "f".into()).await.unwrap();
+    assert_eq!(m.key_value(id.clone(), bin_h.clone(), None).await.unwrap()["value"], json!(["g", "w"]));
+
+    // 批量删除：预览里列的也是编号，照着删得掉
+    let p = m.keys_preview(id.clone(), "*cache:h".into(), 10).await.unwrap();
+    assert_eq!(p["keys"], json!([bin_h]));
+    assert_eq!(m.keys_delete(id.clone(), vec![bin_h.clone()]).await.unwrap(), 1);
+    assert_eq!(m.key_info(id.clone(), bin_h.clone()).await.unwrap().kind, "none");
+
+    // 改名：名字被占着时不改，报错里的名字是给人看的写法（不是编号）
+    let err = m.key_rename(id.clone(), "plain".into(), bin.clone()).await.unwrap_err();
+    assert!(err.to_string().contains(r"已经有一个叫「\xff\xfecache:1」的键了"), "{err}");
+    // 改成一个文本的名字
+    m.key_rename(id.clone(), bin.clone(), "cache:1".into()).await.unwrap();
+    assert_eq!(m.key_value(id.clone(), "cache:1".into(), None).await.unwrap()["value"], "v3");
+    assert_eq!(m.key_info(id.clone(), bin.clone()).await.unwrap().kind, "none");
+    // 新建、已经有了拒绝、删掉
+    m.key_create(id.clone(), bin.clone(), "list".into(), json!(["a", "b"]), None).await.unwrap();
+    assert_eq!(m.key_value(id.clone(), bin.clone(), None).await.unwrap()["value"], json!(["a", "b"]));
+    m.list_push(id.clone(), bin.clone(), "c".into(), false).await.unwrap();
+    m.list_set(id.clone(), bin.clone(), 0, "A".into()).await.unwrap();
+    m.list_remove(id.clone(), bin.clone(), 1).await.unwrap();
+    assert_eq!(m.key_value(id.clone(), bin.clone(), None).await.unwrap()["value"], json!(["A", "c"]));
+    let err = m.key_create(id.clone(), bin.clone(), "string".into(), json!("x"), None).await.unwrap_err();
+    assert!(err.to_string().contains(r"键「\xff\xfecache:1」已存在"), "{err}");
+    assert_eq!(m.key_delete(id.clone(), bin.clone()).await.unwrap(), 1);
+    assert_eq!(cli(srv.port, &["--no-raw", "KEYS", "*cache*"]), "1) \"cache:1\"");
+
+    // 字段名、成员也一样：不是文本的能改值、改分数、删掉（原来名字送不回服务器，界面上不给删）
+    m.exec(id.clone(), r#"HSET hb "\xff\x01" v1 plain v2"#.into(), false).await.unwrap();
+    m.exec(id.clone(), r#"SADD sb "\xfe\x02" plain"#.into(), false).await.unwrap();
+    m.exec(id.clone(), r#"ZADD zb 1 "\xfd\x03" 2 plain"#.into(), false).await.unwrap();
+    let fb = super::key_out(b"\xff\x01");
+    // 读回来的值里，不是文本的名字是 {"$binaryHex": …}（界面把它换成编号再送回来）
+    let h = m.key_value(id.clone(), "hb".into(), None).await.unwrap();
+    assert!(h["value"].to_string().contains(r#"{"$binaryHex":"ff01"}"#), "{h}");
+    m.hash_set(id.clone(), "hb".into(), fb.clone(), "v1-改".into()).await.unwrap();
+    assert_eq!(m.key_info(id.clone(), "hb".into()).await.unwrap().len, Some(2), "改的是原来那个字段，不是多出一个");
+    assert_eq!(m.exec(id.clone(), r#"HGET hb "\xff\x01""#.into(), false).await.unwrap(), "v1-改");
+    m.hash_del(id.clone(), "hb".into(), fb.clone()).await.unwrap();
+    assert_eq!(m.key_value(id.clone(), "hb".into(), None).await.unwrap()["value"], json!(["plain", "v2"]));
+    m.set_remove(id.clone(), "sb".into(), super::key_out(b"\xfe\x02")).await.unwrap();
+    assert_eq!(m.key_value(id.clone(), "sb".into(), None).await.unwrap()["value"], json!(["plain"]));
+    m.set_add(id.clone(), "sb".into(), super::key_out(b"\xfe\x09")).await.unwrap();
+    assert_eq!(m.exec(id.clone(), r#"SISMEMBER sb "\xfe\x09""#.into(), false).await.unwrap(), 1);
+    let zm = super::key_out(b"\xfd\x03");
+    m.zset_add(id.clone(), "zb".into(), zm.clone(), 9.0).await.unwrap();
+    assert_eq!(m.key_info(id.clone(), "zb".into()).await.unwrap().len, Some(2));
+    assert_eq!(m.exec(id.clone(), r#"ZSCORE zb "\xfd\x03""#.into(), false).await.unwrap(), "9");
+    m.zset_remove(id.clone(), "zb".into(), zm).await.unwrap();
+    assert_eq!(m.key_info(id.clone(), "zb".into()).await.unwrap().len, Some(1));
+    // 文本的字段名 / 成员照原来的
+    m.hash_set(id.clone(), "hb".into(), "plain".into(), "v3".into()).await.unwrap();
+    assert_eq!(m.key_value(id.clone(), "hb".into(), None).await.unwrap()["value"], json!(["plain", "v3"]));
+
+    // 名字正好以那个标记开头的文本键（极少见）：也是换一种写法传，来回还是它自己
+    let odd = super::key_out("\u{1}hex:zz".as_bytes());
+    m.key_create(id.clone(), odd.clone(), "string".into(), json!("odd"), None).await.unwrap();
+    assert!(m.scan(id.clone(), 0, "*hex*".into(), 100).await.unwrap().keys.contains(&odd));
+    assert_eq!(m.key_value(id.clone(), odd.clone(), None).await.unwrap()["value"], "odd");
+    // 写坏了的编号：直接拒绝，不发给服务器
+    assert!(matches!(m.key_info(id.clone(), "\u{1}hex:zz".into()).await, Err(AppError::Invalid(_))));
+    assert!(matches!(m.keys_delete(id.clone(), vec!["plain".into(), "\u{1}hex:f".into()]).await, Err(AppError::Invalid(_))));
+    assert_eq!(m.key_info(id.clone(), "plain".into()).await.unwrap().kind, "string", "有一个编号不对时一个都不删");
+}
+
+/// ZSet 能倒着看（分数从高到低）；带着筛选的也按分数排（ZSCAN 自己的先后等于乱的）。
+/// 保活的 PING：报出现在读写的节点、连接正忙就跳过、服务器没了报「断了」
+#[tokio::test]
+#[ignore]
+async fn zset_order_and_keepalive_ping() {
+    let srv = redis_server(None);
+    let (session, _) = open_session(&spec(srv.port, None), None).await.unwrap();
+    let (m, id) = manager_with(session).await;
+    let members = |v: &serde_json::Value| v["value"].as_array().unwrap().iter().step_by(2).map(|x| x.as_str().unwrap().to_string()).collect::<Vec<_>>();
+
+    for (member, score) in [("m:c", 3.0), ("m:a", 1.0), ("x:z", 9.5), ("m:b", 2.0), ("m:b2", 2.0)] {
+        m.zset_add(id.clone(), "z".into(), member.into(), score).await.unwrap();
+    }
+    let v = m.key_value_upto(id.clone(), "z".into(), None, None, false, false).await.unwrap();
+    assert_eq!(members(&v), ["m:a", "m:b", "m:b2", "m:c", "x:z"]);
+    let v = m.key_value_upto(id.clone(), "z".into(), None, None, true, false).await.unwrap();
+    assert_eq!(members(&v), ["x:z", "m:c", "m:b2", "m:b", "m:a"]);
+    assert_eq!(v["value"][1], "9.5", "分数跟着成员走");
+    assert_eq!(members(&m.key_value_upto(id.clone(), "z".into(), Some("m:*".into()), None, true, false).await.unwrap()), ["m:c", "m:b2", "m:b", "m:a"]);
+    assert_eq!(members(&m.key_value_upto(id.clone(), "z".into(), Some("m:".into()), None, false, false).await.unwrap()), ["m:a", "m:b", "m:b2", "m:c"]);
+
+    // 大一点的 ZSet（服务器换成跳表存，ZSCAN 的先后和分数无关）：带着筛选取回来的仍然按分数排
+    let mut line = String::from("ZADD zbig");
+    for i in 0..400 {
+        line.push_str(&format!(" {} k{i}", (i * 37) % 400));
+    }
+    m.exec(id.clone(), line, false).await.unwrap();
+    let scores = |v: &serde_json::Value| v["value"].as_array().unwrap().iter().skip(1).step_by(2).map(|x| x.as_str().unwrap().parse::<f64>().unwrap()).collect::<Vec<_>>();
+    let up = scores(&m.key_value_upto(id.clone(), "zbig".into(), Some("k*".into()), None, false, false).await.unwrap());
+    assert_eq!(up.len(), 400);
+    assert!(up.windows(2).all(|w| w[0] <= w[1]), "应该按分数从低到高：{:?}", &up[..12]);
+    let down = scores(&m.key_value_upto(id.clone(), "zbig".into(), Some("k*".into()), None, true, false).await.unwrap());
+    assert!(down.windows(2).all(|w| w[0] >= w[1]), "应该按分数从高到低：{:?}", &down[..12]);
+    // 超过上限的：倒着看拿到的是分数最高的那一批
+    let mut line = String::from("ZADD zhuge");
+    for i in 0..1200 {
+        line.push_str(&format!(" {i} k{i}"));
+    }
+    m.exec(id.clone(), line, false).await.unwrap();
+    let v = m.key_value_upto(id.clone(), "zhuge".into(), None, None, true, false).await.unwrap();
+    assert_eq!((v["truncated"].as_bool(), v["total"].as_i64()), (Some(true), Some(1200)));
+    let top = scores(&v);
+    assert_eq!((top.len(), top[0], top[999]), (1000, 1199.0, 200.0));
+
+    // List 从尾巴看起：拿到的是最后那一批，offset 是第一项的下标——照着下标改、删，动的就是看到的那一项
+    let mut line = String::from("RPUSH q");
+    for i in 0..1203 {
+        line.push_str(&format!(" v{i}"));
+    }
+    m.exec(id.clone(), line, false).await.unwrap();
+    let head = m.key_value_upto(id.clone(), "q".into(), None, None, false, false).await.unwrap();
+    assert_eq!((head["offset"].as_u64(), head["value"][0].as_str(), head["value"].as_array().unwrap().len(), head["truncated"].as_bool()), (Some(0), Some("v0"), 1000, Some(true)));
+    let tail = m.key_value_upto(id.clone(), "q".into(), None, None, false, true).await.unwrap();
+    let items = tail["value"].as_array().unwrap();
+    assert_eq!((tail["offset"].as_u64(), items.len(), items[0].as_str(), items[999].as_str(), tail["truncated"].as_bool()), (Some(203), 1000, Some("v203"), Some("v1202"), Some(true)));
+    // 界面上最上面那一行是最后一项：下标 = offset + 999
+    m.list_set(id.clone(), "q".into(), 203 + 999, "LAST".into()).await.unwrap();
+    m.list_remove(id.clone(), "q".into(), 203).await.unwrap();
+    assert_eq!(cli(srv.port, &["LRANGE", "q", "-1", "-1"]), "LAST");
+    assert_eq!(cli(srv.port, &["LINDEX", "q", "203"]), "v204");
+    // 短的列表：从哪头看都是全部，offset 是 0
+    m.exec(id.clone(), "RPUSH short a b c".into(), false).await.unwrap();
+    let v = m.key_value_upto(id.clone(), "short".into(), None, None, false, true).await.unwrap();
+    assert_eq!((v["offset"].as_u64(), v["truncated"].as_bool()), (Some(0), Some(false)));
+    assert_eq!(v["value"], json!(["a", "b", "c"]));
+    // 「再多显示」之后尾巴那一批跟着变大
+    let v = m.key_value_upto(id.clone(), "q".into(), None, Some(2000), false, true).await.unwrap();
+    assert_eq!((v["offset"].as_u64(), v["value"].as_array().unwrap().len(), v["truncated"].as_bool()), (Some(0), 1202, Some(false)));
+
+    // 保活
+    assert_eq!(m.ping(id.clone()).await.unwrap(), Some(vec![format!("127.0.0.1:{}", srv.port)]));
+    assert!(matches!(m.ping("nope".into()).await, Err(AppError::NotFound(_))));
+    {
+        // 连接正忙（有别的命令拿着它）：不排队等，这一次跳过
+        let s = m.get(&id).unwrap();
+        let _held = s.conn.lock().await;
+        let r = tokio::time::timeout(Duration::from_secs(5), m.ping(id.clone())).await.expect("连接正忙时不该排队等");
+        assert_eq!(r.unwrap(), None);
+    }
+    // 服务器卡住不回应、连接还在（闲着的连接被防火墙悄悄丢掉也是这个样子）：等一阵没有回应就算「断了」，不是一直等下去
+    let signal = |sig: &str| {
+        let _ = Command::new("kill").args([sig, &srv.child.id().to_string()]).status();
+    };
+    signal("-STOP");
+    let started = std::time::Instant::now();
+    let err = m.ping(id.clone()).await.unwrap_err();
+    signal("-CONT");
+    assert!(matches!(err, AppError::Ssh(ref t) if t.contains("没有回应")), "{err:?}");
+    assert!(started.elapsed() < Duration::from_secs(20), "等了 {:?} 才报出来", started.elapsed());
+    // 服务器缓过来了：这条连接接着能用
+    assert_eq!(m.ping(id.clone()).await.unwrap(), Some(vec![format!("127.0.0.1:{}", srv.port)]));
+    // 服务器没了：报的是「连接断了」那一类（界面靠这个出「重新连接」）
+    drop(srv);
+    let err = m.ping(id.clone()).await.unwrap_err();
+    assert!(matches!(err, AppError::Ssh(_)), "{err:?}");
+}
+
 /// 三件事：慢一点的命令不会被库里默认的 0.5 秒响应超时掐掉；只改值的时候过期时间原样留着；
 /// 列表带着筛选取回来的仍然是全部元素（界面按下标改、删，少了几个下标就对不上了）
 #[tokio::test]
@@ -211,6 +425,57 @@ async fn slow_commands_ttl_kept_and_list_indexes() {
     let v = m.exec(id.clone(), "BLPOP __qimen_no_such_list__ 1".into(), false).await.unwrap();
     assert!(v.is_null(), "{v}");
     assert!(started.elapsed() >= Duration::from_millis(900), "{:?}", started.elapsed());
+
+    // 命令行里敲会把这条连接弄坏的命令：不执行、说明原因；之后界面照常能用
+    // （不拦的话：SUBSCRIBE 之后读什么都报 only … allowed in this context，MULTI 之后全回 QUEUED，只能关掉标签重开）
+    for (line, word) in [("SUBSCRIBE foo", "发布 / 订阅"), ("MONITOR", "没有执行"), ("MULTI", "EVAL"), ("CLIENT REPLY OFF", "卡住"), ("BLPOP q 0", "超时写的是 0")] {
+        let e = m.exec(id.clone(), line.into(), false).await.unwrap_err();
+        assert!(matches!(e, AppError::Redis(_)) && e.to_string().contains(word), "{line}：{e}");
+    }
+    m.string_set(id.clone(), "still:ok".into(), "1".into(), None).await.unwrap();
+    assert_eq!(m.key_info(id.clone(), "still:ok".into()).await.unwrap().kind, "string");
+    assert_eq!(m.exec(id.clone(), "GET still:ok".into(), false).await.unwrap(), json!("1"));
+
+    // 带着模式扫描：库里 3000 个别的键、3 个要找的。一页就该把它们找出来，而且知道扫完了
+    // （原来一次只看 count 个键，头一页多半是空的、游标还不是 0，界面上就成了「没有匹配的键」）
+    for chunk in (0..3000).collect::<Vec<_>>().chunks(500) {
+        let mut line = String::from("MSET");
+        for i in chunk {
+            line.push_str(&format!(" bulk:{i} v"));
+        }
+        m.exec(id.clone(), line, false).await.unwrap();
+    }
+    for i in 0..3 {
+        m.string_set(id.clone(), format!("needle:{i}"), "v".into(), None).await.unwrap();
+    }
+    let page = m.scan(id.clone(), 0, "needle:*".into(), 100).await.unwrap();
+    let mut found = page.keys.clone();
+    found.sort();
+    assert_eq!((found, page.cursor), (vec!["needle:0".to_string(), "needle:1".to_string(), "needle:2".to_string()], 0));
+    // 不带模式：一页回来的不重复，够一页就回（不会一口气把 3000 个都扫回来）
+    let page = m.scan(id.clone(), 0, "*".into(), 100).await.unwrap();
+    let unique: std::collections::HashSet<_> = page.keys.iter().collect();
+    assert!(page.cursor != 0 && page.keys.len() >= 100 && page.keys.len() < 1500 && unique.len() == page.keys.len(), "{} 个，游标 {}", page.keys.len(), page.cursor);
+
+    // 集合类默认只取前 1000 项；界面上点「再多显示一些」时可以多取，最多 2 万
+    let mut line = String::from("RPUSH long:list");
+    for i in 0..2500 {
+        line.push_str(&format!(" e{i}"));
+    }
+    m.exec(id.clone(), line, false).await.unwrap();
+    let v = m.key_value(id.clone(), "long:list".into(), None).await.unwrap();
+    assert_eq!((v["value"].as_array().unwrap().len(), v["truncated"].as_bool(), v["total"].as_i64()), (1000, Some(true), Some(2500)));
+    let v = m.key_value_upto(id.clone(), "long:list".into(), None, Some(2000), false, false).await.unwrap();
+    assert_eq!((v["value"].as_array().unwrap().len(), v["truncated"].as_bool()), (2000, Some(true)));
+    assert_eq!(v["value"][1999], "e1999");
+    let v = m.key_value_upto(id.clone(), "long:list".into(), None, Some(1_000_000), false, false).await.unwrap();
+    assert_eq!((v["value"].as_array().unwrap().len(), v["truncated"].as_bool()), (2500, Some(false)));
+    // 流：最新的在前
+    for i in 1..=3 {
+        m.exec(id.clone(), format!("XADD ev:s {i}-0 n {i}"), false).await.unwrap();
+    }
+    let v = m.key_value(id.clone(), "ev:s".into(), None).await.unwrap();
+    assert!(v["value"].to_string().find("3-0").unwrap() < v["value"].to_string().find("1-0").unwrap(), "{v}");
 
     // 只改值：TTL 接着原来的走（两条路都试：KEEPTTL，和老版本服务器的退路）
     m.string_set(id.clone(), "t:1".into(), "v1".into(), Some(100)).await.unwrap();
@@ -496,6 +761,8 @@ async fn sentinel_planned_failover_recovers_without_reconnecting() {
     let (mgr, id) = manager_with(session).await;
     mgr.string_set(id.clone(), "a".into(), "1".into(), None).await.unwrap();
     wait_until("从节点同步", 10, || cli(r, &["get", "a"]) == "1");
+    // 保活的 PING 顺带报出现在读写的是谁（界面上「主节点 …」那一格靠它跟着换）
+    assert_eq!(mgr.ping(id.clone()).await.unwrap(), Some(vec![format!("127.0.0.1:{m}")]));
     assert_eq!(cli(sentinels[0], &["sentinel", "failover", "mymaster"]), "OK");
     wait_until("主从互换", 40, || cli(sentinels[0], &["sentinel", "get-master-addr-by-name", "mymaster"]).ends_with(&r.to_string()) && cli(m, &["role"]).starts_with("slave"));
     // 哨兵切换时会断开旧主节点上的客户端连接：第一条命令如实报错（它可能已经执行，不能重发），
@@ -515,6 +782,7 @@ async fn sentinel_planned_failover_recovers_without_reconnecting() {
     assert!(ok, "切换后会话应自动连到新主节点");
     assert!(failures <= 3, "不应该要失败很多次才恢复（失败了 {failures} 次）");
     assert_eq!(cli(r, &["get", "b"]), "2");
+    assert_eq!(mgr.ping(id.clone()).await.unwrap(), Some(vec![format!("127.0.0.1:{r}")]), "切换之后报出来的应该是新的主节点");
     assert_eq!(mgr.key_value(id.clone(), "a".into(), None).await.unwrap()["value"], "1");
 }
 
@@ -607,6 +875,9 @@ async fn cluster_routes_scans_and_survives_failover() {
     assert!(per_node.iter().all(|n| *n > 0) && per_node.iter().sum::<u64>() == 300, "键应分散在各节点：{per_node:?}");
     // DBSIZE 是各主节点之和
     assert_eq!(mgr.dbsize(id.clone()).await.unwrap(), 300);
+    // 各库的键数同样是各主节点加起来的（集群只有 db0）
+    let counts = mgr.keyspace(id.clone()).await.unwrap();
+    assert_eq!(counts.iter().map(|c| (c.db, c.keys)).collect::<Vec<_>>(), [(0, 300)]);
 
     // 各种类型都能用（路由对了才行）；键信息里的 MEMORY USAGE / OBJECT ENCODING 的键不在第一个参数
     mgr.hash_set(id.clone(), "h".into(), "f".into(), "1".into()).await.unwrap();

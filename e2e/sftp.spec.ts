@@ -113,7 +113,11 @@ test("同步到终端目录：成功切换；不支持时给出提示", async ({
   await expect(page.getByPlaceholder("/path")).toHaveValue("/var/log");
   await page.evaluate(() => ((window as unknown as { __QIMEN_MOCK__: MockDb }).__QIMEN_MOCK__.detectCwd = null));
   await page.getByRole("button", { name: /同步到终端当前目录/ }).click();
-  await expect(page.getByText(/无法获取终端目录/)).toBeVisible();
+  // 报错固定在列表上方（原来是列表里的第一行，往下翻着的时候看不到），可以收掉
+  const strip = page.locator("[data-sftp-error]");
+  await expect(strip).toContainText("无法获取终端目录");
+  await strip.getByRole("button", { name: "知道了" }).click();
+  await expect(strip).toHaveCount(0);
 });
 
 test("SFTP 拖入系统文件：拖到面板上传到当前目录，拖到文件夹行上传进该文件夹", async ({ page }) => {
@@ -245,4 +249,282 @@ test("重命名、改权限、删除没做成时，原因就显示在对话框�
   await del.getByRole("button", { name: "取消" }).click();
   await expect(box.getByText("notes.txt", { exact: true })).toBeHidden();
   await expect(box.getByText("报表.xlsx")).toBeVisible();
+});
+
+test("文件列表：刷新、传完文件之后不跳回顶部、不清掉选中的；慢的那次读目录晚回来不会把人拉回去；面板收起再打开、断线重连之后还在原来的目录", async ({ page }) => {
+  type Fs = { addFiles: (dir: string, names: string[]) => void; sftpSlow?: Record<string, number>; dropLatest: () => void };
+  const box = list(page);
+  const pathBar = page.getByPlaceholder("/path");
+  await page.evaluate(() => {
+    const db = (window as unknown as { __QIMEN_MOCK__: Fs }).__QIMEN_MOCK__;
+    db.addFiles(
+      "/home/u/app",
+      Array.from({ length: 80 }, (_, i) => `file-${String(i).padStart(2, "0")}.log`),
+    );
+  });
+  await box.getByText("app", { exact: true }).dblclick();
+  await expect(pathBar).toHaveValue("/home/u/app");
+  await expect(box.getByRole("option")).toHaveCount(81);
+
+  // 往下翻、选中一行，再点刷新：还停在那儿、还选着（原来每次都跳回第一行、清空选中——批量上传时列表在手底下一直跳）
+  await box.getByText("file-60.log").click();
+  await box.evaluate((el) => (el.scrollTop = 900));
+  await page.getByRole("button", { name: "刷新" }).click();
+  await expect(box.getByRole("option")).toHaveCount(81);
+  await page.waitForTimeout(150);
+  expect(await box.evaluate((el) => el.scrollTop)).toBe(900);
+  await expect(box.getByRole("option", { selected: true })).toHaveText(/file-60\.log/);
+  // 传完一个文件也会刷新这个目录：同样不跳
+  await page.getByRole("button", { name: /上传文件…/ }).click();
+  await expect(box.getByText("id_ed25519")).toBeAttached();
+  // （新传上来的 b.txt 排在前面，多出一行：浏览器会把滚动位置顺着挪一行，看到的内容不动）
+  expect(await box.evaluate((el) => el.scrollTop)).toBeGreaterThanOrEqual(900);
+  await expect(box.getByRole("option", { selected: true })).toHaveText(/file-60\.log/);
+  // 换了目录才回到顶上
+  await pathBar.fill("/var/log");
+  await pathBar.press("Enter");
+  await expect(box.getByText("syslog")).toBeVisible();
+  expect(await box.evaluate((el) => el.scrollTop)).toBe(0);
+
+  // 读 /etc 很慢；没等它回来又去了 /var：最后停在 /var（原来慢的那次晚回来，会把人拉回 /etc）
+  await page.evaluate(() => void ((window as unknown as { __QIMEN_MOCK__: Fs }).__QIMEN_MOCK__.sftpSlow = { "/etc": 500 }));
+  await pathBar.fill("/etc");
+  await pathBar.press("Enter");
+  await pathBar.fill("/var");
+  await pathBar.press("Enter");
+  await expect(box.getByText("log", { exact: true })).toBeVisible();
+  await page.waitForTimeout(700);
+  await expect(pathBar).toHaveValue("/var");
+  await expect(box.getByText("hosts")).toHaveCount(0);
+
+  // 面板收起再打开：还在 /var（原来每次都回主目录）
+  await page.getByRole("button", { name: "隐藏文件面板" }).click();
+  await expect(box).toHaveCount(0);
+  await page.getByRole("button", { name: "显示文件面板（SFTP）" }).click();
+  await expect(pathBar).toHaveValue("/var");
+  // 断线重连之后也还在 /var
+  await page.evaluate(() => (window as unknown as { __QIMEN_MOCK__: Fs }).__QIMEN_MOCK__.dropLatest());
+  await expect(page.getByText("未连接", { exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "重新连接" }).click();
+  await expect(page.getByText("已连接", { exact: true })).toBeVisible();
+  await expect(pathBar).toHaveValue("/var");
+  await expect(box.getByText("log", { exact: true })).toBeVisible();
+});
+
+test("文件面板的「更多」：显示隐藏文件、上传文件夹、收起的列能再打开、按时间和大小排序（点表头也行）；只有隐藏文件的目录不说是空目录；没传成的可以重试", async ({ page }) => {
+  type Fs = { addFiles: (dir: string, names: string[], extra?: Record<string, unknown>) => void; fs: Record<string, { name: string; mtime: number; size: number }[]>; transfers: { direction: string; local: string; remote: string; onExists: string }[]; dropLatest: () => void };
+  const box = list(page);
+  const names = () => box.getByRole("option").evaluateAll((els) => els.map((e) => e.querySelector(".selectable")?.textContent));
+  // 有一个隐藏文件没显示：底下说一声
+  await expect(page.locator("[data-sftp-count]")).toHaveText("4 项（另有 1 个隐藏的）");
+  // 「更多」里打开隐藏文件（原来只在列表空白处的右键菜单里，文件多得占满面板时没有空白处可点）
+  await page.getByRole("button", { name: "更多", exact: true }).click();
+  await page.getByRole("menuitemcheckbox", { name: "显示隐藏文件" }).click();
+  await expect(box.getByText(".bashrc")).toBeVisible();
+  await expect(page.locator("[data-sftp-count]")).toHaveText("5 项");
+  await page.getByRole("button", { name: "更多", exact: true }).click();
+  await page.getByRole("menuitemcheckbox", { name: "显示隐藏文件" }).click();
+  await expect(box.getByText(".bashrc")).toHaveCount(0);
+
+  // 只有隐藏文件的目录：不说「空目录」，说有几个隐藏的，给个按钮直接显示
+  await page.evaluate(() => {
+    const db = (window as unknown as { __QIMEN_MOCK__: Fs }).__QIMEN_MOCK__;
+    db.fs["/var/log"] = [];
+    db.addFiles("/var/log", [".a", ".b"]);
+  });
+  await page.getByPlaceholder("/path").fill("/var/log");
+  await page.getByPlaceholder("/path").press("Enter");
+  await expect(page.locator("[data-sftp-empty]")).toContainText("这里只有隐藏文件（2 个）");
+  await page.locator("[data-sftp-empty]").getByRole("button", { name: "显示隐藏文件" }).click();
+  await expect(box.getByText(".a", { exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "更多", exact: true }).click();
+  await page.getByRole("menuitemcheckbox", { name: "显示隐藏文件" }).click();
+
+  // 排序：三个文件，时间和大小的次序和名字的次序都不一样
+  await page.evaluate(() => {
+    const db = (window as unknown as { __QIMEN_MOCK__: Fs }).__QIMEN_MOCK__;
+    db.fs["/etc"] = [];
+    db.addFiles("/etc", ["a.conf"], { mtime: 2000, size: 30 });
+    db.addFiles("/etc", ["b.conf"], { mtime: 3000, size: 10 });
+    db.addFiles("/etc", ["c.conf"], { mtime: 1000, size: 20 });
+  });
+  await page.getByPlaceholder("/path").fill("/etc");
+  await page.getByPlaceholder("/path").press("Enter");
+  await expect.poll(names).toEqual(["a.conf", "b.conf", "c.conf"]);
+  // 点「修改时间」：新的在前；再点一次反过来
+  await page.getByRole("button", { name: "按修改时间排序" }).click();
+  await expect.poll(names).toEqual(["b.conf", "a.conf", "c.conf"]);
+  await expect(page.getByRole("button", { name: "按修改时间排序" })).toHaveAttribute("data-sorted", "desc");
+  await page.getByRole("button", { name: "按修改时间排序" }).click();
+  await expect.poll(names).toEqual(["c.conf", "a.conf", "b.conf"]);
+  // 「更多」里按大小：大的在前
+  await page.getByRole("button", { name: "更多", exact: true }).click();
+  await page.getByRole("menuitem", { name: "按大小" }).click();
+  await expect.poll(names).toEqual(["a.conf", "c.conf", "b.conf"]);
+  await page.getByRole("button", { name: "按名称排序" }).click();
+  await expect.poll(names).toEqual(["a.conf", "b.conf", "c.conf"]);
+
+  // 收起来的列（拖到最窄就收起、表头也没了）能从「更多」里再打开
+  const sizeHead = page.getByRole("separator", { name: "调整「大小」列宽" });
+  await expect(sizeHead).toHaveCount(1);
+  await page.getByRole("button", { name: "更多", exact: true }).click();
+  await page.getByRole("menuitemcheckbox", { name: "大小" }).click();
+  await expect(sizeHead).toHaveCount(0);
+  await page.getByRole("button", { name: "更多", exact: true }).click();
+  await expect(page.getByRole("menuitemcheckbox", { name: "大小" })).toHaveAttribute("aria-checked", "false");
+  await page.getByRole("menuitemcheckbox", { name: "大小" }).click();
+  await expect(sizeHead).toHaveCount(1);
+
+  // 没传成的（这里是取消的）可以重试：设置和上次一样；断线重连之后那一条还在（原来重连后就看不到了）
+  await page.getByPlaceholder("/path").fill("/home/u");
+  await page.getByPlaceholder("/path").press("Enter");
+  await box.getByText("报表.xlsx").click({ button: "right" });
+  await page.getByRole("menuitem", { name: "下载" }).click();
+  const queue = page.getByLabel("传输队列");
+  await queue.getByTitle("取消").first().click();
+  await expect(queue).toContainText("已取消");
+  await page.evaluate(() => (window as unknown as { __QIMEN_MOCK__: Fs }).__QIMEN_MOCK__.dropLatest());
+  await expect(page.getByText("未连接", { exact: true })).toBeVisible();
+  // 没连着的时候不给重试
+  await expect(queue.getByRole("button", { name: "重试 报表.xlsx" })).toHaveCount(0);
+  await page.getByRole("button", { name: "重新连接" }).click();
+  await expect(page.getByText("已连接", { exact: true })).toBeVisible();
+  await expect(queue).toContainText("已取消");
+  const before = (await mock(page)).transfers.length;
+  await queue.getByRole("button", { name: "重试 报表.xlsx" }).click();
+  await expect(queue).toContainText("完成");
+  await expect(queue).not.toContainText("已取消");
+  const t = (await mock(page)).transfers as unknown as Fs["transfers"];
+  expect(t).toHaveLength(before + 1);
+  expect(t.at(-1)).toMatchObject({ direction: t[before - 1].direction, local: t[before - 1].local, remote: t[before - 1].remote, onExists: t[before - 1].onExists });
+
+  // 上传文件夹也在「更多」里
+  await page.getByRole("button", { name: "更多", exact: true }).click();
+  await page.getByRole("menuitem", { name: "上传文件夹…" }).click();
+  await expect.poll(async () => (await mock(page)).transfers.at(-1)?.direction).toBe("upload");
+});
+
+test("文件列表能用键盘操作：↑ ↓ 走行、Shift 连选、回车进文件夹、退格回上一级（落在刚出来的文件夹上）、打字找文件、F2 改名、Delete 删除、全选；终端不把焦点抢回去", async ({ page }) => {
+  type Fs = { addFiles: (dir: string, names: string[]) => void };
+  const box = list(page);
+  const pathBar = page.getByPlaceholder("/path");
+  const rows = box.getByRole("option");
+  const count = page.locator("[data-sftp-count]");
+  const selected = () => box.locator('[role="option"][aria-selected="true"]').evaluateAll((els) => els.map((e) => e.querySelector("span.selectable")?.textContent));
+  // 目录在前：app、link-logs、报表.xlsx、notes.txt
+  await expect(rows).toHaveCount(4);
+  // 点一行：列表拿到键盘（原来这个列表只能拿鼠标点，点完键盘哪儿都不在）
+  await rows.nth(0).click();
+  await expect(box).toBeFocused();
+  // 「把键盘还给终端」的那些动作不把它抢走
+  await page.evaluate(() => window.dispatchEvent(new Event("qimen:focus-terminal")));
+  await page.waitForTimeout(150);
+  await expect(box).toBeFocused();
+
+  // ↓ ↓：走到第三行，只选它
+  await page.keyboard.press("ArrowDown");
+  await page.keyboard.press("ArrowDown");
+  expect(await selected()).toEqual(["报表.xlsx"]);
+  await expect(rows.nth(2)).toHaveAttribute("data-cursor", "true");
+  // 按着 Shift：从起点连着选
+  await page.keyboard.press("Shift+ArrowDown");
+  expect(await selected()).toEqual(["报表.xlsx", "notes.txt"]);
+  await expect(count).toContainText("已选 2 项");
+  await page.keyboard.press("Shift+ArrowUp");
+  await page.keyboard.press("Shift+ArrowUp");
+  expect(await selected()).toEqual(["link-logs", "报表.xlsx"]);
+  await page.keyboard.press("End");
+  expect(await selected()).toEqual(["notes.txt"]);
+  await page.keyboard.press("Home");
+  expect(await selected()).toEqual(["app"]);
+
+  // 回车 = 双击：进文件夹；退格：回上一级，落在刚出来的那个文件夹上（接着按 ↓ ↑ 从它那里走）
+  await page.keyboard.press("Enter");
+  await expect(pathBar).toHaveValue("/home/u/app");
+  await expect(box).toBeFocused();
+  await page.keyboard.press("ArrowDown");
+  expect(await selected()).toEqual(["server.py"]);
+  await page.keyboard.press("Backspace");
+  await expect(pathBar).toHaveValue("/home/u");
+  await expect.poll(selected).toEqual(["app"]);
+  await expect(rows.nth(0)).toHaveAttribute("data-cursor", "true");
+
+  // 直接打字：跳到名字以这几个字开头的那一项
+  await page.keyboard.type("no");
+  expect(await selected()).toEqual(["notes.txt"]);
+  // 同一个字连着按：在以它开头的几项之间轮着走
+  await page.evaluate(() => (window as unknown as { __QIMEN_MOCK__: Fs }).__QIMEN_MOCK__.addFiles("/home/u", ["n2.txt"]));
+  await page.keyboard.press("F5");
+  await expect(rows).toHaveCount(5);
+  await page.waitForTimeout(800);
+  await page.keyboard.press("n");
+  expect(await selected()).toEqual(["n2.txt"]);
+  await page.keyboard.press("n");
+  expect(await selected()).toEqual(["notes.txt"]);
+  await page.keyboard.press("n");
+  expect(await selected()).toEqual(["n2.txt"]);
+
+  // F2：改名（改的是光标所在的那一项）；取消之后键盘还在列表里
+  await page.keyboard.press("End");
+  await page.keyboard.press("F2");
+  const rename = page.getByRole("dialog", { name: "重命名" });
+  await expect(rename.getByRole("textbox")).toHaveValue("notes.txt");
+  await rename.getByRole("button", { name: "取消" }).click();
+  await expect(box).toBeFocused();
+  // Delete：删选中的那几项（先问）
+  await page.keyboard.press("Shift+ArrowUp");
+  await page.keyboard.press("Delete");
+  const del = page.getByRole("dialog", { name: "删除" });
+  await expect(del).toContainText("确定删除以下 2 项");
+  await expect(del).toContainText("n2.txt");
+  await del.getByRole("button", { name: "取消" }).click();
+  await expect(box).toBeFocused();
+  // ⌘⌫ 也是删除，不是「回上一级」
+  await page.keyboard.press("Meta+Backspace");
+  await expect(del).toContainText("确定删除以下 2 项");
+  await del.getByRole("button", { name: "取消" }).click();
+  await expect(box).toBeFocused();
+  await expect(pathBar).toHaveValue("/home/u");
+
+  // ⌘A 全选；Esc 不选了；⌘↑ 回上一级
+  await page.keyboard.press("Meta+a");
+  await expect(count).toContainText("已选 5 项");
+  await page.keyboard.press("Escape");
+  await expect(count).toHaveText(/^5 项/);
+  await page.keyboard.press("Meta+ArrowUp");
+  await expect(pathBar).toHaveValue("/home");
+  // 「更多」里写着有哪些键
+  await page.getByRole("button", { name: "更多" }).click();
+  await expect(page.locator("[data-sftp-keys]")).toContainText("直接打字找文件");
+});
+
+test("下载到文件夹：服务器给的名字里带路径分隔符 / 是 .. 的不下载（照着它保存会写到选的文件夹外面去），别的照常下", async ({ page }) => {
+  // 被人动过手脚的服务器可以在目录列表里给出这样的名字。真的后端列目录时已经把它们滤掉了；这里是界面这一层自己的把关
+  await page.evaluate(() => {
+    const db = (window as unknown as { __QIMEN_MOCK__: MockDb }).__QIMEN_MOCK__;
+    const like = db.fs["/home/u"].find((e) => e.name === "notes.txt")!;
+    db.fs["/home/u"].push({ ...like, name: "x/../../.ssh/authorized_keys" });
+  });
+  await page.getByTitle("刷新").click();
+  const box = list(page);
+  await expect(box.getByText("x/../../.ssh/authorized_keys")).toBeVisible();
+  // 全选（⌘A）之后下载到文件夹
+  await box.getByText("notes.txt").click();
+  await page.keyboard.press("Meta+a");
+  await box.getByText("notes.txt").click({ button: "right" });
+  await page.getByRole("menuitem", { name: /^下载/ }).click();
+  const queue = page.getByLabel("传输队列");
+  await expect(queue).toContainText("notes.txt");
+  await expect(page.locator("[data-sftp-error]")).toContainText("没有下载 「x/../../.ssh/authorized_keys」");
+  await expect(page.locator("[data-sftp-error]")).toContainText("会写到你选的文件夹外面去");
+  // 另外四项（一个一个传）都发出去了
+  await expect.poll(async () => (await mock(page)).transfers.length, { timeout: 15000 }).toBe(4);
+  const t = (await mock(page)).transfers;
+  // 正常的名字都落在选的文件夹里；那个名字一条都没有发出去（照它拼出来是 /Users/.ssh/authorized_keys）
+  const picked = "/Users/test/Downloads/";
+  for (const x of t) {
+    expect(x.local.startsWith(picked)).toBe(true);
+    expect(x.local.slice(picked.length)).not.toContain("/");
+  }
+  expect(t.some((x) => x.remote.includes("authorized_keys"))).toBe(false);
 });

@@ -145,7 +145,8 @@ test("部署：新建（草稿 → 补齐）、参数校验、安装的进度和
   await expect(dlg.getByLabel("业务账号密码")).toHaveAttribute("placeholder", "已保存（留空 = 保持不变）");
   await dlg.getByLabel("集群名", { exact: true }).fill("Bad Name");
   await dlg.getByRole("button", { name: "保存" }).click();
-  await expect(dlg.getByRole("alert")).toContainText("「集群名」小写字母开头");
+  // 先说是格式不对，再说要什么样的（原来只有那一项的说明原文，看不出是格式的问题）
+  await expect(dlg.getByRole("alert")).toContainText("「集群名」格式不对。小写字母开头");
   await dlg.getByLabel("集群名", { exact: true }).fill("orders");
   await dlg.getByLabel("日志级别").selectOption("debug");
   await dlg.getByLabel("开启 Prometheus 指标端口").uncheck();
@@ -192,8 +193,20 @@ test("部署：新建（草稿 → 补齐）、参数校验、安装的进度和
   await expect(log(page)).toContainText("[node-1]");
 
   // 复制密码：值由后端直接放进剪贴板，界面上不出现
-  await detail.locator("[data-deploy-secrets]").getByRole("button", { name: "管理员密码" }).click();
-  await expect(detail.locator("[data-deploy-secrets]").getByRole("status")).toContainText("已复制「管理员密码」，30 秒后自动清空剪贴板");
+  // 密码那一行放的是别的服务连它用得上的那几个，写明是哪个入口、哪个账号（原来是按清单把所有密码排成一行，最常用的夹在中间）
+  const secrets = detail.locator("[data-deploy-secrets]");
+  await expect(secrets.locator("[data-secret]")).toHaveText(["HTTP 接口（账号 app）", "网页查询界面（账号 default）"]);
+  await secrets.getByRole("button", { name: "网页查询界面（账号 default）" }).click();
+  await expect(secrets.getByRole("status")).toContainText("已复制「管理员密码」，30 秒后自动清空剪贴板");
+  // 「连接信息」在部署页面上就有入口（原来只能从项目的右键菜单或拓扑图里进）
+  await detail.getByRole("button", { name: "连接信息", exact: true }).click();
+  const info = page.getByRole("dialog", { name: "「订单集群」的连接信息" });
+  await expect(info.locator('[data-conn-row="HTTP 接口"]')).toContainText("http://10.0.0.11:8123");
+  await info.getByText("关闭", { exact: true }).click();
+  await expect(info).toBeHidden();
+  // 输出按步骤分段：换了一步有一行步骤名
+  await expect(log(page).locator('[data-log-step="check"]')).toHaveText("── 检查每台节点 ──");
+  await expect(log(page).locator("[data-log-step]")).toHaveCount(5);
   // 「账号和密码」：服务器地址、账号、密码放在一处查（给别的服务连接用）；密码不显示明文，只能复制
   await detail.getByRole("button", { name: "账号和密码", exact: true }).click();
   const acc = page.getByRole("dialog", { name: "「订单集群」的账号和密码" });
@@ -215,7 +228,7 @@ test("部署：新建（草稿 → 补齐）、参数校验、安装的进度和
   await expect(acc.locator('[data-account-group="基础"]')).toHaveCount(0);
   await acc.getByRole("button", { name: "关闭" }).click();
   expect((await mock(page)).clipboard).toBe("My-Pass-123");
-  await detail.locator("[data-deploy-secrets]").getByRole("button", { name: "业务账号密码" }).click();
+  await secrets.getByRole("button", { name: "HTTP 接口（账号 app）" }).click();
   await expect.poll(async () => (await mock(page)).clipboard).toMatch(/^gen-APP_PASSWORD-/);
   await expect(page.locator("body")).not.toContainText("My-Pass-123");
 
@@ -248,7 +261,8 @@ test("部署：危险命令先确认、检查没过一台都不动、跳过检�
   // 没确认：什么都不做
   await expect(detail.getByRole("button", { name: "副本再均衡" })).toBeVisible(); // 多机集群下有这条命令
   await detail.getByRole("button", { name: "滚动重启" }).click();
-  await expect(confirm).toContainText("订单集群（2 台节点）");
+  // 写明要动的是哪几台（原来只有「2 台节点」，点「继续」之前没法核对）
+  await expect(confirm).toContainText("订单集群（2 台服务器：n1、n2）");
   await expectOnTop(confirm);
   await expect(confirm).toContainText("会逐台重启 Keeper 和 ClickHouse");
   await confirm.getByRole("button", { name: "取消" }).click();
@@ -279,6 +293,17 @@ test("部署：危险命令先确认、检查没过一台都不动、跳过检�
     ["restart", false, false],
     ["restart", true, true],
   ]);
+  // 这套部署没有入口节点：「安装」里「启动 HAProxy」那一步其实没做事——不打绿勾（灰色横线 + 说明），和真做了的分得开
+  await detail.getByRole("button", { name: "安装" }).click();
+  await expect(runPanel(page)).toHaveAttribute("data-deploy-run", "ok");
+  await expect(step(page, "up-proxy")).toHaveAttribute("data-step-skipped", "");
+  await expect(step(page, "up-proxy").getByLabel("没有做（这次用不到）")).toBeVisible();
+  await expect(step(page, "up-proxy")).toContainText("没有需要做的节点");
+  await expect(step(page, "up-ch")).not.toHaveAttribute("data-step-skipped");
+  await expect(step(page, "up-ch").getByLabel("完成")).toBeVisible();
+  // 危险的命令是红字红边框，不是一排实心红
+  await expect(detail.getByRole("button", { name: "滚动重启" })).toHaveClass(/text-danger/);
+  await expect(detail.getByRole("button", { name: "滚动重启" })).not.toHaveClass(/(^| )bg-danger( |$)/);
   // 上一次勾的「跳过检查」不会带到下一次
   await detail.getByRole("button", { name: "滚动重启" }).click();
   await expect(confirm.getByLabel("跳过开始前的检查（有节点不健康也继续，风险自负）")).not.toBeChecked();
@@ -294,20 +319,50 @@ test("部署：危险命令先确认、检查没过一台都不动、跳过检�
   await expect(edit).toBeHidden();
   await expect(detail.getByText("生产", { exact: true })).toBeVisible();
   await detail.getByRole("button", { name: "滚动重启" }).click();
-  await expect(confirm).toContainText("【生产环境】订单集群（2 台节点）");
+  await expect(confirm).toContainText("【生产环境】订单集群（2 台服务器：n1、n2）");
   await confirm.getByRole("button", { name: "取消" }).click();
+  // 生产环境上的「安装」不是危险命令，也先问一句（一点就跑几十步，手滑点到要有个拦的）；取消就什么都不做
+  const before = (await mock(page)).deployRuns!.length;
+  await detail.getByRole("button", { name: "安装" }).click();
+  const confirmInstall = page.getByRole("dialog", { name: "安装", exact: true });
+  await expect(confirmInstall).toContainText("【生产环境】订单集群（2 台服务器：n1、n2）");
+  await expect(confirmInstall).toContainText("这套部署标着「生产环境」。确认执行「安装」？");
+  await confirmInstall.getByRole("button", { name: "取消" }).click();
+  await expect(confirmInstall).toBeHidden();
+  expect((await mock(page)).deployRuns!.slice(before).map((r) => [r.command, r.confirmed])).toEqual([["install", false]]);
+  await expect(runPanel(page)).toHaveAttribute("data-deploy-run", "ok");
+  await expect(runPanel(page)).toContainText("安装");
 
   // 带参数的危险命令：先填参数（必填的没填不能执行），再确认
   await detail.getByRole("button", { name: "滚动升级 ClickHouse" }).click();
   const ask = page.getByRole("dialog", { name: "滚动升级 ClickHouse" });
   await expect(ask.getByRole("button", { name: "执行" })).toBeDisabled();
+  // 格式不对：还没开始就被拒绝——框留着、原因在框里、填的东西都还在；
+  // 上一次执行的结果和输出原样留着（原来框先关掉，右边多出一次「失败：参数无效」，重新点开要全部重填）
+  await ask.getByLabel("新镜像").fill("bad image!");
+  await ask.getByRole("button", { name: "执行" }).click();
+  await expect(ask.getByRole("alert")).toContainText("「新镜像」格式不对");
+  await expect(ask.getByLabel("新镜像")).toHaveValue("bad image!");
+  await expect(runPanel(page)).toHaveAttribute("data-deploy-run", "ok");
+  await expect(runPanel(page)).toContainText("安装");
+  await expect(page.locator("[data-run-error]")).toHaveCount(0);
   await ask.getByLabel("新镜像").fill("clickhouse/clickhouse-server:25.9");
   await ask.getByRole("button", { name: "执行" }).click();
+  // 要确认的：确认框叠在上面，写明这次填了什么（下面那个填好的框被它盖着，按角色找只找得到上面这个）
   const confirmUp = page.getByRole("dialog", { name: "滚动升级 ClickHouse" });
   await expect(confirmUp).toContainText("会按新镜像逐台重建 ClickHouse 容器");
+  await expect(confirmUp.locator("[data-confirm-values]")).toContainText("新镜像：clickhouse/clickhouse-server:25.9");
+  await expectOnTop(confirmUp);
+  // 在确认框里点「取消」：回到填好的框，不用重填
+  await confirmUp.getByRole("button", { name: "取消" }).click();
+  await expect(page.locator("[data-confirm-values]")).toHaveCount(0);
+  await expect(ask.getByLabel("新镜像")).toHaveValue("clickhouse/clickhouse-server:25.9");
+  await ask.getByRole("button", { name: "执行" }).click();
   await confirmUp.getByLabel("跳过开始前的检查（有节点不健康也继续，风险自负）").check();
   await confirmUp.getByRole("button", { name: "继续" }).click();
   await expect(runPanel(page)).toHaveAttribute("data-deploy-run", "ok");
+  // 真的开始执行了：确认框和下面的命令框一起关
+  await expect(page.getByRole("dialog")).toHaveCount(0);
   await expect(log(page)).toContainText("镜像改为 clickhouse/clickhouse-server:25.9");
 
   // 带参数的普通命令：填完直接执行，不再确认
@@ -601,9 +656,9 @@ test("部署方式：单节点只挑一台服务器，角色自动安排、固�
   await expect(dlg.getByLabel("VIP 地址")).toHaveCount(0);
   await expect(dlg).toContainText("没有副本；适合开发、测试");
   await page.screenshot({ path: "e2e/shots/22-deploy-single.png" });
-  // 换一台、填对外地址
+  // 换一台、填服务地址
   await single.locator("select").selectOption({ label: "solo-2（10.0.0.32）" });
-  await dlg.getByLabel("对外地址").fill("172.16.0.32");
+  await dlg.getByLabel("服务地址").fill("172.16.0.32");
   await dlg.getByRole("button", { name: "保存" }).click();
   await expect(dlg).toBeHidden();
 
@@ -614,7 +669,8 @@ test("部署方式：单节点只挑一台服务器，角色自动安排、固�
   expect(saved.nodes[0]).toMatchObject({ address: "172.16.0.32", roles: ["ch", "keeper"], fields: { shard: "1", replica: "1", "keeper-id": "1" } });
   expect(Object.keys(saved.params)).not.toContain("VIP");
   const detail = page.locator('[data-deployment="开发用 ClickHouse"]');
-  await expect(detail.locator("header")).toContainText("单节点 · 1 台服务器");
+  // 标题里写的是哪台服务器，不是「1 台服务器」
+  await expect(detail.locator("header")).toContainText("单节点 · solo-2");
   await expect(detail.locator("[data-deploy-problems]")).toHaveCount(0);
   // 命令写了「只在某几种部署方式下有」的：单节点下不出现（别的命令照常在）
   await expect(detail.getByRole("button", { name: "状态", exact: true })).toBeVisible();
@@ -630,7 +686,7 @@ test("部署方式：单节点只挑一台服务器，角色自动安排、固�
   await expect(dlg.getByRole("radio", { name: "多机集群" })).toBeDisabled();
   await expect(dlg).toContainText("已有的部署不能改部署方式");
   await expect(dlg.locator("[data-deploy-single] select option:checked")).toHaveText("solo-2（10.0.0.32）");
-  await expect(dlg.getByLabel("对外地址")).toHaveValue("172.16.0.32");
+  await expect(dlg.getByLabel("服务地址")).toHaveValue("172.16.0.32");
   await dlg.getByRole("button", { name: "取消" }).click();
 
   // 单节点还没挑服务器也能先存；这时命令点不了，原因写在上面
@@ -638,7 +694,7 @@ test("部署方式：单节点只挑一台服务器，角色自动安排、固�
   dlg = page.getByRole("dialog", { name: "新建部署" });
   await dlg.getByLabel("部署名称").fill("还没挑机器");
   await dlg.getByRole("radio", { name: "单节点" }).click();
-  await expect(dlg.getByLabel("对外地址")).toBeDisabled();
+  await expect(dlg.getByLabel("服务地址")).toBeDisabled();
   await dlg.getByRole("button", { name: "保存" }).click();
   await expect(dlg).toBeHidden();
   const draft = page.locator('[data-deployment="还没挑机器"]');
@@ -679,7 +735,7 @@ test("部署方式：单机集群——一台服务器上起多个节点，各�
 
   // 安装：四个节点都在这一台服务器上，名字带序号；输出里是各自的内部地址
   const detail = page.locator('[data-deployment="测试用 ClickHouse 集群"]');
-  await expect(detail.locator("header")).toContainText("单机集群 · 1 台服务器");
+  await expect(detail.locator("header")).toContainText("单机集群 · box-1");
   await expect(detail.locator("[data-deploy-problems]")).toHaveCount(0);
   await detail.getByRole("button", { name: "安装" }).click();
   await expect(runPanel(page)).toHaveAttribute("data-deploy-run", "ok");
@@ -876,7 +932,7 @@ test("部署：按顺序做一遍——勾选要做的，一条一条执行；�
   // 命令按组摆放：没写组的一排，「数据盘」单独一排
   await page.getByRole("option", { name: /好的/ }).click();
   const good = page.locator('[data-deployment="好的"]');
-  await expect(good.locator('[data-command-group="数据盘"]').getByRole("button")).toHaveText(["挂载数据盘"]);
+  await expect(good.locator('[data-command-group="数据盘"]').getByRole("button")).toHaveText(["挂载数据盘", "卸载数据盘"]);
 
   // 打开：按顺序列出来，默认勾上的是清单里写的那几条；要填参数的命令不在里面
   await good.getByRole("button", { name: "按顺序做一遍…" }).click();
@@ -1039,16 +1095,23 @@ test("部署：命令自己的设置——点命令时摆出来填（记住上�
   await tools.getByLabel("常用工具").fill("");
   await expect(tools.getByRole("button", { name: "执行" })).toBeDisabled();
   await expect(tools.locator("[data-settings-note]")).toContainText("带 * 的至少填一项。");
-  await tools.getByLabel("工具组").fill("basic");
+  // 「工具组」是一组勾选框（原来是文本框，要照着说明手打英文词）；名字是空的那个旧选项不摆出来
+  const groups = tools.getByRole("group", { name: "工具组" });
+  await expect(groups.getByRole("checkbox")).toHaveCount(3);
+  await groups.getByLabel("运维（tmux jq）").check();
+  await groups.getByLabel("基础（curl wget）").check();
   await tools.getByRole("button", { name: "执行" }).click();
   await expect(runPanel(page)).toHaveAttribute("data-deploy-run", "ok");
-  expect(await saved()).toMatchObject({ SWAP_SIZE: "4G", TOOL_GROUPS: "basic", TOOLS: "" });
+  // 存下来的是勾中的几个值，用空格隔开，照清单里的先后排（节点脚本拿到的还是原来那种写法）
+  expect(await saved()).toMatchObject({ SWAP_SIZE: "4G", TOOL_GROUPS: "basic ops", TOOLS: "" });
   await detail.getByRole("button", { name: "配工具" }).click();
   await expect(tools.getByLabel("常用工具")).toHaveValue("");
+  await expect(groups.getByLabel("基础（curl wget）")).toBeChecked();
+  await expect(groups.getByLabel("编译开发（git gcc）")).not.toBeChecked();
   // 取消：改了也不存
-  await tools.getByLabel("工具组").fill("改了但取消");
+  await groups.getByLabel("基础（curl wget）").uncheck();
   await tools.getByRole("button", { name: "取消" }).click();
-  expect(await saved()).toMatchObject({ TOOL_GROUPS: "basic" });
+  expect(await saved()).toMatchObject({ TOOL_GROUPS: "basic ops" });
 
   // 按顺序做：勾上的每一条下面能看 / 改它的设置；设置空着的那条拦住「开始」，去掉勾或者填上才能开始
   await createDeployment(page, "新的", [{ conn: "set-1", roles: ["数据节点", "协调节点"], fields: { 分片号: "1", 副本号: "1", "Keeper 编号": "1" } }]);
@@ -1098,14 +1161,26 @@ test("部署：只是提醒的后续（没有下一条命令）；几台服务�
   const banner = detail.locator("[data-deploy-followup]");
   await detail.getByRole("button", { name: "开启 root 登录" }).click();
   await expect(runPanel(page)).toHaveAttribute("data-deploy-run", "ok");
-  // 提醒里只有话和「不用提醒了」，没有去执行什么的按钮；做别的命令不会让它消失
+  // 提醒里没有去执行什么的按钮；要去改连接设置的，直接在这里打开那台服务器的连接设置
+  // （原来得切到「连接」那边找到这台、改完再切回来找这套部署）；做别的命令不会让提醒消失
   await expect(banner).toContainText("到连接设置里把登录用户名改成 root。");
-  await expect(banner.getByRole("button")).toHaveCount(1);
+  await expect(banner.getByRole("button")).toHaveText(["改「m-1」的连接设置…", "不用提醒了"]);
+  // 左边的列表上看得出这套还挂着一条提醒
+  await expect(page.locator('[data-deploy-row="提醒的"] [data-row-reminder]')).toBeVisible();
+  await banner.getByRole("button", { name: "改「m-1」的连接设置…" }).click();
+  const editConn = page.getByRole("dialog", { name: "编辑连接 · m-1" });
+  await expectOnTop(editConn);
+  // 打开的就是这套部署的那台服务器
+  await expect(editConn.getByPlaceholder("IP 或域名")).toHaveValue("10.0.0.1");
+  await editConn.getByRole("button", { name: "取消" }).click();
+  await expect(editConn).toBeHidden();
+  await expect(banner).toBeVisible();
   await detail.locator("[data-deploy-commands]").getByRole("button", { name: "状态", exact: true }).click();
   await expect(runPanel(page)).toHaveAttribute("data-deploy-run", "ok");
   await expect(banner).toBeVisible();
   await banner.getByRole("button", { name: "不用提醒了" }).click();
   await expect(banner).toHaveCount(0);
+  await expect(page.locator('[data-deploy-row="提醒的"] [data-row-reminder]')).toHaveCount(0);
 
   // 同一条命令有时要下一步、有时不要：这次的输出里有约定的那句话才提醒
   await detail.getByRole("button", { name: "这次不用" }).click();
@@ -1120,7 +1195,12 @@ test("部署：只是提醒的后续（没有下一条命令）；几台服务�
   const family = detail.locator('[data-command-family="port-add"]');
   await expect(family.getByRole("button")).toHaveText(["加新端口", "关掉旧端口"]);
   await expect(detail.locator('[data-command-family="ip-change"]').getByRole("button")).toHaveText(["换新地址", "确认新地址"]);
-  await expect(detail.locator("[data-command-family]")).toHaveCount(2);
+  await expect(detail.locator("[data-command-family]")).toHaveCount(3);
+  // 先后两步的画「›」，反过来做的一对画「⇄」（原来一律是「›」，「挂载 › 卸载」读起来像先后两步）
+  await expect(family.locator("[data-pair]")).toHaveAttribute("data-pair", "next");
+  const mounts = detail.locator('[data-command-family="mount"]');
+  await expect(mounts.getByRole("button")).toHaveText(["挂载数据盘", "卸载数据盘"]);
+  await expect(mounts.locator("[data-pair]")).toHaveAttribute("data-pair", "reverse");
   await expect(detail.locator('[data-command-group="分两步的"]').getByRole("button")).toHaveText(["开启 root 登录", "有时要下一步", "这次不用", "加新端口", "关掉旧端口", "换新地址", "确认新地址"]);
 
   // 几台服务器一起做：有的服务器上没有的值灰掉、选不了，并说明原因
@@ -1223,7 +1303,8 @@ test("部署：项目管理——新建、改名（部署跟着改）、上移�
   await other.getByRole("button", { name: /项目乙/ }).click({ button: "right" });
   const delItem = page.getByRole("menuitem", { name: "删除项目" });
   await expect(delItem).toHaveAttribute("data-disabled");
-  await expect(delItem).toHaveAttribute("title", /还有 1 个部署/);
+  // 为什么不能删直接写在菜单项上（灰掉的项收不到鼠标，悬停说明出不来）
+  await expect(delItem).toContainText("里面还有 1 个部署");
   await page.keyboard.press("Escape");
 
   // 把里面的部署删掉之后就能删项目；不会平白多出「默认」
@@ -1313,7 +1394,8 @@ test("部署：项目右键可以新建部署、新建子项目；子项目缩�
   await parent.getByRole("button", { name: /数据平台/ }).click({ button: "right" });
   const delItem = page.getByRole("menuitem", { name: "删除项目" });
   await expect(delItem).toHaveAttribute("data-disabled");
-  await expect(delItem).toHaveAttribute("title", /还有 1 个部署/);
+  // 为什么不能删直接写在菜单项上（灰掉的项收不到鼠标，悬停说明出不来）
+  await expect(delItem).toContainText("里面还有 1 个部署");
   await page.keyboard.press("Escape");
 
   // 把部署删掉之后就能删；子项目升到顶层（depth 0）
@@ -1500,7 +1582,15 @@ test("部署：修改账号密码——选哪个账号、新密码可以留空�
   await expect(dlg.locator("option")).toHaveText(["管理员（default）", "连接账号 app（业务系统用）"]);
   await expect(dlg.locator("[data-saves-note]")).toContainText("服务里改成了，新密码才会保存到这个部署");
   await expect(dlg.getByLabel("新密码")).toHaveAttribute("placeholder", "留空 = 自动生成");
+  // 密码只打一遍：打了字之后可以点小眼睛看看打得对不对（空着的时候没有这个按钮——已保存的密码不在框里，看不到）
+  await expect(dlg.getByRole("button", { name: "显示刚打的内容" })).toHaveCount(0);
   await dlg.getByLabel("新密码").fill("Brand-New-9");
+  await expect(dlg.getByLabel("新密码")).toHaveAttribute("type", "password");
+  await dlg.getByRole("button", { name: "显示刚打的内容" }).click();
+  await expect(dlg.getByLabel("新密码")).toHaveAttribute("type", "text");
+  await expect(dlg.getByLabel("新密码")).toHaveValue("Brand-New-9");
+  await dlg.getByRole("button", { name: "不显示刚打的内容" }).click();
+  await expect(dlg.getByLabel("新密码")).toHaveAttribute("type", "password");
   await dlg.getByRole("button", { name: "执行" }).click();
   const confirm = page.getByRole("dialog", { name: "修改账号密码" });
   await expect(confirm).toContainText("正在用旧密码的业务系统要跟着改");
@@ -1558,4 +1648,226 @@ test("部署：执行中要问 sudo 密码时，人已经切到「连接」那�
   await openDeploy(page);
   await expect(runPanel(page)).toHaveAttribute("data-deploy-run", "ok");
   await expect(page.locator("body")).not.toContainText("right-pw");
+});
+
+test("部署：一点就做的命令没执行成，原因显示在按钮上方、上一次的输出不动；失败的节点下面直接有它的报错；输出能只看报错、能筛选、能复制", async ({ page }) => {
+  type Knobs = { deployRefuse?: string; deployHistory?: Record<string, unknown[]> };
+  const knobs = (fn: (db: Knobs) => void) => page.evaluate(`(${fn.toString()})(window.__QIMEN_MOCK__)`);
+  await newSshConn(page, "ok-1", "10.0.0.1");
+  await newSshConn(page, "bad-1", "boom.local");
+  await openDeploy(page);
+  const one = (conn: string): NodePlan[] => [{ conn, roles: ["数据节点", "协调节点"], fields: { 分片号: "1", 副本号: "1", "Keeper 编号": "1" } }];
+  await createDeployment(page, "甲", one("ok-1"));
+  await createDeployment(page, "乙", one("bad-1"));
+  const detail = page.locator('[data-deployment="乙"]');
+  const status = detail.locator("[data-deploy-commands]").getByRole("button", { name: "状态", exact: true });
+
+  // 乙的那台服务器上脚本会失败
+  await status.click();
+  await expect(runPanel(page)).toHaveAttribute("data-deploy-run", "failed");
+  // 失败的节点下面直接是它最后几行报错（原来只有一句「脚本 … 失败（退出码 1）」，为什么失败得去右边的流水里翻）
+  const tail = step(page, "status").locator('[data-node-stderr="bad-1"]');
+  await expect(tail).toContainText("端口 8123 已经被别的程序占着（nginx，进程 812）");
+  await expect(tail).toContainText("没有改动任何东西");
+  await expect(tail).not.toContainText("正在检查端口");
+  // 报错能选中（好贴给别人）
+  for (const el of [tail, page.locator("[data-run-error]")]) expect(await el.evaluate((n) => getComputedStyle(n).getPropertyValue("-webkit-user-select"))).toBe("text");
+  // 失败的也写用了多久
+  await expect(runPanel(page).locator("[data-run-elapsed]")).toHaveText(/^用了 \d+ 秒$/);
+  // 只看报错；复制的是现在显示的这些
+  await expect(page.locator("[data-log-count]")).toHaveText("4 行");
+  await page.getByLabel("只看报错").check();
+  await expect(page.locator("[data-log-count]")).toHaveText("2 行（共 4 行）");
+  await expect(log(page)).not.toContainText("正在检查端口");
+  await page.getByRole("button", { name: "复制输出" }).click();
+  await expect.poll(async () => (await mock(page)).clipboard).toBe("[bad-1] 端口 8123 已经被别的程序占着（nginx，进程 812）\n[bad-1] 没有改动任何东西\n");
+  await page.getByLabel("只看报错").uncheck();
+  // 筛选：只留包含这些字的行
+  await page.getByLabel("筛选输出").fill("检查端口");
+  await expect(page.locator("[data-log-count]")).toHaveText("1 行（共 4 行）");
+  await page.getByLabel("筛选输出").fill("没有这样的字");
+  await expect(log(page)).toContainText("没有符合筛选条件的输出");
+  await page.getByLabel("筛选输出").fill("");
+  await expect(page.locator("[data-log-count]")).toHaveText("4 行");
+  // 点左边某台服务器只看它，再点一次执行：筛选不带到下一次
+  await step(page, "status").getByRole("button", { name: "bad-1" }).click();
+  await status.click();
+  await expect(runPanel(page)).toHaveAttribute("data-deploy-run", "failed");
+  await expect(runPanel(page).locator("select")).toHaveValue("");
+
+  // 列表里看得出哪套上一次失败了；每行写的是哪台服务器（原来只有「1 台」，分不出各是哪台）
+  await expect(page.locator('[data-deploy-row="乙"] [data-row-failed]')).toBeVisible();
+  await expect(page.locator('[data-deploy-row="甲"] [data-row-failed]')).toHaveCount(0);
+  await expect(page.locator('[data-deploy-row="乙"] [data-row-servers]')).toHaveText("ClickHouse 高可用集群 · bad-1");
+  await expect(detail.locator("[data-detail-servers]")).toHaveText("bad-1");
+
+  // 一点就做的命令还没开始就被拒绝：原因显示在命令按钮上方；上一次执行的结果和输出原样留着，也不多出一条执行记录
+  const recorded = await page.evaluate(() => Object.values((window as unknown as { __QIMEN_MOCK__: Knobs }).__QIMEN_MOCK__.deployHistory ?? {}).flat().length);
+  await knobs((db) => void (db.deployRefuse = "要传的文件在这台电脑上找不到了：/Users/x/images.tar"));
+  await status.click();
+  const refused = detail.locator("[data-deploy-refused]");
+  await expect(refused).toContainText("「状态」没有执行：要传的文件在这台电脑上找不到了：/Users/x/images.tar");
+  await expect(runPanel(page)).toHaveAttribute("data-deploy-run", "failed");
+  await expect(tail).toContainText("端口 8123");
+  expect(await page.evaluate(() => Object.values((window as unknown as { __QIMEN_MOCK__: Knobs }).__QIMEN_MOCK__.deployHistory ?? {}).flat().length)).toBe(recorded);
+  await refused.getByRole("button", { name: "知道了" }).click();
+  await expect(refused).toHaveCount(0);
+  // 再点一条能执行的命令，上一条「没有执行」的话会自己收掉
+  await status.click();
+  await expect(refused).toBeVisible();
+  await knobs((db) => void delete db.deployRefuse);
+  await status.click();
+  await expect(runPanel(page)).toHaveAttribute("data-deploy-run", "failed");
+  await expect(refused).toHaveCount(0);
+});
+
+test("部署：切到「连接」再回来，选中的部署和收起的项目都还在；部署行右键能编辑、挪到别的项目、删除；项目重名直接说", async ({ page }) => {
+  await newSshConn(page, "s-1", "10.0.0.1");
+  await openDeploy(page);
+  const one: NodePlan[] = [{ conn: "s-1", roles: ["数据节点", "协调节点"], fields: { 分片号: "1", 副本号: "1", "Keeper 编号": "1" } }];
+  await createDeployment(page, "甲", one);
+  await createDeployment(page, "乙", one);
+  await createDeployment(page, "丙", one, "归档");
+  const row = (name: string) => page.locator(`[data-deploy-row="${name}"]`);
+  const archive = page.locator('[data-project-group="归档"]');
+
+  // 选中乙（排在甲后面），收起「归档」
+  await row("乙").click();
+  await expect(page.locator('[data-deployment="乙"]')).toBeVisible();
+  await archive.getByRole("button", { name: /归档/ }).click();
+  await expect(row("丙")).toHaveCount(0);
+  // 去「连接」那边转一圈再回来（这个页面是重新画的）：还停在乙上、「归档」还收着（原来跳回排第一的那套、项目全展开）
+  await closeDeploy(page);
+  await expect(workspace(page)).toHaveCount(0);
+  await openDeploy(page);
+  await expect(page.locator('[data-deployment="乙"]')).toBeVisible();
+  await expect(row("乙")).toHaveAttribute("aria-selected", "true");
+  await expect(row("丙")).toHaveCount(0);
+  await archive.getByRole("button", { name: /归档/ }).click();
+  await expect(row("丙")).toBeVisible();
+
+  // 右键：挪到别的项目（原来只能进编辑框改「项目」那个文本框）
+  await row("甲").click({ button: "right" });
+  await page.getByRole("menuitem", { name: "移到项目" }).click();
+  await expect(page.getByRole("menuitem", { name: /^默认/ })).toHaveAttribute("data-disabled");
+  await page.getByRole("menuitem", { name: "归档", exact: true }).click();
+  await expect(archive.locator('[data-deploy-row="甲"]')).toBeVisible();
+  expect(((await mock(page)).deployments as unknown as { name: string; project: string }[]).find((d) => d.name === "甲")!.project).toBe("归档");
+
+  // 新建项目：用了已有的名字直接说（原来框照常关掉，却什么也没多出来）；换个名字建成
+  await workspace(page).getByRole("button", { name: "新建项目" }).click();
+  const np = page.getByRole("dialog", { name: "新建项目" });
+  await np.getByRole("textbox").fill("归档");
+  await np.getByRole("button", { name: "确定" }).click();
+  await expect(np.getByRole("alert")).toContainText("已经有一个叫「归档」的项目了");
+  await np.getByRole("textbox").fill("空项目");
+  await np.getByRole("button", { name: "确定" }).click();
+  await expect(np).toBeHidden();
+  await expect(page.locator('[data-project-group="空项目"]')).toBeVisible();
+  // 改名改成已有的名字：原因显示在框里（原来框停着不动、一个字不说）
+  await page.locator('[data-project-group="空项目"]').getByRole("button", { name: /空项目/ }).click({ button: "right" });
+  await page.getByRole("menuitem", { name: "重命名…" }).click();
+  const rename = page.getByRole("dialog", { name: "重命名项目" });
+  await rename.getByRole("textbox").fill("归档");
+  await rename.getByRole("button", { name: "确定" }).click();
+  await expect(rename.getByRole("alert")).toContainText("已经有一个叫「归档」的项目");
+  await rename.getByRole("button", { name: "取消" }).click();
+
+  // 右键：编辑。「项目」那一栏的候选里有刚建的空项目（原来只列已经有部署的项目，想放进新项目只能手打）
+  await row("乙").click({ button: "right" });
+  await page.getByRole("menuitem", { name: "编辑部署…" }).click();
+  const edit = page.getByRole("dialog", { name: "编辑部署「乙」" });
+  await expect(edit.locator('datalist#deploy-projects option[value="空项目"]')).toHaveCount(1);
+  await edit.getByRole("button", { name: "取消" }).click();
+
+  // 右键：删除（和详情里的删除是同一个确认）
+  await row("丙").click({ button: "right" });
+  await page.getByRole("menuitem", { name: "删除部署…" }).click();
+  const del = page.getByRole("dialog", { name: "删除部署" });
+  await expect(del).toContainText("删除「丙」？");
+  await del.getByRole("button", { name: "删除" }).click();
+  await expect(del).toBeHidden();
+  await expect(row("丙")).toHaveCount(0);
+  expect((await mock(page)).deployments!.map((d) => d.name).sort()).toEqual(["乙", "甲"].sort());
+});
+
+test("部署：命令区能收起并记住；按钮的说明悬停就出来、不伸到窗口外面；填过的表单按 Esc 先提醒一句；换部署方式不丢选好的服务器；编辑框上直接新建 SSH 连接", async ({ page }) => {
+  await newSshConn(page, "t-1", "10.0.0.1");
+  await newSshConn(page, "t-2", "10.0.0.2");
+  await openDeploy(page);
+  const ws = workspace(page);
+  await ws.getByRole("button", { name: "新建部署" }).first().click();
+  const dlg = page.getByRole("dialog", { name: "新建部署" });
+  await expect(dlg).toBeVisible();
+  // 什么都没动：按 Esc 直接关
+  await page.keyboard.press("Escape");
+  await expect(dlg).toBeHidden();
+
+  await ws.getByRole("button", { name: "新建部署" }).first().click();
+  await dlg.getByLabel("部署名称").fill("试试");
+  await fillNodes(dlg, [
+    { conn: "t-1", roles: ["数据节点", "协调节点"], fields: { 分片号: "1", 副本号: "1", "Keeper 编号": "1" } },
+    { conn: "t-2", roles: ["数据节点"], fields: { 分片号: "1", 副本号: "2" } },
+  ]);
+  // 填过东西了：输入法选字时按的 Esc 不算；真按一次 Esc 也不关，先提醒一句（原来一按就关，填的全丢）
+  await page.evaluate(() => document.activeElement!.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true, isComposing: true })));
+  // （等界面画完再数一次，不用会自动重试的断言：那句提醒 4 秒后自己会消失，重试着等就测不出来了）
+  await page.waitForTimeout(200);
+  await expect(dlg).toBeVisible();
+  expect(await dlg.locator("[data-close-armed]").count()).toBe(0);
+  await page.keyboard.press("Escape");
+  await expect(dlg).toBeVisible();
+  await expect(dlg.locator("[data-close-armed]")).toContainText("再按一次 Esc");
+  await expect(dlg.getByLabel("部署名称")).toHaveValue("试试");
+
+  // 换到「单节点」看一眼再换回来：两台服务器和勾的角色都还在（原来只剩 1 台、角色清空）
+  await dlg.getByRole("radio", { name: "单节点" }).click();
+  await expect(dlg.locator("[data-deploy-single]")).toBeVisible();
+  await dlg.getByRole("radio", { name: "多机集群" }).click();
+  await expect(dlg.locator("tr[data-node]")).toHaveCount(2);
+  await expect(dlg.locator('tr[data-node="t-2"]').getByLabel("数据节点", { exact: true })).toBeChecked();
+  await expect(dlg.getByLabel("t-2 的副本号")).toHaveValue("2");
+
+  // 要用的服务器还不在连接里：在这个框上面直接新建（原来只能先取消、丢掉填了一半的东西）
+  await dlg.getByRole("button", { name: "新建 SSH 连接…" }).click();
+  const conn = page.getByRole("dialog", { name: "新建连接" });
+  await expectOnTop(conn);
+  await conn.getByPlaceholder("例如：生产-订单库").fill("t-3");
+  await conn.getByPlaceholder("IP 或域名").fill("10.0.0.3");
+  await conn.locator("select").nth(2).selectOption("key");
+  await conn.getByRole("button", { name: "浏览…" }).click();
+  await conn.getByRole("button", { name: "保存" }).click();
+  await expect(conn).toBeHidden();
+  await expect(dlg.getByLabel("部署名称")).toHaveValue("试试");
+  await expect(dlg.locator("[data-node-picker] select option")).toHaveText(["t-3（10.0.0.3）"]);
+  await dlg.getByRole("button", { name: "保存" }).click();
+  await expect(dlg).toBeHidden();
+
+  const detail = page.locator('[data-deployment="试试"]');
+  // 悬停命令按钮：说明用应用自己的提示（原来挂在按钮外面那层上，自己的提示认不出来，只能等系统的慢提示）
+  await detail.locator("[data-deploy-commands]").getByRole("button", { name: "安装", exact: true }).hover();
+  await expect(page.getByRole("tooltip")).toContainText("校验 → 生成配置");
+  // 靠窗口右边的按钮：提示整条都在窗口里（原来以按钮为中心，一半伸到窗口外面被切掉）
+  await detail.getByRole("button", { name: "删除部署" }).hover();
+  const tip = page.getByRole("tooltip");
+  await expect(tip).toHaveText("删除部署");
+  await expect(tip).toBeVisible();
+  const box = (await tip.boundingBox())!;
+  const vw = page.viewportSize()!.width;
+  expect(box.x).toBeGreaterThanOrEqual(0);
+  expect(box.x + box.width).toBeLessThanOrEqual(vw);
+  // 四个字的提示就是一行（原来靠右边时被挤成一个字一行的窄条）
+  expect(box.height).toBeLessThan(30);
+  await page.mouse.move(300, 300);
+
+  // 命令多的包可以把命令区收起来，把地方让给下面的进度和输出；记得住
+  await detail.locator("[data-commands-toggle]").click();
+  await expect(detail.locator("[data-deploy-commands]")).toHaveCount(0);
+  await expect(detail.locator("[data-commands-toggle]")).toContainText("展开命令（");
+  await closeDeploy(page);
+  await openDeploy(page);
+  await expect(detail.locator("[data-commands-toggle]")).toContainText("展开命令（");
+  await expect(detail.locator("[data-deploy-commands]")).toHaveCount(0);
+  await detail.locator("[data-commands-toggle]").click();
+  await expect(detail.locator("[data-deploy-commands]")).toBeVisible();
 });

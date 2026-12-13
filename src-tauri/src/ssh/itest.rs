@@ -18,6 +18,7 @@ use super::client::{AuthSpec, ConnectCtx, HopSpec, connect_chain};
 use super::known_hosts::KnownHosts;
 use super::prompt::testing::ScriptedAsker;
 use super::prompt::{Answer, Asker, Prompt};
+use crate::error::AppError;
 use super::session::{CloseReason, Flow, Input, PtyOptions, run_shell};
 
 fn keys_dir() -> PathBuf {
@@ -849,6 +850,97 @@ async fn monitor_sample_runs_on_its_own_channel() {
     assert!(b.at_ms >= a.at_ms);
 }
 
+/// 本机上还有没有命令行里带这段字样的进程
+fn alive(mark: &str) -> bool {
+    Command::new("pgrep").args(["-f", mark]).output().is_ok_and(|o| !o.stdout.is_empty())
+}
+
+#[tokio::test]
+#[ignore]
+async fn a_command_on_its_own_channel_never_leaves_the_channel_or_the_process_behind() {
+    // 一条连接上最多 3 个会话：通道漏了的话，下面很快就开不出新的
+    let s = sshd("MaxSessions 3", "ed25519");
+    let e = env();
+    let c = ctx(&e, Arc::new(ScriptedAsker::new(vec![accept(false)])));
+    let link = connect_chain(&[hop("srv", s.port, key_auth("ed25519_plain", None))], &c).await.unwrap();
+    // 用进程号做标记：只会匹配到这次测试起的进程
+    let mark = format!("3{:05}", std::process::id() % 100_000);
+
+    // 卡住不回来的命令（服务器上挂着的网络盘断了时 df 就是这样）：到时限就回来，手里是卡住之前的输出；
+    // 那条命令被结束掉、通道关掉——连着来 5 次（超过会话上限），之后照样开得出新的
+    for i in 0..5 {
+        let got = link.capture(&format!("echo before; sleep {mark}.1"), Duration::from_millis(700), 1 << 20).await.unwrap();
+        assert!(got.timed_out && !got.refused, "第 {i} 次：{got:?}");
+        assert_eq!(String::from_utf8_lossy(&got.out), "before\n");
+    }
+    let ok = link.capture("echo fine", Duration::from_secs(10), 1 << 20).await.unwrap();
+    assert_eq!((String::from_utf8_lossy(&ok.out).as_ref(), ok.timed_out), ("fine\n", false));
+    wait_async("卡住的命令应该被结束掉", 10, || !alive(&format!("sleep {mark}.1"))).await;
+
+    // 输出超过上限就不读了：通道关掉之后，那条还在往外写的命令也跟着结束（写不出去了）
+    let got = link.capture(&format!("yes qimen-{mark}"), Duration::from_secs(10), 4096).await.unwrap();
+    assert!(got.out.len() > 4096 && !got.timed_out, "{}", got.out.len());
+    wait_async("输出读够之后那条命令应该结束", 10, || !alive(&format!("yes qimen-{mark}"))).await;
+
+    // 状态栏：脚本卡在最后一段（硬盘）上——前面读到的照常给，硬盘说读不出来，并且告诉界面这一次是等到时限才回来的
+    let stuck = "echo '##os'; echo 'Linux 9.9'; echo 'Test OS'; echo '##host'; echo box; echo '##cores'; echo 4; echo '##disk'; sleep 600";
+    let smp = super::monitor::sample_with(&link, stuck, Duration::from_millis(700)).await.unwrap();
+    assert!(smp.disk_stuck && smp.timed_out && smp.disks.is_empty(), "{smp:?}");
+    assert_eq!((smp.os.as_str(), smp.hostname.as_str(), smp.cores), ("Test OS", "box", Some(4)));
+    // 还没走到硬盘那一段就卡住了：算取不到
+    let early = super::monitor::sample_with(&link, "echo '##os'; sleep 600", Duration::from_millis(700)).await.unwrap_err();
+    assert!(matches!(early, AppError::Timeout(_)), "{early}");
+    // 根本不是这个脚本的输出：不能执行命令
+    let odd = super::monitor::sample_with(&link, "echo hello", Duration::from_secs(10)).await.unwrap_err();
+    assert!(odd.to_string().contains("不能执行命令"), "{odd}");
+    // 一路下来通道都没漏：真的脚本照常取得到
+    let real = super::monitor::sample(&link).await.unwrap();
+    assert!(!real.os.is_empty() && !real.timed_out && !real.disk_stuck, "{real:?}");
+}
+
+#[tokio::test]
+#[ignore]
+async fn a_port_that_accepts_but_never_speaks_ssh_gives_up_instead_of_hanging() {
+    // 接上之后一个字都不说（开着但不是 SSH 的端口、卡死的服务器）
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((s, _)) = l.accept().await {
+            held.push(s);
+        }
+    });
+    let e = env();
+    let c = ctx(&e, Arc::new(ScriptedAsker::new(vec![])));
+    let t0 = std::time::Instant::now();
+    // 原来这里永远不返回：终端里一直「连接中…」；经 SSH 隧道的数据库 / Redis 连同后面排队的全都卡住
+    let r = tokio::time::timeout(Duration::from_secs(30), connect_chain(&[hop("silent", port, key_auth("ed25519_plain", None))], &c))
+        .await
+        .expect("对方不说话时握手应该自己放弃");
+    let err = r.err().expect("不该连得上");
+    assert!(matches!(err, AppError::Timeout(_)), "{err}");
+    assert!(err.to_string().contains(&format!("127.0.0.1:{port} 接上了")) && err.to_string().contains("没有按 SSH 协议回应"), "{err}");
+    assert!(t0.elapsed() >= Duration::from_secs(4), "{:?}", t0.elapsed());
+    server.abort();
+
+    // 正常的服务器不受影响：指纹要等用户确认时（这里拖了 7 秒，比测试里 5 秒的握手时限长）也照样连得上
+    let s = sshd("", "ed25519");
+    struct Slow(ScriptedAsker);
+    impl Asker for Slow {
+        fn ask(&self, session: &str, prompt: Prompt) -> super::prompt::BoxFuture<'_, crate::error::AppResult<Answer>> {
+            let session = session.to_string();
+            Box::pin(async move {
+                tokio::time::sleep(Duration::from_secs(7)).await;
+                self.0.ask(&session, prompt).await
+            })
+        }
+    }
+    let slow: Arc<dyn Asker> = Arc::new(Slow(ScriptedAsker::new(vec![accept(false)])));
+    let c2 = ConnectCtx { session_id: "slow".into(), forwarded: None, known_hosts: e.kh.clone(), asker: slow, save_secret: None, progress: Arc::new(|_| {}) };
+    let link = connect_chain(&[hop("srv", s.port, key_auth("ed25519_plain", None))], &c2).await.unwrap();
+    assert!(!link.is_closed());
+}
+
 // ---------------- rz / sz ----------------
 
 fn has_lrzsz() -> bool {
@@ -871,6 +963,10 @@ async fn zmodem_sz_receive() {
     let f2 = src_dir.path().join("small.txt");
     write_pattern(&f1, 3 * 1024 * 1024 + 77);
     std::fs::write(&f2, b"hello zmodem").unwrap();
+    // 保存的文件夹里已经有同名的文件：一个比要收的小（旧版本），一个比要收的大。都是整个覆盖。
+    // 原来「本地的比较小」就接在它后面收，得到「旧文件的开头 + 新文件的后半截」，不报错，文件是坏的
+    std::fs::write(dst_dir.path().join("报表 2026.bin"), vec![0xEE; 1000]).unwrap();
+    std::fs::write(dst_dir.path().join("small.txt"), vec![b'x'; 500]).unwrap();
     // 保存目录由"用户"选择
     let asker = Arc::new(ScriptedAsker::new(vec![Answer::Text {
         value: Zeroizing::new(dst_dir.path().to_string_lossy().into_owned()),
@@ -884,6 +980,8 @@ async fn zmodem_sz_receive() {
     assert!(text.contains("SZ_EXIT=0"), "{text}");
     assert_eq!(sha256(&f1), sha256(&dst_dir.path().join("报表 2026.bin")));
     assert_eq!(std::fs::read(dst_dir.path().join("small.txt")).unwrap(), b"hello zmodem");
+    assert_eq!(text.matches("覆盖已有的同名文件").count(), 2, "{text}");
+    assert!(!text.contains("续传"), "{text}");
     assert!(
         matches!(asker.asked.lock().unwrap()[0], Prompt::ZmodemReceive { ref file_name, .. } if file_name == "报表 2026.bin")
     );

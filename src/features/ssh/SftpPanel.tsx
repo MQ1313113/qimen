@@ -1,4 +1,5 @@
 import * as ContextMenu from "@radix-ui/react-context-menu";
+import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import {
   ArrowUp,
   Crosshair,
@@ -8,15 +9,18 @@ import {
   FolderPlus,
   Home,
   Link2,
+  MoreHorizontal,
   RefreshCw,
+  RotateCw,
   Upload,
   X,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 
 import { Button, ConfirmDialog, Field, FormError, Modal, PromptDialog, TextInput } from "../../components/ui";
 import { errorMessage, sftpApi, type OnExists, type SftpEntry } from "../../lib/ipc";
-import { useTransfers, type Transfer } from "../../stores/transfers";
+import { isMac } from "../../lib/shortcuts";
+import { paneOf, useTransfers, type Transfer } from "../../stores/transfers";
 
 const menuCls = "min-w-[160px] rounded-md border border-line bg-bg p-1 text-[12px] shadow-lg";
 const itemCls =
@@ -32,6 +36,28 @@ const ON_EXISTS: { value: OnExists; label: string }[] = [
 ];
 const ON_EXISTS_KEY = "qimen.sftp.onExists";
 const COLS_KEY = "qimen.sftp.cols";
+const SORT_KEY = "qimen.sftp.sort";
+
+/** 列表按什么排（文件夹总在前面）。点表头换；再点一次反过来 */
+type SortBy = "name" | "time" | "size";
+type Sort = { by: SortBy; desc: boolean };
+/** 第一次点某一列时的方向：名称从 A 起；时间新的在前、大小大的在前（找「刚改过的」「最占地方的」用） */
+const firstDesc = (by: SortBy) => by !== "name";
+function loadSort(): Sort {
+  try {
+    const v = JSON.parse(localStorage.getItem(SORT_KEY) ?? "") as Partial<Sort>;
+    if ((v.by === "name" || v.by === "time" || v.by === "size") && typeof v.desc === "boolean") return { by: v.by, desc: v.desc };
+  } catch {
+    // 没存过
+  }
+  return { by: "name", desc: false };
+}
+
+/**
+ * 每个窗格上次停在哪个目录。面板收起再打开（面板是重新画的）、断线重连（会话换了）之后回到原来的目录，
+ * 不用每次都从主目录重新点进去。只在这次运行期间记着
+ */
+const lastPaths = new Map<string, string>();
 
 /** 列宽（px）：大小 / 时间 / 权限；名称列占剩余宽度 */
 type ColWidths = { size: number; time: number; mode: number };
@@ -121,8 +147,20 @@ export function SftpPanel({ sessionId, connected, shellCwd, onClose }: SftpPanel
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [selected, setSelected] = useState<Set<string>>(new Set());
+  /** 键盘走到的那一行（路径）。列表拿着键盘焦点时这一行有个框 */
+  const [cursor, setCursor] = useState<string | null>(null);
+  /** 按住 Shift 连着选时的起点 */
+  const anchor = useRef<string | null>(null);
+  const [listFocused, setListFocused] = useState(false);
+  /** 在列表里直接打字找文件：打过的几个字、最后一次按键的时间 */
+  const typed = useRef({ text: "", at: 0 });
+  const rowId = useId();
   const [follow, setFollow] = useState(() => localStorage.getItem("qimen.sftp.follow") !== "0");
   const [showHidden, setShowHidden] = useState(() => localStorage.getItem("qimen.sftp.hidden") === "1");
+  const showHiddenRef = useRef(showHidden);
+  useEffect(() => {
+    showHiddenRef.current = showHidden;
+  }, [showHidden]);
   // 没选过时默认「覆盖」。原来默认是「续传」：把改过的文件再传一次，会被悄悄跳过，或者接成一个坏文件
   const [onExists, setOnExists] = useState<OnExists>(() => (localStorage.getItem(ON_EXISTS_KEY) as OnExists) || "overwrite");
   const [dialog, setDialog] = useState<Dialog | null>(null);
@@ -132,6 +170,24 @@ export function SftpPanel({ sessionId, connected, shellCwd, onClose }: SftpPanel
   const [syncing, setSyncing] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
   const [cols, setCols] = useState<ColWidths>(loadCols);
+  const [sort, setSort] = useState<Sort>(loadSort);
+  const sortBy = (by: SortBy) =>
+    setSort((old) => {
+      const next = old.by === by ? { by, desc: !old.desc } : { by, desc: firstDesc(by) };
+      localStorage.setItem(SORT_KEY, JSON.stringify(next));
+      return next;
+    });
+  /** 显示 / 收起一列（列被拖到最窄会收起来，表头也跟着没了：从「更多」里能再打开） */
+  const toggleCol = (key: keyof ColWidths, on: boolean) =>
+    setCols((old) => {
+      const next = { ...old, [key]: on ? DEFAULT_COLS[key] : 0 };
+      localStorage.setItem(COLS_KEY, JSON.stringify(next));
+      return next;
+    });
+  const toggleHidden = (on: boolean) => {
+    setShowHidden(on);
+    localStorage.setItem("qimen.sftp.hidden", on ? "1" : "0");
+  };
   const [panelWidth, setPanelWidth] = useState(0);
   useEffect(() => {
     const el = rootRef.current;
@@ -186,48 +242,76 @@ export function SftpPanel({ sessionId, connected, shellCwd, onClose }: SftpPanel
   const listRef = useRef<HTMLDivElement>(null);
   // 选择器必须返回稳定引用（filter 每次都是新数组会导致无限重渲染），所以先取全部再 useMemo
   const allTransfers = useTransfers((s) => s.items);
-  const transfers = useMemo(() => allTransfers.filter((t) => t.sessionId === sessionId), [allTransfers, sessionId]);
+  // 按窗格认，不按会话认：断线重连后会话换了，断线之前没传完的那几条还得看得到（好重试）
+  const pane = paneOf(sessionId);
+  const transfers = useMemo(() => allTransfers.filter((t) => paneOf(t.sessionId) === pane), [allTransfers, pane]);
   const { enqueue, cancel, remove, clearFinished, onFinished } = useTransfers();
 
+  const pathRef = useRef(path);
+  /** 第几次读目录：只认最后发起的那一次 */
+  const loadSeq = useRef(0);
+  /** 读一个目录。读成了返回 true（被后来的一次顶掉也算），读不了返回 false 并把原因显示出来 */
   const load = useCallback(
-    async (p: string) => {
+    async (p: string): Promise<boolean> => {
+      const mine = ++loadSeq.current;
       setLoading(true);
       setError(null);
       try {
         const l = await sftpApi.list(sessionId, p);
+        // 等的工夫里又去了别的目录：以后发起的那次为准（原来慢的那次晚回来，会把人拉回它那个目录）
+        if (loadSeq.current !== mine) return true;
+        const from = pathRef.current;
+        const moved = l.path !== from;
+        pathRef.current = l.path;
+        lastPaths.set(paneOf(sessionId), l.path);
         setPath(l.path);
         setPathInput(l.path);
         setEntries(l.entries);
-        setSelected(new Set());
-        listRef.current?.scrollTo(0, 0);
+        if (moved) {
+          // 回到上一级：选中刚才出来的那个文件夹（接着按 ↓ ↑ 就从它那里走；它没显示出来——隐藏的——就不选）
+          const back = parentOf(from) === l.path && l.entries.some((e) => e.path === from) && (showHiddenRef.current || !baseName(from).startsWith(".")) ? from : null;
+          setSelected(new Set(back ? [back] : []));
+          setCursor(back);
+          anchor.current = back;
+          if (!back) listRef.current?.scrollTo(0, 0);
+        } else {
+          // 还是这个目录（刷新、传完一个文件、改名 / 删除之后）：滚到哪、选着什么都留着，只去掉已经不在了的。
+          // 原来每次都跳回第一行、清空选中——目录长的时候，批量上传期间列表在手底下一直跳
+          const still = new Set(l.entries.map((e) => e.path));
+          setSelected((prev) => ([...prev].every((x) => still.has(x)) ? prev : new Set([...prev].filter((x) => still.has(x)))));
+        }
+        return true;
       } catch (e) {
-        setError(errorMessage(e));
+        if (loadSeq.current === mine) setError(errorMessage(e));
+        return false;
       } finally {
-        setLoading(false);
+        if (loadSeq.current === mine) setLoading(false);
       }
     },
     [sessionId],
   );
 
-  // 连接后进入主目录
+  // 连接后：先回这个窗格上次停着的目录；没有（或者那个目录已经不在了）就进主目录
   useEffect(() => {
     if (!connected) return;
     let alive = true;
-    sftpApi
-      .home(sessionId)
-      .then((h) => {
-        if (alive) load(h);
-      })
-      .catch((e) => {
+    void (async () => {
+      const last = lastPaths.get(paneOf(sessionId));
+      if (last && (await load(last))) return;
+      if (!alive) return;
+      try {
+        const h = await sftpApi.home(sessionId);
+        if (alive) await load(h);
+      } catch (e) {
         if (alive) setError(errorMessage(e));
-      });
+      }
+    })();
     return () => {
       alive = false;
     };
   }, [connected, sessionId, load]);
 
   // 跟随终端目录（shell 上报的目录变化属于外部事件，在回调里加载）
-  const pathRef = useRef(path);
   useEffect(() => {
     pathRef.current = path;
   }, [path]);
@@ -317,7 +401,20 @@ export function SftpPanel({ sessionId, connected, shellCwd, onClose }: SftpPanel
     }
     const dir = await dlg.open({ directory: true, multiple: false, title: "下载到文件夹", defaultPath: downloads }).catch(() => null);
     if (typeof dir !== "string") return;
-    for (const it of items) enqueue({ sessionId, direction: "download", local: await pathApi.join(dir, it.name), remote: it.path, onExists });
+    // 名字是服务器给的。拼出来的路径必须正好是「这个文件夹里的一项」：名字里带路径分隔符（Windows 上反斜杠也算）、
+    // 或者是 .. 的，会落到选的文件夹外面去（被人动过手脚的服务器可以给出这样的名字）。这样的不下载，说清是哪个
+    const base = await pathApi.join(dir);
+    const odd: string[] = [];
+    for (const it of items) {
+      const local = await pathApi.join(dir, it.name);
+      const parent = await pathApi.dirname(local).catch(() => "");
+      if (parent !== base) {
+        odd.push(it.name);
+        continue;
+      }
+      enqueue({ sessionId, direction: "download", local, remote: it.path, onExists });
+    }
+    if (odd.length) setError(`没有下载 ${odd.map((n) => `「${n}」`).join("、")}：这个名字不能直接当成本机的文件名（里面有路径分隔符，或者是 ..），照着它保存会写到你选的文件夹外面去`);
   };
 
   const syncToShell = async () => {
@@ -335,21 +432,27 @@ export function SftpPanel({ sessionId, connected, shellCwd, onClose }: SftpPanel
 
   const visible = useMemo(() => {
     const list = showHidden ? entries : entries.filter((e) => !e.name.startsWith("."));
-    return [...list].sort((a, b) => {
-      const da = a.kind === "dir" || a.linkIsDir ? 0 : 1;
-      const db = b.kind === "dir" || b.linkIsDir ? 0 : 1;
-      return da - db || a.name.localeCompare(b.name, "zh-Hans-CN", { numeric: true, sensitivity: "base" });
-    });
-  }, [entries, showHidden]);
+    const isDir = (e: SftpEntry) => e.kind === "dir" || !!e.linkIsDir;
+    const byName = (a: SftpEntry, b: SftpEntry) => a.name.localeCompare(b.name, "zh-Hans-CN", { numeric: true, sensitivity: "base" });
+    // 文件夹没有「大小」可比：按大小排时文件夹之间还是按名字
+    const key = (a: SftpEntry, b: SftpEntry) => (sort.by === "time" ? (a.mtime ?? 0) - (b.mtime ?? 0) : sort.by === "size" ? (isDir(a) && isDir(b) ? 0 : a.size - b.size) : byName(a, b));
+    return [...list].sort((a, b) => (isDir(a) ? 0 : 1) - (isDir(b) ? 0 : 1) || (sort.desc ? -key(a, b) : key(a, b)) || byName(a, b));
+  }, [entries, showHidden, sort]);
+  /** 没显示出来的隐藏文件有几个 */
+  const hiddenCount = showHidden ? 0 : entries.length - visible.length;
 
   const selectedEntries = visible.filter((e) => selected.has(e.path));
 
   const onRowClick = (e: React.MouseEvent, entry: SftpEntry, index: number) => {
     const mod = e.metaKey || e.ctrlKey;
+    setCursor(entry.path);
+    const start = anchor.current;
+    if (!e.shiftKey) anchor.current = entry.path;
     setSelected((prev) => {
       const next = new Set(mod ? prev : []);
       if (e.shiftKey && prev.size) {
-        const anchorIdx = visible.findIndex((x) => prev.has(x.path));
+        const at = start ? visible.findIndex((x) => x.path === start) : -1;
+        const anchorIdx = at >= 0 ? at : visible.findIndex((x) => prev.has(x.path));
         const [a, b] = [Math.min(anchorIdx, index), Math.max(anchorIdx, index)];
         for (let i = a; i <= b; i++) next.add(visible[i].path);
       } else if (mod && prev.has(entry.path)) next.delete(entry.path);
@@ -361,6 +464,98 @@ export function SftpPanel({ sessionId, connected, shellCwd, onClose }: SftpPanel
   const enter = (entry: SftpEntry) => {
     if (entry.kind === "dir" || entry.linkIsDir) load(entry.path);
     else download([entry]);
+  };
+
+  /**
+   * 行上的对话框（改名 / 删除 / 权限）关掉之后把键盘还给列表：
+   * Radix 的对话框只会把焦点还给「触发它的按钮」，这几个是从行上（键盘、右键菜单）开出来的，关掉后焦点哪儿都不在
+   */
+  const closeRowDialog = () => {
+    setDialog(null);
+    requestAnimationFrame(() => listRef.current?.focus({ preventScroll: true }));
+  };
+
+  // 键盘走到的那一行滚进看得见的地方
+  useEffect(() => {
+    if (cursor) listRef.current?.querySelector('[data-cursor="true"]')?.scrollIntoView({ block: "nearest" });
+  }, [cursor]);
+
+  /** 键盘走到第几行。extend = 按着 Shift：从起点到这一行都选上 */
+  const moveTo = (index: number, extend: boolean) => {
+    if (visible.length === 0) return;
+    const i = Math.max(0, Math.min(visible.length - 1, index));
+    const target = visible[i].path;
+    setCursor(target);
+    if (extend) {
+      const start = visible.findIndex((x) => x.path === (anchor.current ?? cursor));
+      const from = start < 0 ? i : start;
+      if (start < 0) anchor.current = target;
+      setSelected(new Set(visible.slice(Math.min(from, i), Math.max(from, i) + 1).map((x) => x.path)));
+    } else {
+      anchor.current = target;
+      setSelected(new Set([target]));
+    }
+  };
+
+  /**
+   * 列表的键盘操作（原来这个列表只能拿鼠标点）：
+   * ↑ ↓ / PageUp / PageDown / Home / End 走行（按着 Shift 连着选），回车 = 双击（进文件夹 / 下载文件），
+   * 退格 / ⌘↑ 回上一级，Delete / ⌘⌫ 删除，F2 改名，F5 刷新，⌘A 全选，Esc 不选了，直接打字跳到名字以这几个字开头的那一项
+   */
+  const onListKey = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    // 只管焦点在列表本身上的时候（里面的按钮自己处理自己的键）；输入法正在选字的不算
+    if (e.target !== e.currentTarget || e.nativeEvent.isComposing || e.keyCode === 229) return;
+    const mod = e.metaKey || e.ctrlKey;
+    const at = cursor ? visible.findIndex((x) => x.path === cursor) : -1;
+    const cur = at >= 0 ? visible[at] : null;
+    const page = Math.max(1, Math.floor((listRef.current?.clientHeight ?? 240) / 24) - 1);
+    const up = () => path !== "/" && void load(parentOf(path));
+    /** 删除 / 下载这类动的是选中的那几项；没有选中的就是光标所在的那一项 */
+    const targets = selectedEntries.length ? selectedEntries : cur ? [cur] : [];
+    if (mod && e.key.toLowerCase() === "a") {
+      setSelected(new Set(visible.map((x) => x.path)));
+    } else if (e.key === "ArrowUp" && (mod || e.altKey)) {
+      up();
+    } else if (e.key === "Backspace" && mod) {
+      if (targets.length === 0) return;
+      setDialog({ type: "delete", entries: targets });
+    } else if (mod || e.altKey) {
+      return;
+    } else if (e.key === "ArrowDown") moveTo(at + 1, e.shiftKey);
+    else if (e.key === "ArrowUp") moveTo(at < 0 ? visible.length - 1 : at - 1, e.shiftKey);
+    else if (e.key === "PageDown") moveTo(Math.max(at, 0) + page, e.shiftKey);
+    else if (e.key === "PageUp") moveTo(Math.max(at, 0) - page, e.shiftKey);
+    else if (e.key === "Home") moveTo(0, e.shiftKey);
+    else if (e.key === "End") moveTo(visible.length - 1, e.shiftKey);
+    else if (e.key === "Enter") {
+      if (!cur) return;
+      enter(cur);
+    } else if (e.key === "Backspace") up();
+    else if (e.key === "Delete") {
+      if (targets.length === 0) return;
+      setDialog({ type: "delete", entries: targets });
+    } else if (e.key === "F2") {
+      if (!cur) return;
+      setDialog({ type: "rename", entry: cur });
+    } else if (e.key === "F5") void load(path);
+    else if (e.key === "Escape") {
+      if (selected.size === 0) return;
+      setSelected(new Set());
+    } else {
+      // 直接打字：跳到名字以这几个字开头的那一项（停 0.7 秒重新算）；同一个字连着按，在以它开头的几项之间轮着走
+      const t = typed.current;
+      const now = Date.now();
+      if (e.key.length !== 1 || (e.key === " " && (t.text === "" || now - t.at > 700))) return;
+      t.text = now - t.at > 700 ? e.key : t.text + e.key;
+      t.at = now;
+      const text = t.text.toLowerCase();
+      const same = [...text].every((c) => c === text[0]);
+      const prefix = same ? text[0] : text;
+      const start = same ? at + 1 : Math.max(at, 0);
+      const hit = [...visible.slice(start), ...visible.slice(0, start)].find((x) => x.name.toLowerCase().startsWith(prefix));
+      if (hit) moveTo(visible.indexOf(hit), false);
+    }
+    e.preventDefault();
   };
 
   const copyPath = async (p: string) => {
@@ -389,8 +584,15 @@ export function SftpPanel({ sessionId, connected, shellCwd, onClose }: SftpPanel
           <Upload size={14} />
         </button>
         <button
-          className={`${toolbarBtn} ${follow ? "text-accent" : ""}`}
-          title={follow ? "正在跟随终端目录（点击关闭）" : "跟随终端目录：shell 上报目录时自动切换（点击开启）"}
+          className={`${toolbarBtn} ${follow ? (shellCwd || !connected ? "text-accent" : "text-accent/50") : ""}`}
+          title={
+            !follow
+              ? "跟随终端目录：shell 上报目录时自动切换（点击开启）"
+              : shellCwd || !connected
+                ? "正在跟随终端目录（点击关闭）"
+                : "跟随开着，但终端还没有上报过当前目录（这台服务器的 shell 没有配置上报的话不会跟着走）。可以点右边那个准星按钮，直接读一次终端现在所在的目录。点击关闭跟随"
+          }
+          aria-pressed={follow}
           onClick={() =>
             setFollow((v) => {
               localStorage.setItem("qimen.sftp.follow", v ? "0" : "1");
@@ -403,6 +605,45 @@ export function SftpPanel({ sessionId, connected, shellCwd, onClose }: SftpPanel
         <button className={toolbarBtn} title="同步到终端当前目录（不向终端发送任何命令）" disabled={!connected || syncing} onClick={syncToShell}>
           <Crosshair size={14} className={syncing ? "animate-pulse" : ""} />
         </button>
+        {/* 上传文件夹、显示隐藏文件原来只在「列表空白处的右键菜单」里：目录里的文件占满了面板就没有空白处可点 */}
+        <DropdownMenu.Root>
+          <DropdownMenu.Trigger asChild>
+            <button className={toolbarBtn} title="更多：上传文件夹、显示隐藏文件、显示哪几列、怎么排序" aria-label="更多">
+              <MoreHorizontal size={14} />
+            </button>
+          </DropdownMenu.Trigger>
+          <DropdownMenu.Portal>
+            <DropdownMenu.Content className={`z-50 ${menuCls}`} align="start" sideOffset={4} data-sftp-more>
+              <DropdownMenu.Item className={`${itemCls} data-[disabled]:opacity-40`} disabled={!connected} onSelect={() => pickUpload(true)}>
+                上传文件夹…
+              </DropdownMenu.Item>
+              <DropdownMenu.CheckboxItem className={itemCls} checked={showHidden} onCheckedChange={(v) => toggleHidden(!!v)}>
+                <span className="w-3">{showHidden && "✓"}</span>
+                显示隐藏文件
+              </DropdownMenu.CheckboxItem>
+              <DropdownMenu.Separator className="my-1 h-px bg-line" />
+              <DropdownMenu.Label className="px-2 py-0.5 text-[11px] text-muted">显示哪几列</DropdownMenu.Label>
+              {COL_ORDER.map((k) => (
+                <DropdownMenu.CheckboxItem key={k} className={itemCls} checked={cols[k] > 0} onCheckedChange={(v) => toggleCol(k, !!v)}>
+                  <span className="w-3">{cols[k] > 0 && "✓"}</span>
+                  {COL_LABEL[k]}
+                </DropdownMenu.CheckboxItem>
+              ))}
+              <DropdownMenu.Separator className="my-1 h-px bg-line" />
+              <DropdownMenu.Label className="px-2 py-0.5 text-[11px] text-muted">排序（也可以点表头）</DropdownMenu.Label>
+              {(["name", "time", "size"] as SortBy[]).map((by) => (
+                <DropdownMenu.Item key={by} className={itemCls} onSelect={() => sortBy(by)}>
+                  <span className="w-3">{sort.by === by && (sort.desc ? "↓" : "↑")}</span>
+                  {by === "name" ? "按名称" : by === "time" ? "按修改时间" : "按大小"}
+                </DropdownMenu.Item>
+              ))}
+              <DropdownMenu.Separator className="my-1 h-px bg-line" />
+              <DropdownMenu.Label className="max-w-[230px] px-2 py-0.5 text-[11px] leading-relaxed text-muted" data-sftp-keys>
+                键盘：点一下列表后，↑ ↓ 走行（按着 Shift 连着选），回车打开，退格回上一级，{isMac ? "⌘⌫" : "Delete"} 删除，F2 改名，直接打字找文件
+              </DropdownMenu.Label>
+            </DropdownMenu.Content>
+          </DropdownMenu.Portal>
+        </DropdownMenu.Root>
         <span className="flex-1" />
         <button className={toolbarBtn} title="关闭文件面板" onClick={onClose}>
           <X size={14} />
@@ -434,39 +675,66 @@ export function SftpPanel({ sessionId, connected, shellCwd, onClose }: SftpPanel
         aria-label="列标题"
       >
         <span />
-        <span className="truncate">名称</span>
-        {shown.has("size") && (
-          <ColHeader label="大小" align="right" onResize={startColResize("size")} />
-        )}
-        {shown.has("time") && (
-          <ColHeader label="修改时间" align="right" onResize={startColResize("time")} />
-        )}
+        <SortLabel label="名称" sort={sort} by="name" onSort={sortBy} />
+        {shown.has("size") && <ColHeader label="大小" align="right" onResize={startColResize("size")} sort={sort} by="size" onSort={sortBy} />}
+        {shown.has("time") && <ColHeader label="修改时间" align="right" onResize={startColResize("time")} sort={sort} by="time" onSort={sortBy} />}
         {shown.has("mode") && <ColHeader label="权限" onResize={startColResize("mode")} />}
       </div>
+      {/* 读不了目录这类报错：固定在列表上方（原来是列表里的第一行，往下翻着的时候双击一个进不去的文件夹，看着像没反应） */}
+      {error && (
+        <div className="flex shrink-0 items-start gap-1 border-b border-line bg-red-500/10 px-2 py-1 text-danger" role="alert" data-sftp-error>
+          <span className="selectable min-w-0 flex-1 break-all">{error}</span>
+          <button className="shrink-0 rounded p-0.5 hover:bg-danger/10" title="知道了" aria-label="知道了" onClick={() => setError(null)}>
+            <X size={11} />
+          </button>
+        </div>
+      )}
 
       <ContextMenu.Root>
         <ContextMenu.Trigger asChild>
           <div
             ref={listRef}
-            className="min-h-0 flex-1 overflow-auto"
+            className="min-h-0 flex-1 overflow-auto outline-none focus-visible:ring-1 focus-visible:ring-accent/50 focus-visible:ring-inset"
             role="listbox"
             aria-multiselectable
             aria-label="远程文件"
+            // 能拿键盘焦点（整个列表只占一个 Tab 位置）；data-own-keys：终端不把焦点抢回去
+            tabIndex={0}
+            data-own-keys
+            aria-activedescendant={cursor ? `${rowId}-${visible.findIndex((x) => x.path === cursor)}` : undefined}
+            onKeyDown={onListKey}
+            onFocus={() => setListFocused(true)}
+            onBlur={() => setListFocused(false)}
             onClick={(e) => e.target === e.currentTarget && setSelected(new Set())}
           >
-            {error && <div className="px-2 py-2 text-danger">{error}</div>}
-            {!error && connected && !loading && visible.length === 0 && <div className="px-2 py-3 text-center text-muted">空目录</div>}
+            {connected && !loading && visible.length === 0 && (
+              <div className="px-2 py-3 text-center text-muted" data-sftp-empty>
+                {hiddenCount > 0 ? (
+                  // 只有隐藏文件的目录不能说是「空目录」
+                  <>
+                    这里只有隐藏文件（{hiddenCount} 个）。
+                    <button className="text-accent hover:underline" onClick={() => toggleHidden(true)}>
+                      显示隐藏文件
+                    </button>
+                  </>
+                ) : (
+                  !error && "空目录"
+                )}
+              </div>
+            )}
             {visible.map((entry, i) => (
               <ContextMenu.Root key={entry.path}>
                 <ContextMenu.Trigger asChild>
                   <div
                     role="option"
+                    id={`${rowId}-${i}`}
                     aria-selected={selected.has(entry.path)}
+                    data-cursor={cursor === entry.path}
                     data-drop-path={entry.kind === "dir" || entry.linkIsDir ? entry.path : undefined}
                     title={`${entry.path}${entry.linkTarget ? " → " + entry.linkTarget : ""}\n${formatMode(entry.mode)}  ${entry.owner ?? ""}:${entry.group ?? ""}`}
                     className={`grid h-[24px] cursor-default items-center gap-1.5 overflow-hidden px-2 ${
                       selected.has(entry.path) ? "bg-selected" : "hover:bg-hover"
-                    } ${dropDir && dropDir === entry.path ? "bg-accent/20 ring-1 ring-accent ring-inset" : ""}`}
+                    } ${dropDir && dropDir === entry.path ? "bg-accent/20 ring-1 ring-accent ring-inset" : listFocused && cursor === entry.path ? "ring-1 ring-accent/60 ring-inset" : ""}`}
                     style={{ gridTemplateColumns: gridCols }}
                     onClick={(e) => onRowClick(e, entry, i)}
                     onDoubleClick={() => enter(entry)}
@@ -529,10 +797,7 @@ export function SftpPanel({ sessionId, connected, shellCwd, onClose }: SftpPanel
             <ContextMenu.CheckboxItem
               className={itemCls}
               checked={showHidden}
-              onCheckedChange={(v) => {
-                setShowHidden(!!v);
-                localStorage.setItem("qimen.sftp.hidden", v ? "1" : "0");
-              }}
+              onCheckedChange={(v) => toggleHidden(!!v)}
             >
               <ContextMenu.ItemIndicator>✓</ContextMenu.ItemIndicator>
               显示隐藏文件
@@ -542,7 +807,10 @@ export function SftpPanel({ sessionId, connected, shellCwd, onClose }: SftpPanel
       </ContextMenu.Root>
 
       <div className="flex h-6 shrink-0 items-center gap-1 border-t border-line px-2 text-[11px] text-muted">
-        <span className="truncate">{selected.size ? `已选 ${selected.size} 项` : `${visible.length} 项`}</span>
+        <span className="truncate" data-sftp-count>
+          {selected.size ? `已选 ${selected.size} 项` : `${visible.length} 项`}
+          {hiddenCount > 0 && `（另有 ${hiddenCount} 个隐藏的）`}
+        </span>
         <span className="flex-1" />
         <span title={"上传 / 下载时，目标位置已经有同名文件怎么办。\n续传只比文件大小：目标比源文件小就从断的地方接着传，一样大或更大就跳过——只适合接着传上次没传完的大文件，文件内容改过的时候不要用。"}>已存在：</span>
         <select
@@ -563,7 +831,21 @@ export function SftpPanel({ sessionId, connected, shellCwd, onClose }: SftpPanel
       </div>
 
       {transfers.length > 0 && (
-        <TransferList items={transfers} onCancel={cancel} onRemove={remove} onClear={() => clearFinished(sessionId)} />
+        <TransferList
+          items={transfers}
+          onCancel={cancel}
+          onRemove={remove}
+          onClear={() => clearFinished(pane)}
+          // 没传成的（断线、取消、出错）再传一次：设置和上次一样，用现在这次连接
+          onRetry={
+            connected
+              ? (t) => {
+                  enqueue({ sessionId, direction: t.direction, local: t.local, remote: t.remote, onExists: t.onExists });
+                  remove(t.id);
+                }
+              : undefined
+          }
+        />
       )}
 
       {dropActive && (
@@ -573,7 +855,7 @@ export function SftpPanel({ sessionId, connected, shellCwd, onClose }: SftpPanel
       )}
 
       {dialog?.type === "mkdir" && (
-        <PromptDialog open title="新建文件夹" label="名称" onClose={() => setDialog(null)} onSubmit={(n) => sftpApi.mkdir(sessionId, joinPath(path, n)).then(() => load(path))} />
+        <PromptDialog open title="新建文件夹" label="名称" onClose={() => setDialog(null)} onSubmit={(n) => sftpApi.mkdir(sessionId, joinPath(path, n)).then(() => load(path)).then(() => undefined)} />
       )}
       {dialog?.type === "rename" && (
         <PromptDialog
@@ -581,8 +863,8 @@ export function SftpPanel({ sessionId, connected, shellCwd, onClose }: SftpPanel
           title="重命名"
           label="新名称"
           initial={dialog.entry.name}
-          onClose={() => setDialog(null)}
-          onSubmit={(n) => sftpApi.rename(sessionId, dialog.entry.path, joinPath(parentOf(dialog.entry.path), n)).then(() => load(path))}
+          onClose={closeRowDialog}
+          onSubmit={(n) => sftpApi.rename(sessionId, dialog.entry.path, joinPath(parentOf(dialog.entry.path), n)).then(() => load(path)).then(() => undefined)}
         />
       )}
       {dialog?.type === "delete" && (
@@ -599,7 +881,7 @@ export function SftpPanel({ sessionId, connected, shellCwd, onClose }: SftpPanel
               </ul>
             </>
           }
-          onClose={() => setDialog(null)}
+          onClose={closeRowDialog}
           onConfirm={async () => {
             // 一项删不掉不耽误别的：都试一遍，列表照样刷新，最后把没删掉的和原因列出来
             // （原来第一项失败就停下，前面删掉的在列表里还显示着，后面的也没删）
@@ -621,7 +903,7 @@ export function SftpPanel({ sessionId, connected, shellCwd, onClose }: SftpPanel
           }}
         />
       )}
-      {dialog?.type === "chmod" && <ChmodDialog entry={dialog.entry} onClose={() => setDialog(null)} onSubmit={(m) => sftpApi.chmod(sessionId, dialog.entry.path, (dialog.entry.mode & 0o7000) | m).then(() => load(path))} />}
+      {dialog?.type === "chmod" && <ChmodDialog entry={dialog.entry} onClose={closeRowDialog} onSubmit={(m) => sftpApi.chmod(sessionId, dialog.entry.path, (dialog.entry.mode & 0o7000) | m).then(() => load(path)).then(() => undefined)} />}
     </div>
   );
 }
@@ -724,7 +1006,7 @@ function ChmodDialog({ entry, onClose, onSubmit }: { entry: SftpEntry; onClose: 
   );
 }
 
-function TransferList({ items, onCancel, onRemove, onClear }: { items: Transfer[]; onCancel: (id: string) => void; onRemove: (id: string) => void; onClear: () => void }) {
+function TransferList({ items, onCancel, onRemove, onClear, onRetry }: { items: Transfer[]; onCancel: (id: string) => void; onRemove: (id: string) => void; onClear: () => void; onRetry?: (t: Transfer) => void }) {
   const active = items.filter((t) => t.status === "queued" || t.status === "running").length;
   return (
     <div className="max-h-[40%] shrink-0 overflow-auto border-t border-line bg-bg" aria-label="传输队列">
@@ -746,7 +1028,8 @@ function TransferList({ items, onCancel, onRemove, onClear }: { items: Transfer[
                 {name}
               </span>
               <span className="ml-auto shrink-0 text-muted">
-                {t.status === "running" && `${formatSize(t.transferred)} / ${formatSize(t.total)}${t.speed ? ` · ${formatSize(t.speed)}/s` : ""}`}
+                {/* 传文件夹时说到第几个了（原来只有字节数，两千个小文件看不出进度） */}
+                {t.status === "running" && `${t.totalFiles > 1 ? `第 ${Math.min(t.filesDone + 1, t.totalFiles)} / ${t.totalFiles} 个 · ` : ""}${formatSize(t.transferred)} / ${formatSize(t.total)}${t.speed ? ` · ${formatSize(t.speed)}/s` : ""}`}
                 {t.status === "queued" && "排队中"}
                 {t.status === "done" &&
                   (t.filesSkipped ? (
@@ -760,6 +1043,11 @@ function TransferList({ items, onCancel, onRemove, onClear }: { items: Transfer[
                 {t.status === "cancelled" && "已取消"}
                 {t.status === "error" && <span className="text-danger">失败</span>}
               </span>
+              {(t.status === "cancelled" || t.status === "error") && onRetry && (
+                <button className="rounded p-0.5 hover:bg-hover" title="再传一次（设置和上次一样）" aria-label={`重试 ${name}`} onClick={() => onRetry(t)}>
+                  <RotateCw size={12} />
+                </button>
+              )}
               {t.status === "running" || t.status === "queued" ? (
                 <button className="rounded p-0.5 hover:bg-hover" title="取消" onClick={() => onCancel(t.id)}>
                   <X size={12} />
@@ -783,11 +1071,31 @@ function TransferList({ items, onCancel, onRemove, onClear }: { items: Transfer[
   );
 }
 
-/** 列标题：右缘可拖动调宽 */
-function ColHeader({ label, align, onResize }: { label: string; align?: "right"; onResize: (e: React.MouseEvent) => void }) {
+const COL_LABEL: Record<keyof ColWidths, string> = { size: "大小", time: "修改时间", mode: "权限" };
+
+/** 能点着排序的列名：现在按它排时带一个小箭头 */
+function SortLabel({ label, sort, by, onSort }: { label: string; sort: Sort; by: SortBy; onSort: (by: SortBy) => void }) {
+  const on = sort.by === by;
+  return (
+    <button
+      type="button"
+      className={`min-w-0 truncate text-left hover:text-fg ${on ? "text-fg" : ""}`}
+      title={`按${label}排序（再点一次反过来）`}
+      aria-label={`按${label}排序`}
+      data-sorted={on ? (sort.desc ? "desc" : "asc") : undefined}
+      onClick={() => onSort(by)}
+    >
+      {label}
+      {on && (sort.desc ? " ↓" : " ↑")}
+    </button>
+  );
+}
+
+/** 列标题：右缘可拖动调宽；给了 by 的可以点着排序 */
+function ColHeader({ label, align, onResize, sort, by, onSort }: { label: string; align?: "right"; onResize: (e: React.MouseEvent) => void; sort?: Sort; by?: SortBy; onSort?: (by: SortBy) => void }) {
   return (
     <span className={`relative flex items-center ${align === "right" ? "justify-end" : ""}`}>
-      <span className="truncate">{label}</span>
+      {sort && by && onSort ? <SortLabel label={label} sort={sort} by={by} onSort={onSort} /> : <span className="truncate">{label}</span>}
       <span
         role="separator"
         aria-orientation="vertical"

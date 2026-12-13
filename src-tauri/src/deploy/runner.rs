@@ -423,6 +423,17 @@ impl Run {
         Err(AppError::Invalid(format!("「{}」开始前的检查（{}）没有全部通过，一台都没有动：{}{skip}", step.label, probe.label, bad.join("、"))))
     }
 
+    /// 上传步骤要传的那个文件这次没选：返回那一项的名字。
+    /// 说清是哪一项：一条命令里常有好几个可选的文件（证书、私钥、离线包…），只说「没有选择文件」看不出指的是谁
+    fn upload_unset(&self, step: &Step) -> Option<String> {
+        if !matches!(step.action, Action::Upload) {
+            return None;
+        }
+        let key = step.file.as_deref().unwrap_or_default();
+        let local = self.params.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str()).unwrap_or_default();
+        local.is_empty().then(|| self.pack.params.iter().chain(self.pack.commands.iter().flat_map(|c| &c.params)).find(|p| p.key == key).map_or(key, |p| p.label.as_str()).to_string())
+    }
+
     /// 一台节点上的动作（不含状态上报）
     async fn act(&self, step: &Step, node: &Node) -> AppResult<()> {
         match step.action {
@@ -445,9 +456,8 @@ impl Run {
                 let key = step.file.as_deref().unwrap_or_default();
                 let local = self.params.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str()).unwrap_or_default();
                 let say = |text: String| (self.emit)(Event::Line { step: step.id.clone(), node: node.id.clone(), stream: Stream::Out, text });
-                if local.is_empty() {
-                    // 说清是哪一项：一条命令里常有好几个可选的文件（证书、私钥、离线包…），只说「没有选择文件」看不出指的是谁
-                    let label = self.pack.params.iter().chain(self.pack.commands.iter().flat_map(|c| &c.params)).find(|p| p.key == key).map_or(key, |p| p.label.as_str());
+                if let Some(label) = self.upload_unset(step) {
+                    // 走不到这里（没选文件时整步在 `run_steps` 里就跳过了）；留着兜底
                     say(format!("没有选「{label}」，这一步跳过"));
                     return Ok(());
                 }
@@ -568,6 +578,12 @@ impl Run {
                 // when / unless 不满足：整步跳过，但要让界面看到它（只报一次结束，并说明原因）
                 (self.emit)(Event::StepStart { step: step.id.clone(), label: step.label.clone(), nodes: vec![] });
                 (self.emit)(Event::StepEnd { step: step.id.clone(), ok: true, message: Some("这次的参数用不到这一步，已跳过".to_string()) });
+                continue;
+            }
+            if let Some(label) = self.upload_unset(step) {
+                // 可选的文件这次没选：和上面一样整步跳过（不带节点），界面上才不会给一个什么都没传的步骤打上「每台都完成」
+                (self.emit)(Event::StepStart { step: step.id.clone(), label: step.label.clone(), nodes: vec![] });
+                (self.emit)(Event::StepEnd { step: step.id.clone(), ok: true, message: Some(format!("没有选「{label}」，这一步跳过")) });
                 continue;
             }
             let result = self.run_step(step).await;

@@ -710,8 +710,15 @@ fn parse_scan(v: Value) -> AppResult<(u64, Vec<String>)> {
     let Value::Array(items) = v else { return Err(AppError::Redis("SCAN 返回了意外的结果".into())) };
     let mut it = items.into_iter();
     let next = it.next().map(super::as_str).and_then(|s| s.parse().ok()).unwrap_or(0);
+    // 键名交出去的是编号（`key_out`）：不是 UTF-8 文本的键名也能原样送回来
     let keys = match it.next() {
-        Some(Value::Array(ks)) => ks.into_iter().map(super::as_str).collect(),
+        Some(Value::Array(ks)) => ks
+            .into_iter()
+            .map(|k| match k {
+                Value::BulkString(b) => super::key_out(&b),
+                other => super::as_str(other),
+            })
+            .collect(),
         _ => Vec::new(),
     };
     Ok((next, keys))
@@ -802,7 +809,7 @@ impl Backend {
     }
 
     /// 删除一组键：UNLINK（异步释放），老版本回退 DEL。集群里多键命令要求所有键在同一个槽位，所以逐个删
-    pub async fn delete_keys(&mut self, keys: &[String]) -> AppResult<u64> {
+    pub async fn delete_keys(&mut self, keys: &[Vec<u8>]) -> AppResult<u64> {
         let per_command = if matches!(self, Backend::Cluster(_)) { 1 } else { 500 };
         let mut verb = "UNLINK";
         let mut n = 0u64;

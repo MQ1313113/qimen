@@ -1,5 +1,5 @@
 import { Megaphone, X } from "lucide-react";
-import type { ReactNode } from "react";
+import { useEffect, type ReactNode } from "react";
 import * as ContextMenu from "@radix-ui/react-context-menu";
 
 import { ConfirmDialog, KindIcon } from "../../components/ui";
@@ -7,11 +7,13 @@ import type { Connection, ConnectionKind } from "../../lib/ipc";
 import { DRIVER_LABEL, ENV_CLASS, ENV_LABEL, KINDS } from "../../lib/kinds";
 import { formatShortcut } from "../../lib/shortcuts";
 import { useConnections } from "../../stores/connections";
+import { usePrompts } from "../../stores/prompts";
 import { closeWarning, tabStatus, useTabs, type Tab } from "../../stores/tabs";
 import { DbView } from "../db/DbView";
 import { RedisView } from "../redis/RedisView";
 import { useBroadcast } from "../ssh/broadcast";
 import { ComposeBar } from "../ssh/ComposeBar";
+import { RECONNECT_PANES } from "../ssh/TerminalView";
 
 /** 已有内置驱动的数据库类型 */
 const DB_KINDS: ConnectionKind[] = ["mysql", "click_house", "postgres", "kingbase", "sqlite", "sql_server"];
@@ -23,7 +25,7 @@ function milestone(): string {
 }
 
 export function TabArea() {
-  const { tabs, activeId, activate, requestClose, confirmCloseId, cancelClose, close, confirmCloseMany, requestCloseMany, closeMany } = useTabs();
+  const { tabs, activeId, activate, requestClose, confirmCloseId, cancelClose, close, confirmCloseMany, requestCloseMany, closeMany, confirmClosePaneId, closePane, duplicateTab, moveTab } = useTabs();
   const connections = useConnections((s) => s.connections);
   const byId = new Map(connections.map((c) => [c.id, c]));
 
@@ -35,6 +37,22 @@ export function TabArea() {
   const composeOpen = useBroadcast((s) => s.open);
   const setComposeOpen = useBroadcast((s) => s.setOpen);
   const activeIsSsh = sshTabs.some((t) => t.id === activeId);
+
+  // 哪些标签在等用户回答（密码、主机指纹、动态口令…）。提问的对话框只在标签显示着的时候弹：
+  // 重启后一口气恢复好几个标签、后台的标签自动重连时，等着的那几个原来只有一个闪着的小黄点，
+  // 3 分钟没人理就按取消处理、连接失败，要挨个点过去才知道
+  const asking = usePrompts((s) => s.queue);
+  const waiting = (t: Tab) =>
+    asking.some(
+      (p) =>
+        Object.keys(t.panes).some((id) => p.sessionId.startsWith(`${id}:`)) ||
+        (!!t.connId && (p.sessionId.startsWith(`redis-tunnel-${t.connId}`) || p.sessionId.startsWith(`db-tunnel-${t.connId}`))),
+    );
+
+  // 当前标签滚进标签栏里看得到的地方：标签多到一排放不下时，新开的、用快捷键切过去的可能在外面
+  useEffect(() => {
+    document.querySelector('[role="tab"][aria-selected="true"]')?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }, [activeId, tabs.length]);
 
   if (tabs.length === 0) return <Welcome />;
   // 要关的那个标签里有没提交的修改（数据库）：确认框里说的是这件事
@@ -50,11 +68,35 @@ export function TabArea() {
     const n = Object.keys(t.panes).length;
     return titleOf(t.connId, t.adhoc) + (n > 1 ? `（${n}）` : "");
   };
+  /** 悬停时多说两句：连的是哪（几个会话连同一台、名字被截成一样的几个字时靠它分辨）、现在什么状态 */
+  const tabHint = (t: Tab) => {
+    const c = t.connId ? byId.get(t.connId) : undefined;
+    const where = c
+      ? c.kind === "sqlite"
+        ? String(c.options.filePath ?? "")
+        : `${c.username ? c.username + "@" : ""}${c.host}${c.port ? ":" + c.port : ""}`
+      : t.adhoc
+        ? `${t.adhoc.username || "root"}@${t.adhoc.host}${t.adhoc.port ? ":" + t.adhoc.port : ""}`
+        : "";
+    const panes = Object.values(t.panes);
+    const ssh = isSshTab(t);
+    const dropped = panes.filter((p) => p.status === "closed").length;
+    const state = !ssh ? "" : panes.length > 1 ? `${panes.length} 个窗格${dropped ? `，其中 ${dropped} 个断开了` : ""}` : { connected: "已连接", connecting: "连接中", closed: "未连接", idle: "" }[tabStatus(t)];
+    return [tabTitle(t), where, state].filter(Boolean).join("\n");
+  };
 
   return (
     <div className="flex h-full flex-col">
       <div className="flex h-[34px] shrink-0 border-b border-line bg-panel">
-      <div className="flex min-w-0 flex-1 items-end overflow-x-auto" role="tablist">
+      {/* 标签多到一排放不下时横向滚动。不显示滚动条：标签栏一共才 33 像素高，系统的横向滚动条会盖住标签的下半截
+          （点上去点到的是滚动条）；Windows 和接了鼠标的 Mac 上滚动条是一直占着地方的，半个标签栏都没了。鼠标滚轮直接左右滚 */}
+      <div
+        className="flex min-w-0 flex-1 items-end overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+        role="tablist"
+        onWheel={(e) => {
+          if (e.deltaY !== 0 && e.deltaX === 0) e.currentTarget.scrollLeft += e.deltaY;
+        }}
+      >
         {tabs.map((t) => {
           const c = t.connId ? byId.get(t.connId) : undefined;
           const kind: ConnectionKind | undefined = c?.kind ?? (t.adhoc ? "ssh" : undefined);
@@ -76,7 +118,7 @@ export function TabArea() {
               className={`group relative flex h-[30px] max-w-[220px] min-w-[96px] flex-[1_1_180px] items-center gap-1.5 border-r border-line pl-2 text-[12px] ${
                 isActive ? "bg-bg pr-6" : "pr-2 text-muted hover:bg-hover hover:pr-6"
               }`}
-              title={tabTitle(t)}
+              title={tabHint(t)}
             >
               <span className={`absolute top-0 right-0 left-0 h-[2px] ${isActive && env !== "prod" ? "bg-accent" : ENV_CLASS[env]}`} />
               {kind && (
@@ -85,7 +127,12 @@ export function TabArea() {
                 </span>
               )}
               <span className="min-w-0 truncate">{tabTitle(t)}</span>
-              {kind === "ssh" && <StatusDot status={tabStatus(t)} />}
+              {!isActive && waiting(t) && (
+                <span className="shrink-0 rounded bg-amber-500 px-1 text-[10px] leading-4 font-medium text-white" data-tab-waiting title="这个标签在等你输入（密码、主机指纹确认…）。点过去回答；3 分钟没有回答会按取消处理">
+                  等输入
+                </span>
+              )}
+              {kind === "ssh" && <StatusDot status={tabStatus(t)} dropped={Object.values(t.panes).filter((p) => p.status === "closed").length} />}
               {/* 关闭按钮浮在右侧：非活动标签不占位，悬停才出现，窄标签把空间留给标题 */}
               <button
                 className={`absolute top-1/2 right-1 -translate-y-1/2 rounded p-0.5 hover:bg-hover ${isActive ? "" : "hidden group-hover:block"}`}
@@ -99,6 +146,20 @@ export function TabArea() {
             </ContextMenu.Trigger>
             <ContextMenu.Portal>
               <ContextMenu.Content className={menuCls}>
+                {kind === "ssh" && <TabMenuItem onSelect={() => duplicateTab(t.id)}>复制标签（同一连接再开一个会话）</TabMenuItem>}
+                {/* 断开了的会话：不用先切过去再按回车（分屏里断了好几个的时候一次都连上） */}
+                {kind === "ssh" && (
+                  <TabMenuItem disabled={closedPanes(t).length === 0} onSelect={() => window.dispatchEvent(new CustomEvent(RECONNECT_PANES, { detail: closedPanes(t) }))}>
+                    重新连接{closedPanes(t).length > 1 ? `（${closedPanes(t).length} 个断开的窗格）` : ""}
+                  </TabMenuItem>
+                )}
+                <TabMenuItem disabled={idx === 0} onSelect={() => moveTab(t.id, -1)}>
+                  左移
+                </TabMenuItem>
+                <TabMenuItem disabled={idx === tabs.length - 1} onSelect={() => moveTab(t.id, 1)}>
+                  右移
+                </TabMenuItem>
+                <ContextMenu.Separator className="my-1 h-px bg-line" />
                 <TabMenuItem onSelect={() => requestClose(t.id)}>关闭</TabMenuItem>
                 <TabMenuItem
                   disabled={others.length === 0}
@@ -180,6 +241,20 @@ export function TabArea() {
         }}
       />
       <ConfirmDialog
+        open={confirmClosePaneId !== null && tabs.some((t) => confirmClosePaneId in t.panes)}
+        title="关闭窗格"
+        message={(() => {
+          const t = tabs.find((x) => confirmClosePaneId !== null && confirmClosePaneId in x.panes);
+          const pane = t && confirmClosePaneId ? t.panes[confirmClosePaneId] : undefined;
+          return `这个窗格（${pane ? titleOf(pane.connId, pane.adhoc) : ""}）的 SSH 会话还连着，关闭后会话将断开。确定关闭吗？`;
+        })()}
+        confirmText="关闭"
+        onClose={cancelClose}
+        onConfirm={async () => {
+          if (confirmClosePaneId) closePane(confirmClosePaneId);
+        }}
+      />
+      <ConfirmDialog
         open={confirmCloseMany !== null}
         title="关闭多个标签"
         message={(() => {
@@ -202,6 +277,12 @@ export function TabArea() {
 
 const menuCls = "z-50 min-w-[160px] rounded-md border border-line bg-bg p-1 text-[12px] shadow-lg";
 
+/** 这个标签里已经断开的窗格 */
+const closedPanes = (t: Tab) =>
+  Object.values(t.panes)
+    .filter((p) => p.status === "closed")
+    .map((p) => p.id);
+
 function TabMenuItem({ children, onSelect, disabled }: { children: ReactNode; onSelect: () => void; disabled?: boolean }) {
   return (
     <ContextMenu.Item
@@ -214,11 +295,12 @@ function TabMenuItem({ children, onSelect, disabled }: { children: ReactNode; on
   );
 }
 
-function StatusDot({ status }: { status: ReturnType<typeof tabStatus> }) {
-  const cls =
-    status === "connected" ? "bg-green-500" : status === "connecting" ? "animate-pulse bg-amber-500" : "bg-gray-400";
-  const label = status === "connected" ? "已连接" : status === "connecting" ? "连接中" : "未连接";
-  return <span className={`inline-block h-1.5 w-1.5 shrink-0 rounded-full ${cls}`} title={label} />;
+function StatusDot({ status, dropped }: { status: ReturnType<typeof tabStatus>; dropped: number }) {
+  // 分屏的标签里有窗格断开了、别的还连着：不能只是一个绿点（断了的那个被它盖住，看不出来）
+  const partial = status === "connected" && dropped > 0;
+  const cls = partial ? "bg-amber-500" : status === "connected" ? "bg-green-500" : status === "connecting" ? "animate-pulse bg-amber-500" : "bg-gray-400";
+  const label = partial ? `有 ${dropped} 个窗格断开了` : status === "connected" ? "已连接" : status === "connecting" ? "连接中" : "未连接";
+  return <span className={`inline-block h-1.5 w-1.5 shrink-0 rounded-full ${cls}`} title={label} data-tab-status={partial ? "partial" : status} />;
 }
 
 function Placeholder({ conn }: { conn: Connection }) {

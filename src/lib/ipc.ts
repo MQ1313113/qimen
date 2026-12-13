@@ -284,6 +284,10 @@ export interface MonitorSample {
   netTx: number | null;
   disks: { mount: string; totalKb: number; usedKb: number }[];
   users: number | null;
+  /** 硬盘用量读不出来：df 一直不回来（多半是挂着的网络盘断了）。这时 disks 是空的 */
+  diskStuck?: boolean;
+  /** 这一次是等到时限才回来的（服务器上的脚本卡住了）：隔久一点再取下一次 */
+  timedOut?: boolean;
   atMs: number;
 }
 
@@ -441,6 +445,7 @@ export interface RedisSlowLog {
   errors: string[];
 }
 
+/** 键名都是「编号」：是文本的就是键名本身，不是文本的见 features/redis/keyName.ts（显示用 displayKey） */
 export interface RedisScanPage {
   /** 0 表示本轮扫描结束 */
   cursor: number;
@@ -466,6 +471,8 @@ export interface RedisKeyValue {
   truncated: boolean;
   /** 后端按类型返回：string 为字符串；hash 为 [字段, 值, …] 或 {字段: 值}；list/set 为数组；zset 为 [成员, 分数, …]；stream 为嵌套数组 */
   value: unknown;
+  /** List：value 里第一项的下标（从头取是 0；从尾巴取时是「总数 − 取了几项」） */
+  offset?: number;
 }
 
 export type RedisNewKind = "string" | "hash" | "list" | "set" | "zset";
@@ -475,11 +482,17 @@ export const redisApi = {
   close: (connId: string) => invoke<void>("redis_close", { connId }),
   select: (connId: string, db: number) => invoke<void>("redis_select", { connId, db }),
   dbsize: (connId: string) => invoke<number>("redis_dbsize", { connId }),
+  /** 各库里有多少个键（INFO keyspace；空的库不在里面，集群是各主节点加起来的）。INFO 被禁用时会失败 */
+  keyspace: (connId: string) => invoke<{ db: number; keys: number }[]>("redis_keyspace", { connId }),
   scan: (connId: string, cursor: number, pattern: string, count = 500) =>
     invoke<RedisScanPage>("redis_scan", { connId, cursor, pattern, count }),
   keyInfo: (connId: string, key: string) => invoke<RedisKeyInfo>("redis_key_info", { connId, key }),
-  keyValue: (connId: string, key: string, filter: string | null = null) =>
-    invoke<RedisKeyValue>("redis_key_value", { connId, key, filter }),
+  /**
+   * limit：集合类最多取多少项（默认 1000；界面上点「再多显示一些」时调大，后端最多给 2 万）；
+   * reverse：只对 ZSet 有用，分数从高到低；tail：只对 List 有用，取最后的那一批（value 仍然按列表里的先后，offset 是第一项的下标）
+   */
+  keyValue: (connId: string, key: string, filter: string | null = null, limit: number | null = null, reverse = false, tail = false) =>
+    invoke<RedisKeyValue>("redis_key_value", { connId, key, filter, limit, reverse, tail }),
   keyCreate: (connId: string, key: string, kind: RedisNewKind, value: unknown, ttl: number | null) =>
     invoke<void>("redis_key_create", { connId, key, kind, value, ttl }),
   keysPreview: (connId: string, pattern: string, limit = 500) =>
@@ -491,6 +504,7 @@ export const redisApi = {
   /** keepTtl：过期时间原样留着（只改了值）；否则按 ttl 重设（null = 永久） */
   stringSet: (connId: string, key: string, value: string, ttl: number | null, keepTtl = false) =>
     invoke<void>("redis_string_set", { connId, key, value, ttl, keepTtl }),
+  /** 下面几条里的 field / member 和键名一样是编号（features/redis/keyName.ts 的 idOfName）：不是文本的名字也能原样送回去 */
   hashSet: (connId: string, key: string, field: string, value: string) =>
     invoke<void>("redis_hash_set", { connId, key, field, value }),
   hashDel: (connId: string, key: string, field: string) => invoke<void>("redis_hash_del", { connId, key, field }),
@@ -505,6 +519,11 @@ export const redisApi = {
     invoke<void>("redis_zset_add", { connId, key, member, score }),
   zsetRemove: (connId: string, key: string, member: string) => invoke<void>("redis_zset_remove", { connId, key, member }),
   exec: (connId: string, line: string, confirmed = false) => invoke<unknown>("redis_exec", { connId, line, confirmed }),
+  /**
+   * 保活 / 探测：发一个 PING。回来的是现在读写的节点（哨兵切了主节点之后会变）；
+   * null = 连接正忙、这次没问。失败且 isConnectionLost = 连接已经断了
+   */
+  ping: (connId: string) => invoke<string[] | null>("redis_ping", { connId }),
   /** 解码一个值（纯计算，不访问服务器）：auto / json / msgpack / gzip / java / text / hex */
   decode: (data: RedisRawValue, format = "auto") => invoke<RedisDecoded>("redis_decode", { data, format }),
   /** 开始订阅；消息经事件 `redis://pubsub` 一批一批送来。同一个 subId 再订阅会替换原来的 */
@@ -857,7 +876,8 @@ export const dbApi = {
 // ---------------- 部署编排（M3.5） ----------------
 
 /** file：这台电脑上的一个文件（保存的是路径），执行时由引擎传到服务器上 */
-export type DeployParamKind = "string" | "int" | "bool" | "password" | "enum" | "text" | "file";
+/** multi：从 options 里勾几个；值是勾中的那几个、用空格隔开 */
+export type DeployParamKind = "string" | "int" | "bool" | "password" | "enum" | "multi" | "text" | "file";
 
 /** 部署里这项参数现在算什么值：保存的（作废的旧默认值不算）> 清单里的默认值 > 空。和后端 `resolve_params_without` 是同一套规则 */
 export function deployParamValue(p: DeployParam | undefined, saved: Record<string, string>, key: string): string {
@@ -876,7 +896,10 @@ export interface DeployParam {
   min: number | null;
   max: number | null;
   options: string[];
-  /** 每个选项给人看的名字（和 options 一一对应；没写就直接显示选项的值） */
+  /**
+   * 每个选项给人看的名字（和 options 一一对应；没写就直接显示选项的值）。
+   * multi 类型里名字写成空的 = 旧写法 / 别名：这个值照样认，但界面上不单独列出来（已经勾着的才显示，好让人去掉）
+   */
   optionLabels?: string[];
   group: string | null;
   hint: string | null;
@@ -946,6 +969,8 @@ export interface DeployCommand {
   followUp?: DeployFollowUp | null;
   /** 这条命令是另一条的「下一步 / 反过来做」：紧挨着那条、框在一起显示 */
   after?: string | null;
+  /** 和 after 那条是什么关系：不写 = 下一步；reverse = 反过来做；also = 同一件事的另一种做法 */
+  pair?: "reverse" | "also" | null;
   /** 这条命令用到的全局参数：点命令时摆出来（带着部署里保存的值），执行时存回部署 */
   uses?: string[];
   /** `uses` 里至少要填一项的那几个：都空着就不执行 */
@@ -967,6 +992,8 @@ export interface DeployFollowUp {
   expired?: string | null;
   /** 只有这次执行的输出里出现了这段文字才提醒 */
   ifOutput?: string | null;
+  /** 这一步要用户去改连接设置：提醒里放直接打开连接设置的按钮 */
+  connection?: boolean;
 }
 
 /** 部署的项目：左侧列表按它分组，能新建、改名、删除、排序（和连接的分组一样） */

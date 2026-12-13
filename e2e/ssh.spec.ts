@@ -103,6 +103,15 @@ test("快速连接地址解析", async ({ page }) => {
       m.parseQuickTarget("ssh admin@[::1]:22"),
       m.parseQuickTarget("bad host"),
       m.parseQuickTarget("h:99999"),
+      // 从别处抄来的 ssh 命令（原来把「-p 2222 root」整个当成了用户名）
+      m.parseQuickTarget("ssh -p 2222 root@1.2.3.4"),
+      m.parseQuickTarget("root@1.2.3.4 -p 2222"),
+      m.parseQuickTarget("ssh -l admin -p2200 db.internal"),
+      // 快速连接做不了的（私钥、别的选项）、看不懂的：不连
+      m.parseQuickTarget("ssh -i ~/.ssh/id_rsa root@h"),
+      m.parseQuickTarget("a@b@h"),
+      m.parseQuickTarget("ssh -p abc h"),
+      m.parseQuickTarget("ssh -p"),
     ];
   });
   expect(parse).toEqual([
@@ -111,7 +120,53 @@ test("快速连接地址解析", async ({ page }) => {
     { username: "admin", host: "::1", port: 22 },
     null,
     null,
+    { username: "root", host: "1.2.3.4", port: 2222 },
+    { username: "root", host: "1.2.3.4", port: 2222 },
+    { username: "admin", host: "db.internal", port: 2200 },
+    null,
+    null,
+    null,
+    null,
   ]);
+});
+
+test("快速连接：看不懂的地址说该怎么写；认 ssh -p 的写法；密码没地方存时不给「记住密码」；连接中可以取消", async ({ page }) => {
+  const bar = page.getByPlaceholder("快速连接：user@host:port");
+  // 看不懂：说该怎么写（原来只是框变红）；接着改就收掉
+  await bar.fill("root@1.2.3.4 -x");
+  await page.keyboard.press("Enter");
+  await expect(page.locator("[data-quick-hint]")).toContainText("ssh -p 端口 user@host");
+  await expect(page.getByRole("tab")).toHaveCount(0);
+  await bar.fill("ssh -p 2222 root@pw.local");
+  await expect(page.locator("[data-quick-hint]")).toHaveCount(0);
+  await page.keyboard.press("Enter");
+  await page.getByRole("button", { name: "接受并保存" }).click();
+  // 端口认出来了（标签的悬停说明里写着连的是哪）
+  // （密码框开着，按角色找不到它后面的标签，用选择器找）
+  await expect(page.locator('[role="tab"]')).toHaveAttribute("title", /root@pw\.local:2222/);
+  // 这是快速连接：密码没地方存，不给那个勾了也白勾的「记住密码」，改成告诉用户怎么才能记住
+  const ask = page.getByRole("dialog", { name: "输入密码" });
+  await expect(ask.locator("[data-no-remember]")).toContainText("保存为连接");
+  await expect(ask.getByRole("checkbox")).toHaveCount(0);
+  await ask.getByRole("textbox").fill("secret");
+  await ask.getByRole("button", { name: "登录" }).click();
+  await expect(page.locator("[data-pane-id]:visible").getByText("已连接", { exact: true })).toBeVisible();
+
+  // 连接中可以取消：对方一直没反应时不用干等
+  await bar.fill("hang.local");
+  await page.keyboard.press("Enter");
+  const pane = page.locator("[data-pane-id]:visible");
+  await expect(pane.getByText("连接中…")).toBeVisible();
+  const closedBefore = (await mock(page)).closed.length;
+  await pane.getByRole("button", { name: "取消" }).click();
+  await expect(pane.getByText("未连接", { exact: true })).toBeVisible();
+  await expect(pane.getByRole("button", { name: "取消" })).toHaveCount(0);
+  await expect.poll(() => page.evaluate(() => document.querySelector<HTMLElement & { readText?: () => string }>('[aria-label="hang.local 终端"]')?.readText?.() ?? "")).toContain("已取消连接");
+  expect((await mock(page)).closed.length).toBe(closedBefore + 1);
+  // 键盘还在终端里：回车重新连
+  await expect(pane.locator(".xterm-helper-textarea")).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(pane.getByText("连接中…")).toBeVisible();
 });
 
 test("端口转发：编辑器校验、保存，打开终端后显示转发状态", async ({ page }) => {
@@ -206,4 +261,59 @@ test("远程转发与动态转发：连接设置里配置、校验；打开终�
   await expect(bar.getByText("服务器 127.0.0.1:41000 → 本机 127.0.0.1:3000")).toBeVisible();
   await expect(bar.getByText("SOCKS 1080")).toHaveAttribute("title", "本机 SOCKS5 代理：socks5://127.0.0.1:1080");
   await page.screenshot({ path: "e2e/shots/37-tunnel-status.png" });
+});
+
+test("终端：一个窗格只登录一次；「打开」还在路上就取消的不会在后台接着登录；OSC 7 里解不出来的路径不会让终端卡住", async ({ page }) => {
+  type M = { opens: string[]; closed: string[]; sessionIds: string[]; prompts: { sessionId: string }[]; sshOpenDelay?: number };
+  const db = () =>
+    page.evaluate(() => {
+      const d = (window as unknown as { __QIMEN_MOCK__: M }).__QIMEN_MOCK__;
+      return { opens: d.opens, closed: d.closed, sessionIds: d.sessionIds, prompts: d.prompts.map((p) => p.sessionId) };
+    });
+  const bar = page.getByPlaceholder("快速连接：user@host:port");
+
+  // 开一个终端：后端只收到一次「打开」。开发模式下组件是「挂载 → 卸载 → 再挂载」，原来第一遍也去登录了——
+  // 它的「关闭」发得比「打开」早（等于没关），服务器上多出一个没人管的会话，指纹 / 密码也多问一遍
+  await bar.fill("once.local");
+  await page.keyboard.press("Enter");
+  await page.getByRole("button", { name: "接受并保存" }).click();
+  await expect(page.locator("[data-pane-id]:visible").getByText("已连接", { exact: true })).toBeVisible();
+  await page.waitForTimeout(300);
+  let m = await db();
+  expect(m.opens).toHaveLength(1);
+  expect(m.sessionIds).toEqual(m.opens);
+  expect(m.prompts).toEqual(m.opens);
+
+  // OSC 7（shell 报告当前目录）里的路径解不出来：目录名里有个 %、或者是按 GBK 转的。
+  // 原来 decodeURIComponent 在终端解析输出的半路上抛错，之后这个终端一个字都不再显示
+  const feed = (data: string) =>
+    page.evaluate((d) => void (document.querySelector("[aria-label$=' 终端']") as HTMLElement & { feed: (s: string) => Promise<void> }).feed(d), data);
+  await feed("\x1b]7;file://once.local/data/100%_done\x07after-osc-1\r\n");
+  await expectTerm(page, "after-osc-1");
+  await feed("\x1b]7;file://once.local/home/%D6%D0\x07after-osc-2\r\n");
+  await expectTerm(page, "after-osc-2");
+  const paths = await page.evaluate(async () => {
+    const { osc7Path } = (await import("/src/features/ssh/osc7.ts" as string)) as typeof import("../src/features/ssh/osc7");
+    return ["/home/%E4%B8%AD%E6%96%87/a%20b", "/data/100%_done", "/home/%D6%D0", "/x/%zz", "/plain"].map(osc7Path);
+  });
+  // 按规矩转过的照常解；没转过的（里面没有 %XX）原样用；认不出编码的这一次不跟
+  expect(paths).toEqual(["/home/中文/a b", "/data/100%_done", null, "/x/%zz", "/plain"]);
+
+  // 「打开」还在路上的时候点了取消：那一次「关闭」比「打开」先到后端，后端里还没有这个会话，等于没关。
+  // 原来它之后照样登录、照样弹出指纹确认——用户明明已经取消了
+  await page.evaluate(() => void ((window as unknown as { __QIMEN_MOCK__: M }).__QIMEN_MOCK__.sshOpenDelay = 400));
+  await bar.fill("slow.local");
+  await page.keyboard.press("Enter");
+  const pane = page.locator("[data-pane-id]:visible");
+  await expect(pane.getByText("连接中…")).toBeVisible();
+  await pane.getByRole("button", { name: "取消" }).click();
+  await expect(pane.getByText("未连接", { exact: true })).toBeVisible();
+  await page.waitForTimeout(900);
+  await expect(page.getByRole("dialog", { name: "首次连接，请确认服务器指纹" })).toHaveCount(0);
+  m = await db();
+  // 打开过两个会话（once、slow），slow 那个打开之后被补关了一次；没有为它问过任何问题，活着的只有 once
+  expect(m.opens).toHaveLength(2);
+  expect(m.closed.filter((id) => id === m.opens[1])).toHaveLength(2);
+  expect(m.prompts).toEqual([m.opens[0]]);
+  expect(m.sessionIds).toEqual([m.opens[0]]);
 });

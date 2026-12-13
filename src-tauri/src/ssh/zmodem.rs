@@ -200,27 +200,23 @@ async fn receive_inner<W: Wire>(
                 let d = dir.clone().unwrap();
                 tokio::fs::create_dir_all(&d).await?;
                 let path = d.join(&name);
-                let existing = tokio::fs::metadata(&path).await.ok().map(|m| m.len()).unwrap_or(0);
-                let offset = if existing > 0 && existing < total { existing } else { 0 };
-                let mut f =
-                    tokio::fs::OpenOptions::new().create(true).write(true).truncate(offset == 0).open(&path).await?;
-                if offset > 0 {
-                    f.seek(std::io::SeekFrom::Start(offset)).await?;
-                }
+                // 已有同名文件：整个重新接收、覆盖，不续传。
+                // 原来「本地那个比较小就接在它后面收」——只比了大小：文件夹里放着旧版本的同名文件时，
+                // 得到的是「旧文件的开头 + 新文件的后半截」，不报错，文件是坏的（和 SFTP 的续传是同一个毛病）
+                let existed = tokio::fs::metadata(&path).await.is_ok();
+                let f = tokio::fs::OpenOptions::new().create(true).write(true).truncate(true).open(&path).await?;
                 file = Some(f);
                 cur_name = name.clone();
                 cur_total = total;
-                cur_done = offset;
+                cur_done = 0;
                 started = Instant::now();
                 wire.note(Note::Line(format!(
                     "接收 {name}（{}）→ {}{}",
                     human(total),
                     path.display(),
-                    if offset > 0 { format!("，从 {} 续传", human(offset)) } else { String::new() }
+                    if existed { "，覆盖已有的同名文件" } else { "" }
                 )));
-                // 文件大小超过 u32 时 ZMODEM 无法表示偏移，仍从 0 开始
-                let off = u32::try_from(offset).unwrap_or(0);
-                rx.accept_file_at(off).map_err(zerr)?;
+                rx.accept_file_at(0).map_err(zerr)?;
             }
             Action::Event(Event::FileCompleted) => {
                 if let Some(mut f) = file.take() {

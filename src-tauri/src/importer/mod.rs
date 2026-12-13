@@ -377,7 +377,7 @@ pub fn parse_mxtsessions(text: &str) -> Preview {
             let port = fields.get(2).and_then(|v| v.parse().ok()).unwrap_or(22);
             let username = fields.get(3).copied().unwrap_or("").to_string();
             // 私钥路径在后面的字段里，位置随版本变化：找形如路径且像密钥文件的值
-            let key_path = fields.iter().skip(4).find(|f| looks_like_key_path(f)).map(|s| s.replace('\\', "/"));
+            let key_path = fields.iter().skip(4).find(|f| looks_like_key_path(f)).map(|s| moba_path(s));
             let unresolved_user = username.starts_with('<') || username.is_empty();
             p.items.push(ImportItem {
                 name: name.clone(),
@@ -391,6 +391,23 @@ pub fn parse_mxtsessions(text: &str) -> Preview {
                 note: Some("密码未导入，首次连接时输入并勾选记住".into()),
                 ..Default::default()
             });
+        }
+    }
+    p
+}
+
+/// MobaXterm 存的路径 → 这里用的写法：反斜杠换成 `/`，开头的占位词换成用户目录下的位置。
+///
+/// MobaXterm 不把用户目录写死，写成 `_ProfileDir_\Downloads\x.pem`（用户目录）、`_MyDocuments_\…`（文档）、
+/// `_DesktopDir_\…`（桌面）。原来原样导进来，连接时去读一个叫 `_ProfileDir_/Downloads/x.pem` 的文件，当然读不到。
+/// 连接时读私钥也过一遍这个函数（[`crate::ssh`] 那边），所以以前导入的连接不用重新导
+pub fn moba_path(raw: &str) -> String {
+    let p = raw.trim().replace('\\', "/");
+    for (mark, home) in [("_ProfileDir_", "~"), ("_MyDocuments_", "~/Documents"), ("_DesktopDir_", "~/Desktop")] {
+        if let Some(rest) = p.strip_prefix(mark)
+            && (rest.is_empty() || rest.starts_with('/'))
+        {
+            return format!("{home}{rest}");
         }
     }
     p
@@ -682,6 +699,22 @@ Host proxycmd
         assert_eq!(db.auth, "key");
         assert_eq!(db.key_path.as_deref(), Some("C:/keys/dba.ppk"));
         assert!(p.skipped.iter().any(|s| s.contains("rdp-box") && s.contains("RDP")));
+    }
+
+    #[test]
+    fn mobaxterm_path_placeholders_become_real_places() {
+        // 用户目录下的私钥：MobaXterm 写的是占位词，不是真实的目录
+        let text = "[Bookmarks]\nSubRep=\nImgNum=42\nfe=#109#0%8.8.4.4%22%root%%-1%-1%%%22%%0%0%0%_ProfileDir_\\Downloads\\前端开发.pem%%-1%0%0%0%%1080%%0%0%1#MobaFont\n";
+        let p = parse_mxtsessions(text);
+        assert_eq!(p.items[0].key_path.as_deref(), Some("~/Downloads/前端开发.pem"));
+        assert_eq!(p.items[0].auth, "key");
+        assert_eq!(moba_path("_MyDocuments_\\keys\\a.ppk"), "~/Documents/keys/a.ppk");
+        assert_eq!(moba_path("_DesktopDir_/id_rsa"), "~/Desktop/id_rsa");
+        assert_eq!(moba_path("_ProfileDir_"), "~");
+        // 已经换过的、普通的路径不动；只是名字以占位词开头的不算
+        assert_eq!(moba_path("~/Downloads/a.pem"), "~/Downloads/a.pem");
+        assert_eq!(moba_path("/home/me/.ssh/id_ed25519"), "/home/me/.ssh/id_ed25519");
+        assert_eq!(moba_path("_ProfileDir_backup/a.pem"), "_ProfileDir_backup/a.pem");
     }
 
     #[test]

@@ -258,7 +258,8 @@ group = "内存与持久化"
 type = "enum"
 default = "both"
 options = ["both", "aof", "rdb", "none"]
-hint = "both = AOF（每秒刷盘）+ RDB，推荐；none = 纯缓存不落盘"
+optionLabels = ["AOF + RDB（推荐）", "只开 AOF", "只开 RDB", "不落盘（纯缓存）"]
+hint = "AOF 是每秒刷盘"
 
 [[param]]
 key = "IO_THREADS"
@@ -549,6 +550,10 @@ id = "reconfigure"
 label = "更新配置"
 steps = ["topo-read", "plan", "tls-check", "cert-upload", "key-upload", "ca-upload", "certs", "tls-open", "conf"]
 hint = "改了内存、持久化等参数后用：重新生成各实例的 redis.conf。要再点「滚动重启」才生效"
+
+[command.followUp]
+command = "restart"
+text = "配置已经分发到各节点，还没有生效：点下面的「滚动重启」才会用上新配置。这次其实没有改动（只是重发了一遍）的话点「不用提醒了」。"
 
 [[command]]
 id = "status"

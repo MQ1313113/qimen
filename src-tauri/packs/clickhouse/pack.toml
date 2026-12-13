@@ -863,6 +863,10 @@ label = "更新配置"
 steps = ["inventory", "cert-upload", "key-upload", "ca-upload", "certs", "render", "localize", "vip-check", "apply", "vip-install"]
 hint = "改了参数或节点后用：重新生成并分发配置。账号、集群拓扑等 ClickHouse 会在几秒内热加载，其余要再点「滚动重启」才生效"
 
+[command.followUp]
+command = "restart"
+text = "配置已经分发到各节点。账号、集群拓扑这些 ClickHouse 几秒内自己会用上；别的改动要点下面的「滚动重启」才生效。只改了账号 / 拓扑、或者这次没有改动的话点「不用提醒了」。"
+
 [[command]]
 id = "status"
 label = "状态"
@@ -874,7 +878,7 @@ id = "passwd"
 label = "修改账号密码"
 steps = ["passwd", "render", "localize", "apply", "passwd-verify"]
 danger = true
-confirm = "会把选中的账号在每台 ClickHouse 上的密码改掉（换账号配置文件，ClickHouse 几秒内自动重新加载，不重启）。正在用旧密码的业务系统会连不上，要跟着改。检查通过后 Qimen 里保存的密码就换成新的，再生成并分发配置，最后用新密码登录验证。顺带会把别的还没分发的参数改动一起分发下去（和「更新配置」一样）。确认继续？"
+confirm = "会把选中的账号在每台 ClickHouse 上的密码改掉（换账号配置文件，ClickHouse 几秒内自动重新加载，不重启）。\n· 正在用旧密码的业务系统会连不上，要跟着改\n· 检查通过后 Qimen 里保存的密码就换成新的，再生成并分发配置，最后用新密码登录验证\n· 顺带会把别的还没分发的参数改动一起分发下去（和「更新配置」一样）\n\n确认继续？"
 hint = "业务账号 / 只读账号 / default 管理员。新密码留空 = 自动生成。在「编辑部署」里改了业务账号或只读账号的名字之后点这条：按新名字建出来（原来那个名字的账号随之消失）"
 [command.saves]
 param = "NEW_PASSWORD"

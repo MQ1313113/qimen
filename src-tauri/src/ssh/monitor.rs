@@ -10,13 +10,17 @@
 
 use std::time::Duration;
 
-use russh::ChannelMsg;
 use serde::Serialize;
 
 use super::client::Link;
 use crate::error::{AppError, AppResult};
 
 /// 一段一段输出，每段前面一行 `##名字`。只读、不依赖 bash（服务器上的默认 shell 可能是 dash / ash）
+///
+/// 硬盘放在最后、而且有时限：服务器上挂着的网络盘（NFS / CIFS）断了的时候 `df` 会一直卡着不回来——
+/// 这正是服务器出毛病、最想看一眼状态的时候。有 `timeout` 命令的系统上给它 4 秒（再过 2 秒强杀），
+/// 没回来就输出一行 `##dfstuck`：别的数照常显示，硬盘那一项说「读不出来」。
+/// 先拿 `timeout -k 1 1 true` 试一下这台服务器的 timeout 认不认这种写法（老的 busybox 不认），不认就照原来那样直接跑
 // sysctl、df 这些在 /usr/sbin、/sbin 里，有的登录环境 PATH 里没有它们
 const SCRIPT: &str = "PATH=${PATH:-/usr/bin:/bin}:/usr/local/sbin:/usr/sbin:/sbin; export PATH; LC_ALL=C; export LC_ALL; \
 echo '##os'; uname -sr 2>/dev/null; (. /etc/os-release 2>/dev/null; echo \"${PRETTY_NAME:-}\"); \
@@ -27,8 +31,8 @@ echo '##load'; cat /proc/loadavg 2>/dev/null || sysctl -n vm.loadavg 2>/dev/null
 echo '##mem'; cat /proc/meminfo 2>/dev/null || { printf 'MemTotalBytes: '; sysctl -n hw.memsize 2>/dev/null; }; \
 echo '##up'; cat /proc/uptime 2>/dev/null; \
 echo '##net'; cat /proc/net/dev 2>/dev/null; \
-echo '##disk'; df -Pk 2>/dev/null; \
 echo '##users'; who 2>/dev/null | wc -l; \
+echo '##disk'; if timeout -k 1 1 true >/dev/null 2>&1; then timeout -k 2 4 df -Pk 2>/dev/null; case $? in 124|137) echo '##dfstuck';; esac; else df -Pk 2>/dev/null; fi; \
 echo '##end'";
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -67,6 +71,10 @@ pub struct Sample {
     pub disks: Vec<Disk>,
     /// 登录着的用户数
     pub users: Option<u32>,
+    /// 硬盘用量读不出来：`df` 一直不回来（多半是挂着的网络盘断了）。这时 `disks` 是空的
+    pub disk_stuck: bool,
+    /// 这一次是等到时限才回来的（脚本卡住了，手里只有卡住之前的那部分）：界面隔久一点再取下一次
+    pub timed_out: bool,
     /// 采样时间（本机时钟，毫秒）：前端算速率用
     pub at_ms: i64,
 }
@@ -91,6 +99,9 @@ pub fn parse(output: &str, at_ms: i64) -> Sample {
     for line in output.lines() {
         if let Some(name) = line.strip_prefix("##") {
             section = name.trim();
+            if section == "dfstuck" {
+                s.disk_stuck = true;
+            }
             continue;
         }
         let line = line.trim();
@@ -194,29 +205,29 @@ pub fn parse(output: &str, at_ms: i64) -> Sample {
 
 /// 取一次样。另开通道执行，10 秒没回来就算超时
 pub async fn sample(link: &Link) -> AppResult<Sample> {
-    let mut ch = link.target().channel_open_session().await?;
-    ch.exec(true, SCRIPT).await?;
-    let mut out = Vec::new();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        let msg = tokio::time::timeout_at(deadline, ch.wait()).await.map_err(|_| AppError::Timeout("读取服务器状态超时".into()))?;
-        match msg {
-            Some(ChannelMsg::Data { data }) => {
-                out.extend_from_slice(&data);
-                // 正常只有几 KB；防着有人把 /proc 换成了奇怪的东西
-                if out.len() > 1024 * 1024 {
-                    break;
-                }
-            }
-            Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => break,
-            _ => {}
+    sample_with(link, SCRIPT, Duration::from_secs(10)).await
+}
+
+pub(super) async fn sample_with(link: &Link, script: &str, limit: Duration) -> AppResult<Sample> {
+    // 正常只有几 KB；上限防着有人把 /proc 换成了奇怪的东西
+    let got = link.capture(script, limit, 1024 * 1024).await?;
+    let text = String::from_utf8_lossy(&got.out);
+    let at_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
+    if got.timed_out {
+        // 卡在最后一段（硬盘）上、前面的都读到了：有多少给多少，硬盘那一项说读不出来。
+        // 这是没有 timeout 命令可用的系统才会走到的路（有的话脚本自己就把 df 停掉了）
+        if text.contains("##disk") {
+            let mut s = parse(&text, at_ms);
+            s.disks.clear();
+            s.disk_stuck = true;
+            s.timed_out = true;
+            return Ok(s);
         }
+        return Err(AppError::Timeout("读取服务器状态超时（10 秒没有读完）".into()));
     }
-    let text = String::from_utf8_lossy(&out);
-    if !text.contains("##os") {
+    if got.refused || !text.contains("##os") {
         return Err(AppError::Ssh("这台服务器不能执行命令（受限的 shell？），取不到运行状态".into()));
     }
-    let at_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
     Ok(parse(&text, at_ms))
 }
 
@@ -302,6 +313,60 @@ Filesystem     1024-blocks      Used Available Capacity  Mounted on\n/dev/disk3s
         let junk = parse("hello\n##cpu\ncpu x y\ncpu0 1 2 3 4\n##mem\nMemTotal: abc kB\nnocolon\n##disk\na b c\n/dev/x 10 5 5 zz% /m\n##net\neth0: 1 2 3\n##cores\n0\n##users\nmany\n", 7);
         assert_eq!(junk, Sample { at_ms: 7, ..Default::default() });
         assert_eq!(parse("", 0), Sample::default());
+    }
+
+    #[test]
+    fn a_df_that_never_comes_back_is_said_so() {
+        // 脚本说 df 没回来（##dfstuck）：硬盘读不出来，别的照常
+        let head = &LINUX[..LINUX.find("##disk").unwrap()];
+        let s = parse(&format!("{head}##users\n3\n##disk\n##dfstuck\n##end\n"), 1);
+        assert!(s.disk_stuck && s.disks.is_empty() && !s.timed_out, "{s:?}");
+        assert_eq!((s.cores, s.users, s.load1), (Some(8), Some(3), Some(0.52)));
+        assert!(!parse(LINUX, 1).disk_stuck);
+    }
+
+    /// 在本机用假的 df / timeout 把脚本真跑一遍：df 不回来时脚本自己把它停掉、说一声，别的照常
+    #[cfg(unix)]
+    #[test]
+    fn the_script_gives_df_a_time_limit_when_the_server_has_timeout() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let put = |name: &str, body: &str| {
+            let p = dir.path().join(name);
+            std::fs::write(&p, body).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let run = || {
+            let path = format!("{}:{}", dir.path().display(), std::env::var("PATH").unwrap_or_default());
+            let out = std::process::Command::new("sh").arg("-c").arg(SCRIPT).env("PATH", path).output().unwrap();
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        // 照 coreutils 的用法写的 timeout（-k 秒数 秒数 命令…；到时间杀掉，退出码 124）
+        let timeout = "#!/bin/sh\n[ \"$1\" = -k ] && shift 2\nsecs=$1; shift\n\"$@\" &\npid=$!\n( sleep \"$secs\"; kill -9 $pid 2>/dev/null ) >/dev/null 2>&1 &\nw=$!\nwait $pid; rc=$?\nkill $w 2>/dev/null\n[ $rc -gt 128 ] && exit 124\nexit $rc\n";
+        let df_ok = "#!/bin/sh\necho 'Filesystem 1024-blocks Used Available Capacity Mounted on'\necho '/dev/sda1 1000 400 600 40% /'\n";
+
+        // 一个永远不回来的 df（挂着的网络盘断了就是这样）：4 秒的时限到了就不等，脚本照样走完
+        put("timeout", timeout);
+        put("df", "#!/bin/sh\nexec sleep 600\n");
+        let t0 = std::time::Instant::now();
+        let text = run();
+        assert!(t0.elapsed() < Duration::from_secs(9), "{:?}", t0.elapsed());
+        assert!(text.contains("##dfstuck") && text.trim_end().ends_with("##end"), "{text}");
+        let s = parse(&text, 1);
+        assert!(s.disk_stuck && s.disks.is_empty(), "{s:?}");
+        assert!(!s.os.is_empty() && s.cores.is_some_and(|c| c > 0), "{s:?}");
+
+        // df 正常：经过 timeout 也照常读到，不说卡住
+        put("df", df_ok);
+        let s = parse(&run(), 1);
+        assert!(!s.disk_stuck, "{s:?}");
+        assert_eq!(s.disks, [Disk { mount: "/".into(), total_kb: 1000, used_kb: 400 }]);
+
+        // 这台服务器的 timeout 不认这种写法（老的 busybox）：照原来那样直接跑 df
+        put("timeout", "#!/bin/sh\necho 'timeout: invalid option -- k' >&2\nexit 1\n");
+        let s = parse(&run(), 1);
+        assert!(!s.disk_stuck, "{s:?}");
+        assert_eq!(s.disks, [Disk { mount: "/".into(), total_kb: 1000, used_kb: 400 }]);
     }
 
     #[test]

@@ -128,7 +128,8 @@ group = "TLS 加密接入"
 type = "enum"
 default = "permissive"
 options = ["permissive", "enforcing"]
-hint = "permissive：明文和加密都接受（方便过渡）；enforcing：只接受加密连接——没开 TLS 的老客户端会连不上"
+optionLabels = ["明文和加密都接受（方便过渡）", "只接受加密连接"]
+hint = "选「只接受加密连接」之后，没开 TLS 的老客户端会连不上"
 
 [[param]]
 key = "IMAGE_TAR"
@@ -344,7 +345,8 @@ group = "可靠性与存储"
 type = "enum"
 default = "false"
 options = ["false", "true"]
-hint = "生产环境建议 false"
+optionLabels = ["不自动建", "自动建"]
+hint = "生产环境建议不自动建"
 
 [[param]]
 key = "BROKER_HEAP_MB"
@@ -830,6 +832,10 @@ label = "更新配置"
 steps = ["inventory", "cert-upload", "key-upload", "ca-upload", "certs", "render", "localize", "apply"]
 hint = "改了参数或节点后用：重新生成并分发配置。要再点「滚动重启」才生效"
 
+[command.followUp]
+command = "restart"
+text = "配置已经分发到各节点，还没有生效：点下面的「滚动重启」才会用上新配置。这次其实没有改动（只是重发了一遍）的话点「不用提醒了」。"
+
 [[command]]
 id = "status"
 label = "状态"
@@ -841,7 +847,7 @@ id = "passwd"
 label = "修改账号密码"
 steps = ["passwd", "render", "localize", "apply", "passwd-ui"]
 danger = true
-confirm = "会把选的那个账号的密码改掉。业务账号：到每台 broker 上改（要求 broker 都在线），马上生效、不用重启——正在用旧密码的业务系统会被拒绝，要跟着改成新密码。管理界面账号：重新生成配置并重建管理界面的容器（界面会断一下，RocketMQ 本身不受影响）。新密码验证能用之后才更新 Qimen 里保存的密码；随后会重新生成并同步各节点的配置（等于顺带做了一次「更新配置」）。确认继续？"
+confirm = "会把选的那个账号的密码改掉。\n· 业务账号：到每台 broker 上改（要求 broker 都在线），马上生效、不用重启——正在用旧密码的业务系统会被拒绝，要跟着改成新密码\n· 管理界面账号：重新生成配置并重建管理界面的容器（界面会断一下，RocketMQ 本身不受影响）\n\n新密码验证能用之后才更新 Qimen 里保存的密码；随后会重新生成并同步各节点的配置（等于顺带做了一次「更新配置」）。确认继续？"
 hint = "业务账号（RocketMQ 里的账号）或管理界面的登录账号。改完在部署页面上点「复制」取新密码。在「编辑部署」里改过业务账号名的话，这里会按新名字新建账号。管理员账号不支持改（broker 之间、Proxy、管理界面都拿它互相认证）"
 [command.saves]
 param = "NEW_PASSWORD"
@@ -869,7 +875,7 @@ id = "restart"
 label = "滚动重启"
 steps = ["roll-namesrv", "roll-broker", "roll-proxy", "recreate-dashboard"]
 danger = true
-confirm = "会逐台重建容器：NameServer 先 follower 后 leader；broker 先从后主（主下线时 Controller 自动从同步副本里选出新主）；最后是 Proxy 和管理界面。开始重启 broker 前要求每个组的副本都已同步；每台之后等所在的组恢复同步才动下一台。确认继续？"
+confirm = "会逐台重建容器：\n· NameServer 先 follower 后 leader\n· broker 先从后主（主下线时 Controller 自动从同步副本里选出新主）\n· 最后是 Proxy 和管理界面\n\n开始重启 broker 前要求每个组的副本都已同步；每台之后等所在的组恢复同步才动下一台。确认继续？"
 
 [[command]]
 id = "smoke"

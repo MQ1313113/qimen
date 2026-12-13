@@ -42,7 +42,7 @@ type TitleOf = (connId: string | null, adhoc?: Tab["adhoc"]) => string;
  * 每个窗格的位置和可见性由它当前所属的标签决定。
  */
 export function PaneLayer({ tabs, activeId, titleOf }: { tabs: Tab[]; activeId: string | null; titleOf: TitleOf }) {
-  const { focusPane, setRatio, splitPane, closePane, mergeTab, detachPane } = useTabs();
+  const { focusPane, setRatio, splitPane, requestClosePane, mergeTab, detachPane } = useTabs();
 
   const placements = useMemo(() => {
     const byPane = new Map<string, { tab: Tab; rect: Rect; multi: boolean }>();
@@ -109,7 +109,7 @@ export function PaneLayer({ tabs, activeId, titleOf }: { tabs: Tab[]; activeId: 
             data-broadcasting={receiving || undefined}
           >
             {receiving && <div className="pointer-events-none absolute right-4 bottom-2 z-10 rounded bg-danger px-1.5 py-0.5 text-[10px] font-medium text-white shadow">同步输入中</div>}
-            <div className={`h-full w-full ${receiving ? "ring-2 ring-danger ring-inset" : multi && focused ? "ring-1 ring-accent ring-inset" : ""}`}>
+            <div className="relative h-full w-full">
               <TerminalView
                 tabId={pane.id}
                 target={target}
@@ -122,8 +122,14 @@ export function PaneLayer({ tabs, activeId, titleOf }: { tabs: Tab[]; activeId: 
                   merge: (sourceTabId, dir) => mergeTab(pane.id, sourceTabId, dir),
                   detach: multi ? () => detachPane(pane.id) : undefined,
                 }}
-                onClosePane={multi ? () => closePane(pane.id) : undefined}
+                onClosePane={multi ? () => requestClosePane(pane.id) : undefined}
               />
+              {/* 焦点框 / 「同步输入中」的红框：单独一层盖在内容上面。
+                  原来是画在外面那层上的内描边——终端、标题栏、文件面板都有自己的底色，把它整个盖住了，
+                  分屏时看不出键盘在哪个窗格，开着同步输入时红框也只露出底下一条 */}
+              {(receiving || (multi && focused)) && (
+                <div className={`pointer-events-none absolute inset-0 z-10 ring-inset ${receiving ? "ring-2 ring-danger" : "ring-1 ring-accent"}`} data-pane-ring={receiving ? "broadcast" : "focus"} />
+              )}
             </div>
           </div>
         );

@@ -73,9 +73,12 @@ function Item({ name, label, title, className, children }: { name: string; label
 
 export function MonitorBar({ sessionId, enabled }: { sessionId: string; enabled: boolean }) {
   const [state, setState] = useState<State>({ sessionId: "", cur: null, prev: null, error: "" });
+  /** 用户在取不到状态时点了「不再显示」的那次连接（重新连接后是新的会话，会再试） */
+  const [hiddenFor, setHiddenFor] = useState("");
+  const hidden = hiddenFor === sessionId;
 
   useEffect(() => {
-    if (!enabled || !sessionId) return;
+    if (!enabled || !sessionId || hidden) return;
     let stopped = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const tick = async () => {
@@ -84,6 +87,8 @@ export function MonitorBar({ sessionId, enabled }: { sessionId: string; enabled:
         const s = await monitorApi.sample(sessionId);
         if (stopped) return;
         setState((old) => ({ sessionId, cur: s, prev: old.sessionId === sessionId ? old.cur : null, error: "" }));
+        // 这一次是等到时限才回来的（服务器上有东西卡住了）：别三秒一次地去催一台已经不对劲的服务器
+        if (s.timedOut) next = RETRY_MS;
       } catch (e) {
         if (stopped) return;
         // 取不到：留着上一次的数没有意义（会让人以为是现在的），清掉并说明
@@ -97,8 +102,9 @@ export function MonitorBar({ sessionId, enabled }: { sessionId: string; enabled:
       stopped = true;
       if (timer) clearTimeout(timer);
     };
-  }, [sessionId, enabled]);
+  }, [sessionId, enabled, hidden]);
 
+  if (hidden) return null;
   const mine = state.sessionId === sessionId;
   const cur = mine ? state.cur : null;
   const prev = mine ? state.prev : null;
@@ -106,8 +112,14 @@ export function MonitorBar({ sessionId, enabled }: { sessionId: string; enabled:
 
   if (!cur) {
     return (
-      <div data-monitor-bar className="flex h-6 shrink-0 items-center border-t border-border px-2 text-[11px] text-muted" title={error || undefined}>
-        <span className="truncate">{error ? `服务器状态取不到：${error}` : "正在读取服务器状态…"}</span>
+      <div data-monitor-bar className="flex h-6 shrink-0 items-center border-t border-line px-2 text-[11px] text-muted" title={error || undefined}>
+        {/* 后端的话里已经说了是「状态」的就不再加前缀（原来是「服务器状态取不到：…取不到运行状态」） */}
+        <span className="truncate">{error ? (error.includes("状态") ? error : `服务器状态取不到：${error}`) : "正在读取服务器状态…"}</span>
+        {error && (
+          <button className="ml-auto shrink-0 rounded px-1 hover:bg-hover" title="这次连接不再显示这一栏（这台服务器取不到状态时不用一直占着一行；要全部关掉在「设置」里）" onClick={() => setHiddenFor(sessionId)}>
+            不再显示
+          </button>
+        )}
       </div>
     );
   }
@@ -126,7 +138,7 @@ export function MonitorBar({ sessionId, enabled }: { sessionId: string; enabled:
   const allDisks = cur.disks.map((d) => `${d.mount}：${fmtKb(d.usedKb)} / ${fmtKb(d.totalKb)}（${Math.round((d.usedKb / d.totalKb) * 100)}%）`).join("\n");
 
   return (
-    <div data-monitor-bar className="flex h-6 shrink-0 items-center gap-3 overflow-hidden border-t border-border px-2 text-[11px] tabular-nums">
+    <div data-monitor-bar className="flex h-6 shrink-0 items-center gap-3 overflow-hidden border-t border-line px-2 text-[11px] tabular-nums">
       <Item name="os" title={`${cur.os}\n内核：${cur.kernel}\n主机名：${cur.hostname}`} className="max-w-[260px] truncate">
         {cur.os}
         {cur.hostname && <span className="text-muted"> · {cur.hostname}</span>}
@@ -178,6 +190,16 @@ export function MonitorBar({ sessionId, enabled }: { sessionId: string; enabled:
             );
           })}
           {cur.disks.length > shown.length && <span className="ml-2 text-muted">+{cur.disks.length - shown.length}</span>}
+        </Item>
+      )}
+      {cur.diskStuck && (
+        <Item
+          name="disk-stuck"
+          label="硬盘"
+          title={"读硬盘用量的命令（df）一直没有回来，已经不等它了。\n多半是这台服务器上挂着的网络盘（NFS / CIFS）断了——在服务器上执行 mount 看看挂了哪些，再逐个 ls 试哪个卡住"}
+          className="text-amber-500"
+        >
+          读不出来
         </Item>
       )}
       {cur.uptimeSecs != null && (

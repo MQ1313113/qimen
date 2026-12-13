@@ -1,8 +1,11 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 
 /**
  * 全局提示层：鼠标停在带 title / aria-label 的按钮上 250ms 后，在下方显示一条描述。
  * 展示期间临时移除 title 属性，避免系统原生的慢提示重复出现；移开后恢复。
+ *
+ * 不是按钮的元素要这种提示时，加上 `data-tip`（连同 `title`）——比如包在按钮外面的一层：
+ * 按钮灰掉时自己收不到鼠标事件，「为什么点不了」的说明得挂在外面那层上。
  */
 export function TooltipLayer() {
   const [tip, setTip] = useState<{ text: string; rect: DOMRect } | null>(null);
@@ -21,7 +24,7 @@ export function TooltipLayer() {
       setShown(false);
     };
     const over = (e: Event) => {
-      const target = (e.target as HTMLElement | null)?.closest<HTMLElement>("button[title], button[aria-label], a[title]");
+      const target = (e.target as HTMLElement | null)?.closest<HTMLElement>("button[title], button[aria-label], a[title], [data-tip][title]");
       if (!target || target.hasAttribute("disabled")) return;
       if (current.current?.el === target) return;
       clear();
@@ -61,21 +64,30 @@ export function TooltipLayer() {
     };
   }, []);
 
+  // 画出来之后量一下自己有多宽、多高，再定位置：整条都要落在窗口里。
+  // 原来只是「以按钮为中心」，按钮靠窗口右边（连接树工具条、标签栏右侧那几个）时提示有一半伸到窗口外面、被切掉
+  const box = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const el = box.current;
+    if (!el || !tip) return;
+    const gap = 6;
+    const { offsetWidth: w, offsetHeight: h } = el;
+    const center = tip.rect.left + tip.rect.width / 2;
+    el.style.left = `${Math.max(gap, Math.min(window.innerWidth - w - gap, center - w / 2))}px`;
+    // 下面放不下就放到按钮上面
+    const below = tip.rect.bottom + gap;
+    el.style.top = `${below + h > window.innerHeight - gap ? Math.max(gap, tip.rect.top - gap - h) : below}px`;
+    el.style.visibility = "visible";
+  }, [tip, shown]);
+
   if (!tip || !shown) return null;
-  const gap = 6;
-  const below = tip.rect.bottom + gap;
-  const flip = below + 28 > window.innerHeight;
   return (
     <div
+      ref={box}
       role="tooltip"
       className="pointer-events-none fixed z-[200] max-w-[320px] rounded-md bg-fg px-2 py-1 text-[11px] leading-snug text-bg shadow-lg"
-      style={{
-        left: Math.max(6, Math.min(window.innerWidth - 12, tip.rect.left + tip.rect.width / 2)),
-        top: flip ? undefined : below,
-        bottom: flip ? window.innerHeight - tip.rect.top + gap : undefined,
-        transform: "translateX(-50%)",
-        whiteSpace: "pre-line",
-      }}
+      // 位置由上面量过之后填；量之前先不显示，免得在左上角闪一下
+      style={{ left: 0, top: 0, visibility: "hidden", whiteSpace: "pre-line" }}
     >
       {tip.text}
     </div>

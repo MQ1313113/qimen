@@ -1,8 +1,10 @@
 import { Loader2, Network, Rocket, Settings } from "lucide-react";
+import { listen } from "@tauri-apps/api/event";
 import { useEffect, useRef, useState } from "react";
 
 import { useBroadcast } from "./features/ssh/broadcast";
-import { ConnectionDialog } from "./features/connections/ConnectionDialog";
+import { DEFAULT_SETTINGS, FONT_SIZE_MAX, FONT_SIZE_MIN } from "./features/ssh/terminalSettings";
+import { ConnectionDialog, lastNewKind } from "./features/connections/ConnectionDialog";
 import { ConnectionTree } from "./features/connections/ConnectionTree";
 import { DeployPrompts } from "./features/deploy/DeployPrompts";
 import { DeployWorkspace } from "./features/deploy/DeployWorkspace";
@@ -50,8 +52,46 @@ export default function App() {
   const tabs = useTabs();
   const [quickOpen, setQuickOpen] = useState(false);
   const [newConn, setNewConn] = useState(false);
-  const [settingsOpen, setSettingsOpen] = useState(false);
+  /** 设置开着没有；"backup" = 开着，并且直接滚到「备份与恢复」那一节 */
+  const [settingsOpen, setSettingsOpen] = useState<boolean | "backup">(false);
+  // 别处请它打开设置（连接树空白处右键的「备份 / 恢复…」）
+  useEffect(() => {
+    const onOpen = (e: Event) => setSettingsOpen((e as CustomEvent<string>).detail === "backup" ? "backup" : true);
+    window.addEventListener("qimen:open-settings", onOpen);
+    // macOS 应用菜单里的「设置…」（⌘,）是后端发事件过来的。和别的快捷键一样：有对话框开着的时候不理
+    let off: (() => void) | undefined;
+    let gone = false;
+    listen("qimen://open-settings", () => {
+      if (!document.querySelector('[role="dialog"][data-state="open"]')) setSettingsOpen(true);
+    })
+      .then((un) => {
+        if (gone) un();
+        else off = un;
+      })
+      .catch(() => {});
+    return () => {
+      gone = true;
+      off?.();
+      window.removeEventListener("qimen:open-settings", onOpen);
+    };
+  }, []);
   const [deployOpen, setDeployOpen] = useState(false);
+
+  // 窗口标题跟着当前标签走：任务栏、「窗口」菜单、调度中心里看得出这个窗口开着的是哪个连接（原来永远是「Qimen」）
+  const activeTab = tabs.tabs.find((x) => x.id === tabs.activeId);
+  const activeName = !activeTab
+    ? null
+    : activeTab.connId
+      ? (connections.find((c) => c.id === activeTab.connId)?.name ?? null)
+      : activeTab.adhoc
+        ? `${activeTab.adhoc.username ? activeTab.adhoc.username + "@" : ""}${activeTab.adhoc.host}`
+        : null;
+  const windowTitle = deployOpen ? "部署 — Qimen" : activeName ? `${activeName} — Qimen` : "Qimen";
+  useEffect(() => {
+    void import("@tauri-apps/api/window")
+      .then(({ getCurrentWindow }) => getCurrentWindow().setTitle(windowTitle))
+      .catch(() => {});
+  }, [windowTitle]);
   const searchRef = useRef<HTMLInputElement>(null);
   const [sidebar, setSidebar] = useState(() => Number(localStorage.getItem(SIDEBAR_KEY)) || 260);
 
@@ -106,13 +146,29 @@ export default function App() {
     }
   };
 
+  const zoomTerminal = (delta: 1 | -1 | 0) => {
+    const t = tabs.tabs.find((x) => x.id === tabs.activeId);
+    const kind = t ? (t.connId ? connections.find((c) => c.id === t.connId)?.kind : "ssh") : undefined;
+    if (kind !== "ssh") return;
+    const st = useSettings.getState();
+    st.update({ fontSize: delta === 0 ? DEFAULT_SETTINGS.fontSize : Math.min(FONT_SIZE_MAX, Math.max(FONT_SIZE_MIN, st.terminal.fontSize + delta)) });
+  };
+
   // 和标签 / 窗格有关的快捷键。部署页面盖在上面的时候不响应：按了动的是下面看不见的标签
   const tabKeys: Record<string, () => void> = deployOpen
     ? {}
     : {
         "mod+f": () => {
-          if (inTerminal()) window.dispatchEvent(new Event("qimen:terminal-find"));
-          else searchRef.current?.focus();
+          if (inTerminal()) return void window.dispatchEvent(new Event("qimen:terminal-find"));
+          // Redis 标签上找的是键：焦点放到键的搜索框里（原来跑到左边的「搜索连接」去了）
+          const t = tabs.tabs.find((x) => x.id === tabs.activeId);
+          const kind = t?.connId ? connections.find((c) => c.id === t.connId)?.kind : undefined;
+          if (kind === "redis") {
+            const find = new CustomEvent("qimen:redis-find", { cancelable: true });
+            window.dispatchEvent(find);
+            if (find.defaultPrevented) return;
+          }
+          searchRef.current?.focus();
         },
         "mod+w": () => {
           const t = tabs.tabs.find((x) => x.id === tabs.activeId);
@@ -122,10 +178,14 @@ export default function App() {
           const inner = new CustomEvent("qimen:close-inner", { cancelable: true });
           window.dispatchEvent(inner);
           if (inner.defaultPrevented) return;
-          // 多窗格时只关当前窗格；单窗格关整个标签（已连接会确认）
-          if (Object.keys(t.panes).length > 1) tabs.closePane(t.focusedPane);
-          else tabs.requestClose(t.id);
+          // 多窗格时只关当前窗格；单窗格关整个标签。会话还连着的都先确认
+          tabs.requestClosePane(t.focusedPane);
         },
+        // 终端字号：⌘+ / ⌘− 放大缩小，⌘0 回到默认（只在终端标签上；和设置里的「字号」是同一个值）
+        "mod+=": () => zoomTerminal(1),
+        "mod+shift+=": () => zoomTerminal(1),
+        "mod+-": () => zoomTerminal(-1),
+        "mod+0": () => zoomTerminal(0),
         // 分屏：有其他标签时弹出选择菜单；只有一个标签时直接同一连接再开一个
         "mod+d": () => openSplit("row"),
         "mod+shift+d": () => openSplit("col"),
@@ -204,12 +264,12 @@ export default function App() {
           <Settings size={13} />
         </button>
       </footer>
-      <SettingsDialog open={settingsOpen} onClose={() => setSettingsOpen(false)} />
+      <SettingsDialog open={settingsOpen !== false} section={settingsOpen === "backup" ? "backup" : undefined} onClose={() => setSettingsOpen(false)} />
 
       {/* 在部署页面里用 ⌘K 打开连接：切回「连接」，不然标签开在部署页面后面，看着像没反应 */}
       <QuickOpen open={quickOpen} onClose={() => setQuickOpen(false)} onOpened={() => setDeployOpen(false)} />
       {newConn && (
-        <ConnectionDialog target={{ editing: null, kind: "ssh", groupId: null }} onClose={() => setNewConn(false)} />
+        <ConnectionDialog target={{ editing: null, kind: lastNewKind(), groupId: null }} onClose={() => setNewConn(false)} onOpened={() => setDeployOpen(false)} />
       )}
       <DeployPrompts />
       <TooltipLayer />

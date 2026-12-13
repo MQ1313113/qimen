@@ -28,7 +28,8 @@ group = "软件源"
 type = "enum"
 default = "keep"
 options = ["keep", "aliyun", "tsinghua", "ustc"]
-hint = "keep = 不改；aliyun = 阿里云，tsinghua = 清华，ustc = 中科大。只会配 Ubuntu、Debian、CentOS 7 / 8、Rocky Linux、AlmaLinux；Rocky 没有清华源"
+optionLabels = ["不改", "阿里云", "清华大学", "中科大"]
+hint = "只会配 Ubuntu、Debian、CentOS 7 / 8、Rocky Linux、AlmaLinux；Rocky 没有清华源"
 
 [[param]]
 key = "REPO_FILE"
@@ -59,10 +60,16 @@ hint = "空格分隔的软件包名。已经装了的不动"
 key = "TOOLS_PRESETS"
 label = "工具组"
 group = "软件"
-type = "string"
+type = "multi"
 default = ""
-pattern = "((basic|troubleshoot|dev|ops)( +(basic|troubleshoot|dev|ops))*)?"
-hint = "空格分隔、可多选：basic = curl wget vim tar unzip zip rsync；troubleshoot = htop lsof tcpdump netcat telnet traceroute dnsutils；dev = git gcc g++ make autoconf automake libtool pkg-config file patch；ops = tmux screen jq ncdu iotop sysstat rsyslog。和下面的自定义列表合起来装（重复的只装一次）"
+options = ["basic", "troubleshoot", "dev", "ops"]
+optionLabels = [
+  "基础（curl wget vim tar unzip zip rsync）",
+  "排查问题（htop lsof tcpdump netcat telnet traceroute dnsutils）",
+  "编译开发（git gcc g++ make autoconf automake libtool pkg-config file patch）",
+  "运维（tmux screen jq ncdu iotop sysstat rsyslog）",
+]
+hint = "勾上的几组和下面的自定义列表合起来装（重复的只装一次）"
 
 [[param]]
 key = "EPEL"
@@ -157,7 +164,8 @@ group = "Docker"
 type = "enum"
 default = "keep"
 options = ["keep", "true", "false"]
-hint = "一般别动。改成 false 之后 docker run -p 的端口映射不再由 Docker 写防火墙规则（要自己转发）"
+optionLabels = ["不改", "让 Docker 管（Docker 的默认做法）", "不让 Docker 管"]
+hint = "一般别动。选「不让 Docker 管」之后 docker run -p 的端口映射不再由 Docker 写防火墙规则（要自己转发）"
 
 [[param]]
 key = "DOCKER_GROUP_USER"
@@ -209,7 +217,8 @@ group = "Nginx"
 type = "enum"
 default = "static"
 options = ["static", "proxy"]
-hint = "static = 静态文件；proxy = 反向代理到别的服务"
+optionLabels = ["静态文件", "反向代理到别的服务"]
+hint = "静态文件 = 把下面的目录发布出去；反向代理 = 把请求转给下面填的地址"
 
 [[param]]
 key = "SITE_ROOT"
@@ -218,6 +227,7 @@ group = "Nginx"
 type = "string"
 default = "/usr/share/nginx/html"
 pattern = "/[A-Za-z0-9._/-]*"
+hint = "服务器上的完整路径，只能有字母、数字和 . _ / -，如 /var/www/site"
 
 [[param]]
 key = "SITE_BACKEND"
@@ -279,10 +289,28 @@ hint = "空格分隔，如 80 443/tcp 53/udp 8000-8010；不写协议就是 tcp�
 key = "FIREWALL_SERVICES"
 label = "按服务放行"
 group = "防火墙"
-type = "string"
+type = "multi"
 default = ""
-pattern = "((http|https|ssh|sftp|mysql|mariadb|postgres|postgresql|redis|mqtt|mqtts|kafka|rabbitmq|dns|http-alt)( +(http|https|ssh|sftp|mysql|mariadb|postgres|postgresql|redis|mqtt|mqtts|kafka|rabbitmq|dns|http-alt))*)?"
-hint = "不用记端口号：http = 80、https = 443、mysql = 3306、postgres = 5432、redis = 6379、mqtt = 1883、mqtts = 8883、kafka = 9092、rabbitmq = 5672、dns = 53/udp、http-alt = 8080，ssh / sftp = 22。和上面的端口列表合起来放行"
+# 后三个（sftp / mariadb / postgresql）是别名：以前手打的时候认，现在照样认，界面上不单独列（名字是空的）
+options = ["http", "https", "ssh", "mysql", "postgres", "redis", "mqtt", "mqtts", "kafka", "rabbitmq", "dns", "http-alt", "sftp", "mariadb", "postgresql"]
+optionLabels = [
+  "HTTP（80）",
+  "HTTPS（443）",
+  "SSH / SFTP（这台服务器现在用的端口）",
+  "MySQL / MariaDB（3306）",
+  "PostgreSQL（5432）",
+  "Redis（6379）",
+  "MQTT（1883）",
+  "MQTT over TLS（8883）",
+  "Kafka（9092）",
+  "RabbitMQ（5672）",
+  "DNS（53/udp）",
+  "HTTP 备用端口（8080）",
+  "",
+  "",
+  "",
+]
+hint = "不用记端口号。和上面的端口列表合起来放行"
 
 [[param]]
 key = "FIREWALL_FROM"
@@ -308,7 +336,8 @@ group = "SSH"
 type = "enum"
 default = "default"
 options = ["default", "prohibit-password", "no", "yes"]
-hint = "default = 不动；prohibit-password = 只允许 root 用密钥登录（推荐）；no = 不允许 root 登录；yes = 允许 root 用密码登录。写在 /etc/ssh/sshd_config.d/10-qimen.conf，先试过再生效，不通过自动改回去"
+optionLabels = ["不动", "只允许 root 用密钥登录（推荐）", "不允许 root 登录", "允许 root 用密码登录"]
+hint = "写在 /etc/ssh/sshd_config.d/10-qimen.conf，先试过再生效，不通过自动改回去"
 
 [[param]]
 key = "SSH_MAX_AUTH_TRIES"
@@ -351,7 +380,8 @@ group = "SSH"
 type = "enum"
 default = "default"
 options = ["default", "yes", "no"]
-hint = "default = 不动。Qimen 的 SSH 隧道（连数据库 / Redis 走隧道）需要 yes"
+optionLabels = ["不动", "允许", "不允许"]
+hint = "Qimen 的 SSH 隧道（连数据库 / Redis 走隧道）需要「允许」"
 
 [[param]]
 key = "SSH_EXTRA"
@@ -461,7 +491,8 @@ group = "网络"
 type = "enum"
 default = "current"
 options = ["current", "dhcp"]
-hint = "current = 固定现在这个地址（或者下面「新地址」里填的）。dhcp = 先向路由器自动要一个地址，再把它固定下来，不用自己想地址：要到的和现在一样就直接固定；不一样会先告诉你新地址是多少，再换过去（换完要把连接地址改成新的并点确认）。dhcp 只支持 NetworkManager（CentOS / Rocky 这类）"
+optionLabels = ["固定现在的地址（或者下面填的新地址）", "先自动获取一个地址，再把它固定下来"]
+hint = "选「先自动获取」不用自己想地址：要到的和现在一样就直接固定；不一样会先告诉你新地址是多少，再换过去（换完要把连接地址改成新的并点确认）。只支持 NetworkManager（CentOS / Rocky 这类）"
 
 [[param]]
 key = "NEW_IP"
@@ -558,7 +589,8 @@ group = "开发环境"
 type = "enum"
 default = "system"
 options = ["system", "3.6", "3.8", "3.9", "3.11", "3.12"]
-hint = "system = 系统自带的 Python 3（CentOS 8 是 3.6，Ubuntu 22.04 是 3.10）。指定版本要系统的软件源里有才装得上：CentOS 8 的光盘里有 3.6 / 3.8 / 3.9"
+optionLabels = ["系统自带的", "3.6", "3.8", "3.9", "3.11", "3.12"]
+hint = "系统自带的 Python 3：CentOS 8 是 3.6，Ubuntu 22.04 是 3.10。指定版本要系统的软件源里有才装得上：CentOS 8 的光盘里有 3.6 / 3.8 / 3.9"
 
 [[param]]
 key = "PYTHON_LINK"
@@ -1075,6 +1107,9 @@ label = "撤掉离线软件源"
 group = "离线安装"
 steps = ["offline-repo-off"]
 after = "offline-repo"
+pair = "reverse"
+danger = true
+confirm = "会把离线软件源撤掉：卸掉挂着的系统光盘，去掉离线源的配置（传上去的光盘文件不删）。\n撤掉之后装软件走网上的软件源——这台服务器要是还不能上网，装什么都会失败，得再点一次「配置离线软件源」。\n确认继续？"
 hint = "这台服务器以后能上网了，想改回用网上的软件源时点它：卸掉光盘、去掉离线源。传上去的光盘文件不删"
 
 [[command]]
@@ -1178,7 +1213,7 @@ label = "挂载数据盘"
 group = "数据盘"
 steps = ["disk-mount"]
 danger = true
-confirm = "会把指定的磁盘 / 分区挂到指定目录。几条保证：系统盘不碰；盘上已经有文件系统的绝不格式化（只有空盘、并且你选了格式化才会格式化）；挂载点里已经有东西的不挂；永久挂载会改 /etc/fstab（先备份，写完当场验证，挂不上就改回去）。请确认「设备」填的是你要的那块盘。确认继续？"
+confirm = "会把指定的磁盘 / 分区挂到指定目录。\n· 系统盘不碰\n· 盘上已经有文件系统的绝不格式化（只有空盘、并且你选了格式化才会格式化）\n· 挂载点里已经有东西的不挂\n· 永久挂载会改 /etc/fstab（先备份，写完当场验证，挂不上就改回去）\n\n请核对下面列的「设备」是不是你要的那块盘。确认继续？"
 [[command.param]]
 key = "DISK_DEVICE"
 label = "设备"
@@ -1207,7 +1242,8 @@ label = "空盘格式化成"
 type = "enum"
 default = "none"
 options = ["none", "ext4", "xfs"]
-hint = "none = 不格式化（盘上已经有文件系统时选它）。只对空盘起作用：盘上已经有文件系统的，选了也不会格式化"
+optionLabels = ["不格式化", "ext4", "xfs"]
+hint = "盘上已经有文件系统时选「不格式化」。只对空盘起作用：盘上已经有文件系统的，选了也不会格式化"
 [[command.param]]
 key = "DISK_OPTIONS"
 label = "挂载选项"
@@ -1222,6 +1258,7 @@ label = "卸载数据盘"
 group = "数据盘"
 steps = ["disk-umount"]
 after = "disk-mount"
+pair = "reverse"
 danger = true
 confirm = "会把这个挂载点上的盘卸下来，之后这个目录里看不到盘上的数据（数据还在盘上，没有动）。正在用这块盘的程序要先停掉。系统目录不会卸；被占用时不会强制卸载。确认继续？"
 [[command.param]]
@@ -1313,9 +1350,10 @@ group = "网络和防火墙"
 steps = ["ip-static"]
 uses = ["IP_MODE", "NEW_IP", "GATEWAY", "DNS_SERVERS", "IFACE"]
 danger = true
-confirm = "会把服务器的网卡改成固定地址（不再跟路由器要地址，重启后也不会变）。「新地址」留空 = 就固定现在这个地址：生效时网络闪一下，之后自动确认，不用你再做什么。填了别的地址：换完这条连接会断，你要把这台服务器的连接地址改成新的，连上之后点「确认新地址可用」。不管哪种，5 分钟内没有确认成（比如地址填错、连不上了），服务器自己改回原来的设置。只支持 netplan 和 NetworkManager 管的网络。确认继续？"
+confirm = "会把服务器的网卡改成固定地址（不再跟路由器要地址，重启后也不会变）。\n· 「新地址」留空 = 就固定现在这个地址：生效时网络闪一下，之后自动确认，不用你再做什么\n· 填了别的地址：换完这条连接会断，你要把这台服务器的连接地址改成新的，连上之后点「确认新地址可用」\n· 不管哪种，5 分钟内没有确认成（比如地址填错、连不上了），服务器自己改回原来的设置\n\n只支持 netplan 和 NetworkManager 管的网络。确认继续？"
 hint = "什么都不填直接执行 = 把现在的地址固定住，做完自动确认。不知道该用哪个地址：「地址从哪来」选 dhcp，让路由器分配一个再固定。要换成指定的地址就填「新地址」"
 [command.followUp]
+connection = true
 command = "ip-confirm"
 within = 300
 ifOutput = "地址变了，这条连接马上会断"
@@ -1337,7 +1375,7 @@ group = "网络和防火墙"
 steps = ["fw-enable"]
 uses = ["FIREWALL_SERVICES", "FIREWALL_PORTS", "FIREWALL_FROM"]
 danger = true
-confirm = "会打开服务器的防火墙（CentOS 系是 firewalld，Ubuntu / Debian 是 ufw）并设成开机启动：先放行 SSH 现在用的端口和参数里填的端口，再打开。打开之后，没放行的端口从外面都连不进来——这台服务器上要是有别的服务在对外用，先把它们的端口填进「要放行的端口」。确认继续？"
+confirm = "会打开服务器的防火墙（CentOS 系是 firewalld，Ubuntu / Debian 是 ufw）并设成开机启动：先放行 SSH 现在用的端口和参数里填的端口，再打开。\n\n打开之后，没放行的端口从外面都连不进来——这台服务器上要是有别的服务在对外用，先把它们的端口填进「要放行的端口」。\n\n确认继续？"
 
 [[command]]
 id = "fw-stop"
@@ -1345,6 +1383,7 @@ label = "停止防火墙"
 group = "网络和防火墙"
 steps = ["fw-stop"]
 after = "fw-enable"
+pair = "reverse"
 danger = true
 confirm = "会立刻停掉这台服务器上的防火墙（firewalld / ufw）：所有端口都不再拦截，外网能连到正在监听的每一个服务。firewalld 重启后会恢复开机设置；ufw 关掉后不会自己再开。确认继续？"
 
@@ -1354,6 +1393,7 @@ label = "禁用防火墙"
 group = "网络和防火墙"
 steps = ["fw-disable"]
 after = "fw-enable"
+pair = "reverse"
 danger = true
 confirm = "会关掉防火墙并让它开机不再启动（firewalld：停止并 disable；ufw：disable）。这之后所有端口长期对外敞开，直到再点「打开防火墙」。确认继续？"
 
@@ -1388,6 +1428,7 @@ label = "防火墙关闭端口"
 group = "网络和防火墙"
 steps = ["fw-close"]
 after = "fw-open"
+pair = "reverse"
 uses = ["FIREWALL_SERVICES", "FIREWALL_PORTS", "FIREWALL_FROM"]
 needs = ["FIREWALL_SERVICES", "FIREWALL_PORTS"]
 danger = true
@@ -1400,6 +1441,7 @@ group = "SSH 和账号"
 steps = ["ssh-key"]
 hint = "把一把公钥加到某个用户的 authorized_keys 里（已经有的不重复加），之后就能用对应的私钥登录"
 [command.followUp]
+connection = true
 command = "ssh-password-off"
 text = "公钥已经放到服务器上了。接下来：到连接设置里把登录方式改成对应的私钥，确认连得上。想只允许密钥登录的话，再点下面的「禁止密码登录」；不想的话点「不用提醒了」。"
 [[command.param]]
@@ -1422,9 +1464,10 @@ label = "开启 root 登录"
 group = "SSH 和账号"
 steps = ["root-login"]
 danger = true
-confirm = "会改这台服务器「让不让 root 直接从 SSH 登录」的设置（很多系统装好之后是不让的，只能用普通账号再 sudo）。密钥方式：把公钥放给 root，只允许 root 用密钥登录——推荐。密码方式：给 root 设密码并允许用密码登录——方便，但从此会有人不停地来猜 root 的密码。关闭：不让 root 登录。SSH 的配置改之前会备份，重新加载失败会改回去。确认继续？"
+confirm = "会改这台服务器「让不让 root 直接从 SSH 登录」的设置（很多系统装好之后是不让的，只能用普通账号再 sudo）。\n· 密钥方式：把公钥放给 root，只允许 root 用密钥登录——推荐\n· 密码方式：给 root 设密码并允许用密码登录——方便，但从此会有人不停地来猜 root 的密码\n· 关闭：不让 root 登录\n\nSSH 的配置改之前会备份，重新加载失败会改回去。确认继续？"
 hint = "这台服务器只能用普通账号登录时用它：做完后把连接的用户名改成 root，以后就不用过 sudo 了"
 [command.followUp]
+connection = true
 text = "如果刚才是开启 root 登录：到连接设置里把这台服务器的登录用户名改成 root（密钥方式还用原来那把私钥，密码方式填刚设的密码），以后执行命令就不用再过 sudo。改好、确认连得上之后点「不用提醒了」。"
 [[command.param]]
 key = "ROOT_LOGIN_MODE"
@@ -1432,7 +1475,8 @@ label = "方式"
 type = "enum"
 default = "key"
 options = ["key", "password", "off"]
-hint = "key = 只允许用密钥（推荐）；password = 允许用密码，同时给 root 设密码；off = 不让 root 登录（Qimen 现在就是用 root 连的话不会做）"
+optionLabels = ["只允许用密钥（推荐）", "允许用密码（同时给 root 设密码）", "不让 root 登录"]
+hint = "选「不让 root 登录」时，Qimen 现在就是用 root 连的话不会做"
 [[command.param]]
 key = "ROOT_PUBKEYS"
 label = "给 root 的公钥（密钥方式）"
@@ -1451,6 +1495,10 @@ group = "SSH 和账号"
 steps = ["passwd"]
 danger = true
 confirm = "会修改服务器上这个用户的登录密码。Qimen 里保存的连接密码不会跟着变，做完后要自己去连接设置里更新。确认继续？"
+
+[command.followUp]
+connection = true
+text = "登录密码已经改了。改的要是 Qimen 登录这台服务器用的那个账号：连接里保存的还是旧密码，把它换成新的（点下面的按钮直接打开连接设置），不然下次连不上。改好了、或者改的是别的账号，点「不用提醒了」。"
 [[command.param]]
 key = "TARGET_USER"
 label = "用户"
@@ -1472,7 +1520,7 @@ group = "SSH 和账号"
 steps = ["sshd"]
 uses = ["SSH_PERMIT_ROOT_LOGIN", "SSH_MAX_AUTH_TRIES", "SSH_LOGIN_GRACE_TIME", "SSH_CLIENT_ALIVE_INTERVAL", "SSH_CLIENT_ALIVE_COUNT_MAX", "SSH_ALLOW_TCP_FORWARDING", "SSH_EXTRA"]
 danger = true
-confirm = "会按参数改 SSH 的常用选项（root 登录、认证次数、保活、端口转发、自定义选项），写在 /etc/ssh/sshd_config.d/10-qimen.conf，写完先用 sshd -t 检查、不通过自动改回去。注意「root 登录 = 不允许」之类的改动可能让现有的人登不进来。确认继续？"
+confirm = "会按参数改 SSH 的常用选项（root 登录、认证次数、保活、端口转发、自定义选项），写在 /etc/ssh/sshd_config.d/10-qimen.conf，写完先用 sshd -t 检查、不通过自动改回去。\n\n注意：「root 登录 = 不允许」之类的改动可能让现有的人登不进来。确认继续？"
 
 [[command]]
 id = "ssh-port-add"
@@ -1484,6 +1532,7 @@ needs = ["SSH_PORT"]
 danger = true
 confirm = "会让 SSH 多听一个端口（参数里的「新的 SSH 端口」），旧端口照常能用，所以这一步不会把你关在外面。做完后：云服务器要去安全组放行新端口；然后在 Qimen 里把连接端口改成新的、确认连得上，再点「关掉旧 SSH 端口」。确认继续？"
 [command.followUp]
+connection = true
 command = "ssh-port-drop"
 text = "SSH 已经多听了一个新端口，旧端口还开着。接下来：把这台服务器的连接端口改成新的、确认连得上，再点下面的「关掉旧 SSH 端口」。"
 

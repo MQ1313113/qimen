@@ -55,6 +55,7 @@ import { setCloseGuard } from "../../stores/tabs";
 import { PromptHost } from "../ssh/PromptDialogs";
 import { DataGrid, cellText, copyText, type GridEditing } from "./DataGrid";
 import { canPickSchema, qualified, selectSample, databaseOfUse } from "./dialect";
+import { statementsIn } from "./statements";
 import { Favorites } from "./Favorites";
 import { CreateDatabaseDialog, DropDatabaseDialog, TableOpDialog, namespaceLabel, type TableOpKind } from "./Manage";
 import { ObjectList } from "./ObjectList";
@@ -1524,6 +1525,8 @@ function QueryTab({
   const [sets, setSets] = useState<DbResultSet[]>([]);
   const [activeSet, setActiveSet] = useState(0);
   const [running, setRunning] = useState(false);
+  /** 同上，比 state 早一步生效：按钮灰了之后再按 ⌘Enter，看的是它 */
+  const runningRef = useRef(false);
   const [limit, setLimit] = useState(500);
   const [confirm, setConfirm] = useState<{ sql: string; reason: string } | null>(null);
   const [history, setHistory] = useState<DbHistoryItem[]>([]);
@@ -1535,6 +1538,10 @@ function QueryTab({
 
   const run = async (sql: string, confirmed = false) => {
     if (!sql.trim()) return;
+    // 上一条还在执行：不再发。「执行」按钮这时候是灰的，可 ⌘Enter 原来照样发得出去——
+    // 以为没按上再按一次，同一条 UPDATE 就排着队执行了两遍
+    if (runningRef.current) return;
+    runningRef.current = true;
     setRunning(true);
     onError(null);
     try {
@@ -1559,13 +1566,21 @@ function QueryTab({
         setActiveSet(0);
       }
     } finally {
+      runningRef.current = false;
       setRunning(false);
     }
   };
 
   const explain = () => {
-    const s = editor.current?.getRunnable() ?? "";
-    if (s.trim()) run(`${conn.kind === "sqlite" ? "EXPLAIN QUERY PLAN" : "EXPLAIN"} ${s}`);
+    // 选中了好几条语句时每一条都加上 EXPLAIN。原来只在最前面加一个：第一条是看计划，后面几条被真的执行了
+    const list = statementsIn(editor.current?.getRunnable() ?? "", conn.kind);
+    if (list.length === 0) return;
+    if (list.some((x) => !x.plain)) {
+      onError("选中的内容里有存储过程 / 触发器这类正文里带分号的语句，解释不了（没有执行）。把光标放在一条普通的语句上再点「解释」");
+      return;
+    }
+    const word = conn.kind === "sqlite" ? "EXPLAIN QUERY PLAN" : "EXPLAIN";
+    void run(list.map((x) => `${word} ${x.text}`).join(";\n"));
   };
 
   const loadHistory = async () => {

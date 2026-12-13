@@ -29,8 +29,15 @@ pub use backend::{Forwarder, Mode, TlsMaterial, TlsVerify};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const CMD_TIMEOUT: Duration = Duration::from_secs(30);
+/// 保活的 PING 等多久算没有回应
+const PING_TIMEOUT: Duration = Duration::from_secs(10);
 /// 单次取值最多取多少条（Hash / List / Set / ZSet / Stream），避免大 key 卡住界面
 const VALUE_LIMIT: usize = 1000;
+/// 用户点「再多显示一些」时，一个集合类的键最多取这么多项（再多界面也摆不下，用命令行按范围看）
+const VALUE_LIMIT_MAX: usize = 20_000;
+/// 扫描键：带着匹配模式时一次 SCAN 可能一个都不匹配。攒够这么多个、或者花了这么久、或者扫完了才回一页
+const SCAN_ENOUGH: usize = 200;
+const SCAN_BUDGET: Duration = Duration::from_secs(1);
 
 type Conn = backend::Backend;
 
@@ -115,6 +122,7 @@ pub struct RedisInfo {
 pub struct ScanPage {
     /// 0 表示本轮扫描结束
     pub cursor: u64,
+    /// 键名的编号（见 `key_out`）：是文本的就是键名本身
     pub keys: Vec<String>,
 }
 
@@ -382,7 +390,7 @@ pub fn tunnel_forwarder(
 /// `SET` 一个新值，过期时间不动。Redis 6.0 起有 `KEEPTTL`，一步到位；更老的服务器不认这个选项
 /// （回 syntax error），退回「先记下还剩多久，写完再设回去」——两步之间键刚好过期的话，新值就是永久的，
 /// 老版本只能做到这样
-async fn set_keeping_ttl(c: &mut Conn, key: &str, value: &str, keepttl: bool) -> AppResult<()> {
+async fn set_keeping_ttl(c: &mut Conn, key: &[u8], value: &str, keepttl: bool) -> AppResult<()> {
     if keepttl {
         match cmd("SET").arg(key).arg(value).arg("KEEPTTL").query_async::<()>(c).await {
             Ok(()) => return Ok(()),
@@ -416,6 +424,135 @@ fn as_str(v: Value) -> String {
         Value::Okay => "OK".into(),
         other => format!("{other:?}"),
     }
+}
+
+/// 键名在界面和后端之间怎么传。
+///
+/// 键名是一串字节，不一定是文本（Java 的序列化器、带长度前缀的二进制键…）。原来一律按 UTF-8 转成字符串，
+/// 转不了的字节变成 �——名字回不到服务器上去，这种键在界面上打不开、删不掉、改不了名。
+/// 现在：是 UTF-8 文本的照原样传（绝大多数键，和原来一样）；不是的（以及极少见的、正好以这个标记开头的）
+/// 传成「标记 + 十六进制」，来回都是同一串字节。界面把它当成一个不透明的编号，显示时自己换成 `\xHH` 的写法
+const KEY_HEX: &str = "\u{1}hex:";
+
+/// 服务器给的键名 → 交给界面的编号
+pub(crate) fn key_out(raw: &[u8]) -> String {
+    match std::str::from_utf8(raw) {
+        Ok(s) if !s.starts_with(KEY_HEX) => s.to_string(),
+        _ => format!("{KEY_HEX}{}", raw.iter().map(|b| format!("{b:02x}")).collect::<String>()),
+    }
+}
+
+/// 界面给的编号 → 发给服务器的键名
+pub(crate) fn key_in(id: &str) -> AppResult<Vec<u8>> {
+    let Some(hex) = id.strip_prefix(KEY_HEX) else { return Ok(id.as_bytes().to_vec()) };
+    let bad = || AppError::Invalid("键名的写法不对（二进制键名的十六进制不完整）".into());
+    if hex.len() % 2 != 0 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(bad());
+    }
+    (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).map_err(|_| bad())).collect()
+}
+
+/// 给人看的键名（报错里用）：文本照原样；不是文本的，认不出来的字节写成 `\xHH`（redis-cli 的写法），
+/// 反斜杠本身写成两个。界面上显示键名用的是同一套规则（`src/features/redis/keyName.ts`）
+pub(crate) fn key_show(raw: &[u8]) -> String {
+    if let Ok(s) = std::str::from_utf8(raw)
+        && !s.starts_with(KEY_HEX)
+    {
+        return s.to_string();
+    }
+    let mut out = String::new();
+    let mut rest = raw;
+    while !rest.is_empty() {
+        // 开头能按 UTF-8 读出来的那一段
+        let good = match std::str::from_utf8(rest) {
+            Ok(s) => s,
+            Err(e) => std::str::from_utf8(&rest[..e.valid_up_to()]).unwrap_or_default(),
+        };
+        for ch in good.chars() {
+            match ch {
+                '\\' => out.push_str("\\\\"),
+                c if c.is_control() => {
+                    let mut buf = [0u8; 4];
+                    for b in c.encode_utf8(&mut buf).bytes() {
+                        out.push_str(&format!("\\x{b:02x}"));
+                    }
+                }
+                c => out.push(c),
+            }
+        }
+        rest = &rest[good.len()..];
+        // 后面跟着一个读不出来的字节
+        if let Some((b, tail)) = rest.split_first() {
+            out.push_str(&format!("\\x{b:02x}"));
+            rest = tail;
+        }
+    }
+    out
+}
+
+/// 把一页 SCAN 出来的键并进来。同一个键只要一次：SCAN 不保证不重复（服务器正在给哈希表扩容时同一个键会出现在两页里），
+/// 不去重的话批量删除的预览里「匹配 N 个键」会多数。已经有 `limit` 个、后面还有新的 → 不再要了，返回 true（还有更多）
+fn merge_keys(keys: &mut Vec<String>, seen: &mut std::collections::HashSet<String>, page: Vec<String>, limit: usize) -> bool {
+    for k in page {
+        if !seen.insert(k.clone()) {
+            continue;
+        }
+        if keys.len() >= limit {
+            return true;
+        }
+        keys.push(k);
+    }
+    false
+}
+
+/// 把一页 HSCAN / SSCAN / ZSCAN 的结果并进来，已经有了的（按名字）不再要。`width`：一项占几个值。
+/// SCAN 一族不保证每项只给一次：服务器正在给哈希表扩容时，同一项会出现在两页里
+/// （在真的 redis-server 上，刚写进去 400 个成员的 ZSet 扫回来是 408 个）——不去重的话界面上同一个字段 / 成员会有两行
+fn merge_scan_page(out: &mut Vec<Value>, seen: &mut std::collections::HashSet<Vec<u8>>, page: Vec<Value>, width: usize) {
+    let mut it = page.into_iter();
+    while let Some(name) = it.next() {
+        let rest: Vec<Value> = it.by_ref().take(width.saturating_sub(1)).collect();
+        let id = match &name {
+            Value::BulkString(b) => b.clone(),
+            other => format!("{other:?}").into_bytes(),
+        };
+        if seen.insert(id) {
+            out.push(name);
+            out.extend(rest);
+        }
+    }
+}
+
+/// ZSCAN 取回来的 [成员, 分数, 成员, 分数…] 按分数排好（分数一样的按成员的字节序——和 ZRANGE 给的顺序一样）。
+/// ZSCAN 自己的先后是服务器内部的存放顺序，等于乱的
+fn sort_by_score(flat: Vec<Value>, reverse: bool) -> Vec<Value> {
+    fn score(v: &Value) -> f64 {
+        match v {
+            Value::BulkString(b) => std::str::from_utf8(b).ok().and_then(|s| s.trim().parse().ok()),
+            Value::SimpleString(s) => s.trim().parse().ok(),
+            Value::Double(f) => Some(*f),
+            Value::Int(i) => Some(*i as f64),
+            _ => None,
+        }
+        .unwrap_or(f64::NAN)
+    }
+    fn member(v: &Value) -> &[u8] {
+        match v {
+            Value::BulkString(b) => b,
+            Value::SimpleString(s) => s.as_bytes(),
+            _ => &[],
+        }
+    }
+    let mut pairs: Vec<(Value, Value)> = Vec::with_capacity(flat.len() / 2);
+    let mut it = flat.into_iter();
+    while let (Some(m), Some(s)) = (it.next(), it.next()) {
+        pairs.push((m, s));
+    }
+    pairs.sort_by(|a, b| score(&a.1).total_cmp(&score(&b.1)).then_with(|| member(&a.0).cmp(member(&b.0))));
+    if reverse {
+        pairs.reverse();
+    }
+    pairs.into_iter().flat_map(|(m, s)| [m, s]).collect()
 }
 
 
@@ -503,7 +640,21 @@ impl RedisManager {
         let count = count.clamp(10, 5000);
         with_conn(self, &conn_id, move |c| {
             Box::pin(async move {
-                let (cursor, keys) = c.scan(cursor, &pattern, count).await?;
+                // 一次 SCAN 只看 count 个键：带着匹配模式、库又大的时候，看过的这一批里常常一个都不匹配。
+                // 原来就这么回一页空的，界面上是「没有匹配的键」加一个小小的「加载更多」，其实库里大部分还没看。
+                // 现在接着扫：攒够一页、扫了一秒、或者整个库扫完了才回（SCAN 可能把同一个键给两次，去掉重复的）
+                let started = tokio::time::Instant::now();
+                let mut seen = std::collections::HashSet::new();
+                let mut keys = Vec::new();
+                let mut cursor = cursor;
+                loop {
+                    let (next, page) = c.scan(cursor, &pattern, count).await?;
+                    merge_keys(&mut keys, &mut seen, page, usize::MAX);
+                    cursor = next;
+                    if cursor == 0 || keys.len() >= SCAN_ENOUGH || started.elapsed() >= SCAN_BUDGET {
+                        break;
+                    }
+                }
                 Ok(ScanPage { cursor, keys })
             })
         })
@@ -512,6 +663,7 @@ impl RedisManager {
 
 
     pub async fn key_info(&self, conn_id: String, key: String) -> AppResult<KeyInfo> {
+        let key = key_in(&key)?;
         with_conn(self, &conn_id, move |c| {
             Box::pin(async move {
                 let kind = as_str(cmd("TYPE").arg(&key).query_async::<Value>(c).await.map_err(redis_err)?);
@@ -549,8 +701,19 @@ impl RedisManager {
     /// 按类型读取完整值（大 key 只取前 VALUE_LIMIT 条）
     /// 读取值。`filter` 非空时对 Hash / Set / ZSet 用 *SCAN MATCH 只取匹配的成员（List 不在这里筛选，由界面在编好下标之后做）。
     /// 返回 `total`（元素总数）和 `truncated`（是否只取了前 VALUE_LIMIT 条）。
+    #[cfg(test)]
     pub async fn key_value(&self, conn_id: String, key: String, filter: Option<String>) -> AppResult<J> {
+        self.key_value_upto(conn_id, key, filter, None, false, false).await
+    }
+
+    /// 同 `key_value`；`limit` 是集合类最多取多少项（界面上点「再多显示一些」时调大，不给就是 VALUE_LIMIT）；
+    /// `reverse` 只对 ZSet 有用：分数从高到低（排行榜要看的多半是最高的那几个，原来只能从最低的看起）；
+    /// `tail` 只对 List 有用：取最后的那一批（队列里刚推进来的在尾巴上，原来只能从头看起，长一点的队列根本到不了尾巴）。
+    /// 返回里的 `offset` 是 List 第一项的下标（从头取是 0）
+    pub async fn key_value_upto(&self, conn_id: String, key: String, filter: Option<String>, limit: Option<usize>, reverse: bool, tail: bool) -> AppResult<J> {
+        let key = key_in(&key)?;
         let filter = filter.map(|f| f.trim().to_string()).filter(|f| !f.is_empty());
+        let cap = limit.unwrap_or(VALUE_LIMIT).clamp(VALUE_LIMIT, VALUE_LIMIT_MAX);
         with_conn(self, &conn_id, move |c| {
             Box::pin(async move {
                 let kind = as_str(cmd("TYPE").arg(&key).query_async::<Value>(c).await.map_err(redis_err)?);
@@ -564,9 +727,10 @@ impl RedisManager {
                     _ => None,
                 };
                 // 用 SCAN 族取前 VALUE_LIMIT 条（可带 MATCH）
-                /// 收集到超过 `cap` 条就停（多出来的那部分用来判断是否截断）
-                async fn scan_collect(c: &mut Conn, scan: &str, key: &str, filter: Option<&str>, cap: usize) -> AppResult<Vec<Value>> {
+                /// 收集到超过 `cap` 个值就停（多出来的那部分用来判断是否截断）。`width`：一项占几个值（HSCAN / ZSCAN 是「名字, 值」两个）
+                async fn scan_collect(c: &mut Conn, scan: &str, key: &[u8], filter: Option<&str>, cap: usize, width: usize) -> AppResult<Vec<Value>> {
                     let mut out = Vec::new();
+                    let mut seen = std::collections::HashSet::new();
                     let mut cur: u64 = 0;
                     loop {
                         let mut q = cmd(scan);
@@ -582,7 +746,7 @@ impl RedisManager {
                         }
                         let members = items.pop().unwrap_or(Value::Array(vec![]));
                         if let Value::Array(ms) = members {
-                            out.extend(ms)
+                            merge_scan_page(&mut out, &mut seen, ms, width);
                         }
                         cur = as_str(items.pop().unwrap_or(Value::Int(0))).parse().unwrap_or(0);
                         if cur == 0 || out.len() > cap {
@@ -592,47 +756,57 @@ impl RedisManager {
                     Ok(out)
                 }
                 let glob = filter.as_ref().map(|f| if f.contains('*') || f.contains('?') { f.clone() } else { format!("*{f}*") });
+                let mut offset = 0usize;
                 let (v, truncated): (Value, bool) = match kind.as_str() {
                     "none" => (Value::Nil, false),
                     "string" => (cmd("GET").arg(&key).query_async(c).await.map_err(redis_err)?, false),
                     "hash" => {
                         // HSCAN 返回 [字段, 值, 字段, 值…] 的平铺数组
-                        let mut flat = scan_collect(c, "HSCAN", &key, glob.as_deref(), VALUE_LIMIT * 2).await?;
-                        let tr = flat.len() > VALUE_LIMIT * 2;
-                        flat.truncate(VALUE_LIMIT * 2);
+                        let mut flat = scan_collect(c, "HSCAN", &key, glob.as_deref(), cap * 2, 2).await?;
+                        let tr = flat.len() > cap * 2;
+                        flat.truncate(cap * 2);
                         (Value::Array(flat), tr)
                     }
                     "list" => {
                         // 列表不在这里筛选：界面上「修改 / 删除」是按下标做的（LSET / 按下标删），
                         // 筛掉一部分之后剩下的行重新从 0 编号，改的、删的就成了另一个元素。筛选由界面在编好号之后做
-                        let all: Value = cmd("LRANGE").arg(&key).arg(0).arg((VALUE_LIMIT - 1) as i64).query_async(c).await.map_err(redis_err)?;
-                        (all, total.unwrap_or(0) > VALUE_LIMIT as i64)
+                        // 从尾巴看：取最后的 cap 项。按确定的下标取（不用负下标）——界面上「修改 / 删除」是按下标做的，
+                        // 这样取回来的每一项是第几个是确定的，不会因为取的那一刻列表又长了而对不上
+                        let len = total.unwrap_or(0).max(0) as usize;
+                        if tail {
+                            offset = len.saturating_sub(cap);
+                        }
+                        let all: Value = cmd("LRANGE").arg(&key).arg(offset as i64).arg((offset + cap - 1) as i64).query_async(c).await.map_err(redis_err)?;
+                        (all, len > cap)
                     }
                     "set" => {
-                        let mut out = scan_collect(c, "SSCAN", &key, glob.as_deref(), VALUE_LIMIT).await?;
-                        let tr = out.len() > VALUE_LIMIT;
-                        out.truncate(VALUE_LIMIT);
+                        let mut out = scan_collect(c, "SSCAN", &key, glob.as_deref(), cap, 1).await?;
+                        let tr = out.len() > cap;
+                        out.truncate(cap);
                         (Value::Array(out), tr)
                     }
                     "zset" => {
                         if glob.is_some() {
-                            // ZSCAN 返回 [成员, 分数…]
-                            let mut flat = scan_collect(c, "ZSCAN", &key, glob.as_deref(), VALUE_LIMIT * 2).await?;
-                            let tr = flat.len() > VALUE_LIMIT * 2;
-                            flat.truncate(VALUE_LIMIT * 2);
-                            (Value::Array(flat), tr)
+                            // ZSCAN 返回 [成员, 分数…]，先后等于乱的：按分数排好再给界面
+                            let mut flat = scan_collect(c, "ZSCAN", &key, glob.as_deref(), cap * 2, 2).await?;
+                            let tr = flat.len() > cap * 2;
+                            flat.truncate(cap * 2);
+                            (Value::Array(sort_by_score(flat, reverse)), tr)
                         } else {
-                            let v: Value = cmd("ZRANGE").arg(&key).arg(0).arg((VALUE_LIMIT - 1) as i64).arg("WITHSCORES").query_async(c).await.map_err(redis_err)?;
-                            (v, total.unwrap_or(0) > VALUE_LIMIT as i64)
+                            // 倒序用 ZREVRANGE（最老的服务器也有），不用 `ZRANGE … REV`（6.2 才有）
+                            let verb = if reverse { "ZREVRANGE" } else { "ZRANGE" };
+                            let v: Value = cmd(verb).arg(&key).arg(0).arg((cap - 1) as i64).arg("WITHSCORES").query_async(c).await.map_err(redis_err)?;
+                            (v, total.unwrap_or(0) > cap as i64)
                         }
                     }
                     "stream" => {
-                        let v: Value = cmd("XRANGE").arg(&key).arg("-").arg("+").arg("COUNT").arg(100).query_async(c).await.map_err(redis_err)?;
+                        // 最新的 100 条，新的在前（原来是最早的 100 条：流一般是不停往后追加的，要看的多半是刚进来的）
+                        let v: Value = cmd("XREVRANGE").arg(&key).arg("+").arg("-").arg("COUNT").arg(100).query_async(c).await.map_err(redis_err)?;
                         (v, total.unwrap_or(0) > 100)
                     }
                     _ => (Value::Nil, false),
                 };
-                Ok(json!({ "type": kind, "ttl": ttl, "total": total, "truncated": truncated, "value": value_json(&v) }))
+                Ok(json!({ "type": kind, "ttl": ttl, "total": total, "truncated": truncated, "value": value_json(&v), "offset": offset }))
             })
         })
         .await
@@ -640,6 +814,7 @@ impl RedisManager {
 
     /// 新建键：按类型用一条命令写入；键已存在时拒绝（避免误覆盖）
     pub async fn key_create(&self, conn_id: String, key: String, kind: String, value: J, ttl: Option<i64>) -> AppResult<()> {
+        let key = key_in(&key)?;
         if key.is_empty() {
             return Err(AppError::Invalid("键名不能为空".into()));
         }
@@ -647,7 +822,7 @@ impl RedisManager {
             Box::pin(async move {
                 let exists: i64 = cmd("EXISTS").arg(&key).query_async(c).await.map_err(redis_err)?;
                 if exists > 0 {
-                    return Err(AppError::Invalid(format!("键「{key}」已存在")));
+                    return Err(AppError::Invalid(format!("键「{}」已存在", key_show(&key))));
                 }
                 let text = |v: &J| v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string());
                 match kind.as_str() {
@@ -713,22 +888,18 @@ impl RedisManager {
         with_conn(self, &conn_id, move |c| {
             Box::pin(async move {
                 let mut keys: Vec<String> = Vec::new();
+                let mut seen = std::collections::HashSet::new();
                 let mut cur: u64 = 0;
-                let mut more = false;
-                loop {
+                let more = loop {
                     let (next, page) = c.scan(cur, &pattern, 1000).await?;
-                    for k in page {
-                        if keys.len() >= limit {
-                            more = true;
-                            break;
-                        }
-                        keys.push(k);
+                    if merge_keys(&mut keys, &mut seen, page, limit) {
+                        break true;
                     }
                     cur = next;
-                    if cur == 0 || more {
-                        break;
+                    if cur == 0 {
+                        break false;
                     }
-                }
+                };
                 Ok(json!({ "keys": keys, "more": more }))
             })
         })
@@ -740,6 +911,7 @@ impl RedisManager {
         if keys.is_empty() {
             return Ok(0);
         }
+        let keys = keys.iter().map(|k| key_in(k)).collect::<AppResult<Vec<_>>>()?;
         with_conn(self, &conn_id, move |c| Box::pin(async move { c.delete_keys(&keys).await })).await
     }
 
@@ -750,6 +922,7 @@ impl RedisManager {
 
 
     pub async fn key_delete(&self, conn_id: String, key: String) -> AppResult<u64> {
+        let key = key_in(&key)?;
         with_conn(self, &conn_id, move |c| {
             Box::pin(async move { cmd("DEL").arg(&key).query_async(c).await.map_err(redis_err) })
         })
@@ -762,6 +935,7 @@ impl RedisManager {
         if new_key.trim().is_empty() {
             return Err(AppError::Invalid("新的键名不能为空".into()));
         }
+        let (key, new_key) = (key_in(&key)?, key_in(&new_key)?);
         if key == new_key {
             return Ok(());
         }
@@ -769,11 +943,11 @@ impl RedisManager {
             Box::pin(async move {
                 match cmd("RENAMENX").arg(&key).arg(&new_key).query_async::<i64>(c).await {
                     Ok(1) => Ok(()),
-                    Ok(_) => Err(AppError::Redis(format!("已经有一个叫「{new_key}」的键了，没有改名。要用这个名字，先把原来那个键删掉或者改成别的名字"))),
+                    Ok(_) => Err(AppError::Redis(format!("已经有一个叫「{}」的键了，没有改名。要用这个名字，先把原来那个键删掉或者改成别的名字", key_show(&new_key)))),
                     Err(e) => {
                         let text = e.to_string().to_ascii_lowercase();
                         if text.contains("no such key") {
-                            Err(AppError::Redis(format!("键「{key}」已经不在了（可能过期了，或者被别的程序删掉了），没有改名")))
+                            Err(AppError::Redis(format!("键「{}」已经不在了（可能过期了，或者被别的程序删掉了），没有改名", key_show(&key))))
                         } else if text.contains("crossslot") {
                             Err(AppError::Redis(
                                 "集群里改名要求新旧两个键名落在同一个槽位，这两个名字不在同一个槽位，没有改名。可以用花括号指定按哪一段算槽位，比如 {user}:a 和 {user}:b".into(),
@@ -791,6 +965,7 @@ impl RedisManager {
 
     /// ttl 为 None 表示永不过期，否则为秒数
     pub async fn key_expire(&self, conn_id: String, key: String, ttl: Option<i64>) -> AppResult<()> {
+        let key = key_in(&key)?;
         with_conn(self, &conn_id, move |c| {
             Box::pin(async move {
                 match ttl {
@@ -805,6 +980,7 @@ impl RedisManager {
 
 
     pub async fn string_set(&self, conn_id: String, key: String, value: String, ttl: Option<i64>) -> AppResult<()> {
+        let key = key_in(&key)?;
         with_conn(self, &conn_id, move |c| {
             Box::pin(async move {
                 cmd("SET").arg(&key).arg(&value).query_async::<()>(c).await.map_err(redis_err)?;
@@ -821,16 +997,21 @@ impl RedisManager {
     /// 保存字符串的值，过期时间原样留着（界面上只改了值、没动 TTL 那一格时走这里）。
     /// 原来保存时会把 TTL 重设成「打开这个键那一刻」的秒数：编辑了一分半钟再保存，本来只剩 30 秒的键又变回 120 秒
     pub async fn string_set_keep_ttl(&self, conn_id: String, key: String, value: String) -> AppResult<()> {
+        let key = key_in(&key)?;
         with_conn(self, &conn_id, move |c| Box::pin(async move { set_keeping_ttl(c, &key, &value, true).await })).await
     }
 
     /// 同上，但不用 KEEPTTL：走老版本服务器（6.0 之前）的那条路。只给集成测试用
     #[cfg(test)]
     pub async fn string_set_keep_ttl_legacy(&self, conn_id: String, key: String, value: String) -> AppResult<()> {
+        let key = key_in(&key)?;
         with_conn(self, &conn_id, move |c| Box::pin(async move { set_keeping_ttl(c, &key, &value, false).await })).await
     }
 
+    /// `field` 和键名一样是编号（见 `key_in`）：字段名不是文本的也能改它的值
     pub async fn hash_set(&self, conn_id: String, key: String, field: String, value: String) -> AppResult<()> {
+        let key = key_in(&key)?;
+        let field = key_in(&field)?;
         with_conn(self, &conn_id, move |c| {
             Box::pin(async move { cmd("HSET").arg(&key).arg(&field).arg(&value).query_async::<()>(c).await.map_err(redis_err) })
         })
@@ -839,6 +1020,8 @@ impl RedisManager {
 
 
     pub async fn hash_del(&self, conn_id: String, key: String, field: String) -> AppResult<()> {
+        let key = key_in(&key)?;
+        let field = key_in(&field)?;
         with_conn(self, &conn_id, move |c| {
             Box::pin(async move { cmd("HDEL").arg(&key).arg(&field).query_async::<()>(c).await.map_err(redis_err) })
         })
@@ -847,6 +1030,7 @@ impl RedisManager {
 
 
     pub async fn list_push(&self, conn_id: String, key: String, value: String, left: bool) -> AppResult<()> {
+        let key = key_in(&key)?;
         with_conn(self, &conn_id, move |c| {
             Box::pin(async move {
                 cmd(if left { "LPUSH" } else { "RPUSH" }).arg(&key).arg(&value).query_async::<()>(c).await.map_err(redis_err)
@@ -857,6 +1041,7 @@ impl RedisManager {
 
 
     pub async fn list_set(&self, conn_id: String, key: String, index: i64, value: String) -> AppResult<()> {
+        let key = key_in(&key)?;
         with_conn(self, &conn_id, move |c| {
             Box::pin(async move { cmd("LSET").arg(&key).arg(index).arg(&value).query_async::<()>(c).await.map_err(redis_err) })
         })
@@ -865,6 +1050,7 @@ impl RedisManager {
 
 
     pub async fn list_remove(&self, conn_id: String, key: String, index: i64) -> AppResult<()> {
+        let key = key_in(&key)?;
         with_conn(self, &conn_id, move |c| {
             Box::pin(async move {
                 // 用标记值 LSET 再 LREM，保证按下标删除且不影响其他元素
@@ -879,6 +1065,8 @@ impl RedisManager {
 
 
     pub async fn set_add(&self, conn_id: String, key: String, member: String) -> AppResult<()> {
+        let key = key_in(&key)?;
+        let member = key_in(&member)?;
         with_conn(self, &conn_id, move |c| {
             Box::pin(async move { cmd("SADD").arg(&key).arg(&member).query_async::<()>(c).await.map_err(redis_err) })
         })
@@ -887,6 +1075,8 @@ impl RedisManager {
 
 
     pub async fn set_remove(&self, conn_id: String, key: String, member: String) -> AppResult<()> {
+        let key = key_in(&key)?;
+        let member = key_in(&member)?;
         with_conn(self, &conn_id, move |c| {
             Box::pin(async move { cmd("SREM").arg(&key).arg(&member).query_async::<()>(c).await.map_err(redis_err) })
         })
@@ -895,6 +1085,8 @@ impl RedisManager {
 
 
     pub async fn zset_add(&self, conn_id: String, key: String, member: String, score: f64) -> AppResult<()> {
+        let key = key_in(&key)?;
+        let member = key_in(&member)?;
         with_conn(self, &conn_id, move |c| {
             Box::pin(async move { cmd("ZADD").arg(&key).arg(score).arg(&member).query_async::<()>(c).await.map_err(redis_err) })
         })
@@ -903,6 +1095,8 @@ impl RedisManager {
 
 
     pub async fn zset_remove(&self, conn_id: String, key: String, member: String) -> AppResult<()> {
+        let key = key_in(&key)?;
+        let member = key_in(&member)?;
         with_conn(self, &conn_id, move |c| {
             Box::pin(async move { cmd("ZREM").arg(&key).arg(&member).query_async::<()>(c).await.map_err(redis_err) })
         })
@@ -910,21 +1104,42 @@ impl RedisManager {
     }
 
 
+    /// 保活 / 探测：发一个 PING，顺带报出现在读写的是哪几个节点（哨兵切了主节点之后界面跟着换）。
+    /// 连接正忙（有别的命令在做）就跳过、回 `None`：那条命令自己会发现连接好不好。
+    /// 等不到回应算连接断了——连接闲着的时候被防火墙 / NAT 悄悄丢掉的话，发出去的东西不会有任何回音
+    pub async fn ping(&self, conn_id: String) -> AppResult<Option<Vec<String>>> {
+        let session = self.get(&conn_id)?;
+        let Ok(mut conn) = session.conn.try_lock() else { return Ok(None) };
+        match tokio::time::timeout(PING_TIMEOUT, cmd("PING").query_async::<Value>(&mut *conn)).await {
+            Ok(Ok(_)) => Ok(Some(conn.data_nodes())),
+            Ok(Err(e)) => Err(match redis_err(e) {
+                AppError::Timeout(_) => AppError::Ssh("Redis 没有回应，连接多半已经断了".into()),
+                e => e,
+            }),
+            Err(_) => Err(AppError::Ssh(format!("Redis 在 {} 秒里没有回应，连接多半已经断了", PING_TIMEOUT.as_secs()))),
+        }
+    }
+
     /// 命令行：执行用户输入的一行命令（支持引号，按 shell 规则拆分）
     pub async fn exec(&self, conn_id: String, line: String, confirmed: bool) -> AppResult<J> {
         let args = split_command(&line)?;
         if args.is_empty() {
             return Err(AppError::Invalid("命令不能为空".into()));
         }
-        let name = args[0].to_ascii_uppercase();
+        // 判断是什么命令、该不该拦，看文本就够了；发给服务器的是原样的字节（参数里可以有 \xHH 写的二进制）
+        let words: Vec<String> = args.iter().map(|a| String::from_utf8_lossy(a).into_owned()).collect();
+        let name = words[0].to_ascii_uppercase();
+        if let Some(why) = console_refusal(&words) {
+            return Err(AppError::Redis(why));
+        }
         if !confirmed && self.is_protected(&conn_id)? && DANGEROUS.contains(&name.as_str()) {
             return Err(AppError::NeedsConfirm(format!("生产环境执行 {name} 需要确认")));
         }
         with_conn(self, &conn_id, move |c| {
             Box::pin(async move {
-                let mut command = cmd(&args[0]);
+                let mut command = cmd(&words[0]);
                 for a in &args[1..] {
-                    command.arg(a);
+                    command.arg(a.as_slice());
                 }
                 let v: Value = command.query_async(c).await.map_err(redis_err)?;
                 Ok(value_json(&v))
@@ -957,8 +1172,21 @@ pub async fn redis_key_info(mgr: State<'_, RedisManager>, conn_id: String, key: 
     mgr.key_info(conn_id, key).await
 }
 #[tauri::command]
-pub async fn redis_key_value(mgr: State<'_, RedisManager>, conn_id: String, key: String, filter: Option<String>) -> AppResult<J> {
-    mgr.key_value(conn_id, key, filter).await
+pub async fn redis_key_value(
+    mgr: State<'_, RedisManager>,
+    conn_id: String,
+    key: String,
+    filter: Option<String>,
+    limit: Option<usize>,
+    reverse: Option<bool>,
+    tail: Option<bool>,
+) -> AppResult<J> {
+    mgr.key_value_upto(conn_id, key, filter, limit, reverse.unwrap_or(false), tail.unwrap_or(false)).await
+}
+/// 保活：`null` = 连接正忙、这次没问；否则是现在读写的节点
+#[tauri::command]
+pub async fn redis_ping(mgr: State<'_, RedisManager>, conn_id: String) -> AppResult<Option<Vec<String>>> {
+    mgr.ping(conn_id).await
 }
 
 #[tauri::command]
@@ -1037,29 +1265,92 @@ pub async fn redis_exec(mgr: State<'_, RedisManager>, conn_id: String, line: Str
     mgr.exec(conn_id, line, confirmed.unwrap_or(false)).await
 }
 
-/// 把一行命令拆成参数：支持单/双引号和反斜杠转义
-pub fn split_command(line: &str) -> AppResult<Vec<String>> {
+/// 命令行里不能执行的命令，返回拒绝的原因。
+///
+/// 命令行和界面共用一条连接，这些命令会把这条连接变成别的用途、或者一直占着它，之后界面上什么都做不了——
+/// 在真的 redis-server 上试过：`SUBSCRIBE` 之后读键报「only (P|S)SUBSCRIBE … allowed in this context」，
+/// `MONITOR` 之后报「Replica can't interact with the keyspace」，`MULTI` 之后界面发的命令全回 QUEUED，
+/// `CLIENT REPLY OFF` 之后一直等不到回复。只能关掉标签重新打开
+fn console_refusal(args: &[String]) -> Option<String> {
+    const SHARED: &str = "命令行和界面共用一条连接";
+    let name = args.first()?.to_ascii_uppercase();
+    match name.as_str() {
+        "SUBSCRIBE" | "PSUBSCRIBE" | "SSUBSCRIBE" | "UNSUBSCRIBE" | "PUNSUBSCRIBE" | "SUNSUBSCRIBE" => {
+            Some(format!("{SHARED}，在这里订阅会让它只能收消息、别的什么都做不了，所以没有执行。订阅请用工具条上的「发布 / 订阅」"))
+        }
+        "MONITOR" | "SYNC" | "PSYNC" => Some(format!("{SHARED}，{name} 会让它变成一直往外吐数据的状态，界面就用不了了，所以没有执行")),
+        "MULTI" | "EXEC" | "DISCARD" => Some(format!(
+            "{SHARED}：界面每做一件事都会用它发命令，事务（MULTI … EXEC）会把这些命令也排进队里，所以在这里用不了。要一次原子地执行几条命令，可以用 EVAL 脚本"
+        )),
+        "QUIT" | "RESET" => Some(format!("{SHARED}，{name} 会把它断开、把登录状态和选的库清掉，所以没有执行。要断开连接，关掉这个标签就行")),
+        "HELLO" => Some(format!("{SHARED}，HELLO 换了协议版本之后 Qimen 读不懂后面的回复，所以没有执行")),
+        "CLIENT" if args.get(1).is_some_and(|a| a.eq_ignore_ascii_case("REPLY")) => Some(format!("{SHARED}，关掉回复之后界面等不到任何结果，会一直卡住，所以没有执行")),
+        _ => blocking_refusal(&name, args),
+    }
+}
+
+/// 会一直等到有数据才回的命令（BLPOP 这一类）：超时写 0（= 一直等）或者太长的不执行。
+/// 它等着的时候，这条连接上别的命令都排在它后面，整个界面跟着卡住
+fn blocking_refusal(name: &str, args: &[String]) -> Option<String> {
+    const MAX_SECS: f64 = 20.0;
+    let number = |a: Option<&String>| a.and_then(|a| a.parse::<f64>().ok());
+    // 超时写在哪个参数上；写的是秒还是毫秒。参数不全、不是数字的不管（让服务器去报错）
+    let secs = match name {
+        "BLPOP" | "BRPOP" | "BRPOPLPUSH" | "BLMOVE" | "BZPOPMIN" | "BZPOPMAX" if args.len() > 2 => number(args.last())?,
+        "BLMPOP" | "BZMPOP" => number(args.get(1))?,
+        // 没写 BLOCK 的 XREAD 不等
+        "XREAD" | "XREADGROUP" => number(args.get(args.iter().position(|a| a.eq_ignore_ascii_case("BLOCK"))? + 1))? / 1000.0,
+        "WAIT" => number(args.get(2))? / 1000.0,
+        "WAITAOF" => number(args.get(3))? / 1000.0,
+        _ => return None,
+    };
+    if secs == 0.0 {
+        Some(format!("这条 {name} 的超时写的是 0，意思是一直等到有数据为止。命令行和界面共用一条连接，它等着的时候整个界面都卡着，所以没有执行。把超时改成 {MAX_SECS:.0} 秒以内再试"))
+    } else if secs > MAX_SECS {
+        Some(format!("这条 {name} 最长要等 {secs:.0} 秒。命令行和界面共用一条连接，它等着的时候整个界面都卡着，所以没有执行。把超时改成 {MAX_SECS:.0} 秒以内再试"))
+    } else {
+        None
+    }
+}
+
+/// 把一行命令拆成参数（和 redis-cli 一样）：单 / 双引号、反斜杠转义；双引号里 `\n \r \t` 和 `\xHH`（一个字节）。
+/// 参数是字节不是文本：二进制的键名可以写成 `"\xff\xfecache"`（界面上「复制键名」给的就是这个写法）
+pub fn split_command(line: &str) -> AppResult<Vec<Vec<u8>>> {
     let mut out = Vec::new();
-    let mut cur = String::new();
+    let mut cur: Vec<u8> = Vec::new();
     let mut has = false;
     let mut quote: Option<char> = None;
     let mut chars = line.chars().peekable();
+    let push = |cur: &mut Vec<u8>, ch: char| {
+        let mut buf = [0u8; 4];
+        cur.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+    };
     while let Some(ch) = chars.next() {
         match quote {
             Some(q) => {
                 if ch == q {
                     quote = None;
                 } else if ch == '\\' && q == '"' {
-                    if let Some(n) = chars.next() {
-                        cur.push(match n {
-                            'n' => '\n',
-                            'r' => '\r',
-                            't' => '\t',
-                            other => other,
-                        });
+                    match chars.next() {
+                        Some('n') => cur.push(b'\n'),
+                        Some('r') => cur.push(b'\r'),
+                        Some('t') => cur.push(b'\t'),
+                        // \xHH：后面正好跟着两位十六进制才算；不是的话照原来的规矩，反斜杠去掉、x 留着
+                        Some('x') => {
+                            let mut ahead = chars.clone();
+                            match (ahead.next().and_then(|c| c.to_digit(16)), ahead.next().and_then(|c| c.to_digit(16))) {
+                                (Some(hi), Some(lo)) => {
+                                    cur.push((hi * 16 + lo) as u8);
+                                    chars = ahead;
+                                }
+                                _ => cur.push(b'x'),
+                            }
+                        }
+                        Some(other) => push(&mut cur, other),
+                        None => {}
                     }
                 } else {
-                    cur.push(ch);
+                    push(&mut cur, ch);
                 }
             }
             None => match ch {
@@ -1069,7 +1360,7 @@ pub fn split_command(line: &str) -> AppResult<Vec<String>> {
                 }
                 '\\' => {
                     if let Some(n) = chars.next() {
-                        cur.push(n);
+                        push(&mut cur, n);
                         has = true;
                     }
                 }
@@ -1080,7 +1371,7 @@ pub fn split_command(line: &str) -> AppResult<Vec<String>> {
                     }
                 }
                 c => {
-                    cur.push(c);
+                    push(&mut cur, c);
                     has = true;
                 }
             },
@@ -1100,14 +1391,126 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_console_refuses_commands_that_would_break_the_shared_connection() {
+        let refused = |line: &str| console_refusal(&split_command(line).unwrap().iter().map(|a| String::from_utf8_lossy(a).into_owned()).collect::<Vec<_>>());
+        // 会把这条连接变成别的用途的
+        for (line, word) in [
+            ("SUBSCRIBE news", "发布 / 订阅"),
+            ("psubscribe n*", "发布 / 订阅"),
+            ("MONITOR", "一直往外吐数据"),
+            ("multi", "EVAL"),
+            ("EXEC", "EVAL"),
+            ("client reply off", "等不到任何结果"),
+            ("RESET", "关掉这个标签"),
+            ("quit", "关掉这个标签"),
+            ("HELLO 3", "协议版本"),
+        ] {
+            let why = refused(line).unwrap_or_else(|| panic!("{line} 应该被拒绝"));
+            assert!(why.contains(word) && why.contains("没有执行") || why.contains("用不了"), "{line}：{why}");
+        }
+        // 会一直等的：超时是 0、或者太长
+        for line in ["BLPOP q 0", "brpop a b 0", "BLMOVE a b LEFT RIGHT 0", "BZPOPMIN z 0", "BLMPOP 0 1 q LEFT", "XREAD BLOCK 0 STREAMS s $", "xreadgroup GROUP g c block 0 STREAMS s >", "WAIT 1 0"] {
+            assert!(refused(line).is_some_and(|w| w.contains("超时写的是 0")), "{line}");
+        }
+        assert!(refused("BLPOP q 3600").is_some_and(|w| w.contains("最长要等 3600 秒")));
+        assert!(refused("XREAD BLOCK 60000 STREAMS s $").is_some_and(|w| w.contains("最长要等 60 秒")));
+        // 别的照常：等得不久的、不等的、名字像但不是的、普通命令
+        for line in ["BLPOP q 1", "BRPOP q 0.5", "XREAD COUNT 10 STREAMS s 0", "XREAD BLOCK 500 STREAMS s $", "WAIT 1 100", "CLIENT LIST", "CLIENT SETNAME x", "GET multi", "SET k SUBSCRIBE", "PUBLISH ch hello", "PUBSUB CHANNELS", "LPOP q", "BLPOP q", "BLPOP q abc"] {
+            assert_eq!(refused(line), None, "{line}");
+        }
+    }
+
+    #[test]
     fn splits_commands_like_a_shell() {
-        assert_eq!(split_command("SET a b").unwrap(), ["SET", "a", "b"]);
-        assert_eq!(split_command("  SET   'hello world'  ").unwrap(), ["SET", "hello world"]);
-        assert_eq!(split_command(r#"SET a "line\nnext""#).unwrap(), ["SET", "a", "line\nnext"]);
-        assert_eq!(split_command(r#"GET a\ b"#).unwrap(), ["GET", "a b"]);
-        assert_eq!(split_command("GET \"\"").unwrap(), ["GET", ""]);
-        assert_eq!(split_command("   ").unwrap(), Vec::<String>::new());
+        let split = |line: &str| split_command(line).unwrap().into_iter().map(|a| String::from_utf8(a).expect("这几条都是文本")).collect::<Vec<_>>();
+        assert_eq!(split("SET a b"), ["SET", "a", "b"]);
+        assert_eq!(split("  SET   'hello world'  "), ["SET", "hello world"]);
+        assert_eq!(split(r#"SET a "line\nnext""#), ["SET", "a", "line\nnext"]);
+        assert_eq!(split(r#"GET a\ b"#), ["GET", "a b"]);
+        assert_eq!(split("GET \"\""), ["GET", ""]);
+        assert_eq!(split("SET 中文 '值 一'"), ["SET", "中文", "值 一"]);
+        assert_eq!(split("   "), Vec::<String>::new());
         assert!(matches!(split_command("GET 'x"), Err(AppError::Invalid(_))));
+        // 双引号里的 \xHH 是一个字节（二进制的键名就这么写）；单引号里、引号外面不认
+        assert_eq!(split_command(r#"GET "\xff\xfecache:\x41""#).unwrap(), [b"GET".to_vec(), vec![0xff, 0xfe, b'c', b'a', b'c', b'h', b'e', b':', b'A']]);
+        assert_eq!(split(r#"GET '\x41' \x41"#), ["GET", r"\x41", "x41"]);
+        // 后面不是两位十六进制：和原来一样，反斜杠去掉
+        assert_eq!(split(r#"GET "\xg1" "\x4" "a\\b" "say \"hi\"""#), ["GET", "xg1", "x4", r"a\b", r#"say "hi""#]);
+    }
+
+    #[test]
+    fn key_names_survive_the_round_trip() {
+        // 文本的键名：编号就是它自己，来回不变
+        for name in ["user:1", "中文键", "a b", "", r"C:\temp", "tab\there", "emoji 🙂"] {
+            assert_eq!(key_out(name.as_bytes()), name);
+            assert_eq!(key_in(name).unwrap(), name.as_bytes());
+            assert_eq!(key_show(name.as_bytes()), name);
+        }
+        // 不是 UTF-8 的：标记 + 十六进制，回来还是那几个字节（原来变成 �，回不去了）
+        let raw = [0xff, 0xfe, b'c', b'a', b'c', b'h', b'e', b':', 0xe4, 0xb8, 0xad, b'\\', 0x00, 0xe4, 0xb8];
+        let id = key_out(&raw);
+        assert_eq!(id, "\u{1}hex:fffe63616368653ae4b8ad5c00e4b8");
+        assert_eq!(key_in(&id).unwrap(), raw);
+        // 给人看的写法：读得出来的字照常，别的字节 \xHH，反斜杠写成两个（才分得清哪个是原来就有的）
+        assert_eq!(key_show(&raw), r"\xff\xfecache:中\\\x00\xe4\xb8");
+        // 正好以标记开头的文本键：也走十六进制，不会和别的键混
+        let odd = "\u{1}hex:zz";
+        let id = key_out(odd.as_bytes());
+        assert_ne!(id, odd);
+        assert_eq!(key_in(&id).unwrap(), odd.as_bytes());
+        // 写坏了的编号：拒绝，不去猜
+        for bad in ["\u{1}hex:f", "\u{1}hex:zz", "\u{1}hex:ff中"] {
+            assert!(matches!(key_in(bad), Err(AppError::Invalid(_))), "{bad:?}");
+        }
+        assert_eq!(key_in("\u{1}hex:").unwrap(), Vec::<u8>::new());
+    }
+
+    #[test]
+    fn scanned_keys_are_listed_once_and_stop_at_the_limit() {
+        let page = |ks: &[&str]| ks.iter().map(|k| k.to_string()).collect::<Vec<_>>();
+        let (mut keys, mut seen) = (Vec::new(), std::collections::HashSet::new());
+        // 第二页里又给了一次 a、b：不重复列
+        assert!(!merge_keys(&mut keys, &mut seen, page(&["a", "b"]), 10));
+        assert!(!merge_keys(&mut keys, &mut seen, page(&["b", "c", "a", "d"]), 10));
+        assert_eq!(keys, ["a", "b", "c", "d"]);
+        // 到数了：正好满的时候不算「还有更多」，再来一个新的才算；重复的不算新的
+        let (mut keys, mut seen) = (Vec::new(), std::collections::HashSet::new());
+        assert!(!merge_keys(&mut keys, &mut seen, page(&["a", "b", "a"]), 2));
+        assert!(!merge_keys(&mut keys, &mut seen, page(&["b", "a"]), 2));
+        assert!(merge_keys(&mut keys, &mut seen, page(&["a", "c", "d"]), 2));
+        assert_eq!(keys, ["a", "b"]);
+    }
+
+    #[test]
+    fn scan_pages_are_merged_without_repeats() {
+        let b = |s: &str| Value::BulkString(s.as_bytes().to_vec());
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        // 成对的（HSCAN / ZSCAN）：第二页里又给了一次 f1，值跟着一起不要
+        merge_scan_page(&mut out, &mut seen, vec![b("f1"), b("1"), b("f2"), b("2")], 2);
+        merge_scan_page(&mut out, &mut seen, vec![b("f3"), b("3"), b("f1"), b("1"), b("f2"), b("2"), b("f4"), b("4")], 2);
+        assert_eq!(out, vec![b("f1"), b("1"), b("f2"), b("2"), b("f3"), b("3"), b("f4"), b("4")]);
+        // 值一样、名字不一样的都留着（去重只看名字）
+        merge_scan_page(&mut out, &mut seen, vec![b("f5"), b("1")], 2);
+        assert_eq!(out.len(), 10);
+        // 单个的（SSCAN）
+        let (mut out, mut seen) = (Vec::new(), std::collections::HashSet::new());
+        merge_scan_page(&mut out, &mut seen, vec![b("a"), b("b"), b("a")], 1);
+        merge_scan_page(&mut out, &mut seen, vec![b("b"), b("c")], 1);
+        assert_eq!(out, vec![b("a"), b("b"), b("c")]);
+    }
+
+    #[test]
+    fn filtered_zset_members_come_back_in_score_order() {
+        let b = |s: &str| Value::BulkString(s.as_bytes().to_vec());
+        let names = |v: Vec<Value>| v.into_iter().step_by(2).map(as_str).collect::<Vec<_>>();
+        // ZSCAN 给的先后是乱的
+        let flat = || vec![b("c"), b("3"), b("a"), b("-inf"), b("e"), b("inf"), b("b2"), b("1.5"), b("b1"), b("1.5"), b("d"), b("10")];
+        assert_eq!(names(sort_by_score(flat(), false)), ["a", "b1", "b2", "c", "d", "e"]);
+        assert_eq!(names(sort_by_score(flat(), true)), ["e", "d", "c", "b2", "b1", "a"]);
+        // 分数跟着成员走
+        assert_eq!(sort_by_score(vec![b("x"), b("2"), b("y"), b("1")], false), vec![b("y"), b("1"), b("x"), b("2")]);
+        assert!(sort_by_score(Vec::new(), true).is_empty());
     }
 
     #[test]

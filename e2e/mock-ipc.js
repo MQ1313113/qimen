@@ -41,6 +41,11 @@
       "/var/log": [entry("syslog", "file", 999999)],
     },
   };
+  // 测试里往某个目录放一批文件：db.addFiles("/var/log", ["a.log", "b.log"], { mtime: 100 })
+  db.addFiles = (dir, names, extra = {}) => {
+    db.fs[dir] ??= [];
+    for (const name of names) db.fs[dir].push({ ...entry(name, "file", 10), ...extra });
+  };
   let n = 0;
   const id = () => `id-${++n}`;
   // ---- 部署编排：一个演示用的包（参数类型、角色、命令都覆盖到）和一个清单写坏的包 ----
@@ -68,7 +73,8 @@
           // 命令自己用的设置（清单里命令的 uses）：点命令时填，「编辑部署」里不出现
           dp("SWAP_SIZE", "swap 大小", "string", { default: "", group: "系统", hint: "如 4G" }),
           dp("TOOLS", "常用工具", "string", { default: "nano htop", group: "系统" }),
-          dp("TOOL_GROUPS", "工具组", "string", { default: "", group: "系统" }),
+          // 多选：值是勾中的几个、用空格隔开；名字是空的那个是旧写法（已经勾着的才摆出来）
+          dp("TOOL_GROUPS", "工具组", "multi", { default: "", group: "系统", options: ["basic", "dev", "ops", "legacy"], optionLabels: ["基础（curl wget）", "编译开发（git gcc）", "运维（tmux jq）", ""] }),
         ],
         roles: [
           { id: "ch", label: "数据节点", min: 1, max: null, odd: false, fields: [{ key: "shard", label: "分片号", type: "int", required: true, unique: false }, { key: "replica", label: "副本号", type: "int", required: true, unique: false }] },
@@ -100,14 +106,16 @@
           },
           { id: "restart", label: "滚动重启", steps: ["restart-keeper", "restart-ch"], hint: null, danger: true, confirm: "会逐台重启 Keeper 和 ClickHouse，每台恢复后才动下一台。确认继续？", params: [] },
           { id: "smoke", label: "冒烟测试", steps: ["smoke"], hint: "建表、写 10 万行、核对各副本一致", danger: false, confirm: null, params: [dp("SMOKE_KEEP", "保留测试库", "bool", { default: "false", hint: "测试完不清理" })] },
-          { id: "upgrade-ch", label: "滚动升级 ClickHouse", steps: ["set-image-ch", "restart-ch"], hint: "输入新镜像", danger: true, confirm: "会按新镜像逐台重建 ClickHouse 容器。", params: [dp("IMAGE", "新镜像", "string", { required: true })] },
+          { id: "upgrade-ch", label: "滚动升级 ClickHouse", steps: ["set-image-ch", "restart-ch"], hint: "输入新镜像", danger: true, confirm: "会按新镜像逐台重建 ClickHouse 容器。", params: [dp("IMAGE", "新镜像", "string", { required: true, pattern: "[A-Za-z0-9._/:@-]+" })] },
           // 参数的可选值要到服务器上去问的命令（真实的包里是「挂载数据盘」）
           { id: "mount", label: "挂载数据盘", group: "数据盘", steps: ["status"], hint: null, danger: false, confirm: null, params: [dp("DISK_DEVICE", "设备", "string", { required: true, optionsFrom: "status", hint: "列出来的是这台服务器上现在能挂的盘" }), dp("DISK_MOUNT_POINT", "挂载点", "string", { default: "/data", required: true })] },
+          // 和上一条是「反过来做」的一对（真实的包里：挂载 ⇄ 卸载）
+          { id: "umount", label: "卸载数据盘", group: "数据盘", after: "mount", pair: "reverse", steps: ["status"], hint: null, danger: false, confirm: null, params: [] },
           // 用到全局设置的命令：点的时候摆出来填，执行时存回部署；needs 里的至少要填一项
           { id: "swap", label: "配置 swap", group: "系统", steps: ["status"], hint: null, danger: false, confirm: null, uses: ["SWAP_SIZE"], needs: ["SWAP_SIZE"], params: [] },
           { id: "tools", label: "配工具", group: "系统", steps: ["status"], hint: null, danger: false, confirm: null, uses: ["TOOL_GROUPS", "TOOLS"], needs: ["TOOL_GROUPS", "TOOLS"], params: [] },
           // 只是提醒去做一件 Qimen 之外的事（没有「下一条命令」）
-          { id: "root-on", label: "开启 root 登录", group: "分两步的", steps: ["status"], hint: null, danger: false, confirm: null, followUp: { command: null, text: "到连接设置里把登录用户名改成 root。", within: null, expired: null }, params: [] },
+          { id: "root-on", label: "开启 root 登录", group: "分两步的", steps: ["status"], hint: null, danger: false, confirm: null, followUp: { command: null, text: "到连接设置里把登录用户名改成 root。", within: null, expired: null, connection: true }, params: [] },
           // 输出里有约定的那句话才提醒（mock 的步骤输出是「[步骤] 在 <地址> 上执行」，里面没有「地址变了」）
           { id: "maybe-yes", label: "有时要下一步", group: "分两步的", steps: ["status"], hint: null, danger: false, confirm: null, followUp: { command: null, text: "这次要下一步。", within: null, expired: null, ifOutput: "] 在 10.0.0.1 上执行" }, params: [] },
           { id: "maybe-no", label: "这次不用", group: "分两步的", steps: ["status"], hint: null, danger: false, confirm: null, followUp: { command: null, text: "不该出现。", within: null, expired: null, ifOutput: "地址变了" }, params: [] },
@@ -299,6 +307,30 @@
   };
   const bytes = (s) => new TextEncoder().encode(s).buffer;
 
+  // Redis 的 glob → 正则：* 任意一串，? 任意一个，反斜杠 + 字符 = 这个字符本身（[ ] 这里按普通字符算）
+  const redisGlob = (pattern) => {
+    let re = "";
+    for (let i = 0; i < pattern.length; i++) {
+      const ch = pattern[i];
+      if (ch === "\\" && i + 1 < pattern.length) re += pattern[++i].replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      else if (ch === "*") re += ".*";
+      else if (ch === "?") re += ".";
+      else re += ch.replace(/[.+^${}()|[\]\\]/g, "\\$&");
+    }
+    return new RegExp("^" + re + "$", "s");
+  };
+  // 键的编号 → 匹配模式时看的文字：名字不是文本的键（标记 + 十六进制）按字节还原成一串字符，和真的服务器一样按内容匹配
+  const redisKeyText = (id) => (id.startsWith("\u0001hex:") ? (id.slice(5).match(/../g) ?? []).map((h) => String.fromCharCode(parseInt(h, 16))).join("") : id);
+
+  // 存着的一个名字（Hash 的字段、Set / ZSet 的成员）→ 界面送回来的编号：不是文本的是标记 + 十六进制
+  const redisName = (x) => (x && typeof x === "object" && typeof x.$binaryHex === "string" ? "\u0001hex:" + x.$binaryHex : x);
+
+  // Redis 现在读写的节点：单机就是它自己，哨兵是当前的主节点，集群是全部主节点
+  const redisNodes = (c) => {
+    const mode = c?.options?.mode ?? "standalone";
+    return mode === "cluster" ? ["10.0.0.1:7000", "10.0.0.2:7001", "10.0.0.3:7002"] : mode === "sentinel" ? [db.redisMaster ?? "10.0.0.9:6379"] : [`${c?.host}:${c?.port}`];
+  };
+
   // 把一条消息送给所有订阅了它的订阅（频道名相同，或模式匹配）；返回送达的订阅者个数
   const globToRe = (g) => new RegExp("^" + g.replace(/[.+^${}()|\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".") + "$");
   const deliver = (channel, payload) => {
@@ -326,10 +358,16 @@
 
   /** 每个 SSH 会话：{ output, promptIds } */
   const sessions = new Map();
+  // 打开过的、打开之后又被关掉的会话。和真的后端一样：「关闭」一个还没打开的会话什么都不做，
+  // 之后它照样会被打开、照样去登录（原来这里把「先关后开」也当成取消，界面多登录一次的毛病就测不出来）
+  const opened = new Set();
+  const aborted = new Set();
   const pendingPrompts = new Map(); // promptId -> resolve
   let promptSeq = 0;
   const ask = (sessionId, prompt) =>
     new Promise((resolve) => {
+      // 已经被关掉的会话不会再来问（真的后端里它的任务已经中止了）
+      if (aborted.has(sessionId)) return;
       const pid = `p-${++promptSeq}`;
       pendingPrompts.set(pid, resolve);
       db.prompts.push({ id: pid, sessionId, type: prompt.type, listeners: (listeners.get("ssh://prompt") ?? new Set()).size });
@@ -347,6 +385,8 @@
       ev({ type: "closed", reason: "failed", message: "连接被拒绝（端口未开放或被防火墙拦截）" });
       return;
     }
+    // 主机名里带 hang 的：一直连不上也不报错（对方不回应），用来测「连接中可以取消」
+    if (host.includes("hang")) await new Promise(() => {});
     if (!knownHosts.has(host)) {
       const a = await ask(sessionId, {
         type: "hostKey",
@@ -364,6 +404,11 @@
       }
       if (a.save) knownHosts.add(host);
     }
+    // 主机名里带 denied 的：密码登不上（这台服务器只认私钥）
+    if (host.includes("denied")) {
+      ev({ type: "closed", reason: "failed", message: "认证失败：密码错误次数过多" });
+      return;
+    }
     if (host.includes("pw")) {
       const a = await ask(sessionId, { type: "password", host, username: "root", retry: false });
       db.answers.push(a);
@@ -372,8 +417,8 @@
         return;
       }
     }
-    // 连接期间已被关闭（StrictMode 双挂载会先开再关一次）：不再注册
-    if (db.closed.includes(sessionId)) return;
+    // 连接期间被关掉了：不再注册
+    if (aborted.has(sessionId)) return;
     sessions.set(sessionId, { output });
     db.sessionIds.push(sessionId);
     const conn = target.type === "saved" ? db.connections.find((c) => c.id === target.connId) : null;
@@ -473,15 +518,20 @@
       return sn;
     },
     snippet_delete: ({ id: sid }) => void (db.snippets = (db.snippets ?? []).filter((x) => x.id !== sid)),
+    // db.secretFail：密码存不上（系统钥匙串没授权）
     set_secret: ({ connId, field, value }) => {
+      if (db.secretFail && value !== null) return err("keyring", "系统凭据库不可用：没有拿到钥匙串的授权");
       db.secrets[connId] ??= {};
       if (value === null) delete db.secrets[connId][field];
       else db.secrets[connId][field] = value;
     },
 
     // ---- SSH ----
-    ssh_open: ({ sessionId, target, output }) => {
+    ssh_open: async ({ sessionId, target, output }) => {
+      // 测试用：「打开」慢一点才到后端（这期间发来的「关闭」找不到这个会话，等于没关）
+      if (db.sshOpenDelay) await new Promise((r) => setTimeout(r, db.sshOpenDelay));
       db.opens.push(sessionId);
+      opened.add(sessionId);
       runSession(sessionId, target, output);
     },
     ssh_write: ({ sessionId, data }) => {
@@ -521,8 +571,11 @@
     ssh_ack: () => {},
     ssh_close: ({ sessionId }) => {
       db.closed.push(sessionId);
+      // 还没打开的会话：什么都不做
+      if (!opened.has(sessionId)) return;
+      aborted.add(sessionId);
       sessions.delete(sessionId);
-      // sessionIds 只保留仍然活着的会话（StrictMode 双挂载会先开再关一次）
+      // sessionIds 只保留仍然活着的会话
       db.sessionIds = db.sessionIds.filter((id) => id !== sessionId);
     },
     ssh_answer: ({ promptId, answer }) => {
@@ -534,7 +587,8 @@
 
     // ---- SFTP（内存文件树）----
     sftp_home: () => "/home/u",
-    sftp_list: ({ path }) => {
+    // db.sftpSlow = { "/etc": 400 }：读这个目录要等这么多毫秒（测「慢的那次晚回来」）
+    sftp_list: async ({ path }) => {
       const p = path.replace(/\/+$/, "") || "/";
       let norm = p.endsWith("/..") ? p.split("/").slice(0, -2).join("/") || "/" : p;
       // 与真实后端一致：路径会被规范化，符号链接解析为目标
@@ -542,6 +596,7 @@
       const leaf = db.fs[dir]?.find((e) => e.name === norm.slice(norm.lastIndexOf("/") + 1));
       if (leaf?.linkTarget) norm = leaf.linkTarget;
       if (!db.fs[norm]) return err("ssh", "文件或目录不存在");
+      if (db.sftpSlow?.[norm]) await new Promise((r) => setTimeout(r, db.sftpSlow[norm]));
       return {
         path: norm,
         entries: db.fs[norm].map((e) => ({ ...e, path: `${norm === "/" ? "" : norm}/${e.name}` })),
@@ -621,7 +676,7 @@
           { name: "web", kind: "ssh", host: "10.0.0.8", port: 22, username: "root", auth: "password", keyPath: null, folder: ["生产"], jump: "jump", note: "密码未导入，首次连接时输入并勾选记住", options: {}, env: null, ssh: null },
           { name: "telnet-old", kind: "ssh", host: "10.0.0.2", port: 23, username: "", auth: "unknown", keyPath: null, folder: [], jump: null, note: null, options: {}, env: null, ssh: null },
           { name: "订单库", kind: "mysql", host: "10.0.0.5", port: 3306, username: "app", auth: "password", keyPath: null, folder: ["生产", "数据库"], jump: null, note: "密码未导入，首次连接时输入并勾选记住", options: { database: "orders", tls: "require" }, env: "prod", ssh: { host: "203.0.113.10", port: 2222, username: "deploy", auth: "key", keyPath: "/Users/test/.ssh/id_ed25519" } },
-          { name: "cache", kind: "redis", host: "r.local", port: 6380, username: "", auth: "password", keyPath: null, folder: [], jump: null, note: null, options: { db: 3 }, env: null, ssh: null },
+          { name: "cache", kind: "redis", host: "r.local", port: 6380, username: "", auth: "password", keyPath: null, folder: [], jump: null, note: "密码未导入，首次连接时输入并勾选记住；原连接配置了多个主机，只导入了第一个", options: { db: 3 }, env: null, ssh: null },
         ],
         skipped: ["*.internal：通配符主机，无法对应单台服务器"],
       };
@@ -710,35 +765,102 @@
     redis_connect: ({ connId }) => {
       const c = db.connections.find((x) => x.id === connId);
       if (!c) return err("not_found", "连接不存在");
-      if (c.host.includes("fail")) return err("ssh", "连接被拒绝（端口未开放或被防火墙拦截）");
-      db.redisConnected = [...(db.redisConnected ?? []), connId];
+      // db.redisConnectFail：模拟这次连不上（测试「重新连接」）；db.redisDown 在连上时复位
+      if (c.host.includes("fail") || db.redisConnectFail) return err("ssh", "连接被拒绝（端口未开放或被防火墙拦截）");
+      db.redisDown = false;
+      db.redisConnects = (db.redisConnects ?? 0) + 1;
+      db.redisConnected = [...(db.redisConnected ?? []).filter((x) => x !== connId), connId];
       db.redisDb ??= { 0: { "big:h": { type: "hash", value: Array.from({ length: 40 }, (_, i) => [`field${i}`, String(i)]).flat(), ttl: -1 }, "user:1": { type: "string", value: '{"name":"张三"}', ttl: -1 }, "user:2": { type: "string", value: "b", ttl: 120 }, "session:abc": { type: "hash", value: ["token", "t1", "uid", "1"], ttl: -1 }, "queue": { type: "list", value: ["a", "b", "c"], ttl: -1 }, "tags": { type: "set", value: ["x", "y"], ttl: -1 }, "rank": { type: "zset", value: ["p1", "10", "p2", "20"], ttl: -1 } }, 1: { "other": { type: "string", value: "1", ttl: -1 } } };
-      db.redisCur = 0;
+      db.redisCur = Number(c.options?.db ?? 0);
+      db.redisDb[db.redisCur] ??= {};
       const mode = c.options?.mode ?? "standalone";
       if (mode === "sentinel" && c.options?.sentinelMaster !== "mymaster") return err("invalid", `参数无效：哨兵 ${c.host}:${c.port} 不认识主节点名称「${c.options?.sentinelMaster}」，它监控的是：mymaster`);
-      const nodes = mode === "cluster" ? ["10.0.0.1:7000", "10.0.0.2:7001", "10.0.0.3:7002"] : mode === "sentinel" ? ["10.0.0.9:6379"] : [`${c.host}:${c.port}`];
-      return { version: "7.2.4", dbSize: Object.keys(db.redisDb[0]).length, db: 0, viaTunnel: !!c.tunnelId, protected: c.env === "prod", mode, nodes };
+      return { version: "7.2.4", dbSize: Object.keys(db.redisDb[db.redisCur]).length, db: db.redisCur, viaTunnel: !!c.tunnelId, protected: c.env === "prod", mode, nodes: redisNodes(c) };
+    },
+    // 保活。db.redisPingFail：接下来这么多次探不通（之后又好了——直连的 Redis 会自己重连）；
+    // db.redisBusy：连接正忙，这次没问（回 null）；db.redisMaster：哨兵现在的主节点（切换之后）
+    redis_ping: ({ connId }) => {
+      db.redisPings = (db.redisPings ?? 0) + 1;
+      if ((db.redisPingFail ?? 0) > 0) {
+        db.redisPingFail--;
+        return err("ssh", "连接被对方中断");
+      }
+      if (db.redisBusy) return null;
+      return redisNodes(db.connections.find((x) => x.id === connId));
     },
     redis_close: ({ connId }) => void (db.redisConnected = (db.redisConnected ?? []).filter((x) => x !== connId)),
     redis_select: ({ connId, db: n }) => {
       if (n !== 0 && db.connections.find((x) => x.id === connId)?.options?.mode === "cluster") return err("redis", "集群模式只有 db0，不能切换数据库");
+      // 和真的一样：服务器只有 16 个库
+      if (n > 15) return err("redis", "ERR DB index is out of range");
+      // db.redisSelectFail：这个账号不许切库
+      if (db.redisSelectFail) return err("redis", "Redis 拒绝执行：NOPERM this user has no permissions to run the 'select' command");
+      db.redisSelects = [...(db.redisSelects ?? []), n];
       db.redisCur = n;
+      db.redisDb[n] ??= {};
     },
     redis_dbsize: () => Object.keys(db.redisDb[db.redisCur] ?? {}).length,
-    redis_scan: ({ pattern }) => {
+    // db.redisNoInfo：模拟 INFO 被禁用（托管的 Redis）
+    redis_keyspace: () => {
+      if (db.redisNoInfo) return err("redis", "ERR unknown command 'INFO'");
+      db.redisKeyspaceCalls = (db.redisKeyspaceCalls ?? 0) + 1;
+      return Object.entries(db.redisDb).map(([n, d]) => ({ db: Number(n), keys: Object.keys(d).length })).filter((x) => x.keys > 0);
+    },
+    // db.redisScanStall：带着匹配模式的头几次扫描什么都没碰到、还没扫完（库大、匹配的键少）
+    // db.redisScanPage：一次最多给这么多个键（测试「加载更多」）；游标就是给到第几个
+    // db.redisScanDelay：{ 模式: 毫秒 }——这个模式扫得慢（测试「先搜的回来得晚」）
+    redis_scan: async ({ cursor, pattern }) => {
+      db.redisScans = [...(db.redisScans ?? []), { cursor, pattern }];
+      if (db.redisScanDelay?.[pattern]) await new Promise((r) => setTimeout(r, db.redisScanDelay[pattern]));
+      if (pattern && pattern !== "*" && (db.redisScanStall ?? 0) > 0) {
+        db.redisScanStall--;
+        return { cursor: 7, keys: [] };
+      }
       // 与后端一致：空模式等于 *
-      const re = new RegExp("^" + (pattern || "*").replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".") + "$");
-      return { cursor: 0, keys: Object.keys(db.redisDb[db.redisCur] ?? {}).filter((k) => re.test(k)) };
+      const re = redisGlob(pattern || "*");
+      const all = Object.keys(db.redisDb[db.redisCur] ?? {}).filter((k) => re.test(redisKeyText(k)));
+      const page = db.redisScanPage ?? 0;
+      if (!page) return { cursor: 0, keys: all };
+      const from = cursor === 7 ? 0 : cursor;
+      return { cursor: from + page >= all.length ? 0 : from + page, keys: all.slice(from, from + page) };
     },
     redis_key_info: ({ key }) => {
       const k = db.redisDb[db.redisCur]?.[key];
       if (!k) return { kind: "none", ttl: -2, encoding: null, len: null, memory: null };
-      const len = k.type === "string" ? k.value.length : k.type === "hash" || k.type === "zset" ? k.value.length / 2 : k.value.length;
+      const len = k.type === "string" ? (typeof k.value === "string" ? k.value.length : (k.value?.$binaryHex?.length ?? 0) / 2) : k.type === "hash" || k.type === "zset" ? k.value.length / 2 : k.value.length;
       return { kind: k.type, ttl: k.ttl, encoding: k.type === "string" ? "embstr" : "listpack", len, memory: 64 + len * 16 };
     },
-    redis_key_value: ({ key, filter }) => {
-      const k = db.redisDb[db.redisCur]?.[key];
-      if (!k) return { type: "none", ttl: -2, total: null, truncated: false, value: null };
+    // db.redisSlowKeys：{ 键: 毫秒 }——这个键读得慢（测试「读到一半又点了别的键」）
+    redis_key_value: async ({ key, filter, limit, reverse, tail }) => {
+      db.redisReads = [...(db.redisReads ?? []), { key, filter: filter ?? null, limit: limit ?? null, ...(reverse ? { reverse: true } : {}), ...(tail ? { tail: true } : {}) }];
+      if (db.redisSlowKeys?.[key]) await new Promise((r) => setTimeout(r, db.redisSlowKeys[key]));
+      // db.redisReadFail：这几个键读不出来
+      if ((db.redisReadFail ?? []).includes(key)) return err("redis", "WRONGTYPE Operation against a key holding the wrong kind of value");
+      const stored = db.redisDb[db.redisCur]?.[key];
+      if (!stored) return { type: "none", ttl: -2, total: null, truncated: false, value: null };
+      // ZSet 和真的一样按分数排（分数一样的按成员），reverse 时从高到低
+      const k = stored.type !== "zset" ? stored : { ...stored, value: (() => {
+        const ps = [];
+        for (let i = 0; i + 1 < stored.value.length; i += 2) ps.push([stored.value[i], stored.value[i + 1]]);
+        ps.sort((a, b) => Number(a[1]) - Number(b[1]) || (String(a[0]) < String(b[0]) ? -1 : String(a[0]) > String(b[0]) ? 1 : 0));
+        if (reverse) ps.reverse();
+        return ps.flat();
+      })() };
+      // 模块自己的类型（RedisJSON…）：后端只给类型名
+      if (!["string", "hash", "list", "set", "zset", "stream"].includes(k.type)) return { type: k.type, ttl: k.ttl, total: null, truncated: false, value: null };
+      // 流：最新的 100 条，新的在前
+      if (k.type === "stream") return { type: "stream", ttl: k.ttl, total: k.value.length, truncated: k.value.length > 100, value: [...k.value].reverse().slice(0, 100) };
+      // 真的超过上限的集合（键名里不带 big 的）：和后端一样按 limit 截断
+      const cap = Math.min(20000, Math.max(1000, limit ?? 1000));
+      const count = k.type === "hash" || k.type === "zset" ? k.value.length / 2 : k.value.length;
+      // 列表不在后端筛选，所以带着筛选词也照样按上限截；从尾巴取（tail）时给的是最后那一批，offset 是第一项的下标
+      if (k.type === "list" && !key.includes("big") && count > cap) {
+        const from = tail ? count - cap : 0;
+        return { type: "list", ttl: k.ttl, total: count, truncated: true, value: k.value.slice(from, from + cap), offset: from };
+      }
+      if (k.type !== "string" && !filter && !key.includes("big") && count > cap) {
+        return { type: k.type, ttl: k.ttl, total: count, truncated: true, value: k.value.slice(0, k.type === "hash" || k.type === "zset" ? cap * 2 : cap) };
+      }
       const total = k.type === "string" ? null : k.type === "hash" || k.type === "zset" ? k.value.length / 2 : k.value.length;
       let value = k.value;
       // 列表不在后端筛选（界面按下标改、删，筛掉一部分下标就对不上了）
@@ -760,14 +882,18 @@
       const flat = (o) => Object.entries(o).flatMap(([k, v]) => [k, String(v)]);
       d[key] = { type: kind, ttl: ttl ?? -1, value: kind === "string" ? String(value) : kind === "hash" || kind === "zset" ? flat(value) : value.map(String) };
     },
-    redis_keys_preview: ({ pattern, limit }) => {
+    redis_keys_preview: async ({ pattern, limit }) => {
       if (!pattern || pattern === "*") return err("invalid", "参数无效：批量删除不允许用空模式或 *");
-      const re = new RegExp("^" + pattern.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".") + "$");
-      const all = Object.keys(db.redisDb[db.redisCur] ?? {}).filter((k) => re.test(k));
+      if (db.redisPreviewDelay) await new Promise((r) => setTimeout(r, db.redisPreviewDelay));
+      // db.redisPreviewLimit：一次最多列这么多个（真的是 500；测试「超过一批」时调小）
+      limit = db.redisPreviewLimit ?? limit;
+      const re = redisGlob(pattern);
+      const all = Object.keys(db.redisDb[db.redisCur] ?? {}).filter((k) => re.test(redisKeyText(k)));
       return { keys: all.slice(0, limit), more: all.length > limit };
     },
     redis_keys_delete: ({ keys }) => {
       db.redisBulkDeleted = keys;
+      db.redisBulkBatches = [...(db.redisBulkBatches ?? []), keys.length];
       const d = db.redisDb[db.redisCur];
       let n = 0;
       for (const k of keys) if (k in d) { delete d[k]; n++; }
@@ -791,19 +917,26 @@
       db.redisSets = [...(db.redisSets ?? []), { key, value, ttl: ttl ?? null, keepTtl: !!keepTtl }];
       d[key] = { type: "string", value, ttl: keepTtl ? (d[key]?.ttl ?? -1) : (ttl ?? -1) };
     },
-    redis_hash_set: ({ key, field, value }) => {
+    redis_hash_set: ({ key, field, value }) => { if (db.redisWriteFail) return err("redis", "OOM command not allowed when used memory > 'maxmemory'");
       const k = db.redisDb[db.redisCur][key] ??= { type: "hash", value: [], ttl: -1 };
-      const i = k.value.findIndex((v, j) => j % 2 === 0 && v === field);
+      const i = k.value.findIndex((v, j) => j % 2 === 0 && redisName(v) === field);
       if (i >= 0) k.value[i + 1] = value; else k.value.push(field, value);
     },
-    redis_hash_del: ({ key, field }) => { const k = db.redisDb[db.redisCur][key]; const i = k.value.findIndex((v, j) => j % 2 === 0 && v === field); if (i >= 0) k.value.splice(i, 2); },
-    redis_list_push: ({ key, value, left }) => { const k = db.redisDb[db.redisCur][key] ??= { type: "list", value: [], ttl: -1 }; left ? k.value.unshift(value) : k.value.push(value); },
-    redis_list_set: ({ key, index, value }) => void (db.redisDb[db.redisCur][key].value[index] = value),
-    redis_list_remove: ({ key, index }) => void db.redisDb[db.redisCur][key].value.splice(index, 1),
-    redis_set_add: ({ key, member }) => { const k = db.redisDb[db.redisCur][key] ??= { type: "set", value: [], ttl: -1 }; if (!k.value.includes(member)) k.value.push(member); },
-    redis_set_remove: ({ key, member }) => { const k = db.redisDb[db.redisCur][key]; k.value = k.value.filter((m) => m !== member); },
-    redis_zset_add: ({ key, member, score }) => { const k = db.redisDb[db.redisCur][key] ??= { type: "zset", value: [], ttl: -1 }; const i = k.value.findIndex((v, j) => j % 2 === 0 && v === member); if (i >= 0) k.value[i + 1] = String(score); else k.value.push(member, String(score)); },
-    redis_zset_remove: ({ key, member }) => { const k = db.redisDb[db.redisCur][key]; const i = k.value.findIndex((v, j) => j % 2 === 0 && v === member); if (i >= 0) k.value.splice(i, 2); },
+    redis_hash_del: ({ key, field }) => { const k = db.redisDb[db.redisCur][key]; const i = k.value.findIndex((v, j) => j % 2 === 0 && redisName(v) === field); if (i >= 0) k.value.splice(i, 2); },
+    redis_list_push: ({ key, value, left }) => { if (db.redisWriteFail) return err("redis", "OOM command not allowed when used memory > 'maxmemory'"); const k = db.redisDb[db.redisCur][key] ??= { type: "list", value: [], ttl: -1 }; left ? k.value.unshift(value) : k.value.push(value); },
+    redis_list_set: ({ key, index, value }) => {
+      if (db.redisWriteFail) return err("redis", "OOM command not allowed when used memory > 'maxmemory'");
+      db.redisDb[db.redisCur][key].value[index] = value;
+    },
+    // db.redisWriteDelay：服务器慢一点（测试「连点两下」）
+    redis_list_remove: async ({ key, index }) => {
+      if (db.redisWriteDelay) await new Promise((r) => setTimeout(r, db.redisWriteDelay));
+      db.redisDb[db.redisCur][key].value.splice(index, 1);
+    },
+    redis_set_add: ({ key, member }) => { if (db.redisWriteFail) return err("redis", "OOM command not allowed when used memory > 'maxmemory'"); const k = db.redisDb[db.redisCur][key] ??= { type: "set", value: [], ttl: -1 }; if (!k.value.includes(member)) k.value.push(member); },
+    redis_set_remove: ({ key, member }) => { const k = db.redisDb[db.redisCur][key]; k.value = k.value.filter((m) => redisName(m) !== member); },
+    redis_zset_add: ({ key, member, score }) => { if (db.redisWriteFail) return err("redis", "OOM command not allowed when used memory > 'maxmemory'"); const k = db.redisDb[db.redisCur][key] ??= { type: "zset", value: [], ttl: -1 }; const i = k.value.findIndex((v, j) => j % 2 === 0 && redisName(v) === member); if (i >= 0) k.value[i + 1] = String(score); else k.value.push(member, String(score)); },
+    redis_zset_remove: ({ key, member }) => { const k = db.redisDb[db.redisCur][key]; const i = k.value.findIndex((v, j) => j % 2 === 0 && redisName(v) === member); if (i >= 0) k.value.splice(i, 2); },
     // ---- 解码（真正的解码在后端，这里只模拟几种结果，够测界面） ----
     redis_decode: ({ data, format }) => {
       db.redisDecodes = [...(db.redisDecodes ?? []), { data, format }];
@@ -886,13 +1019,19 @@
       const conn = db.connections.find((x) => x.id === connId);
       const DANGER = ["FLUSHALL", "FLUSHDB", "DEBUG", "SHUTDOWN", "CONFIG", "SCRIPT"];
       if (conn?.env === "prod" && !confirmed && DANGER.includes((c ?? "").toUpperCase())) return err("needs_confirm", `生产环境执行 ${c.toUpperCase()} 需要确认`);
-      switch ((c ?? "").toUpperCase()) {
+      // 和后端一样：会把这条共用的连接变成别的用途、或者一直占着它的命令不执行
+      const up = (c ?? "").toUpperCase();
+      if (["SUBSCRIBE", "PSUBSCRIBE", "SSUBSCRIBE"].includes(up)) return err("redis", "命令行和界面共用一条连接，在这里订阅会让它只能收消息、别的什么都做不了，所以没有执行。订阅请用工具条上的「发布 / 订阅」");
+      if (["MULTI", "EXEC", "DISCARD"].includes(up)) return err("redis", "命令行和界面共用一条连接：界面每做一件事都会用它发命令，事务（MULTI … EXEC）会把这些命令也排进队里，所以在这里用不了。要一次原子地执行几条命令，可以用 EVAL 脚本");
+      if (up === "BLPOP" && a.at(-1) === "0") return err("redis", "这条 BLPOP 的超时写的是 0，意思是一直等到有数据为止。命令行和界面共用一条连接，它等着的时候整个界面都卡着，所以没有执行。把超时改成 20 秒以内再试");
+      switch (up) {
         case "FLUSHDB": db.redisDb[db.redisCur] = {}; db.redisFlushed = (db.redisFlushed ?? 0) + 1; return "OK";
         case "PING": return "PONG";
         case "GET": return d[a[0]]?.value ?? null;
         case "SET": d[a[0]] = { type: "string", value: a.slice(1).join(" "), ttl: -1 }; return "OK";
         case "DEL": { const had = a[0] in d; delete d[a[0]]; return had ? 1 : 0; }
         case "DBSIZE": return Object.keys(d).length;
+        case "TTL": return d[a[0]] ? d[a[0]].ttl : -2;
         default: return err("redis", `ERR unknown command '${c}'`);
       }
     },
@@ -979,7 +1118,9 @@
         sql: `SELECT * FROM \`${schema}\`.\`${table}\`${where ? " WHERE " + where : ""}${sort ? ` ORDER BY \`${sort.column}\` ${sort.desc ? "DESC" : "ASC"}` : ""} LIMIT ${limit + 1} OFFSET ${offset}`,
       };
     },
-    db_query: ({ connId, sql, schema, limit, confirmed }) => {
+    // db.dbQueryDelay：服务器慢一点（测试「上一条还在跑时再按执行」）
+    db_query: async ({ connId, sql, schema, limit, confirmed }) => {
+      if (db.dbQueryDelay) await new Promise((r) => setTimeout(r, db.dbQueryDelay));
       const conn = db.connections.find((x) => x.id === connId);
       const stmts = sql.split(";").map((s) => s.trim()).filter(Boolean);
       db.dbQueries = [...(db.dbQueries ?? []), sql];
@@ -1215,7 +1356,13 @@
       return dropDbSql(name);
     },
     db_table_op_preview: ({ schema, table, op }) => tableOpSql(schema, table, op),
-    db_table_op: ({ connId, schema, table, op, confirmed }) => {
+    // db.dbTableOpHang：语句卡在服务器上（表被别的事务锁着），直到有人点「停止」（db_cancel）才以「已取消」结束
+    db_table_op: async ({ connId, schema, table, op, confirmed }) => {
+      if (db.dbTableOpHang) {
+        const before = db.dbCancelled ?? 0;
+        while ((db.dbCancelled ?? 0) === before) await new Promise((r) => setTimeout(r, 30));
+        return err("cancelled", "已取消");
+      }
       const c = db.connections.find((x) => x.id === connId);
       if (c?.options?.readOnly) return err("invalid", "参数无效：该连接是只读模式，不能修改（可在连接设置里关闭只读）");
       const t = db.sql[schema]?.[table];
@@ -1419,7 +1566,7 @@
         const p = pack.params.find((x) => x.key === k);
         if (!p) return [`这个包没有参数 ${k}`];
         if (p.type === "int" && v && !/^-?\d+$/.test(v)) return [`「${p.label}」必须是整数`];
-        if (p.pattern && v && !new RegExp(`^(?:${p.pattern})$`).test(v)) return [`「${p.label}」${p.hint ?? "格式不对"}`];
+        if (p.pattern && v && !new RegExp(`^(?:${p.pattern})$`).test(v)) return [`「${p.label}」${p.hint ? `格式不对。${p.hint}` : "格式不对"}`];
         return [];
       });
       if (bad.length) return err("invalid", `参数无效：${bad.join("；")}`);
@@ -1475,7 +1622,8 @@
       db.deployRuns = [...(db.deployRuns ?? []), req];
       db.deployRunning ??= {};
       const d = (db.deployments ?? []).find((x) => x.id === req.deployId);
-      if (!d) return err("not_found", "未找到：部署（可能已被删除）");
+      // 还没开始就被拒绝的（参数不对、正在执行别的命令…）是单独一类 not_started：界面不把它记成一次失败的执行
+      if (!d) return err("not_started", "未找到：部署（可能已被删除）");
       const pack = deployPacks.find((e) => e.id === d.packId).pack;
       const cmd = pack.commands.find((c) => c.id === req.command);
       const problems = deployProblems(d);
@@ -1483,16 +1631,27 @@
       // 这条命令要的设置一项都没填：不执行
       const valueOf = (k) => d.params[k] ?? pack.params.find((p) => p.key === k)?.default ?? "";
       if (cmd.needs?.length && !cmd.needs.some((k) => valueOf(k))) problems.push(`「${cmd.label}」还没有填设置。没有执行`);
-      if (problems.length) return err("invalid", `参数无效：${problems.join("\n")}`);
+      // 命令自己的参数的格式（测试包里只有「新镜像」这类有 pattern 的）
+      for (const p of cmd.params) {
+        const v = req.params[p.key] ?? "";
+        if (p.pattern && v && !new RegExp(`^(?:${p.pattern})$`).test(v)) problems.push(`「${p.label}」${p.hint ? `格式不对。${p.hint}` : "格式不对"}`);
+      }
+      if (problems.length) return err("not_started", `参数无效：${problems.join("\n")}`);
+      // 测试里设了 db.deployRefuse：这条命令还没开始就被拒绝（比如要传的文件在这台电脑上找不到了）
+      if (db.deployRefuse) return err("not_started", db.deployRefuse);
       if (!req.confirmed) {
-        // 要先确认的两种情况：安装时和别的部署撞了；危险命令
+        // 要先确认的几种情况：安装时和别的部署撞了；危险命令；生产环境上的安装
         const ask = [];
         const clash = cmd.id === "install" ? deployClash(d.id) : [];
         if (clash.length) ask.push(`和 Qimen 里别的部署撞了，装上去多半会互相打架：\n${clash.map((c) => `· ${c}`).join("\n")}\n\n建议先取消，编辑部署把端口 / 目录错开。确认不要紧（比如那套部署已经不用了）再继续。`);
         if (cmd.danger) ask.push(cmd.confirm ?? `确认执行「${cmd.label}」？`);
-        if (ask.length) return err("needs_confirm", `${d.prod ? "【生产环境】" : ""}${d.name}（${d.nodes.length} 台节点）\n\n${ask.join("\n\n")}`);
+        else if (cmd.id === "install" && d.prod && ask.length === 0) ask.push(`这套部署标着「生产环境」。确认执行「${cmd.label}」？`);
+        // 写明是哪几台服务器（同一台只算一次，多了只列前 4 台）
+        const names = [...new Set(d.nodes.map((n) => n.connId.split("#")[0]))].map((id) => db.connections.find((c) => c.id === id)?.name ?? id);
+        const servers = `${names.length} 台服务器：${names.slice(0, 4).join("、")}${names.length > 4 ? " 等" : ""}`;
+        if (ask.length) return err("needs_confirm", `${d.prod ? "【生产环境】" : ""}${d.name}（${servers}）\n\n${ask.join("\n\n")}`);
       }
-      if (db.deployRunning[d.id]) return err("invalid", "参数无效：这个部署正在执行另一条命令，等它结束（或先取消）再试");
+      if (db.deployRunning[d.id]) return err("not_started", "这个部署正在执行另一条命令，等它结束（或先取消）再试");
       const me = (db.deployRunning[d.id] = { runId: req.runId, cancelled: false });
       // 执行记录：事件一边发给界面一边记下来，结束时存一条（真实程序是写到本机文件里）
       const record = { startedAt: Date.now(), events: [], result: null };
@@ -1569,6 +1728,16 @@
               send({ type: "stepEnd", step: sid, ok: false, message });
               return fail("ssh", message);
             }
+            if (conn(x).host.includes("boom")) {
+              send({ type: "line", step: sid, node: x.connId, stream: "out", text: "正在检查端口…" });
+              send({ type: "line", step: sid, node: x.connId, stream: "err", text: "端口 8123 已经被别的程序占着（nginx，进程 812）" });
+              send({ type: "line", step: sid, node: x.connId, stream: "err", text: "没有改动任何东西" });
+              const why = `脚本 remote/${sid}.sh 失败（退出码 1）`;
+              send({ type: "node", step: sid, node: x.connId, state: "failed", message: why });
+              const message = `「${step.label}」在 1 台节点上失败——${conn(x).name}：${why}`;
+              send({ type: "stepEnd", step: sid, ok: false, message });
+              return fail("ssh", message);
+            }
             if (conn(x).host.includes("warn")) send({ type: "line", step: sid, node: x.connId, stream: "err", text: "[WARN] 内存不足 8GB" });
             // slow：这台节点一直做不完，直到被取消
             for (let t = 0; conn(x).host.includes("slow") && t < 1500; t++) {
@@ -1606,9 +1775,22 @@
     "plugin:opener|reveal_item_in_dir": ({ paths }) => void (db.revealed = paths[0]),
     "plugin:path|resolve_directory": ({ directory }) => (directory === 7 ? "/Users/test/Downloads" : "/Users/test"),
     "plugin:dialog|save": ({ options }) => `/Users/test/Downloads/${(options?.defaultPath ?? "file").split("/").pop()}`,
-    "plugin:path|join": ({ paths }) => paths.join("/").replace(/\/+/g, "/"),
+    // 和真的一样：拼起来之后把 . 和 .. 化掉（.. 会退到上一级——所以服务器给的名字不能原样拿来拼）
+    "plugin:path|join": ({ paths }) => {
+      const whole = paths.join("/");
+      const out = [];
+      for (const seg of whole.split("/")) {
+        if (seg === "" || seg === ".") continue;
+        if (seg === "..") out.pop();
+        else out.push(seg);
+      }
+      return (whole.startsWith("/") ? "/" : "") + out.join("/");
+    },
+    "plugin:path|dirname": ({ path }) => path.slice(0, path.lastIndexOf("/")) || "/",
     "plugin:dialog|open": ({ options }) =>
       db.nextOpenPath ? db.nextOpenPath : options?.directory ? "/Users/test/Downloads" : options?.multiple ? ["/Users/test/.ssh/id_ed25519", "/Users/test/b.txt"] : "/Users/test/.ssh/id_ed25519",
+    // 窗口标题（跟着当前标签走）
+    "plugin:window|set_title": ({ value }) => void (db.windowTitle = value),
     "plugin:event|listen": ({ event, handler }) => {
       if (!listeners.has(event)) listeners.set(event, new Set());
       listeners.get(event).add(handler);
@@ -1616,7 +1798,7 @@
     },
     "plugin:event|unlisten": ({ event, eventId }) => void listeners.get(event)?.delete(eventId),
     "plugin:clipboard-manager|read_text": () => db.clipboard ?? "",
-    "plugin:clipboard-manager|write_text": ({ text }) => void (db.clipboard = text),
+    "plugin:clipboard-manager|write_text": ({ text }) => (db.clipboardFail ? err("internal", "剪贴板不可用") : void (db.clipboard = text)),
   };
   // 测试用：模拟从系统拖入文件。按类型发到 Tauri 的四条独立事件上（见 @tauri-apps/api 的 TauriEvent）
   db.sessionIds = [];
@@ -1627,6 +1809,8 @@
     sessions.delete(sid);
     emit(`ssh://session/${sid}`, { type: "closed", reason: "disconnected", message: "连接已断开" });
   };
+  // 测试用：模拟后端发来一个事件（比如 macOS 应用菜单里点了「设置…」）
+  db.emitEvent = emit;
   window.__QIMEN_MOCK__ = db;
   window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener: () => {} };
   window.__TAURI_INTERNALS__ = {
@@ -1645,6 +1829,8 @@
         if (cmd === "db_query") return [{ statement: args?.sql ?? "", columns: [], rows: [], truncated: false, affected: null, elapsedMs: 0, error: "连接被对方中断", lost: true }];
         return err("ssh", "连接被对方中断");
       }
+      // db.redisDown：Redis 的连接断了（经 SSH 隧道、隧道没了的那种：不重新连接就一直不通）
+      if (db.redisDown && /^redis_/.test(cmd) && !["redis_connect", "redis_close", "redis_decode", "redis_unsubscribe"].includes(cmd)) return err("ssh", "连接被对方中断");
       // Channel 参数按 Tauri 的序列化方式转成 "__CHANNEL__:id"
       const a = { ...(args || {}) };
       for (const [k, v] of Object.entries(a)) if (v && typeof v === "object" && "toJSON" in v && v.id) a[k] = v.toJSON();

@@ -8,9 +8,10 @@ import { WebglAddon } from "@xterm/addon-webgl";
 import { Terminal } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
-import { BookmarkPlus, ChevronDown, ChevronUp, Columns2, ExternalLink, FolderTree, RotateCw, Rows2, Search, X } from "lucide-react";
+import { BookmarkPlus, ChevronDown, ChevronUp, CircleSlash, Columns2, ExternalLink, FolderTree, RotateCw, Rows2, Search, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 
+import { Button, Checkbox, Modal } from "../../components/ui";
 import { errorMessage, sshApi, type ForwardStatus, type OpenTarget, type SessionEvent } from "../../lib/ipc";
 import { formatShortcut, isMac } from "../../lib/shortcuts";
 import { useConnections } from "../../stores/connections";
@@ -21,6 +22,7 @@ import { useTransfers } from "../../stores/transfers";
 import { ConnectionDialog } from "../connections/ConnectionDialog";
 import { broadcastFrom, registerSender } from "./broadcast";
 import { MonitorBar } from "./MonitorBar";
+import { osc7Path } from "./osc7";
 import { PromptHost } from "./PromptDialogs";
 import { SftpPanel } from "./SftpPanel";
 import { resolveTheme } from "./terminalSettings";
@@ -72,7 +74,17 @@ function SplitMenu({ split, dir }: { split: SplitActions; dir: "row" | "col" }) 
         </button>
       </DropdownMenu.Trigger>
       <DropdownMenu.Portal>
-        <DropdownMenu.Content className={menuCls} align="end" sideOffset={4}>
+        <DropdownMenu.Content
+          className={menuCls}
+          align="end"
+          sideOffset={4}
+          // 菜单关掉后焦点默认回到这个小按钮：按钮在原来的窗格里，焦点一回去，刚并进来 / 新开的窗格就不是焦点窗格了，
+          // 键盘也不在任何终端里。改成交还给焦点窗格的终端
+          onCloseAutoFocus={(e) => {
+            e.preventDefault();
+            setTimeout(() => window.dispatchEvent(new Event(FOCUS_TERMINAL)), 0);
+          }}
+        >
           <DropdownMenu.Label className="px-2 py-1 text-[11px] text-muted">{label}：把哪个标签并进来</DropdownMenu.Label>
           {split.others.length === 0 && <div className="px-2 py-1 text-muted">没有其他已打开的标签</div>}
           {split.others.map((o) => (
@@ -91,13 +103,65 @@ function SplitMenu({ split, dir }: { split: SplitActions; dir: "row" | "col" }) 
   );
 }
 
+/**
+ * 右键要不要选中那个词。开着「右键粘贴」时不选；开着「选中即复制」时也不选——
+ * 不然随手右键一下，剪贴板里原来的东西就被那个词顶掉了
+ */
+const rightClickSelects = (s: { rightClickPaste: boolean; copyOnSelect: boolean }) => !s.rightClickPaste && !s.copyOnSelect;
+
+/** 粘贴带换行的文字之前给用户看一眼 */
+function PasteConfirm({ text, onCancel, onPaste }: { text: string; onCancel: () => void; onPaste: (never: boolean) => void }) {
+  const [never, setNever] = useState(false);
+  const lines = text.replace(/\r\n?/g, "\n").replace(/\n+$/, "").split("\n");
+  const SHOW = 12;
+  const preview = lines
+    .slice(0, SHOW)
+    .map((l) => (l.length > 200 ? `${l.slice(0, 200)}…` : l))
+    .join("\n");
+  return (
+    <Modal
+      open
+      onOpenChange={(o) => !o && onCancel()}
+      title="粘贴带换行的文字"
+      width={520}
+      footer={
+        <>
+          <Button onClick={onCancel}>取消</Button>
+          <Button variant="primary" onClick={() => onPaste(never)}>
+            粘贴
+          </Button>
+        </>
+      }
+    >
+      <div className="text-[12px] leading-relaxed" data-paste-confirm>
+        <p className="mb-2">
+          {lines.length > 1 ? `要粘贴的内容有 ${lines.length} 行。` : "要粘贴的内容末尾带着换行。"}
+          终端里现在的程序会把每个换行当成一次回车：{lines.length > 1 ? "每一行都会当成一条命令立刻执行。" : "贴进去就会立刻执行。"}
+          看清楚是你要的再粘贴。
+        </p>
+        <pre className="selectable mb-2 max-h-48 overflow-auto rounded bg-panel p-2 font-mono text-[11px] break-all whitespace-pre-wrap">
+          {preview}
+          {lines.length > SHOW && `\n…（还有 ${lines.length - SHOW} 行）`}
+        </pre>
+        <Checkbox label="以后不再问（可以在「设置 → 终端行为」里改回来）" checked={never} onChange={setNever} />
+      </div>
+    </Modal>
+  );
+}
+
 /** 焦点在终端以外的输入控件里（快速连接栏、搜索框、对话框…） */
 function userTypingElsewhere(): boolean {
   const el = document.activeElement;
   if (!(el instanceof HTMLElement)) return false;
   if (el.closest(".xterm")) return false;
-  return el.matches("input, textarea, select, [contenteditable=true]") || !!el.closest("[role=dialog]");
+  // data-own-keys：自己接键盘的地方（文件面板的列表——在里面按 ↑ ↓、打字找文件），和输入框一样不抢
+  return el.matches("input, textarea, select, [contenteditable=true], [data-own-keys]") || !!el.closest("[role=dialog]");
 }
+
+/** 别处做完事（关掉撰写栏、关掉分屏菜单…）发这个事件，把键盘交还给焦点窗格的终端 */
+export const FOCUS_TERMINAL = "qimen:focus-terminal";
+/** 事件：让这几个窗格（detail 是窗格 ID 的数组）里已经断开的重新连接——标签右键菜单里的「重新连接」 */
+export const RECONNECT_PANES = "qimen:reconnect-panes";
 
 const SFTP_OPEN_KEY = "qimen.sftp.open";
 const SFTP_WIDTH_KEY = "qimen.sftp.width";
@@ -148,13 +212,22 @@ export function TerminalView({
   const [phase, setPhase] = useState<Phase>("connecting");
   const [route, setRoute] = useState<string>("");
   const [forwards, setForwards] = useState<ForwardStatus[]>([]);
-  const [sftpOpen, setSftpOpen] = useState(() => localStorage.getItem(SFTP_OPEN_KEY) === "1");
+  // 文件面板开不开跟着上次的选择；分屏里新开的窗格先不开（半个窗口宽，再占 300 像素终端就没法看了）
+  const [sftpOpen, setSftpOpen] = useState(() => !onClosePane && localStorage.getItem(SFTP_OPEN_KEY) === "1");
   const [sftpWidth, setSftpWidth] = useState(() => Number(localStorage.getItem(SFTP_WIDTH_KEY)) || 300);
   /** shell 通过 OSC 7 上报的当前目录 */
   const [shellCwd, setShellCwd] = useState<string | null>(null);
   const [sessionId, setSessionId] = useState("");
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchText, setSearchText] = useState("");
+  /** 查找的结果：第几个 / 一共几个（没找过是 null） */
+  const [found, setFound] = useState<{ index: number; count: number } | null>(null);
+  /** 查找时终端会把找到的那一处选中：这不是用户选的，「选中即复制」不该把它放进剪贴板 */
+  const quietCopy = useRef(false);
+  /** 等用户确认的多行粘贴 */
+  const [pasteAsk, setPasteAsk] = useState<string | null>(null);
+  /** 取消正在进行的连接时用来撤掉这次连接的事件监听 */
+  const unlistenRef = useRef<(() => void) | null>(null);
   const [saveDialog, setSaveDialog] = useState(false);
   /** 自动重连倒计时（秒）；null 表示没有在倒计时 */
   const [countdown, setCountdown] = useState<number | null>(null);
@@ -255,9 +328,22 @@ export function TerminalView({
           scheduleReconnect(delay);
         } else {
           term.write(`\r\n${color(ev.message)}  ${ANSI.dim("· 按回车重新连接")}\r\n`);
+          // 快速连接是拿密码去登录的：登不上多半是这台服务器只认私钥。原来只有一句「认证失败」，不知道下一步怎么办
+          if (ev.reason === "failed" && targetRef.current.type === "adhoc" && ev.message.startsWith("认证失败"))
+            term.write(ANSI.dim("快速连接是用密码登录的。这台服务器要用私钥的话：点上面的「保存为连接」，在连接设置里把认证方式改成「私钥」") + "\r\n");
         }
       }
     });
+
+    // 等监听挂上的这一小会儿里，这个窗格可能已经关掉、取消了，或者又发起了新的一次连接
+    // （开发模式下组件是「挂载 → 卸载 → 再挂载」，每个终端都会走到这里）。
+    // 这一次就不能再去登录了：那边的「关闭」早就发过了（当时后端还没有这个会话，什么都没关），
+    // 再去登录的话服务器上会多出一个没有人管的会话，一直连到 Qimen 退出
+    if (sessionRef.current !== sessionId) {
+      unlisten();
+      return;
+    }
+    unlistenRef.current = unlisten;
 
     const output = new Channel<ArrayBuffer>();
     output.onmessage = (buf) => {
@@ -271,12 +357,61 @@ export function TerminalView({
 
     try {
       await sshApi.open(sessionId, targetRef.current, term.cols, term.rows, output);
+      // 「打开」还在路上的时候窗格关了 / 取消了：那一次「关闭」可能比「打开」先到后端（等于没关），这里补关一次
+      if (sessionRef.current !== sessionId) sshApi.close(sessionId).catch(() => {});
     } catch (e) {
       unlisten();
+      // 已经被取消 / 被新的一次连接顶掉了：不再往终端里写
+      if (sessionRef.current !== sessionId) return;
       term.write(`\r\n${ANSI.red(errorMessage(e))}  ${ANSI.dim("· 按回车重试")}\r\n`);
       updatePhase("closed");
     }
   }, [tabId, updatePhase, cancelCountdown, scheduleReconnect]);
+
+  // 标签右键菜单里的「重新连接」：点到名的窗格里，已经断开的重新连
+  useEffect(() => {
+    const on = (e: Event) => {
+      if ((e as CustomEvent<string[]>).detail.includes(tabId) && phaseRef.current === "closed") void connect();
+    };
+    window.addEventListener(RECONNECT_PANES, on);
+    return () => window.removeEventListener(RECONNECT_PANES, on);
+  }, [tabId, connect]);
+
+  /** 把键盘交还给这个终端（用户正在别的输入框里打字时不抢） */
+  const refocus = useCallback(() => {
+    requestAnimationFrame(() => {
+      if (!userTypingElsewhere()) termRef.current?.focus();
+    });
+  }, []);
+
+  /** 还在握手 / 等回答的时候不想连了：后端直接中止（之后不会再有事件回来），这里自己收尾 */
+  const cancelConnect = useCallback(() => {
+    const sid = sessionRef.current;
+    if (!sid || phaseRef.current !== "connecting") return;
+    sessionRef.current = "";
+    unlistenRef.current?.();
+    unlistenRef.current = null;
+    usePrompts.getState().dropSession(sid);
+    sshApi.close(sid).catch(() => {});
+    termRef.current?.write(`\r\n${ANSI.yellow("已取消连接")}  ${ANSI.dim("· 按回车重新连接")}\r\n`);
+    updatePhase("closed");
+    refocus();
+  }, [updatePhase, refocus]);
+
+  /**
+   * 粘贴。带换行的文字先给用户看一眼：终端里的程序没开「整段粘贴」（bracketed paste）时，每个换行都是一次回车，
+   * shell 会把每一行当成一条命令立刻执行——剪贴板里是什么往往记不清，在生产服务器上手滑一下就是几条命令跑出去。
+   * 程序开了整段粘贴的（新一点的 bash / zsh、vim）是整段收下、等用户自己回车，不用问
+   */
+  const pasteText = useCallback((text: string) => {
+    const term = termRef.current;
+    if (!term || !text) return;
+    if (phaseRef.current === "connected" && getSettings().confirmMultilinePaste && /[\r\n]/.test(text) && !term.modes.bracketedPasteMode) {
+      setPasteAsk(text);
+      return;
+    }
+    term.paste(text);
+  }, []);
 
   useEffect(() => {
     connectRef.current = connect;
@@ -292,7 +427,7 @@ export function TerminalView({
     term.options.scrollback = settings.scrollback;
     term.options.cursorStyle = settings.cursorStyle;
     term.options.cursorBlink = settings.cursorBlink;
-    term.options.rightClickSelectsWord = !settings.rightClickPaste;
+    term.options.rightClickSelectsWord = rightClickSelects(settings);
     term.options.theme = theme;
     if (active) requestAnimationFrame(() => fitRef.current?.fit());
     // eslint-disable-next-line react-hooks/exhaustive-deps -- theme 由 settings 派生
@@ -313,7 +448,7 @@ export function TerminalView({
       theme: resolveTheme(settings),
       allowProposedApi: true,
       macOptionIsMeta: true,
-      rightClickSelectsWord: !settings.rightClickPaste,
+      rightClickSelectsWord: rightClickSelects(settings),
       drawBoldTextInBrightColors: true,
     });
     const fit = new FitAddon();
@@ -342,6 +477,8 @@ export function TerminalView({
     fitRef.current = fit;
     // 供 UI 测试读取终端文字（WebGL 渲染到画布，DOM 里没有文字）
     if (import.meta.env.DEV) {
+      // 测试用：模拟服务器发来的输出（比如程序打开 / 关掉「整段粘贴」）
+      (el as HTMLDivElement & { feed?: (data: string) => Promise<void> }).feed = (data) => new Promise((done) => term.write(data, done));
       (el as HTMLDivElement & { readOptions?: () => unknown }).readOptions = () => ({ ...term.options });
       (el as HTMLDivElement & { readText?: () => string }).readText = () => {
         const b = term.buffer.active;
@@ -351,6 +488,7 @@ export function TerminalView({
       };
     }
     searchRef.current = search;
+    search.onDidChangeResults((e) => setFound({ index: e.resultIndex, count: e.resultCount }));
     fit.fit();
 
     // 登记发送口：撰写栏和「同步键盘输入」经它把数据直接写进这个会话
@@ -383,11 +521,14 @@ export function TerminalView({
     // 被动识别 shell 上报的当前目录（OSC 7: file://host/path），供文件面板跟随；不往 shell 发任何东西
     term.parser.registerOscHandler(7, (data) => {
       const m = /^file:\/\/[^/]*(\/.*)$/.exec(data);
-      if (m) setShellCwd(decodeURIComponent(m[1]));
+      if (m) {
+        const dir = osc7Path(m[1]);
+        if (dir) setShellCwd(dir);
+      }
       return true;
     });
     term.onSelectionChange(() => {
-      if (getSettings().copyOnSelect && term.hasSelection()) writeClipboard(term.getSelection());
+      if (getSettings().copyOnSelect && term.hasSelection() && !quietCopy.current) writeClipboard(term.getSelection());
     });
 
     // 复制粘贴快捷键：macOS ⌘C/⌘V；Windows Ctrl+Shift+C/V、Ctrl+Insert/Shift+Insert。
@@ -403,7 +544,7 @@ export function TerminalView({
         return false;
       }
       if (paste) {
-        readClipboard().then((t) => t && term.paste(t));
+        readClipboard().then(pasteText);
         e.preventDefault();
         return false;
       }
@@ -415,7 +556,7 @@ export function TerminalView({
     const onContext = (e: MouseEvent) => {
       if (!getSettings().rightClickPaste) return;
       e.preventDefault();
-      readClipboard().then((t) => t && term.paste(t));
+      readClipboard().then(pasteText);
     };
     el.addEventListener("contextmenu", onContext);
 
@@ -439,6 +580,9 @@ export function TerminalView({
       ro.disconnect();
       const sid = sessionRef.current;
       sessionRef.current = "";
+      // 窗格没了，会话的监听也撤掉（原来一直留着，开一个终端就多留一个）
+      unlistenRef.current?.();
+      unlistenRef.current = null;
       if (sid) {
         sshApi.close(sid).catch(() => {});
         // 关闭时还在等待回答的提问一并丢弃（后端会因会话中止而不再等待）
@@ -463,8 +607,20 @@ export function TerminalView({
     const s = searchRef.current;
     if (!s || !searchText) return;
     const opts = { caseSensitive: false, decorations: { matchOverviewRuler: "#888", activeMatchColorOverviewRuler: "#f80" } };
-    if (dir === 1) s.findNext(searchText, opts);
-    else s.findPrevious(searchText, opts);
+    quietCopy.current = true;
+    try {
+      const hit = dir === 1 ? s.findNext(searchText, opts) : s.findPrevious(searchText, opts);
+      // 一处都没有时插件不一定会报结果数：自己记一下，好说「没有匹配」
+      if (!hit) setFound({ index: -1, count: 0 });
+    } finally {
+      setTimeout(() => (quietCopy.current = false), 0);
+    }
+  };
+  const closeSearch = () => {
+    setSearchOpen(false);
+    setFound(null);
+    searchRef.current?.clearDecorations();
+    termRef.current?.focus();
   };
 
   // 弹框（指纹 / 密码 / rz/sz 文件选择）关闭后把键盘焦点还给终端
@@ -478,6 +634,13 @@ export function TerminalView({
     }
     hadPrompt.current = hasPrompt;
   }, [hasPrompt, focused]);
+
+  // 别处做完事把键盘交还给终端（只有焦点窗格响应）
+  useEffect(() => {
+    if (!focused) return;
+    window.addEventListener(FOCUS_TERMINAL, refocus);
+    return () => window.removeEventListener(FOCUS_TERMINAL, refocus);
+  }, [focused, refocus]);
 
   // App 在焦点位于终端时把「查找」快捷键转发为这个事件（只有焦点窗格响应）
   useEffect(() => {
@@ -498,6 +661,11 @@ export function TerminalView({
           />
           {phase === "connected" ? "已连接" : phase === "connecting" ? "连接中…" : "未连接"}
         </span>
+        {phase === "connecting" && (
+          <button className="flex items-center gap-1 rounded px-1.5 py-0.5 hover:bg-hover" title="不连了（地址填错了、对方一直没反应的时候不用干等）" onClick={cancelConnect}>
+            <CircleSlash size={11} /> 取消
+          </button>
+        )}
         {route && route.includes("→") && <span title="连接路径">{route}</span>}
         {forwards.map((f) => (
           <span
@@ -532,7 +700,15 @@ export function TerminalView({
               <SplitMenu split={split} dir="row" />
               <SplitMenu split={split} dir="col" />
               {split.detach && (
-                <button className="rounded p-1 hover:bg-hover" title="拆成独立标签" aria-label="拆成独立标签" onClick={split.detach}>
+                <button
+                  className="rounded p-1 hover:bg-hover"
+                  title="拆成独立标签"
+                  aria-label="拆成独立标签"
+                  onClick={() => {
+                    split.detach?.();
+                    refocus();
+                  }}
+                >
                   <ExternalLink size={13} />
                 </button>
               )}
@@ -547,12 +723,14 @@ export function TerminalView({
             className={`rounded p-1 hover:bg-hover ${sftpOpen ? "text-accent" : ""}`}
             title={sftpOpen ? "隐藏文件面板" : "显示文件面板（SFTP）"}
             aria-pressed={sftpOpen}
-            onClick={() =>
+            onClick={() => {
               setSftpOpen((v) => {
                 localStorage.setItem(SFTP_OPEN_KEY, v ? "0" : "1");
                 return !v;
-              })
-            }
+              });
+              // 点完这些按钮，键盘回到终端（原来要再点一下终端才能接着打字）
+              refocus();
+            }}
           >
             <FolderTree size={13} />
           </button>
@@ -566,14 +744,20 @@ export function TerminalView({
             </button>
           )}
           {phase === "closed" && (
-            <button className="flex items-center gap-1 rounded px-1.5 py-0.5 hover:bg-hover" onClick={() => connect()}>
+            <button
+              className="flex items-center gap-1 rounded px-1.5 py-0.5 hover:bg-hover"
+              onClick={() => {
+                void connect();
+                refocus();
+              }}
+            >
               <RotateCw size={12} /> {countdown !== null ? `立即重连（${countdown}s）` : "重新连接"}
             </button>
           )}
           <button
             className="rounded p-1 hover:bg-hover"
             title={`查找（${formatShortcut("mod+f", true)}）`}
-            onClick={() => setSearchOpen((v) => !v)}
+            onClick={() => (searchOpen ? closeSearch() : setSearchOpen(true))}
           >
             <Search size={13} />
           </button>
@@ -585,14 +769,13 @@ export function TerminalView({
             autoFocus
             value={searchText}
             spellCheck={false}
-            onChange={(e) => setSearchText(e.target.value)}
+            onChange={(e) => {
+              setSearchText(e.target.value);
+              setFound(null);
+            }}
             onKeyDown={(e) => {
               if (e.key === "Enter") doSearch(e.shiftKey ? -1 : 1);
-              if (e.key === "Escape") {
-                setSearchOpen(false);
-                searchRef.current?.clearDecorations();
-                termRef.current?.focus();
-              }
+              if (e.key === "Escape") closeSearch();
             }}
             placeholder="在终端输出中查找"
             className="h-6 w-56 rounded border border-line bg-bg px-2 text-[12px] outline-none focus:border-accent"
@@ -603,15 +786,13 @@ export function TerminalView({
           <button className="rounded p-1 hover:bg-hover" onClick={() => doSearch(1)} title="下一个（回车）">
             <ChevronDown size={14} />
           </button>
-          <button
-            className="rounded p-1 hover:bg-hover"
-            onClick={() => {
-              setSearchOpen(false);
-              searchRef.current?.clearDecorations();
-              termRef.current?.focus();
-            }}
-            title="关闭"
-          >
+          {/* 找到几处、现在是第几处；一处都没有要说出来（原来按了回车什么反应都没有，分不清是没找到还是没在找） */}
+          {found && searchText && (
+            <span className={`text-[11px] ${found.count === 0 ? "text-danger" : "text-muted"}`} role="status" data-find-result>
+              {found.count === 0 ? "没有匹配" : found.index >= 0 ? `${found.index + 1} / ${found.count}` : `${found.count} 处`}
+            </span>
+          )}
+          <button className="rounded p-1 hover:bg-hover" onClick={closeSearch} title="关闭">
             <X size={14} />
           </button>
         </div>
@@ -658,7 +839,23 @@ export function TerminalView({
         </div>
       </div>
       {settings.monitorBar && phase === "connected" && <MonitorBar sessionId={sessionId} enabled={active} />}
-      <PromptHost sessionPrefix={`${tabId}:`} visible={active} />
+      <PromptHost sessionPrefix={`${tabId}:`} visible={active} canRemember={target.type !== "adhoc"} />
+      {pasteAsk !== null && (
+        <PasteConfirm
+          text={pasteAsk}
+          onCancel={() => {
+            setPasteAsk(null);
+            refocus();
+          }}
+          onPaste={(never) => {
+            if (never) useSettings.getState().update({ confirmMultilinePaste: false });
+            const text = pasteAsk;
+            setPasteAsk(null);
+            termRef.current?.paste(text);
+            refocus();
+          }}
+        />
+      )}
       {saveDialog && target.type === "adhoc" && (
         <ConnectionDialog
           target={{

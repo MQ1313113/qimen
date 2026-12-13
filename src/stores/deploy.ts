@@ -85,6 +85,14 @@ export function runFromLog(deployId: string, log: DeployRunLog): DeployRun {
 /** 日志最多留这么多行（再多界面会卡；完整输出在节点上） */
 const KEEP_LINES = 5000;
 
+/**
+ * 点一条命令之后的三种下文：
+ * - started：真的开始了（已经在连节点）。什么时候做完看 `done`，结果在 `runs` 里
+ * - confirm：危险命令 / 和别的部署撞了，要用户先确认。什么都没做
+ * - refused：还没开始就被拒绝了（参数不对、文件找不到、正在执行别的命令）。什么都没做，上一次执行的记录原样留着
+ */
+export type StartResult = { kind: "started"; done: Promise<void> } | { kind: "confirm"; message: string } | { kind: "refused"; message: string };
+
 /** 「按顺序做一遍」里的一条 */
 export interface PlanItem {
   id: string;
@@ -157,10 +165,10 @@ interface DeployState {
   moveProject: (id: string, up: boolean) => Promise<void>;
   remove: (id: string) => Promise<void>;
   /**
-   * 执行一条命令。危险命令还没确认时不执行，返回要给用户看的确认文字；
-   * 其余情况（成功、失败、取消）都记在 `runs` 里，返回 null
+   * 执行一条命令。一知道下文就返回（见 `StartResult`）：开始了 / 要先确认 / 没有执行。
+   * 开始了的，成功、失败、取消都记在 `runs` 里
    */
-  start: (deployId: string, command: string, label: string, params: Record<string, string>, opts: { force: boolean; confirmed: boolean }) => Promise<string | null>;
+  start: (deployId: string, command: string, label: string, params: Record<string, string>, opts: { force: boolean; confirmed: boolean }) => Promise<StartResult>;
   cancel: (deployId: string) => Promise<void>;
   /**
    * 按顺序把几条命令各执行一遍：一条做完（不管成没成）再做下一条，失败的记下来、不耽误后面的；
@@ -215,11 +223,19 @@ function flush() {
   });
 }
 
+// 等着知道「开始了没有」的执行（执行 ID → 通知）：这次执行的第一个事件到了，就是真的开始了
+const awaitingStart = new Map<string, () => void>();
+
 let listening = false;
 function ensureListener() {
   if (listening) return;
   listening = true;
   void listen<DeployRunEvent>("deploy://run", (e) => {
+    const begun = awaitingStart.get(e.payload.runId);
+    if (begun) {
+      awaitingStart.delete(e.payload.runId);
+      begun();
+    }
     pending.push(e.payload);
     timer ??= setTimeout(flush, 50);
   });
@@ -295,10 +311,10 @@ export const useDeploy = create<DeployState>((set, get) => ({
     await get().load();
   },
 
-  start: async (deployId, command, label, params, opts) => {
+  start: (deployId, command, label, params, opts) => {
     ensureListener();
     const previous = get().runs[deployId];
-    if (previous?.status === "running") return null;
+    if (previous?.status === "running") return Promise.resolve({ kind: "refused", message: "这个部署正在执行另一条命令，等它结束（或先取消）再试" });
     const runId = crypto.randomUUID();
     const run: DeployRun = { runId, deployId, command, label, status: "running", error: null, steps: [], lines: [], dropped: 0, cancelling: false, startedAt: Date.now(), endedAt: null };
     set((s) => ({ runs: { ...s.runs, [deployId]: run } }));
@@ -318,39 +334,52 @@ export const useDeploy = create<DeployState>((set, get) => ({
       const filled = pack?.params.some((p) => p.type === "password" && p.generate && !dep?.secretKeys.includes(p.key));
       if (pack?.commands.find((c) => c.id === command)?.saves || filled) await st.load().catch(() => {});
     };
-    try {
-      await deployApi.run({ deployId, runId, command, params, force: opts.force, confirmed: opts.confirmed });
-      finish({ status: "ok" });
-      await reloadIfSaves();
-      // 做成了：这条命令后面还有一步的话留一条提醒；做的正是别人等着的那一步，提醒收掉
-      const s = get();
-      const packId = s.deployments.find((x) => x.id === deployId)?.packId;
-      const follow = s.packs.find((e) => e.id === packId)?.pack?.commands.find((c) => c.id === command)?.followUp;
-      const reminders = { ...s.reminders };
-      // 同一条命令有时要下一步、有时不要（地址没变的固定 IP 自己就确认了）：看这次的输出里有没有约定的那句话
-      const wanted = follow && (!follow.ifOutput || get().runs[deployId]?.lines.some((l) => l.text.includes(follow.ifOutput!)));
-      if (follow && wanted) reminders[deployId] = { from: command, command: follow.command ?? null, at: Date.now() };
-      else if (reminders[deployId]?.command === command) delete reminders[deployId];
-      else return null;
-      saveReminders(reminders);
-      set({ reminders });
-    } catch (e) {
-      const code = (e as AppError | null)?.code;
-      if (code === "needs_confirm") {
-        // 什么都还没做：上一次执行的记录原样留着
-        set((s) => {
-          const runs = { ...s.runs };
-          if (previous) runs[deployId] = previous;
-          else delete runs[deployId];
-          return { runs };
-        });
-        return errorMessage(e);
-      }
-      finish(code === "cancelled" ? { status: "cancelled" } : { status: "failed", error: errorMessage(e) });
-      // 改密码的命令：改成了、后面的步骤才失败的，密码也已经存了
-      await reloadIfSaves();
-    }
-    return null;
+    return new Promise<StartResult>((resolve) => {
+      const done = (async () => {
+        try {
+          await deployApi.run({ deployId, runId, command, params, force: opts.force, confirmed: opts.confirmed });
+          finish({ status: "ok" });
+          await reloadIfSaves();
+          // 做成了：这条命令后面还有一步的话留一条提醒；做的正是别人等着的那一步，提醒收掉
+          const s = get();
+          const packId = s.deployments.find((x) => x.id === deployId)?.packId;
+          const follow = s.packs.find((e) => e.id === packId)?.pack?.commands.find((c) => c.id === command)?.followUp;
+          const reminders = { ...s.reminders };
+          // 同一条命令有时要下一步、有时不要（地址没变的固定 IP 自己就确认了）：看这次的输出里有没有约定的那句话
+          const wanted = follow && (!follow.ifOutput || get().runs[deployId]?.lines.some((l) => l.text.includes(follow.ifOutput!)));
+          if (follow && wanted) reminders[deployId] = { from: command, command: follow.command ?? null, at: Date.now() };
+          else if (reminders[deployId]?.command === command) delete reminders[deployId];
+          else return;
+          saveReminders(reminders);
+          set({ reminders });
+        } catch (e) {
+          const code = (e as AppError | null)?.code;
+          if (code === "needs_confirm" || code === "not_started") {
+            // 什么都还没做：上一次执行的记录原样留着（不顶掉它的输出，也不算一次失败的执行）
+            awaitingStart.delete(runId);
+            usePrompts.getState().dropSession(`deploy-${runId}`);
+            set((s) => {
+              if (s.runs[deployId]?.runId !== runId) return s;
+              const runs = { ...s.runs };
+              if (previous) runs[deployId] = previous;
+              else delete runs[deployId];
+              return { runs };
+            });
+            resolve({ kind: code === "needs_confirm" ? "confirm" : "refused", message: errorMessage(e) });
+            return;
+          }
+          finish(code === "cancelled" ? { status: "cancelled" } : { status: "failed", error: errorMessage(e) });
+          // 改密码的命令：改成了、后面的步骤才失败的，密码也已经存了
+          await reloadIfSaves();
+        } finally {
+          awaitingStart.delete(runId);
+        }
+      })();
+      // 这次执行的第一个事件到了 = 真的开始了。事件万一比结果晚到，做完时也算开始过（上面已经定了下文的话，这一下不起作用）
+      const begun = () => resolve({ kind: "started", done });
+      awaitingStart.set(runId, begun);
+      void done.then(begun);
+    });
   },
 
   showHistory: async (deployId, runId) => {
@@ -378,13 +407,18 @@ export const useDeploy = create<DeployState>((set, get) => ({
     for (let i = 0; i < commands.length; i++) {
       const c = commands[i];
       patch(i, { state: "running" });
-      const refused = await get().start(deployId, c.id, c.label, {}, { force: false, confirmed: true });
+      const begun = await get().start(deployId, c.id, c.label, {}, { force: false, confirmed: true });
+      if (begun.kind !== "started") {
+        // 没有执行（这一条的设置没填、正在执行别的命令…）：记下原因，接着做后面的
+        patch(i, { state: "failed", error: begun.message });
+        continue;
+      }
+      await begun.done;
       const run = get().runs[deployId];
-      if (refused) patch(i, { state: "failed", error: refused });
-      else if (!run || run.command !== c.id || run.status === "running") patch(i, { state: "failed", error: "没有执行（有别的命令正在运行）" });
+      if (!run || run.command !== c.id || run.status === "running") patch(i, { state: "failed", error: "没有执行（有别的命令正在运行）" });
       else patch(i, { state: run.status === "ok" ? "ok" : run.status === "cancelled" ? "cancelled" : "failed", error: run.error, runId: run.runId });
       // 用户取消了：后面的不再做（取消的意思是「停下来」，不是「跳过这一条」）
-      if (!refused && run?.command === c.id && run.status === "cancelled") {
+      if (run?.command === c.id && run.status === "cancelled") {
         for (let k = i + 1; k < commands.length; k++) patch(k, { state: "skipped" });
         break;
       }

@@ -36,49 +36,11 @@ impl Dialect for SqliteDialect {
 
 static DIALECT: SqliteDialect = SqliteDialect;
 
-/// 按分号拆语句，但不拆引号（'…' "…" `…` […]）和注释（-- … / /* … */）里的分号。
-/// SQLite 的字符串没有反斜杠转义，引号写两遍表示引号本身——两个相邻的引号段正好等价，不用特殊处理。
-fn split_sql(sql: &str) -> Vec<&str> {
-    let b = sql.as_bytes();
-    let mut out = Vec::new();
-    let (mut start, mut i) = (0, 0);
-    while i < b.len() {
-        match b[i] {
-            q @ (b'\'' | b'"' | b'`') => {
-                i += 1;
-                while i < b.len() && b[i] != q {
-                    i += 1;
-                }
-            }
-            b'[' => {
-                while i < b.len() && b[i] != b']' {
-                    i += 1;
-                }
-            }
-            b'-' if b.get(i + 1) == Some(&b'-') => {
-                while i < b.len() && b[i] != b'\n' {
-                    i += 1;
-                }
-            }
-            b'/' if b.get(i + 1) == Some(&b'*') => {
-                i += 2;
-                while i < b.len() && !(b[i] == b'*' && b.get(i + 1) == Some(&b'/')) {
-                    i += 1;
-                }
-                i += 1;
-            }
-            b';' => {
-                out.push(&sql[start..i]);
-                start = i + 1;
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    if start < b.len() {
-        out.push(&sql[start..]);
-    }
-    out.into_iter().map(str::trim).filter(|s| !s.is_empty()).collect()
+/// 按分号拆语句，不拆引号（'…' "…" `…` […]）和注释（-- … / /* … */）里的分号，`CREATE TRIGGER … BEGIN …; END` 整个算一条。
+/// SQLite 的字符串没有反斜杠转义。和查询页、「运行 SQL 文件」用的是同一个拆分器
+/// （原来这里另有一份自己的拆法，不认触发器：正文里的分号会把它拆断）
+fn split_sql(sql: &str) -> Vec<String> {
+    super::sqlfile::split_all(sql, super::sqlfile::Rules::of(super::edit::Flavor::Sqlite))
 }
 
 fn map_err(e: rusqlite::Error) -> AppError {
@@ -390,14 +352,14 @@ impl SqliteDriver {
         }
         // 只有一条时直接执行；多条时前面的用 execute，最后一条用 prepare + query（有结果集也能接住）
         if stmts.len() == 1 {
-            return Self::exec_one(conn, stmts[0], limit, started);
+            return Self::exec_one(conn, &stmts[0], limit, started);
         }
         for s in &stmts[..stmts.len() - 1] {
             if let Err(e) = conn.execute(s, []) {
                 return Err(map_err(e));
             }
         }
-        Self::exec_one(conn, stmts[stmts.len() - 1], limit, started)
+        Self::exec_one(conn, &stmts[stmts.len() - 1], limit, started)
     }
 
     fn exec_one(conn: &Connection, sql: &str, limit: usize, started: Instant) -> AppResult<ResultSet> {
@@ -489,7 +451,8 @@ fn cell_json(v: rusqlite::types::ValueRef) -> J {
     use rusqlite::types::ValueRef;
     match v {
         ValueRef::Null => J::Null,
-        ValueRef::Integer(i) => J::from(i),
+        // 界面存不准的大整数给字符串，见 i64_json
+        ValueRef::Integer(i) => super::i64_json(i),
         ValueRef::Real(f) => serde_json::Number::from_f64(f).map_or(J::String(f.to_string()), J::Number),
         ValueRef::Text(b) => String::from_utf8_lossy(b).into_owned().into(),
         ValueRef::Blob(b) => serde_json::json!({ "$hex": hex::encode(b) }),
@@ -508,7 +471,11 @@ mod tests {
         );
         // 反斜杠不是转义：'C:\' 到第二个引号就结束了
         assert_eq!(split_sql(r"SELECT 'C:\'; SELECT 2"), [r"SELECT 'C:\'", "SELECT 2"]);
-        assert_eq!(split_sql("SELECT 1 -- a;b\n; /* c;d */ SELECT 2"), ["SELECT 1 -- a;b", "/* c;d */ SELECT 2"]);
+        // 语句里面的注释留着，语句之间的丢掉
+        assert_eq!(split_sql("SELECT 1 -- a;b\n; /* c;d */ SELECT 2"), ["SELECT 1 -- a;b", "SELECT 2"]);
+        // 触发器整个是一条（原来被正文里的分号拆断）
+        let tr = "CREATE TRIGGER tr AFTER INSERT ON t BEGIN UPDATE c SET n = n + 1; INSERT INTO log VALUES ('x;y'); END";
+        assert_eq!(split_sql(&format!("{tr}; SELECT 1;")), [tr, "SELECT 1"]);
         assert_eq!(split_sql("SELECT '没闭合; 的引号"), ["SELECT '没闭合; 的引号"]);
         assert!(split_sql(" ;; \n").is_empty());
         assert_eq!(split_sql("UPDATE t SET a = '中文；;' WHERE id = 1"), ["UPDATE t SET a = '中文；;' WHERE id = 1"]);

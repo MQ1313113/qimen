@@ -1,11 +1,11 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
-import { Button, Checkbox, Field, Modal, Select, TextInput } from "../../components/ui";
+import { Button, Checkbox, ConfirmDialog, Field, Modal, Select, TextInput } from "../../components/ui";
 import { api } from "../../lib/ipc";
 import { isMac } from "../../lib/shortcuts";
 import { useSettings } from "../../stores/settings";
 import { BackupSection } from "./BackupSection";
-import { DEFAULT_SETTINGS, FONT_PRESETS, PALETTES, resolveTheme, type PaletteId, type ThemeMode } from "../ssh/terminalSettings";
+import { DEFAULT_SETTINGS, FONT_PRESETS, FONT_SIZE_MAX, FONT_SIZE_MIN, PALETTES, resolveTheme, type PaletteId, type ThemeMode } from "../ssh/terminalSettings";
 
 const PREVIEW_LINES = [
   "$ ls -la /var/log",
@@ -13,8 +13,18 @@ const PREVIEW_LINES = [
   "中文显示测试 · 字体对齐 ⌘ ⚡",
 ];
 
-export function SettingsDialog({ open, onClose }: { open: boolean; onClose: () => void }) {
+export function SettingsDialog({ open, section, onClose }: { open: boolean; /** 打开时直接滚到这一节 */ section?: "backup"; onClose: () => void }) {
   const { terminal: s, update, reset } = useSettings();
+  /** 正在问「恢复默认？」 */
+  const [asking, setAsking] = useState(false);
+  const changed = JSON.stringify(s) !== JSON.stringify(DEFAULT_SETTINGS);
+  const backupRef = useRef<HTMLHeadingElement>(null);
+  useEffect(() => {
+    if (!open || section !== "backup") return;
+    // 对话框的内容要晚一拍才挂上去（Radix 的 Portal 先空渲染一遍），所以等下一帧再滚
+    const t = requestAnimationFrame(() => backupRef.current?.scrollIntoView({ block: "start" }));
+    return () => cancelAnimationFrame(t);
+  }, [open, section]);
   const [fontText, setFontText] = useState(s.fontFamily);
   const [prevFont, setPrevFont] = useState(s.fontFamily);
   // 设置被外部改动（如恢复默认）时同步输入框
@@ -43,7 +53,10 @@ export function SettingsDialog({ open, onClose }: { open: boolean; onClose: () =
       width={560}
       footer={
         <>
-          <Button onClick={reset}>恢复默认</Button>
+          {/* 一点就全改回去、不能撤销：先问一句。本来就是默认值的时候不用点 */}
+          <Button onClick={() => setAsking(true)} disabled={!changed} title={changed ? "把这一页上的设置都改回默认值" : "现在就是默认设置"}>
+            恢复默认
+          </Button>
           <span className="flex-1" />
           <Button variant="primary" onClick={onClose}>
             完成
@@ -79,8 +92,8 @@ export function SettingsDialog({ open, onClose }: { open: boolean; onClose: () =
         <span className="flex items-center gap-2">
           <input
             type="range"
-            min={9}
-            max={24}
+            min={FONT_SIZE_MIN}
+            max={FONT_SIZE_MAX}
             value={s.fontSize}
             onChange={(e) => update({ fontSize: Number(e.target.value) })}
             className="flex-1"
@@ -142,7 +155,7 @@ export function SettingsDialog({ open, onClose }: { open: boolean; onClose: () =
           <Checkbox label="闪烁" checked={s.cursorBlink} onChange={(v) => update({ cursorBlink: v })} />
         </span>
       </Field>
-      <Field label="回滚行数" hint="每个终端保留的历史输出行数；越大越占内存">
+      <Field label="历史行数" hint="每个终端保留多少行历史输出（往上翻能看到的）；越大越占内存">
         <Select
           value={String(s.scrollback)}
           onChange={(v) => update({ scrollback: Number(v) })}
@@ -157,17 +170,26 @@ export function SettingsDialog({ open, onClose }: { open: boolean; onClose: () =
 
       <h3 className="mt-4 mb-2 text-[12px] font-semibold text-muted">终端行为</h3>
       <div className="ml-[104px] flex flex-col gap-1">
-        <Checkbox label="选中文字后自动复制到剪贴板（Xshell / MobaXterm 习惯）" checked={s.copyOnSelect} onChange={(v) => update({ copyOnSelect: v })} />
-        <Checkbox label="右键直接粘贴（关闭时右键为选词）" checked={s.rightClickPaste} onChange={(v) => update({ rightClickPaste: v })} />
-        <Checkbox label="关闭已连接的标签前先确认" checked={s.confirmClose} onChange={(v) => update({ confirmClose: v })} />
-        <Checkbox label="重启后恢复上次打开的标签（只恢复标签和连接，不恢复终端里的历史输出）" checked={s.restoreSessions} onChange={(v) => update({ restoreSessions: v })} />
-        <Checkbox label="终端底部显示服务器状态（系统、CPU、内存、硬盘、网络；另开通道读取，不往终端里输入任何东西）" checked={s.monitorBar} onChange={(v) => update({ monitorBar: v })} />
+        {/* 标题一行、说明另起一行（原来说明都在括号里，一项折成两行，几项上下贴在一起） */}
+        <Checkbox label="选中文字后自动复制到剪贴板" hint="Xshell / MobaXterm 的习惯" checked={s.copyOnSelect} onChange={(v) => update({ copyOnSelect: v })} />
+        <Checkbox label="右键直接粘贴" hint="不勾的话，右键是选中光标下的那个词" checked={s.rightClickPaste} onChange={(v) => update({ rightClickPaste: v })} />
+        <Checkbox
+          label="粘贴带换行的文字前先确认"
+          hint="只在终端里的程序会把每一行当成命令立刻执行时才问"
+          checked={s.confirmMultilinePaste}
+          onChange={(v) => update({ confirmMultilinePaste: v })}
+        />
+        <Checkbox label="关闭已连接的标签 / 分屏窗格前先确认" checked={s.confirmClose} onChange={(v) => update({ confirmClose: v })} />
+        <Checkbox label="重启后恢复上次打开的标签" hint="只恢复标签和连接，不恢复终端里的历史输出" checked={s.restoreSessions} onChange={(v) => update({ restoreSessions: v })} />
+        <Checkbox label="终端底部显示服务器状态" hint="系统、CPU、内存、硬盘、网络。另开一个通道读取，不往终端里输入任何东西" checked={s.monitorBar} onChange={(v) => update({ monitorBar: v })} />
         <div className="mt-1 text-[11px] text-muted">
           复制 / 粘贴：{isMac ? "⌘C / ⌘V" : "Ctrl+Shift+C / Ctrl+Shift+V，或 Ctrl+Insert / Shift+Insert"}；{isMac ? "⌃C" : "Ctrl+C"} 始终发送给服务器用于中断程序。
         </div>
       </div>
 
-      <h3 className="mt-4 mb-2 text-[12px] font-semibold text-muted">备份与恢复</h3>
+      <h3 ref={backupRef} className="mt-4 mb-2 text-[12px] font-semibold text-muted">
+        备份与恢复
+      </h3>
       <BackupSection />
 
       <h3 className="mt-4 mb-2 text-[12px] font-semibold text-muted">诊断</h3>
@@ -187,7 +209,17 @@ export function SettingsDialog({ open, onClose }: { open: boolean; onClose: () =
           </div>
         )}
       </div>
-      {JSON.stringify(s) !== JSON.stringify(DEFAULT_SETTINGS) && <div className="mt-3 text-[11px] text-muted">设置已自动保存。</div>}
+      {changed && <div className="mt-3 text-[11px] text-muted">设置已自动保存。</div>}
+      {asking && (
+        <ConfirmDialog
+          open
+          title="恢复默认设置"
+          message="把这一页上的终端外观和行为设置都改回默认值？改回去之后不能撤销。连接、密码、备份都不受影响。"
+          confirmText="恢复默认"
+          onClose={() => setAsking(false)}
+          onConfirm={async () => reset()}
+        />
+      )}
     </Modal>
   );
 }

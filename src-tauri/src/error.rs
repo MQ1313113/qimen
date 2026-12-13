@@ -51,6 +51,11 @@ pub enum AppError {
     /// 危险操作需要用户二次确认（前端据 code 弹确认框，确认后带 confirmed=true 重发）
     #[error("{0}")]
     NeedsConfirm(String),
+
+    /// 一件要做一阵子的事（执行部署命令）在真正动手之前就被拒绝了：参数不对、正在做别的……
+    /// 什么都还没做。前端据 code 把原因显示在原来的对话框里（填的东西留着），不记成一次失败的执行
+    #[error("{0}")]
+    NotStarted(String),
 }
 
 impl AppError {
@@ -71,6 +76,7 @@ impl AppError {
             AppError::Timeout(_) => "timeout",
             AppError::Cancelled => "cancelled",
             AppError::NeedsConfirm(_) => "needs_confirm",
+            AppError::NotStarted(_) => "not_started",
         }
     }
 }

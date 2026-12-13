@@ -224,7 +224,8 @@ export function TableDesigner({
     return (
       <Modal
         open
-        onOpenChange={(o) => !o && !review.busy && onClose()}
+        // 预览页上按 Esc / 点叉 = 回到上一步（原来是把整个设计器关掉，填的列全没了）
+        onOpenChange={(o) => !o && !review.busy && setReview(null)}
         title={title}
         width={760}
         footer={
@@ -235,7 +236,8 @@ export function TableDesigner({
             <Button onClick={() => copyText(review.statements.join(";\n") + ";")}>
               <Copy size={13} /> 复制 SQL
             </Button>
-            <Button variant={protectedConn ? "danger" : "primary"} disabled={review.busy} onClick={() => void apply()}>
+            {/* 带 key：和上一步的「预览 SQL…」不是同一个按钮。不带的话 React 原地复用，键盘焦点留在上面，多按一下回车就执行了 */}
+            <Button key="apply" variant={protectedConn ? "danger" : "primary"} disabled={review.busy} onClick={() => void apply()}>
               {review.busy ? "执行中…" : `执行 ${review.statements.length} 条语句`}
             </Button>
           </>
@@ -268,11 +270,13 @@ export function TableDesigner({
       onOpenChange={(o) => !o && onClose()}
       title={title}
       width={920}
+      // 填过东西之后第一次 Esc 只提醒（原来按一下整个关掉，十几列白填）
+      confirmDiscard
       footer={
         <>
           {error && <span className="mr-auto self-center text-[12px] text-danger">{error}</span>}
           <Button onClick={onClose}>取消</Button>
-          <Button variant="primary" disabled={!cols || previewing} onClick={() => void preview()}>
+          <Button key="preview" variant="primary" disabled={!cols || previewing} onClick={() => void preview()}>
             预览 SQL…
           </Button>
         </>

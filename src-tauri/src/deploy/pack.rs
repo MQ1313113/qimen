@@ -192,6 +192,16 @@ pub struct Meta {
     pub verified: Vec<String>,
 }
 
+/// 挂在另一条命令后面（`after`）的命令和那条是什么关系
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Pair {
+    /// 反过来做：挂载 ⇄ 卸载、放行端口 ⇄ 关闭端口
+    Reverse,
+    /// 同一件事的另一种做法（不分先后）
+    Also,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ParamKind {
@@ -200,6 +210,9 @@ pub enum ParamKind {
     Bool,
     Password,
     Enum,
+    /// 多选：从 `options` 里勾几个（可以一个都不勾）。存的、交给节点脚本的是勾中的那几个值，用空格隔开
+    /// （界面上是一组勾选框——原来这种参数是 string，要人照着说明手打英文词）
+    Multi,
     Text,
     /// 运行 Qimen 的这台电脑上的一个文件（离线镜像包、安装包、证书）。保存的是本机路径；
     /// 由 `action = "upload"` 的步骤传到节点上，节点脚本拿到的环境变量是**文件名**（不带本机目录）
@@ -434,6 +447,10 @@ pub struct Command {
     /// 这条命令是另一条命令的「下一步 / 反过来做」（确认新地址、关旧端口、卸载…）：界面上紧挨着那条命令、框在一起显示
     #[serde(default)]
     pub after: Option<String>,
+    /// 写了 `after` 时，和那条命令是什么关系（界面上两个按钮之间画什么）：
+    /// 不写 = 下一步（先做那条、再做这条，画箭头）；`reverse` = 反过来做（挂载 ⇄ 卸载）；`also` = 同一件事的另一种做法
+    #[serde(default)]
+    pub pair: Option<Pair>,
     /// 这条命令用到的全局参数：点命令时界面把它们摆出来（带着部署里保存的值），执行时存回部署。
     /// 给「每条命令是一件独立的事」的包用——设置不用藏在「编辑部署」里
     #[serde(default)]
@@ -496,6 +513,10 @@ pub struct FollowUp {
     /// 只有这次执行的输出里出现了这段文字才提醒（同一条命令有时要下一步、有时不要：地址没变的固定 IP 自己就确认了）
     #[serde(default)]
     pub if_output: Option<String>,
+    /// 这一步要用户去改这台服务器的连接设置（地址、端口、登录方式、用户名、密码变了）：
+    /// 提醒里放一个直接打开连接设置的按钮，不用自己切到「连接」那边去找
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub connection: bool,
 }
 
 fn d3() -> u64 {
@@ -595,8 +616,20 @@ fn check_params(params: &[Param], seen: &mut HashSet<String>, scope: &str, errs:
         if p.kind == ParamKind::Enum && p.options.is_empty() {
             errs.push(format!("{at}：enum 类型必须给出 options"));
         }
-        if p.kind != ParamKind::Enum && !p.options.is_empty() {
-            errs.push(format!("{at}：只有 enum 类型才能写 options"));
+        if p.kind == ParamKind::Multi && p.options.is_empty() {
+            errs.push(format!("{at}：multi 类型必须给出 options"));
+        }
+        if !matches!(p.kind, ParamKind::Enum | ParamKind::Multi) && !p.options.is_empty() {
+            errs.push(format!("{at}：只有 enum / multi 类型才能写 options"));
+        }
+        // 多选的值是「勾中的几个用空格隔开」：选项本身不能是空的、不能带空白，也不能重复
+        if p.kind == ParamKind::Multi {
+            if p.options.iter().any(|o| o.is_empty() || o.contains(char::is_whitespace)) {
+                errs.push(format!("{at}：multi 类型的选项不能是空的、不能带空白"));
+            }
+            if p.options.iter().collect::<HashSet<_>>().len() != p.options.len() {
+                errs.push(format!("{at}：multi 类型的选项有重复的"));
+            }
         }
         if !p.option_labels.is_empty() && p.option_labels.len() != p.options.len() {
             errs.push(format!("{at}：optionLabels 要和 options 一样多（一一对应）"));
@@ -670,6 +703,11 @@ pub fn check_value(p: &Param, v: &str) -> Result<(), String> {
                 return Err(format!("只能是：{}", p.options.join(" / ")));
             }
         }
+        ParamKind::Multi => {
+            if let Some(bad) = v.split_whitespace().find(|t| !p.options.iter().any(|o| o == t)) {
+                return Err(format!("里面有不认识的选项「{bad}」（可以选的：{}）", p.options.join(" / ")));
+            }
+        }
         ParamKind::File => {
             if !Path::new(v).is_absolute() || v.ends_with('/') || v.ends_with('\\') {
                 return Err("要填文件的完整路径".into());
@@ -684,9 +722,129 @@ pub fn check_value(p: &Param, v: &str) -> Result<(), String> {
         && let Ok(re) = Regex::new(&format!("^(?:{pat})$"))
         && !re.is_match(v)
     {
-        return Err(p.hint.clone().unwrap_or_else(|| format!("格式不对（要求：{pat}）")));
+        // 先说「格式不对」，再说要什么样的（原来直接把这一项的说明原文当报错，看不出是格式的问题）：
+        // 能把格式要求翻成大白话的用大白话，翻不了的给这一项的说明，都没有才给正则
+        return Err(match (describe_pattern(pat), &p.hint) {
+            (Some(plain), _) => format!("格式不对：{plain}"),
+            (None, Some(hint)) => format!("格式不对。{hint}"),
+            (None, None) => format!("格式不对（要符合：{pat}）"),
+        });
     }
     Ok(())
+}
+
+/// 把简单的格式要求翻成大白话。只认「`[字符集]` 后面跟 `+` `*` `?` `{m,n}`」这种写法、最多两段；
+/// 分组、「或」、转义这些认不出来的返回 None（宁可不说，也不说错）
+fn describe_pattern(pat: &str) -> Option<String> {
+    struct Part {
+        letters: Option<&'static str>,
+        digits: bool,
+        symbols: Vec<char>,
+        min: usize,
+        max: Option<usize>,
+    }
+    fn class(body: &str) -> Option<(Option<&'static str>, bool, Vec<char>)> {
+        if body.is_empty() || body.starts_with('^') || body.contains('\\') || body.contains('[') {
+            return None;
+        }
+        let cs: Vec<char> = body.chars().collect();
+        let (mut upper, mut lower, mut digits, mut symbols) = (false, false, false, Vec::new());
+        let mut i = 0;
+        while i < cs.len() {
+            if i + 2 < cs.len() && cs[i + 1] == '-' {
+                match (cs[i], cs[i + 2]) {
+                    ('A', 'Z') => upper = true,
+                    ('a', 'z') => lower = true,
+                    ('0', '9') => digits = true,
+                    _ => return None,
+                }
+                i += 3;
+            } else {
+                if cs[i].is_alphanumeric() || cs[i].is_whitespace() {
+                    return None;
+                }
+                symbols.push(cs[i]);
+                i += 1;
+            }
+        }
+        let letters = match (upper, lower) {
+            (true, true) => Some("字母"),
+            (false, true) => Some("小写字母"),
+            (true, false) => Some("大写字母"),
+            (false, false) => None,
+        };
+        Some((letters, digits, symbols))
+    }
+    let mut parts: Vec<Part> = Vec::new();
+    let mut rest = pat;
+    while !rest.is_empty() {
+        let inner = rest.strip_prefix('[')?;
+        let end = inner.find(']')?;
+        let (letters, digits, symbols) = class(&inner[..end])?;
+        rest = &inner[end + 1..];
+        let (min, max) = if let Some(r) = rest.strip_prefix('+') {
+            rest = r;
+            (1, None)
+        } else if let Some(r) = rest.strip_prefix('*') {
+            rest = r;
+            (0, None)
+        } else if let Some(r) = rest.strip_prefix('?') {
+            rest = r;
+            (0, Some(1))
+        } else if let Some(r) = rest.strip_prefix('{') {
+            let close = r.find('}')?;
+            let q = &r[..close];
+            rest = &r[close + 1..];
+            match q.split_once(',') {
+                None => {
+                    let n: usize = q.parse().ok()?;
+                    (n, Some(n))
+                }
+                Some((a, "")) => (a.parse().ok()?, None),
+                Some((a, b)) => (a.parse().ok()?, Some(b.parse().ok()?)),
+            }
+        } else {
+            (1, Some(1))
+        };
+        parts.push(Part { letters, digits, symbols, min, max });
+    }
+    // 「字母、数字和 . _ -」；开头那一个字符用「或」连
+    let say = |p: &Part, or: bool| {
+        let mut kinds: Vec<String> = Vec::new();
+        if let Some(l) = p.letters {
+            kinds.push(l.to_string());
+        }
+        if p.digits {
+            kinds.push("数字".into());
+        }
+        let symbols = p.symbols.iter().map(char::to_string).collect::<Vec<_>>().join(" ");
+        match (kinds.is_empty(), symbols.is_empty()) {
+            (false, true) => kinds.join(if or { "或" } else { "、" }),
+            (true, false) => symbols,
+            (false, false) => format!("{}{}{symbols}", kinds.join("、"), if or { "或 " } else { "和 " }),
+            (true, true) => String::new(),
+        }
+    };
+    match parts.as_slice() {
+        [one] => {
+            let mut out = format!("只能有{}", say(one, false));
+            if one.min > 1 {
+                out.push_str(&format!("，至少 {} 个字符", one.min));
+            }
+            if let Some(max) = one.max.filter(|m| *m > 1) {
+                out.push_str(&format!("，最多 {max} 个字符"));
+            }
+            Some(out)
+        }
+        [first, more] if first.min == 1 && first.max == Some(1) => {
+            let mut out = format!("要以{}{}开头，后面只能有{}", say(first, true), if first.symbols.is_empty() { "" } else { " " }, say(more, false));
+            if let Some(max) = more.max {
+                out.push_str(&format!("，一共最多 {} 个字符", max + 1));
+            }
+            Some(out)
+        }
+        _ => None,
+    }
 }
 
 /// 「文件」类型参数的值（本机路径）对应的文件名。只接受字母、数字、中日韩文字和 `. _ - + @`：
@@ -1181,6 +1339,9 @@ impl Pack {
                     errs.push(format!("{at}：followUp 写了 expired 就要写 within（多少秒算过期）"));
                 }
             }
+            if c.pair.is_some() && c.after.is_none() {
+                errs.push(format!("{at}：pair 说的是和 after 那条命令的关系，要和 after 一起写"));
+            }
             // 紧挨着哪条命令显示：那条要存在、在同一组里、自己不能再挂在别人后面（只有一层）
             if let Some(a) = &c.after {
                 match self.command(a) {
@@ -1403,6 +1564,46 @@ pub struct NodeSpec {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_format_check_is_explained_in_plain_words() {
+        // 认得出的写法：翻成大白话
+        assert_eq!(describe_pattern("[A-Za-z0-9._/:@-]+").as_deref(), Some("只能有字母、数字和 . _ / : @ -"));
+        assert_eq!(describe_pattern("[0-9]*").as_deref(), Some("只能有数字"));
+        assert_eq!(describe_pattern("[a-z_][a-z0-9_-]{0,31}").as_deref(), Some("要以小写字母或 _ 开头，后面只能有小写字母、数字和 _ -，一共最多 32 个字符"));
+        assert_eq!(describe_pattern("[A-Za-z][A-Za-z0-9_]{0,63}").as_deref(), Some("要以字母开头，后面只能有字母、数字和 _，一共最多 64 个字符"));
+        assert_eq!(describe_pattern("[A-Za-z0-9_]{1,32}").as_deref(), Some("只能有字母、数字和 _，最多 32 个字符"));
+        assert_eq!(describe_pattern("[A-Za-z0-9_.~-]{8,}").as_deref(), Some("只能有字母、数字和 _ . ~ -，至少 8 个字符"));
+        // 认不出的（分组、或、转义、别的范围、三段以上、不是字符集）：不说，免得说错
+        for pat in ["[0-9]+(KB|MB)", "([0-9]{1,5})?", "/[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*", "[^a]+", "[a-f0-9]+", "[\\w]+", "[a-z][0-9][a-z]", "abc", ".+"] {
+            assert_eq!(describe_pattern(pat), None, "{pat}");
+        }
+        // 内置包里每一条格式要求：要么翻得出来，要么老实不翻（不能崩）；翻出来的不能是空话
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("packs");
+        let mut plain_count = 0;
+        for entry in std::fs::read_dir(&root).unwrap().flatten().filter(|e| e.path().is_dir()) {
+            let pack = Pack::load(&entry.path()).unwrap();
+            for p in pack.params.iter().chain(pack.commands.iter().flat_map(|c| &c.params)) {
+                if let Some(plain) = p.pattern.as_deref().and_then(describe_pattern) {
+                    assert!(plain.chars().count() > 4 && !plain.ends_with("只能有") && !plain.contains("只能有，"), "{} {}：{plain}", pack.meta.id, p.key);
+                    plain_count += 1;
+                }
+            }
+        }
+        assert!(plain_count > 20, "内置包里应该有不少翻得出来的：{plain_count}");
+
+        // 报错的写法：先说「格式不对」，再说要什么样的
+        let with = |pattern: &str, hint: Option<&str>| -> Param {
+            let mut p: Param = toml::from_str("key = \"X\"\nlabel = \"X\"\ntype = \"string\"").unwrap();
+            p.pattern = Some(pattern.into());
+            p.hint = hint.map(Into::into);
+            p
+        };
+        assert_eq!(check_value(&with("[0-9]+", Some("端口")), "8o").unwrap_err(), "格式不对：只能有数字");
+        assert_eq!(check_value(&with("[0-9]+(KB|MB)", Some("如 1MB、512KB")), "1G").unwrap_err(), "格式不对。如 1MB、512KB");
+        assert_eq!(check_value(&with("[0-9]+(KB|MB)", None), "1G").unwrap_err(), "格式不对（要符合：[0-9]+(KB|MB)）");
+        assert!(check_value(&with("[0-9]+(KB|MB)", None), "16MB").is_ok());
+    }
 
     pub(crate) const DEMO: &str = r#"
 [pack]
@@ -1627,7 +1828,7 @@ required = true
         assert_eq!(ok, [("BASE_DIR", "/opt/demo"), ("ADMIN_PASSWORD", "s3cret-pass"), ("HTTP_PORT", "8123"), ("TIER", "small")].map(|(k, v)| (k.to_string(), v.to_string())));
 
         let errs = pack.resolve_params(Some("upgrade"), &input(&[("BASE_DIR", "relative"), ("HTTP_PORT", "0"), ("TIER", "x"), ("NOPE", "1")])).unwrap_err();
-        for want in ["「部署目录」必须是绝对路径", "「管理员密码」不能为空", "「端口」必须在 1～65535 之间", "「规格」只能是", "「新镜像」不能为空"] {
+        for want in ["「部署目录」格式不对。必须是绝对路径", "「管理员密码」不能为空", "「端口」必须在 1～65535 之间", "「规格」只能是", "「新镜像」不能为空"] {
             assert!(errs.iter().any(|e| e.contains(want)), "{errs:?} 应包含 {want}");
         }
         // 保存时去掉包不认识的参数（包改过之后老部署里留下的），命令自己的参数留着
@@ -1866,6 +2067,21 @@ default = ["plain"]
         let input: BTreeMap<String, String> = [("H".to_string(), String::new())].into();
         assert_eq!(plain.resolve_params(None, &input).unwrap().into_iter().find(|(k, _)| k == "H").unwrap().1, "dflt");
 
+        // 挂在另一条后面的命令：和那条是什么关系（不写 = 下一步）
+        let paired = load(&base.replace("steps = [\"do\"]", "steps = [\"do\"]\ngroup = \"第一组\"\nafter = \"plain\"\npair = \"reverse\"")).unwrap();
+        assert_eq!(paired.command("pick").unwrap().pair, Some(Pair::Reverse));
+        assert_eq!(serde_json::to_value(&paired).unwrap()["commands"][1]["pair"], "reverse");
+        assert!(json["commands"][1]["pair"].is_null());
+        // 多选：存的是勾中的几个值、用空格隔开；可以一个都不勾；有不认识的就说出是哪个
+        let multi = load(&base.replace("label = \"全局\"\ntype = \"string\"", "label = \"全局\"\ntype = \"multi\"\noptions = [\"a\", \"b\", \"c\"]\noptionLabels = [\"甲\", \"乙\", \"丙\"]\ndefault = \"a c\"")).unwrap();
+        let p = &multi.params[0];
+        assert_eq!((p.kind, serde_json::to_value(p).unwrap()["type"].clone()), (ParamKind::Multi, serde_json::json!("multi")));
+        for ok in ["", "a", "c a", "a  b   c"] {
+            assert_eq!(check_value(p, ok), Ok(()), "{ok}");
+        }
+        assert_eq!(check_value(p, "a d").unwrap_err(), "里面有不认识的选项「d」（可以选的：a / b / c）");
+        assert_eq!(check_value(p, "a,b").unwrap_err(), "里面有不认识的选项「a,b」（可以选的：a / b / c）");
+
         for (from, to, want) in [
             ("optionsFrom = \"list\"", "optionsFrom = \"nope\"", "optionsFrom 指的步骤 nope 没有定义"),
             // 列选项的那一步是在填参数之前执行的：不能用到命令自己的参数
@@ -1885,6 +2101,14 @@ default = ["plain"]
             ("steps = [\"do\"]", "steps = [\"do\"]\nafter = \"ghost\"", "after 指的命令 ghost 没有定义"),
             ("steps = [\"do\"]", "steps = [\"do\"]\nafter = \"pick\"", "after 不能指向自己"),
             ("steps = [\"do\"]", "steps = [\"do\"]\nafter = \"plain\"", "要和 after 指的命令 plain 在同一个 group 里"),
+            ("steps = [\"do\"]", "steps = [\"do\"]\npair = \"reverse\"", "pair 说的是和 after 那条命令的关系"),
+            ("steps = [\"do\"]", "steps = [\"do\"]\ngroup = \"第一组\"\nafter = \"plain\"\npair = \"sideways\"", "sideways"),
+            // 多选
+            ("label = \"全局\"\ntype = \"string\"", "label = \"全局\"\ntype = \"multi\"", "multi 类型必须给出 options"),
+            ("label = \"全局\"\ntype = \"string\"", "label = \"全局\"\ntype = \"multi\"\noptions = [\"a\", \"b c\"]", "multi 类型的选项不能是空的、不能带空白"),
+            ("label = \"全局\"\ntype = \"string\"", "label = \"全局\"\ntype = \"multi\"\noptions = [\"a\", \"a\"]", "multi 类型的选项有重复的"),
+            ("label = \"全局\"\ntype = \"string\"", "label = \"全局\"\ntype = \"multi\"\noptions = [\"a\", \"b\"]\ndefault = \"a c\"", "默认值不合规——里面有不认识的选项「c」"),
+            ("label = \"全局\"\ntype = \"string\"", "label = \"全局\"\ntype = \"string\"\noptions = [\"a\"]", "只有 enum / multi 类型才能写 options"),
             ("uses = [\"G\"]", "uses = [\"GHOST\"]", "uses 里的 GHOST 不是全局参数"),
             ("uses = [\"G\"]", "uses = []", "needs 里的 G 要先写进 uses"),
             ("within = 300\n", "", "写了 expired 就要写 within"),

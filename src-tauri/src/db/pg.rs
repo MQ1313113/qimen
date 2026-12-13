@@ -161,6 +161,74 @@ pub struct PgDriver {
     version: String,
     /// 本连接上一次设置的 search_path 首位 schema；只有变化时才发 SET，避免每条语句前多一次往返
     current_schema: std::sync::Mutex<Option<String>>,
+    /// 这条连接是不是在事务块里（BEGIN 了，还没 COMMIT / ROLLBACK）。照经过 [`Self::execute`] 的语句记的
+    /// （协议里本来有这个状态，驱动库没有给出来）；拿不准的时候记成「在」——见 [`tx_after`]
+    in_tx: std::sync::atomic::AtomicBool,
+}
+
+/// 和事务块有关的语句
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TxWord {
+    /// BEGIN / START TRANSACTION：进事务块
+    Begin,
+    /// COMMIT / END / ROLLBACK / ABORT / PREPARE TRANSACTION：出事务块
+    End,
+    Other,
+}
+
+/// 这条语句会不会让连接进 / 出事务块
+fn tx_word(sql: &str) -> TxWord {
+    let words = super::leading_words(sql, 5);
+    let w: Vec<&str> = words.iter().map(String::as_str).collect();
+    match w.as_slice() {
+        ["BEGIN", ..] | ["START", "TRANSACTION", ..] => TxWord::Begin,
+        ["PREPARE", "TRANSACTION", ..] => TxWord::End,
+        // 处理的是别的（两阶段提交留下的）事务，不是这条连接上的事务块
+        ["COMMIT" | "ROLLBACK", "PREPARED", ..] => TxWord::Other,
+        // ROLLBACK TO [SAVEPOINT] x 只是退回保存点，事务块还在
+        ["ROLLBACK" | "ABORT", "TO", ..] | ["ROLLBACK" | "ABORT", "WORK" | "TRANSACTION", "TO", ..] => TxWord::Other,
+        [first, rest @ ..] if matches!(*first, "COMMIT" | "END" | "ROLLBACK" | "ABORT") => {
+            // … AND CHAIN：这个结束了马上又开一个，等于还在事务块里（AND NO CHAIN 不是）
+            if rest.windows(2).any(|p| p == ["AND", "CHAIN"]) { TxWord::Other } else { TxWord::End }
+        }
+        _ => TxWord::Other,
+    }
+}
+
+/// 一段 SQL 里的每条语句各是哪一种（平常一次只来一条）
+fn tx_words(sql: &str) -> Vec<TxWord> {
+    // 很长的语句（成批的 INSERT）只看开头：和事务有关的语句都很短，不值得为它把几 MB 的语句再拆一遍
+    if sql.len() > 16 * 1024 {
+        return vec![tx_word(sql)];
+    }
+    match super::guard::parse(sql, super::edit::Flavor::Pg) {
+        Ok(v) => v.iter().map(|s| tx_word(&s.text)).collect(),
+        // 拆不出来的：往「在事务块里」那边算
+        Err(_) => vec![TxWord::Begin],
+    }
+}
+
+/// 执行完之后，连接还在不在事务块里。`failed` = 出错时服务器给的错误码（没有错误码的给空串）。
+///
+/// 拿不准的时候说「在」：说错成「在」，只是结果被截断时多读一会儿、几个功能让用户先提交；
+/// 说错成「不在」，就会回到原来的毛病——在用户的事务里取消语句、替用户提交
+fn tx_after(before: bool, words: &[TxWord], failed: Option<&str>) -> bool {
+    match failed {
+        None => words.iter().fold(before, |tx, w| match w {
+            TxWord::Begin => true,
+            TxWord::End => false,
+            TxWord::Other => tx,
+        }),
+        // COMMIT / ROLLBACK 自己出了错（提交时才发现的约束冲突、串行化失败…）：事务块到此也结束了。
+        // 语法写错的（42 开头）不算——那一句根本没被当成 COMMIT
+        Some(state) if words == [TxWord::End] && !state.starts_with("42") => false,
+        Some(_) => before || words.contains(&TxWord::Begin),
+    }
+}
+
+/// 是不是纯查询（只读的语句）
+fn pure_read(sql: &str) -> bool {
+    super::guard::parse(sql, super::edit::Flavor::Pg).is_ok_and(|v| !v.is_empty() && v.iter().all(|s| s.class == super::guard::Class::ReadOnly))
 }
 
 impl PgDriver {
@@ -195,6 +263,11 @@ impl PgDriver {
             }
         };
         let cancel = client.cancel_token();
+        // 把「字符串里的反斜杠不是转义」固定下来。默认本来就是这样，但个别老系统在库 / 角色上把它关了——
+        // 我们生成的 SQL（行内编辑、导入、筛选）和查询页的把关都是按这个规矩来的：服务器按另一套读的话，
+        // 带反斜杠的值会被写坏，`SELECT 'a\' ' ; DROP … ; SELECT ''` 这种写法还能让一条危险的语句躲在我们以为的「字符串」里。
+        // pg_dump 导出的文件开头也是这一句。不认这个参数的兼容库设不上也不影响连接
+        let _ = client.batch_execute("SET standard_conforming_strings = on").await;
         // 产品与版本：Kingbase 的 version() 含 "KingbaseES"
         let ver_full = scalar_text(&client, "SELECT version()").await.unwrap_or_default();
         let server_version = scalar_text(&client, "SHOW server_version").await.unwrap_or_default();
@@ -204,7 +277,7 @@ impl PgDriver {
         } else {
             ("PostgreSQL".to_string(), server_version.split_whitespace().next().unwrap_or("").to_string())
         };
-        Ok(Self { client, cancel, tls, closed, product, version, current_schema: std::sync::Mutex::new(None) })
+        Ok(Self { client, cancel, tls, closed, product, version, current_schema: std::sync::Mutex::new(None), in_tx: std::sync::atomic::AtomicBool::new(false) })
     }
 
     pub fn dialect(&self) -> &dyn Dialect {
@@ -328,11 +401,17 @@ impl PgDriver {
 
     pub async fn indexes(&self, schema: &str, table: &str) -> AppResult<Vec<IndexInfo>> {
         self.ensure_open()?;
+        // 列名直接取列自己的名字。原来一律用 pg_get_indexdef：它给的是「写进 SQL 里的写法」，
+        // 名字里有大写字母、是保留字、是中文的会带上双引号（"Id"）——和列清单里的名字对不上，
+        // 这种表（EF Core、TypeORM 建的就是）被当成「没有主键」，表格里不能改也不能删。表达式索引的那一项仍然用它
         let rows = self
             .client
             .query(
                 "SELECT i.relname, ix.indisunique, ix.indisprimary, am.amname, \
-                        ARRAY(SELECT pg_get_indexdef(ix.indexrelid, k + 1, true) FROM generate_subscripts(ix.indkey, 1) AS k ORDER BY k) \
+                        ARRAY(SELECT COALESCE(a.attname::text, pg_get_indexdef(ix.indexrelid, k + 1, true)) \
+                              FROM generate_subscripts(ix.indkey, 1) AS k \
+                              LEFT JOIN pg_attribute a ON a.attrelid = ix.indrelid AND a.attnum = ix.indkey[k] AND ix.indkey[k] <> 0 \
+                              ORDER BY k) \
                  FROM pg_index ix \
                  JOIN pg_class t ON t.oid = ix.indrelid JOIN pg_namespace n ON n.oid = t.relnamespace \
                  JOIN pg_class i ON i.oid = ix.indexrelid LEFT JOIN pg_am am ON am.oid = i.relam \
@@ -468,6 +547,11 @@ impl PgDriver {
         Ok(())
     }
 
+    /// 这条连接是不是在事务块里（用户在查询页里 BEGIN 了还没提交 / 回滚）。照执行过的语句记的，拿不准时说「在」
+    pub fn in_tx(&self) -> bool {
+        self.in_tx.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// 忘掉「上一次设的 search_path」：会话里的 search_path 被别处改过之后调（运行 SQL 文件、转储），下次执行会重新设
     pub fn forget_schema(&self) {
         if let Ok(mut c) = self.current_schema.lock() {
@@ -569,7 +653,17 @@ impl PgDriver {
         }
         mark!("start");
         self.ensure_open()?;
-        self.apply_schema(schema).await?;
+        use std::sync::atomic::Ordering::Relaxed;
+        let words = tx_words(sql);
+        let was_in_tx = self.in_tx.load(Relaxed);
+        // 结束事务的语句不用先切模式：事务已经因为出错作废的时候，那句 SET 自己就会报错，ROLLBACK 反而发不出去
+        if words != [TxWord::End] {
+            self.apply_schema(schema).await?;
+        }
+        // 要进事务块的先记上（这次执行被中途丢下的话，宁可记成「在」）
+        if words.contains(&TxWord::Begin) {
+            self.in_tx.store(true, Relaxed);
+        }
         mark!("search_path ok");
         let started = Instant::now();
         // SimpleQueryStream 不是 Unpin，要先固定住才能逐条 next()
@@ -581,8 +675,17 @@ impl PgDriver {
         let mut truncated = false;
         // 截断或出错后不能直接把 stream 丢掉：简单查询协议里服务端仍会把这批消息发完，
         // 连接停在半截，之后任何请求（prepare 等）都会永远等下去（集成测试真实踩到）。
-        // 所以进入 draining：只读不存，直到消息流自然结束；截断时先发取消请求让服务端尽快停。
+        // 所以进入 draining：只读不存，直到消息流自然结束。
+        //
+        // 截断时要不要请服务端「取消」这条语句、让它尽快停下：**只有不在事务块里的纯查询才可以**。
+        // 取消 = 这条语句整个不算数：
+        // - 在事务块里，整个事务跟着作废，之后的 COMMIT 服务器回的是 ROLLBACK（不算出错）——
+        //   界面上一路都是成功，用户前面改的数据其实没了；
+        // - `DELETE … RETURNING` 这类会改数据的，改动被整条回滚，界面上却是「前 500 行，成功」。
+        // 这两种情况不取消，把剩下的行读完丢掉（慢一些，但做了的事是算数的）
         let mut draining = false;
+        // 是我们自己请服务端取消的：之后收到的报错（57014）是意料之中的，不算这条语句失败
+        let mut cancelled = false;
         let mut failure: Option<tokio_postgres::Error> = None;
         let mut hard_stop: Option<AppError> = None;
         let mut drain_deadline: Option<Instant> = None;
@@ -605,9 +708,14 @@ impl PgDriver {
                     if rows_text.len() >= limit {
                         truncated = true;
                         draining = true;
-                        drain_deadline = Some(Instant::now() + std::time::Duration::from_secs(30));
-                        mark!("truncated, cancel+drain");
-                        let _ = self.send_cancel().await;
+                        if !was_in_tx && pure_read(sql) {
+                            cancelled = true;
+                            drain_deadline = Some(Instant::now() + std::time::Duration::from_secs(30));
+                            mark!("truncated, cancel+drain");
+                            let _ = self.send_cancel().await;
+                        } else {
+                            mark!("truncated, drain");
+                        }
                         continue;
                     }
                     let mut vals = Vec::with_capacity(row.len());
@@ -627,7 +735,8 @@ impl PgDriver {
                     // 消息流只会一遍遍立刻交回同一个「连接已关闭」——原来就这样空转满 30 秒，
                     // 最后报的还是一句不相干的「结果被截断…」。直接把连接标成作废、跳出去
                     let transport = e.as_db_error().is_none();
-                    if !draining {
+                    // 只是「读完丢掉」的途中出的错也要报（用户点了停止、服务器自己报错）：这条语句没做成，不能当成成功
+                    if failure.is_none() && !cancelled {
                         failure = Some(e);
                         draining = true;
                         drain_deadline = Some(Instant::now() + std::time::Duration::from_secs(30));
@@ -642,6 +751,14 @@ impl PgDriver {
         mark!("loop end");
         if let Some(e) = hard_stop {
             return Err(e);
+        }
+        // 记下现在还在不在事务块里
+        let state = failure.as_ref().map(|e| e.code().map(|c| c.code().to_string()).unwrap_or_default());
+        let in_tx = tx_after(was_in_tx, &words, state.as_deref());
+        self.in_tx.store(in_tx, Relaxed);
+        if was_in_tx && !in_tx {
+            // 事务结束了：在事务里设过的 search_path 可能跟着回滚掉了，下次重新设
+            self.forget_schema();
         }
         if let Some(e) = failure {
             return Err(map_err(e));
@@ -747,7 +864,8 @@ fn cell_json(v: Option<String>, t: Option<&Type>) -> J {
         };
     }
     if matches!(*t, Type::INT2 | Type::INT4 | Type::INT8 | Type::OID) {
-        return s.parse::<i64>().map(J::from).unwrap_or(J::String(s));
+        // 界面存不准的大整数（bigint 里的雪花 ID…）给字符串，见 int_json
+        return super::int_json(&s);
     }
     if matches!(*t, Type::FLOAT4 | Type::FLOAT8) {
         return s.parse::<f64>().ok().and_then(serde_json::Number::from_f64).map_or(J::String(s), J::Number);
@@ -764,6 +882,81 @@ fn cell_json(v: Option<String>, t: Option<&Type>) -> J {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn knows_which_statements_enter_and_leave_a_transaction_block() {
+        use TxWord::{Begin, End, Other};
+        for (sql, want) in [
+            ("BEGIN", Begin),
+            ("begin isolation level serializable", Begin),
+            ("  -- 先开事务\n/* 再 /* 说 */ */ Start Transaction read only", Begin),
+            ("COMMIT", End),
+            ("commit work", End),
+            ("END", End),
+            ("ROLLBACK", End),
+            ("ABORT", End),
+            ("ROLLBACK TRANSACTION AND NO CHAIN", End),
+            ("PREPARE TRANSACTION 'x'", End),
+            // 这几种做完之后还在事务块里
+            ("ROLLBACK TO SAVEPOINT a", Other),
+            ("rollback to a", Other),
+            ("ROLLBACK WORK TO SAVEPOINT a", Other),
+            ("COMMIT AND CHAIN", Other),
+            ("ROLLBACK WORK AND CHAIN", Other),
+            // 处理的是别的事务
+            ("COMMIT PREPARED 'x'", Other),
+            ("ROLLBACK PREPARED 'x'", Other),
+            // 不是事务语句
+            ("SELECT 'BEGIN'", Other),
+            ("SAVEPOINT a", Other),
+            ("PREPARE q AS SELECT 1", Other),
+            ("START_REPLICATION", Other),
+            ("(SELECT 1)", Other),
+            ("", Other),
+        ] {
+            assert_eq!(tx_word(sql), want, "{sql}");
+        }
+        // 一段里有几条的（平常一次只来一条）：每条各算各的；函数正文里的 BEGIN / END 不是事务语句
+        assert_eq!(tx_words("BEGIN; UPDATE t SET a = 1; COMMIT"), [Begin, Other, End]);
+        assert_eq!(tx_words("DO $$ BEGIN PERFORM 1; END $$"), [Other]);
+        assert_eq!(tx_words("CREATE FUNCTION f() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT 1; END"), [Other]);
+        // 很长的语句只看开头
+        assert_eq!(tx_words(&format!("INSERT INTO t VALUES ('{}'); COMMIT", "x".repeat(20_000))), [Other]);
+
+        // 执行完之后在不在事务块里
+        assert!(tx_after(false, &[Begin], None));
+        assert!(!tx_after(true, &[End], None));
+        assert!(tx_after(true, &[Other], None) && !tx_after(false, &[Other], None));
+        assert!(!tx_after(false, &[Begin, Other, End], None));
+        assert!(tx_after(false, &[Begin, Other, End, Begin], None));
+        // 出了错：拿不准的都算「在」
+        assert!(tx_after(false, &[Begin], Some("42601")), "BEGIN 写错了也先算在");
+        assert!(tx_after(true, &[Other], Some("23505")), "事务里的语句出错，事务块还在（要 ROLLBACK 才出去）");
+        assert!(!tx_after(false, &[Other], Some("23505")));
+        assert!(tx_after(false, &[Begin, Other, End], Some("22012")), "不知道错在哪一条");
+        // COMMIT 自己出的错（提交时才发现的冲突）：事务块也结束了；COMMIT 写错了的不算
+        assert!(!tx_after(true, &[End], Some("40001")));
+        assert!(!tx_after(true, &[End], Some("23503")));
+        assert!(tx_after(true, &[End], Some("42601")));
+
+        // 结果截断时能不能请服务器停下：只有纯查询
+        for sql in ["SELECT * FROM t", "TABLE t", "WITH c AS (SELECT 1) SELECT * FROM c", "VALUES (1), (2)", "EXPLAIN SELECT 1"] {
+            assert!(pure_read(sql), "{sql}");
+        }
+        for sql in [
+            "DELETE FROM t RETURNING *",
+            "UPDATE t SET a = 1 RETURNING *",
+            "INSERT INTO t SELECT * FROM u RETURNING *",
+            "WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d",
+            "SELECT * INTO t2 FROM t",
+            "BEGIN",
+            "FETCH 1000 FROM c",
+            "CALL p()",
+            "",
+        ] {
+            assert!(!pure_read(sql), "{sql}");
+        }
+    }
 
     #[test]
     fn dialect_quotes() {

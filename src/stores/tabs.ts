@@ -1,6 +1,7 @@
 import { create } from "zustand";
 
 import type { OpenTarget } from "../lib/ipc";
+import { noteOpened } from "../lib/recent";
 import { useConnections } from "./connections";
 import { useSettings } from "./settings";
 
@@ -84,6 +85,10 @@ interface TabsState {
   requestCloseMany: (ids: string[]) => void;
   /** 一次关多个（不再问）；当前标签也在其中时，切到原位置右边最近的、没有就左边最近的 */
   closeMany: (ids: string[]) => void;
+  /** 再开一个同样的标签（同一连接的新会话），放在它右边 */
+  duplicateTab: (id: string) => void;
+  /** 标签左移 / 右移一格（⌘1–9 按的是这个顺序） */
+  moveTab: (id: string, delta: 1 | -1) => void;
 
   /** 把窗格一分为二：row = 左右并排（新窗格在右），col = 上下（新窗格在下）；新窗格复用同一连接 */
   splitPane: (paneId: string, dir: "row" | "col") => void;
@@ -93,6 +98,13 @@ interface TabsState {
   detachPane: (paneId: string) => void;
   /** 关闭窗格；最后一个窗格关闭时关闭整个标签 */
   closePane: (paneId: string) => void;
+  /** 等待用户确认关闭的窗格（会话还连着） */
+  confirmClosePaneId: string | null;
+  /**
+   * 请求关闭窗格（点窗格上的叉、⌘W）：会话还连着时先问一句——和关标签是同一回事，都会把会话断掉。
+   * 标签里只剩这一个窗格时就是关标签（走标签的那套确认）
+   */
+  requestClosePane: (paneId: string) => void;
   focusPane: (paneId: string) => void;
   /** 当前标签里按顺序切到下一个 / 上一个窗格 */
   cycleFocus: (delta: 1 | -1) => void;
@@ -184,6 +196,7 @@ export const useTabs = create<TabsState>((set, get) => {
     activeId: null,
 
     open: (connId) => {
+      noteOpened(connId);
       const kind = useConnections.getState().connections.find((c) => c.id === connId)?.kind;
       if (kind && kind !== "ssh") {
         const existing = get().tabs.find((t) => t.connId === connId);
@@ -243,7 +256,28 @@ export const useTabs = create<TabsState>((set, get) => {
       if (t && (live || closeWarning(id))) set({ confirmCloseId: id });
       else get().close(id);
     },
-    cancelClose: () => set({ confirmCloseId: null, confirmCloseMany: null }),
+    cancelClose: () => set({ confirmCloseId: null, confirmCloseMany: null, confirmClosePaneId: null }),
+
+    duplicateTab: (id) =>
+      set((s) => {
+        const idx = s.tabs.findIndex((t) => t.id === id);
+        if (idx < 0) return s;
+        const src = s.tabs[idx];
+        const tab = makeTab(src.connId, src.adhoc);
+        const tabs = [...s.tabs];
+        tabs.splice(idx + 1, 0, tab);
+        return { tabs, activeId: tab.id };
+      }),
+
+    moveTab: (id, delta) =>
+      set((s) => {
+        const idx = s.tabs.findIndex((t) => t.id === id);
+        const to = idx + delta;
+        if (idx < 0 || to < 0 || to >= s.tabs.length) return s;
+        const tabs = [...s.tabs];
+        [tabs[idx], tabs[to]] = [tabs[to], tabs[idx]];
+        return { tabs };
+      }),
 
     confirmCloseMany: null,
     requestCloseMany: (ids) => {
@@ -300,6 +334,16 @@ export const useTabs = create<TabsState>((set, get) => {
         }),
         focusedPane: pane.id,
       }));
+    },
+
+    confirmClosePaneId: null,
+    requestClosePane: (paneId) => {
+      const t = findTab(paneId);
+      if (!t) return;
+      if (Object.keys(t.panes).length < 2) return get().requestClose(t.id);
+      const live = t.panes[paneId].status === "connected" && useSettings.getState().terminal.confirmClose;
+      if (live) set({ confirmClosePaneId: paneId });
+      else get().closePane(paneId);
     },
 
     closePane: (paneId) => {

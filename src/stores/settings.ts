@@ -4,7 +4,6 @@ import { create } from "zustand";
 import { DEFAULT_SETTINGS, type TerminalSettings } from "../features/ssh/terminalSettings";
 
 const KEY = "qimen.terminal";
-const LEGACY_KEYS = ["qimen.sftp.onExists", "qimen.sftp.follow", "qimen.sftp.hidden"];
 
 function load(): TerminalSettings {
   try {
@@ -35,9 +34,10 @@ export const useSettings = create<SettingsState>((set) => ({
       localStorage.setItem(KEY, JSON.stringify(terminal));
       return { terminal };
     }),
+  // 只把设置页上的这些项改回默认。原来还顺手清掉文件面板的三项偏好（目标已存在时怎么办、跟随终端目录、显示隐藏文件）——
+  // 那几项不在设置页上，「恢复默认」不该动它们
   reset: () => {
     localStorage.setItem(KEY, "{}");
-    for (const k of LEGACY_KEYS) localStorage.removeItem(k);
     set({ terminal: { ...DEFAULT_SETTINGS } });
   },
 }));

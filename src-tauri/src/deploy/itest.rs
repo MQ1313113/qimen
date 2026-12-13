@@ -370,8 +370,15 @@ async fn an_upload_step_sends_the_chosen_file_and_scripts_only_see_its_name() {
     let (run, events) = go("");
     run.run_command("install").await.unwrap();
     let got = lines(&events);
-    // 说清是哪一项没选（用的是参数的名字）
-    assert_eq!(got.iter().filter(|l| l.starts_with("没有选「") && l.ends_with("」，这一步跳过")).count(), 2, "{got:?}");
+    // 整步跳过（不带节点——界面上不会给它打上「每台都完成」），并说清是哪一项没选（用的是参数的名字）
+    let skipped: Vec<(Vec<String>, Option<String>)> = {
+        let ev = events.lock().unwrap();
+        let nodes = ev.iter().find_map(|e| if let Event::StepStart { step, nodes, .. } = e { (step == "upload").then(|| nodes.clone()) } else { None }).unwrap();
+        let said = ev.iter().find_map(|e| if let Event::StepEnd { step, ok: true, message } = e { (step == "upload").then(|| message.clone()) } else { None }).unwrap();
+        vec![(nodes, said)]
+    };
+    assert_eq!(skipped, [(vec![], Some("没有选「离线镜像包」，这一步跳过".to_string()))]);
+    assert!(!got.iter().any(|l| l.contains("这一步跳过")), "不再每台说一句：{got:?}");
     assert_eq!(got.iter().filter(|l| *l == "tar=[]").count(), 2, "{got:?}");
     assert!(!work.path().join("images").exists());
 
@@ -1537,11 +1544,12 @@ async fn a_saved_deployment_installs_end_to_end() {
     };
     s.events.lock().unwrap().clear();
     match ask(false).await {
-        Err(AppError::NeedsConfirm(m)) => assert!(m.starts_with("测试集群（3 台节点）") && m.contains("确认执行「滚动重启」"), "{m}"),
+        // 写明是哪几台（只写「3 台」的话，点「继续」之前没法核对）
+        Err(AppError::NeedsConfirm(m)) => assert!(m.starts_with("测试集群（3 台服务器：node-1、node-2、node-3）") && m.contains("确认执行「滚动重启」"), "{m}"),
         other => panic!("应该要求确认：{other:?}"),
     }
     match ask(true).await {
-        Err(AppError::NeedsConfirm(m)) => assert!(m.starts_with("【生产环境】测试集群（3 台节点）"), "{m}"),
+        Err(AppError::NeedsConfirm(m)) => assert!(m.starts_with("【生产环境】测试集群（3 台服务器：node-1、node-2、node-3）"), "{m}"),
         other => panic!("应该要求确认：{other:?}"),
     }
     assert!(s.events().is_empty(), "没确认就不该连接任何节点");
@@ -1712,7 +1720,10 @@ async fn an_unreachable_node_stops_everything_before_any_change() {
     let mut input = s.input("有坏节点");
     input.nodes[1].conn_id = dead.clone();
     let d = super::save(&s.state, &s.mgr, None, input, &Map::new()).unwrap();
-    let e = s.run(s.request(&d.id, "run-1", "install", false)).await.unwrap_err().to_string();
+    let e = s.run(s.request(&d.id, "run-1", "install", false)).await.unwrap_err();
+    // 已经开始了（连过节点）的失败不是「没有执行」：它是一次失败的执行，有步骤、有记录
+    assert!(!matches!(e, AppError::NotStarted(_)), "{e:?}");
+    let e = e.to_string();
     assert!(e.starts_with("连不上 坏掉的节点：") && e.ends_with("还没有在任何节点上执行操作"), "{e}");
     assert_eq!(s.step_ends(), [("connect".to_string(), false)]);
     let states: Vec<(String, NodeState)> = s.events().into_iter().filter_map(|e| if let Event::Node { node, state, .. } = e { (state != NodeState::Running).then_some((node, state)) } else { None }).collect();
@@ -2139,8 +2150,11 @@ async fn one_command_at_a_time_and_cancel_works() {
         wait_for("进入等待步骤", || events.lock().unwrap().iter().any(|e| matches!(e, Event::StepStart { step, .. } if step == "wait"))).await;
         // 同一个部署同时只能跑一条命令；也不能改、不能取消一个不存在的任务
         let prepared = super::prepare(&s.state, &s.mgr, &d.id, Some("start"), &Map::new()).unwrap();
-        let busy = super::execute(&s.mgr, s.ssh_env.kh.clone(), s.asker.clone(), prepared, &s.request(&d.id, "run-2", "start", false), Arc::new(|_| {})).await.unwrap_err().to_string();
-        assert!(busy.contains("正在执行另一条命令"), "{busy}");
+        let busy = super::execute(&s.mgr, s.ssh_env.kh.clone(), s.asker.clone(), prepared, &s.request(&d.id, "run-2", "start", false), Arc::new(|_| {})).await.unwrap_err();
+        // 「没有执行」单独一类（界面据此把原因显示在命令的对话框里，不记成一次失败的执行）
+        assert!(matches!(busy, AppError::NotStarted(_)), "{busy:?}");
+        let busy = busy.to_string();
+        assert!(busy.contains("正在执行另一条命令") && !busy.contains("参数无效"), "{busy}");
         let locked = super::save(&s.state, &s.mgr, Some(&d.id), s.input("忙碌的集群"), &Map::new()).unwrap_err().to_string();
         assert!(locked.contains("正在执行命令"), "{locked}");
         // 正在执行的这一次：文件已经在写了，但「以前的执行记录」里不列它（它不是「中断」）
@@ -2187,7 +2201,7 @@ async fn conflicting_deployments_need_a_confirmation_before_install() {
     s.events.lock().unwrap().clear();
     match run(&b.id, "run-1", "guarded", false).await {
         Err(AppError::NeedsConfirm(m)) => {
-            assert!(m.starts_with("乙（3 台节点）") && m.contains("· 服务器 node-2 上：这里的「服务端口」（端口 8000），和部署「甲」的「服务端口」（端口 8000）撞了") && m.contains("建议先取消"), "{m}");
+            assert!(m.starts_with("乙（3 台服务器：") && m.contains("· 服务器 node-2 上：这里的「服务端口」（端口 8000），和部署「甲」的「服务端口」（端口 8000）撞了") && m.contains("建议先取消"), "{m}");
         }
         other => panic!("应该要求确认：{other:?}"),
     }
@@ -2211,6 +2225,29 @@ async fn conflicting_deployments_need_a_confirmation_before_install() {
     let prepared = super::prepare(&s.state, &s.mgr, &b.id, Some("guarded"), &none).unwrap();
     assert!(prepared.params.contains(&("PORT".to_string(), "8001".to_string())));
     s.run(s.request(&b.id, "run-5", "guarded", false)).await.unwrap();
+
+    // 标着「生产环境」的部署：带冲突检查的命令（各包的「安装」）不撞也先问一句——一点就跑几十步，手滑点到要有个拦的
+    let mut prod = s.input("乙");
+    prod.params.insert("PORT".into(), "8001".into());
+    prod.prod = true;
+    super::save(&s.state, &s.mgr, Some(&b.id), prod, &none).unwrap();
+    let before = s.events().len();
+    match run(&b.id, "run-6", "guarded", false).await {
+        Err(AppError::NeedsConfirm(m)) => assert!(m.starts_with("【生产环境】乙（3 台服务器：") && m.contains("这套部署标着「生产环境」。确认执行「") && !m.contains("撞了"), "{m}"),
+        other => panic!("生产环境的安装应该先确认：{other:?}"),
+    }
+    assert_eq!(s.events().len(), before, "没确认就不该连接任何节点");
+    s.run(s.request(&b.id, "run-7", "guarded", true)).await.unwrap();
+    // 不带冲突检查的普通命令在生产环境也照旧直接做
+    s.run(s.request(&b.id, "run-8", "start", false)).await.unwrap();
+
+    // 还没开始就被拒绝的（这里是包里没有这条命令；参数不对、文件找不到同理）：单独一类 `NotStarted`，
+    // 原因的文字不变，不连任何节点、不留执行记录——界面据此把原因显示在命令的对话框里，不当成一次失败的执行
+    let (before, records) = (s.events().len(), s.history(&b.id).len());
+    let e = run(&b.id, "run-9", "no-such-command", false).await.unwrap_err();
+    assert!(matches!(e, AppError::NotStarted(_)), "{e:?}");
+    assert!(e.to_string().contains("no-such-command"), "{e}");
+    assert_eq!((s.events().len(), s.history(&b.id).len()), (before, records));
 
     // 部署方式固定的参数算数：两套「单节点」的副本数都被固定成 1（清单里的默认值是 3），所以撞的是 9001 不是 9003
     let single = |name: &str| {
