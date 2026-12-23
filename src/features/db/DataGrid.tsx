@@ -40,14 +40,14 @@ function isHex(v: DbCell): v is { $hex: string } {
 }
 
 /** SQL 字面量（INSERT 复制用）。kind：按哪种数据库的写法（不给 = MySQL） */
-function sqlLiteral(v: DbCell, numeric: boolean, kind?: ConnectionKind): string {
+function sqlLiteral(v: DbCell, numeric: boolean, kind?: ConnectionKind, noBackslash = false): string {
   if (v === null || v === undefined) return "NULL";
   if (typeof v === "number") return String(v);
   if (typeof v === "boolean") return boolLiteral(kind, v);
   if (isHex(v)) return hexLiteral(kind, v.$hex);
   const s = typeof v === "string" ? v : JSON.stringify(v);
   if (numeric && /^-?\d+(\.\d+)?$/.test(s)) return s;
-  return quoteString(kind, s);
+  return quoteString(kind, s, noBackslash);
 }
 
 function csvField(s: string): string {
@@ -68,9 +68,9 @@ export function rowsToJson(columns: DbColumn[], rows: DbCell[][]): string {
 }
 
 /** table：已经按这种数据库的写法加好引号的表名 */
-export function rowsToInsert(table: string, columns: DbColumn[], rows: DbCell[][], kind?: ConnectionKind): string {
+export function rowsToInsert(table: string, columns: DbColumn[], rows: DbCell[][], kind?: ConnectionKind, noBackslash = false): string {
   const cols = columns.map((c) => quoteIdent(kind ?? "mysql", c.name)).join(", ");
-  return rows.map((r) => `INSERT INTO ${table} (${cols}) VALUES (${r.map((v, i) => sqlLiteral(v, columns[i]?.numeric ?? false, kind)).join(", ")});`).join("\n");
+  return rows.map((r) => `INSERT INTO ${table} (${cols}) VALUES (${r.map((v, i) => sqlLiteral(v, columns[i]?.numeric ?? false, kind, noBackslash)).join(", ")});`).join("\n");
 }
 
 /** 估一段文字画出来有多宽（中日韩文字按两个字符算） */
@@ -136,6 +136,8 @@ export interface DataGridProps {
   edit?: GridEditing;
   /** 哪种数据库（复制为 INSERT 时的引号和字面量写法；不传按 MySQL） */
   dialect?: ConnectionKind;
+  /** MySQL 的会话开着 NO_BACKSLASH_ESCAPES：复制为 INSERT 时字符串换成两种读法都对的写法 */
+  noBackslash?: boolean;
   /** 传了的话，右键菜单里多出「按这个格子的值筛选」 */
   onFilter?: (column: string, op: "=" | "!=" | "isNull" | "isNotNull", value: string | null) => void;
 }
@@ -143,7 +145,7 @@ export interface DataGridProps {
 /**
  * 虚拟滚动数据网格：只渲染可见行；列宽可拖；点表头排序；双击单元格看完整值；右键复制。
  */
-export function DataGrid({ columns, rows, sort, onSort, insertTable, rowOffset = 0, emptyText = "没有数据", edit, dialect, onFilter }: DataGridProps) {
+export function DataGrid({ columns, rows, sort, onSort, insertTable, rowOffset = 0, emptyText = "没有数据", edit, dialect, noBackslash, onFilter }: DataGridProps) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const [scrollTop, setScrollTop] = useState(0);
   const [viewportH, setViewportH] = useState(400);
@@ -298,7 +300,7 @@ export function DataGrid({ columns, rows, sort, onSort, insertTable, rowOffset =
     if (!row) return;
     if (fmt === "tsv") return copyText(row.map(cellText).join("\t"));
     if (fmt === "json") return copyText(rowsToJson(columns, [row]));
-    return copyText(rowsToInsert(insertTable ?? "`table`", columns, [row], dialect));
+    return copyText(rowsToInsert(insertTable ?? "`table`", columns, [row], dialect, noBackslash));
   };
 
   // 键盘：方向键移动选中，⌘C 复制单元格
@@ -562,7 +564,7 @@ export function DataGrid({ columns, rows, sort, onSort, insertTable, rowOffset =
                     <ContextMenu.Separator className="my-1 h-px bg-line" />
                     <MenuItem onSelect={() => copyText(rowsToCsv(columns, rows))}>复制全部为 CSV</MenuItem>
                     <MenuItem onSelect={() => copyText(rowsToJson(columns, rows))}>复制全部为 JSON</MenuItem>
-                    {insertTable && <MenuItem onSelect={() => copyText(rowsToInsert(insertTable, columns, rows, dialect))}>复制全部为 INSERT</MenuItem>}
+                    {insertTable && <MenuItem onSelect={() => copyText(rowsToInsert(insertTable, columns, rows, dialect, noBackslash))}>复制全部为 INSERT</MenuItem>}
                     <ContextMenu.Separator className="my-1 h-px bg-line" />
                     <MenuItem onSelect={() => setDetail({ r, c: sel?.r === r ? sel.c : 0 })}>{canEdit(r, sel?.r === r ? sel.c : 0) ? "查看 / 编辑完整值…" : "查看完整值…"}</MenuItem>
                     {filterItems(r)}

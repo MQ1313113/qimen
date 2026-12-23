@@ -27,7 +27,11 @@
   },
   "bundle": {
     "active": true,
-    "targets": ["dmg", "app", "nsis"],
+    "targets": [
+      "dmg",
+      "app",
+      "nsis"
+    ],
     "category": "DeveloperTool",
     "shortDescription": "SSH / 数据库 / Redis 连接工作台",
     "icon": [
@@ -41,11 +45,29 @@
       "minimumSystemVersion": "10.15"
     },
     "windows": {
-      "webviewInstallMode": { "type": "downloadBootstrapper", "silent": true },
+      "webviewInstallMode": {
+        "type": "downloadBootstrapper",
+        "silent": true
+      },
       "nsis": {
         "installMode": "currentUser",
-        "languages": ["SimpChinese", "English"],
+        "languages": [
+          "SimpChinese",
+          "English"
+        ],
         "displayLanguageSelector": false
+      }
+    },
+    "createUpdaterArtifacts": true
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEM3Nzg1Nzk4QTY5NTNCMDYKUldRR081V21tRmQ0eCtVeWtFWjU0VUFEdzZRTTByVUw0c21MZXpPaGVBSis4a1A4VVhMa0Z5QkQK",
+      "endpoints": [
+        "https://github.com/MQ1313113/qimen/releases/latest/download/latest.json"
+      ],
+      "windows": {
+        "installMode": "passive"
       }
     }
   }

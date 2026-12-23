@@ -29,6 +29,8 @@ export function QuickOpen({ open, onClose, onOpened }: { open: boolean; onClose:
     const order = (id: string) => rank.get(id) ?? MAX * 1000;
     const all = connections
       .filter((c) => {
+        // 部署服务器不在快速打开里出现（只在部署页面按项目配置、选用）
+        if (c.deployProject != null) return false;
         const hay = [c.name, c.host, c.username, KINDS[c.kind].label, c.groupId ? paths.get(c.groupId) : ""].join(" ").toLowerCase();
         return terms.every((t) => hay.includes(t));
       })

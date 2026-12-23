@@ -528,3 +528,66 @@ test("下载到文件夹：服务器给的名字里带路径分隔符 / 是 .. �
   }
   expect(t.some((x) => x.remote.includes("authorized_keys"))).toBe(false);
 });
+
+test("传文件夹：有几个没传成时别的照传，说清是哪几个、为什么；没照原样传的（绕圈的链接…）说一声；可以重试", async ({ page }) => {
+  type Done = { filesDone: number; filesFailed?: number; failed?: { name: string; message: string }[]; notes?: string[] };
+  const next = (d: Done) => page.evaluate((v) => ((window as unknown as { __QIMEN_MOCK__: { sftpDone?: Done } }).__QIMEN_MOCK__.sftpDone = v), d);
+  const queue = page.getByLabel("传输队列");
+  const row = queue.getByRole("listitem").first();
+  // 「上传文件…」每次只选这一个（默认的模拟一次选两个文件，会多出一行）
+  await page.evaluate(() => ((window as unknown as { __QIMEN_MOCK__: { nextOpenPath?: string[] } }).__QIMEN_MOCK__.nextOpenPath = ["/Users/me/site"]));
+
+  // 六个文件里五个没传成（各有各的原因），另有一个链接没跟进去
+  const failed = [
+    { name: "conf/app.yml", message: "服务器上写不了这个文件：没有权限" },
+    { name: "logs/big.log", message: "传到一半服务器不收了，服务器没有说原因（常见的是：磁盘满了，或者超出了配额）" },
+    { name: "a.txt", message: "读不了本机的 /Users/me/site/a.txt：没有权限" },
+    { name: "b.txt", message: "读不了本机的 /Users/me/site/b.txt：没有权限" },
+    { name: "c.txt", message: "读不了本机的 /Users/me/site/c.txt：没有权限" },
+  ];
+  await next({ filesDone: 1, filesFailed: 5, failed, notes: ["1 个链接指回了上级的文件夹（跟进去会绕圈），没有跟进去：sub/loop"] });
+  await page.getByRole("button", { name: /上传文件…/ }).click();
+  // 不能显示成「完成」，也不是整个「失败」
+  await expect(row.locator("[data-transfer-failed]")).toHaveText("传了 1 个，5 个没传成");
+  await expect(row).not.toContainText("完成");
+  await expect(row.getByText("失败", { exact: true })).toHaveCount(0);
+  // 先列前三个：是谁、为什么
+  const details = row.locator("[data-transfer-failures]");
+  await expect(details).toContainText("conf/app.yml：服务器上写不了这个文件：没有权限");
+  await expect(details).toContainText("logs/big.log：传到一半服务器不收了");
+  await expect(details).toContainText("a.txt：读不了本机的");
+  await expect(details).not.toContainText("b.txt");
+  await details.getByRole("button", { name: "其余 2 个…" }).click();
+  await expect(details).toContainText("b.txt：读不了本机的");
+  await expect(details).toContainText("c.txt：读不了本机的");
+  await details.getByRole("button", { name: "收起" }).click();
+  await expect(details).not.toContainText("c.txt");
+  await expect(row.locator("[data-transfer-note]")).toHaveText("1 个链接指回了上级的文件夹（跟进去会绕圈），没有跟进去：sub/loop");
+
+  // 重试：再传一遍（这次都传成了），那一行是新的一条
+  const before = (await mock(page)).transfers.length;
+  await row.getByRole("button", { name: /^重试 / }).click();
+  await expect.poll(async () => (await mock(page)).transfers.length).toBe(before + 1);
+  await expect(queue.getByRole("listitem").first()).toContainText("完成");
+  await expect(queue.getByRole("listitem").first().locator("[data-transfer-failed]")).toHaveCount(0);
+
+  // 一个都没传成
+  await next({ filesDone: 0, filesFailed: 2, failed: failed.slice(0, 2) });
+  await page.getByRole("button", { name: /上传文件…/ }).click();
+  await expect(queue.getByRole("listitem").first().locator("[data-transfer-failed]")).toHaveText("2 个都没传成");
+  // 后端只带了一部分的名字过来（个数是照实报的）：展开之后说还有多少没列
+  await next({ filesDone: 3, filesFailed: 250, failed: Array.from({ length: 5 }, (_, i) => ({ name: `f${i}.txt`, message: "没有权限" })) });
+  await page.getByRole("button", { name: /上传文件…/ }).click();
+  const many = queue.getByRole("listitem").first();
+  await expect(many.locator("[data-transfer-failed]")).toHaveText("传了 3 个，250 个没传成");
+  await many.getByRole("button", { name: "其余 2 个…" }).click();
+  await expect(many.locator("[data-transfer-failures]")).toContainText("另外还有 245 个没有列出来");
+
+  // 全都传成的、只是有没照原样传的：照常是「完成」，说明留着
+  await next({ filesDone: 4, notes: ["2 个链接指向的东西不存在，跳过了：x、y"] });
+  await page.getByRole("button", { name: /上传文件…/ }).click();
+  const fine = queue.getByRole("listitem").first();
+  await expect(fine).toContainText("完成");
+  await expect(fine.locator("[data-transfer-note]")).toHaveText("2 个链接指向的东西不存在，跳过了：x、y");
+  await expect(fine.getByRole("button", { name: /^重试 / })).toHaveCount(0);
+});

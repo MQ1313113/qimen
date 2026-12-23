@@ -598,7 +598,7 @@ async fn transfer(
 
 fn last_done(events: &[TransferEvent]) -> (u64, u64, u64) {
     match events.last() {
-        Some(TransferEvent::Done { transferred, files_done, files_skipped }) => {
+        Some(TransferEvent::Done { transferred, files_done, files_skipped, .. }) => {
             (*transferred, *files_done, *files_skipped)
         }
         other => panic!("传输未成功结束：{other:?}"),
@@ -754,6 +754,275 @@ async fn sftp_transfer_roundtrip_resume_and_policies() {
         "{:?}",
         ev.last()
     );
+}
+
+/// 传完了的那一条事件：（传成几个, 没传成的, 没照原样传的说明）
+fn done_details(events: &[TransferEvent]) -> (u64, Vec<sftp::FailedItem>, Vec<String>) {
+    match events.last() {
+        Some(TransferEvent::Done { files_done, files_failed, failed, notes, .. }) => {
+            assert_eq!(*files_failed as usize, failed.len());
+            (*files_done, failed.clone(), notes.clone())
+        }
+        other => panic!("传输未成功结束：{other:?}"),
+    }
+}
+
+fn chmod(p: &std::path::Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+fn mode_of(p: &std::path::Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(p).unwrap().permissions().mode() & 0o7777
+}
+
+fn mkfifo(p: &std::path::Path) {
+    assert!(Command::new("mkfifo").arg(p).status().unwrap().success());
+}
+
+#[tokio::test]
+#[ignore]
+async fn sftp_folder_transfer_goes_on_past_bad_items_and_does_not_chase_link_loops() {
+    use std::os::unix::fs::symlink;
+    let (_s, _e, link) = sftp_link().await;
+    let h = Arc::new(sftp::open(&link, "UTF-8").await.unwrap());
+    let local = tempfile::tempdir().unwrap();
+    let remote = tempfile::tempdir().unwrap();
+    let rbase = remote.path().to_string_lossy().into_owned();
+
+    // ---- 上传一个文件夹 ----
+    let tree = local.path().join("tree");
+    std::fs::create_dir_all(tree.join("sub")).unwrap();
+    std::fs::create_dir_all(tree.join("sub2")).unwrap();
+    std::fs::write(tree.join("a.txt"), b"a").unwrap();
+    std::fs::write(tree.join("sub/b.txt"), b"bb").unwrap();
+    std::fs::write(tree.join("sub2/c.txt"), b"ccc").unwrap();
+    // 读不了的文件（没权限）
+    std::fs::write(tree.join("locked.txt"), b"secret").unwrap();
+    chmod(&tree.join("locked.txt"), 0o000);
+    // 指回上级的链接（跟进去会绕圈）、指向的东西不存在的链接、自己指自己的链接、管道
+    symlink("..", tree.join("sub/loop")).unwrap();
+    symlink("nowhere", tree.join("dangling")).unwrap();
+    symlink("self", tree.join("self")).unwrap();
+    mkfifo(&tree.join("pipe"));
+    // 正常的链接：指向文件夹的跟进去，指向文件的传内容
+    symlink("sub2", tree.join("linkdir")).unwrap();
+    symlink("a.txt", tree.join("linkfile")).unwrap();
+    // 只能列出名字、进不去的文件夹（没有 x 权限）：里面的东西查不了
+    std::fs::create_dir(tree.join("nox")).unwrap();
+    std::fs::write(tree.join("nox/inner.txt"), b"i").unwrap();
+    chmod(&tree.join("nox"), 0o444);
+
+    // 原来：碰到「dangling」整个上传就失败了；没有它的话，「loop」会一层层绕下去，直到系统报错
+    let ev = transfer(&h, Direction::Upload, &tree, &format!("{rbase}/tree"), OnExists::Overwrite).await;
+    chmod(&tree.join("nox"), 0o755);
+    let (done, mut failed, notes) = done_details(&ev);
+    failed.sort_by(|a, b| a.name.cmp(&b.name));
+    let up = remote.path().join("tree");
+    assert_eq!(done, 5, "{ev:?}");
+    for (f, want) in [("a.txt", "a"), ("sub/b.txt", "bb"), ("sub2/c.txt", "ccc"), ("linkdir/c.txt", "ccc"), ("linkfile", "a")] {
+        assert_eq!(std::fs::read_to_string(up.join(f)).unwrap(), want, "{f}");
+    }
+    // 没传成的那两个：说清是谁、为什么
+    assert_eq!(failed.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["locked.txt", "nox/inner.txt"], "{failed:?}");
+    for f in &failed {
+        assert!(f.message.contains("读不了本机的") && f.message.ends_with("没有权限"), "{failed:?}");
+    }
+    assert!(!up.join("locked.txt").exists() && !up.join("nox/inner.txt").exists());
+    // 没照原样传的：各说一句
+    assert_eq!(notes.len(), 3, "{notes:?}");
+    assert!(notes[0].starts_with("1 个链接指回了上级的文件夹") && notes[0].ends_with("sub/loop"), "{notes:?}");
+    assert!(notes[1].starts_with("2 个链接指向的东西不存在") && notes[1].contains("dangling") && notes[1].contains("self"), "{notes:?}");
+    assert!(notes[2].starts_with("1 个不是普通文件的") && notes[2].ends_with("pipe"), "{notes:?}");
+    assert!(!up.join("sub/loop").exists(), "绕圈的链接不应该跟进去");
+    // 总的进度走到了头（没传成的那个也算过去了）
+    let total: u64 = ["a", "bb", "ccc", "ccc", "a", "secret"].iter().map(|s| s.len() as u64).sum();
+    assert!(matches!(ev[0], TransferEvent::Start { total_bytes, total_files: 6 } if total_bytes == total), "{:?}", ev[0]);
+    assert!(matches!(ev.last(), Some(TransferEvent::Done { transferred, .. }) if *transferred == total), "{:?}", ev.last());
+
+    // ---- 下载一个文件夹 ----
+    let src = remote.path().join("src");
+    std::fs::create_dir_all(src.join("sub")).unwrap();
+    std::fs::create_dir_all(src.join("noread")).unwrap();
+    std::fs::write(src.join("a.txt"), b"a").unwrap();
+    std::fs::write(src.join("sub/b.txt"), b"bb").unwrap();
+    std::fs::write(src.join("noread/x.txt"), b"x").unwrap();
+    std::fs::write(src.join("secret.txt"), b"secret").unwrap();
+    chmod(&src.join("secret.txt"), 0o000);
+    chmod(&src.join("noread"), 0o000);
+    symlink("..", src.join("sub/loop")).unwrap();
+    symlink("nowhere", src.join("dangling")).unwrap();
+    symlink("sub", src.join("linkdir")).unwrap();
+    mkfifo(&src.join("pipe"));
+    let back = local.path().join("back");
+    let ev = transfer(&h, Direction::Download, &back, &format!("{rbase}/src"), OnExists::Overwrite).await;
+    // 先把权限放回去（不然临时目录删不掉），再看结果
+    chmod(&src.join("noread"), 0o755);
+    let (done, mut failed, notes) = done_details(&ev);
+    assert_eq!(done, 3, "{ev:?}");
+    for (f, want) in [("a.txt", "a"), ("sub/b.txt", "bb"), ("linkdir/b.txt", "bb")] {
+        assert_eq!(std::fs::read_to_string(back.join(f)).unwrap(), want, "{f}");
+    }
+    failed.sort_by(|a, b| a.name.cmp(&b.name));
+    assert_eq!(failed.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["noread", "secret.txt"], "{failed:?}");
+    assert_eq!(failed[0].message, "读不了这个文件夹：没有权限");
+    assert_eq!(failed[1].message, "打不开服务器上的这个文件：没有权限");
+    assert_eq!(notes.len(), 3, "{notes:?}");
+    assert!(notes[0].ends_with("sub/loop") && notes[1].ends_with("dangling") && notes[2].ends_with("pipe"), "{notes:?}");
+    assert!(!back.join("sub/loop").exists() && !back.join("secret.txt").exists());
+
+    // 只传一个文件、它传不了：还是整个算失败（和原来一样）
+    let ev = transfer(&h, Direction::Upload, &tree.join("locked.txt"), &format!("{rbase}/l.txt"), OnExists::Overwrite).await;
+    assert!(matches!(ev.last(), Some(TransferEvent::Error { message, .. }) if message.ends_with("没有权限")), "{:?}", ev.last());
+    // 传文件夹，但最上面那一层就读不了 / 建不了：整个算失败
+    let ev = transfer(&h, Direction::Download, &local.path().join("x"), &format!("{rbase}/src/noread-gone"), OnExists::Overwrite).await;
+    assert!(matches!(ev.last(), Some(TransferEvent::Error { message, .. }) if message.contains("不存在")), "{:?}", ev.last());
+    chmod(&tree.join("locked.txt"), 0o644);
+}
+
+#[tokio::test]
+#[ignore]
+async fn sftp_overwriting_keeps_the_old_file_until_the_new_one_is_complete() {
+    use std::os::unix::fs::{MetadataExt, symlink};
+    let (_s, _e, link) = sftp_link().await;
+    let h = Arc::new(sftp::open(&link, "UTF-8").await.unwrap());
+    let local = tempfile::tempdir().unwrap();
+    let remote = tempfile::tempdir().unwrap();
+    let rbase = remote.path().to_string_lossy().into_owned();
+    let big = local.path().join("big.bin");
+    write_pattern(&big, 40 * 1024 * 1024);
+    let small = local.path().join("small.txt");
+    std::fs::write(&small, b"new content").unwrap();
+    // 一次写不完的（比一个分块大一点）
+    let mid = local.path().join("mid.bin");
+    write_pattern(&mid, 256 * 1024 + 1);
+    let mid_sum = sha256(&mid);
+
+    // ---- 上传，覆盖服务器上已有的文件 ----
+    let target = remote.path().join("app.conf");
+    std::fs::write(&target, b"old content").unwrap();
+    chmod(&target, 0o640);
+    let first = std::fs::metadata(&target).unwrap().ino();
+    // 小文件（一次就写完了）：照原来那样直接写，文件还是原来那一个——
+    // 单独挂进容器的配置文件，传上去之后容器里马上看得到新的
+    let ev = transfer(&h, Direction::Upload, &small, &format!("{rbase}/app.conf"), OnExists::Overwrite).await;
+    assert_eq!(last_done(&ev).1, 1, "{ev:?}");
+    assert_eq!(std::fs::read(&target).unwrap(), b"new content");
+    assert_eq!(std::fs::metadata(&target).unwrap().ino(), first, "小文件应该是直接写的");
+    assert_eq!(mode_of(&target), 0o640);
+
+    // 一次写不完的：先写到旁边、再换上来（文件换了一个）；权限还是原来的；临时文件没有留下
+    let ev = transfer(&h, Direction::Upload, &mid, &format!("{rbase}/app.conf"), OnExists::Overwrite).await;
+    assert_eq!(last_done(&ev).1, 1, "{ev:?}");
+    assert_eq!(sha256(&target), mid_sum);
+    assert_ne!(std::fs::metadata(&target).unwrap().ino(), first, "应该是先写临时文件再换上去的");
+    assert_eq!(mode_of(&target), 0o640);
+    assert!(!remote.path().join("app.conf.qimen-part").exists());
+
+    // 传到一半被取消：原来的内容一个字节都没动（原来一开始传就把它清空了，留下的是半个文件）
+    let (ch, events) = progress_channel();
+    let req = TransferRequest { direction: Direction::Upload, local: big.clone(), remote: format!("{rbase}/app.conf"), on_exists: OnExists::Overwrite };
+    let task = tokio::spawn(sftp::run_transfer(h.clone(), req, ch));
+    wait_async("应该已经在传了", 20, || size_of(&remote.path().join("app.conf.qimen-part")) > (1 << 20)).await;
+    assert!(events.lock().unwrap().iter().any(|e| matches!(e, TransferEvent::Progress { .. })));
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    assert_eq!(sha256(&target), mid_sum, "取消之后原来的文件应该原样还在");
+    wait_async("没传完的临时文件应该删掉", 10, || !remote.path().join("app.conf.qimen-part").exists()).await;
+
+    // 文件属于另一个组（我们也在那个组里）：换上去之后还是那个组
+    std::fs::write(&target, b"old content").unwrap();
+    let groups = String::from_utf8_lossy(&Command::new("id").arg("-G").output().unwrap().stdout).into_owned();
+    let mine = std::fs::metadata(&target).unwrap().gid();
+    if let Some(other) = groups.split_whitespace().filter_map(|g| g.parse::<u32>().ok()).find(|g| *g != mine) {
+        assert!(Command::new("chgrp").arg(other.to_string()).arg(&target).status().unwrap().success());
+        let ev = transfer(&h, Direction::Upload, &mid, &format!("{rbase}/app.conf"), OnExists::Overwrite).await;
+        assert_eq!(last_done(&ev).1, 1, "{ev:?}");
+        assert_eq!(std::fs::metadata(&target).unwrap().gid(), other, "属组应该保持不变");
+        assert_eq!(sha256(&target), mid_sum);
+    } else {
+        eprintln!("跳过：当前用户只在一个组里，测不了「属组不同」");
+    }
+
+    // 目标是一个链接：照原来那样写进它指向的文件，链接还是链接
+    std::fs::write(remote.path().join("real.txt"), b"old").unwrap();
+    symlink("real.txt", remote.path().join("alias.txt")).unwrap();
+    let ev = transfer(&h, Direction::Upload, &mid, &format!("{rbase}/alias.txt"), OnExists::Overwrite).await;
+    assert_eq!(last_done(&ev).1, 1, "{ev:?}");
+    assert!(std::fs::symlink_metadata(remote.path().join("alias.txt")).unwrap().file_type().is_symlink());
+    assert_eq!(sha256(&remote.path().join("real.txt")), mid_sum);
+
+    // 文件夹不让建新文件（只有这个文件自己能写）：退回直接写，照样传得上去
+    let ro = remote.path().join("ro");
+    std::fs::create_dir(&ro).unwrap();
+    std::fs::write(ro.join("f.txt"), b"old").unwrap();
+    chmod(&ro, 0o555);
+    let ev = transfer(&h, Direction::Upload, &mid, &format!("{rbase}/ro/f.txt"), OnExists::Overwrite).await;
+    chmod(&ro, 0o755);
+    assert_eq!(last_done(&ev).1, 1, "{ev:?}");
+    assert_eq!(sha256(&ro.join("f.txt")), mid_sum);
+
+    // 目标的名字已经是一个文件夹：说清楚（原来只有一句 Failure）
+    std::fs::create_dir(remote.path().join("taken")).unwrap();
+    let ev = transfer(&h, Direction::Upload, &small, &format!("{rbase}/taken"), OnExists::Overwrite).await;
+    match ev.last() {
+        Some(TransferEvent::Error { message, .. }) => {
+            assert!(message.contains("服务器上写不了这个文件，服务器没有说原因") && message.contains("这个名字已经是一个文件夹了"), "{message}");
+            assert!(!message.contains("Failure"), "{message}");
+        }
+        other => panic!("{other:?}"),
+    }
+
+    // ---- 下载，覆盖本机已有的文件 ----
+    std::fs::write(remote.path().join("big.bin"), std::fs::read(&big).unwrap()).unwrap();
+    let dst = local.path().join("report.bin");
+    std::fs::write(&dst, b"old local").unwrap();
+    chmod(&dst, 0o600);
+    let (ch, _events) = progress_channel();
+    let req = TransferRequest { direction: Direction::Download, local: dst.clone(), remote: format!("{rbase}/big.bin"), on_exists: OnExists::Overwrite };
+    let task = tokio::spawn(sftp::run_transfer(h.clone(), req, ch));
+    let part = local.path().join("report.bin.qimen-part");
+    wait_async("应该已经在下载了", 20, || size_of(&part) > (1 << 20)).await;
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    assert_eq!(std::fs::read(&dst).unwrap(), b"old local", "取消之后本机原来的文件应该原样还在");
+    assert!(!part.exists(), "没下载完的临时文件应该删掉");
+    // 下载完：内容是新的，权限还是原来的，没有临时文件
+    let ev = transfer(&h, Direction::Download, &dst, &format!("{rbase}/big.bin"), OnExists::Overwrite).await;
+    assert_eq!(last_done(&ev).1, 1, "{ev:?}");
+    assert_eq!(sha256(&dst), sha256(&big));
+    assert_eq!(mode_of(&dst), 0o600);
+    assert!(!part.exists());
+}
+
+#[tokio::test]
+#[ignore]
+async fn sftp_errors_say_what_went_wrong_instead_of_just_failure() {
+    let (_s, _e, link) = sftp_link().await;
+    let h = Arc::new(sftp::open(&link, "UTF-8").await.unwrap());
+    let root = tempfile::tempdir().unwrap();
+    let base = root.path().to_string_lossy().into_owned();
+    std::fs::write(root.path().join("file.txt"), b"x").unwrap();
+    std::fs::create_dir(root.path().join("dir")).unwrap();
+
+    // 新建文件夹：已经有同名的了（服务器对这个只回一句 Failure）
+    let e = sftp::mkdir(&h, &format!("{base}/dir")).await.unwrap_err().to_string();
+    assert_eq!(e, "这里已经有一个叫「dir」的了，没有新建");
+    let e = sftp::mkdir(&h, &format!("{base}/file.txt")).await.unwrap_err().to_string();
+    assert_eq!(e, "这里已经有一个叫「file.txt」的了，没有新建");
+    // 真的建得了的照常建
+    sftp::mkdir(&h, &format!("{base}/dir/new")).await.unwrap();
+    assert!(root.path().join("dir/new").is_dir());
+
+    // 删一个文件夹，里面有一项删不掉：说清是哪一项
+    let tree = root.path().join("tree");
+    std::fs::create_dir_all(tree.join("keep")).unwrap();
+    std::fs::write(tree.join("keep/pinned.txt"), b"x").unwrap();
+    chmod(&tree.join("keep"), 0o555);
+    let e = sftp::remove(&h, &format!("{base}/tree")).await.unwrap_err().to_string();
+    chmod(&tree.join("keep"), 0o755);
+    assert_eq!(e, format!("{base}/tree/keep/pinned.txt：没有权限"));
 }
 
 #[tokio::test]
@@ -1029,6 +1298,480 @@ async fn zmodem_rz_send_and_cancel() {
     // 取消后 rz 退出，shell 继续可用
     assert!(text.contains("已取消"), "{text}");
     assert!(text.contains("STILL_ALIVE"), "{text}");
+}
+
+/// 可以一边看输出一边发输入的终端会话（`shell_with` 是把命令按固定的间隔一次发完的，等不了「传到一半」这种时机）
+struct LiveShell {
+    tx: mpsc::Sender<Input>,
+    out: Arc<Mutex<Vec<u8>>>,
+    task: tokio::task::JoinHandle<(CloseReason, String)>,
+    link: Arc<super::client::Link>,
+}
+
+impl LiveShell {
+    async fn open(hops: &[HopSpec], ctx: &ConnectCtx, asker: Arc<dyn Asker>, download_dir: PathBuf) -> Self {
+        let link = Arc::new(connect_chain(hops, ctx).await.expect("连接失败"));
+        let out = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let flow = Arc::new(Flow::default());
+        let (o, f) = (out.clone(), flow.clone());
+        let chan = IpcChannel::new(move |body| {
+            if let InvokeResponseBody::Raw(b) = body {
+                f.ack(b.len() as u64);
+                o.lock().unwrap().extend_from_slice(&b);
+            }
+            Ok(())
+        });
+        let (tx, rx) = mpsc::channel(16);
+        let opts =
+            PtyOptions { cols: 120, rows: 40, encoding: "UTF-8".into(), session_tag: "itest".into(), download_dir, asker };
+        let l = link.clone();
+        let task = tokio::spawn(async move { run_shell(l, opts, chan, Arc::new(|_| {}), flow, rx).await });
+        Self { tx, out, task, link }
+    }
+
+    async fn send(&self, s: &str) {
+        self.tx.send(Input::Data(s.as_bytes().to_vec())).await.expect("会话已经结束");
+    }
+
+    fn bytes(&self) -> Vec<u8> {
+        self.out.lock().unwrap().clone()
+    }
+
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.bytes()).into_owned()
+    }
+
+    async fn wait_for(&self, what: &str, secs: u64) {
+        for _ in 0..secs * 20 {
+            if self.text().contains(what) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("没等到「{what}」；已收到的输出：\n{}", self.text());
+    }
+
+    /// 等会话结束
+    async fn finish(self, secs: u64) -> (CloseReason, String, Vec<u8>) {
+        let out = self.out.clone();
+        let r = match tokio::time::timeout(Duration::from_secs(secs), self.task).await {
+            Ok(r) => r.expect("会话任务异常"),
+            Err(_) => panic!("会话超时；已收到的输出：\n{}", String::from_utf8_lossy(&out.lock().unwrap())),
+        };
+        self.link.disconnect().await;
+        let bytes = out.lock().unwrap().clone();
+        (r.0, r.1, bytes)
+    }
+}
+
+/// 一个很大的文件（稀疏的，不占硬盘）：传它要好一会儿，才来得及在半路上停下
+fn big_file(dir: &std::path::Path, name: &str) -> PathBuf {
+    let p = dir.join(name);
+    std::fs::File::create(&p).unwrap().set_len(1 << 30).unwrap();
+    p
+}
+
+fn size_of(p: &std::path::Path) -> u64 {
+    std::fs::metadata(p).map(|m| m.len()).unwrap_or(0)
+}
+
+#[tokio::test]
+#[ignore]
+async fn zmodem_sz_download_stops_on_ctrl_c() {
+    if !has_lrzsz() {
+        eprintln!("跳过：未安装 lrzsz");
+        return;
+    }
+    let s = sshd("", "ed25519");
+    let e = env();
+    let c = ctx(&e, Arc::new(ScriptedAsker::new(vec![accept(false)])));
+    let src_dir = tempfile::tempdir().unwrap();
+    let dst_dir = tempfile::tempdir().unwrap();
+    // 名字里带进程号：后面按名字找服务器上的 sz 进程时只会找到这次测试起的
+    let name = format!("qimen-big-{}.bin", std::process::id());
+    let big = big_file(src_dir.path(), &name);
+    // 保存的文件夹里已经有一个同名的（旧版本）：传到一半停下，它应该原样还在
+    let old = dst_dir.path().join(&name);
+    std::fs::write(&old, b"the previous version").unwrap();
+    let part = dst_dir.path().join(format!("{name}.qimen-part"));
+    let asker = Arc::new(ScriptedAsker::new(vec![Answer::Text {
+        value: Zeroizing::new(dst_dir.path().to_string_lossy().into_owned()),
+        remember: false,
+    }]));
+    let h = [hop("srv", s.port, key_auth("ed25519_plain", None))];
+    let sh = LiveShell::open(&h, &c, asker, std::env::temp_dir()).await;
+    sh.send(&format!("sz '{}'; echo SZ_EXIT=$?\n", big.display())).await;
+    sh.wait_for(&format!("接收 {name}"), 20).await;
+    // 第一个文件那一行告诉用户怎么停
+    assert!(sh.text().contains("按 Ctrl+C 取消"), "{}", sh.text());
+    wait_async("应该已经在收数据了", 20, || size_of(&part) > (1 << 20)).await;
+    // 传输中敲的键不发给服务器，传完 / 停下之后也不会当成命令落进 shell
+    sh.send("echo SHOULD_NOT_RUN\n").await;
+    let t0 = std::time::Instant::now();
+    sh.send("\u{3}").await;
+    // 原来：按了没反应，一直传到完（1GB），这句话等不到
+    sh.wait_for("已取消", 20).await;
+    assert!(t0.elapsed() < Duration::from_secs(15), "{:?}", t0.elapsed());
+    // 停下之后 shell 照常能用
+    sh.send("echo AFTER_$((40+2)); exit\n").await;
+    let (reason, _, out) = sh.finish(30).await;
+    let text = String::from_utf8_lossy(&out);
+    assert_eq!(reason, CloseReason::Exited, "{text}");
+    assert!(text.contains(&format!("已取消。没收完的「{name}」没有保留")), "{text}");
+    assert!(text.contains("AFTER_42"), "{text}");
+    assert!(!text.contains("接收完成") && !text.contains("SHOULD_NOT_RUN"), "{text}");
+    // sz 知道被中止了（退出码不是 0），没有留在服务器上；它退出之后 shell 说的话照常显示出来了
+    assert_eq!(exit_code(&text, "SZ_EXIT"), Some(false), "{text}");
+    wait_async("服务器上的 sz 应该已经退出", 10, || !alive(&format!("sz .*{name}"))).await;
+    // 没收完的不留下；原来那个同名文件还是原来的内容
+    assert!(!part.exists(), "没收完的临时文件应该删掉");
+    assert_eq!(std::fs::read(&old).unwrap(), b"the previous version");
+    // 停下之后对方还在路上的文件数据不能当成终端输出显示出来：里面全是 ZMODEM 的转义符（0x18）
+    assert!(!out.contains(&0x18), "终端里出现了传输数据：共 {} 字节", out.len());
+    assert!(out.len() < 256 * 1024, "终端输出太多：{} 字节", out.len());
+}
+
+#[tokio::test]
+#[ignore]
+async fn zmodem_transfer_ends_when_the_tab_is_closed() {
+    if !has_lrzsz() {
+        eprintln!("跳过：未安装 lrzsz");
+        return;
+    }
+    let s = sshd("", "ed25519");
+    let e = env();
+    let c = ctx(&e, Arc::new(ScriptedAsker::new(vec![accept(false)])));
+    let src_dir = tempfile::tempdir().unwrap();
+    let dst_dir = tempfile::tempdir().unwrap();
+    let name = format!("qimen-close-{}.bin", std::process::id());
+    let big = big_file(src_dir.path(), &name);
+    let part = dst_dir.path().join(format!("{name}.qimen-part"));
+    let asker = Arc::new(ScriptedAsker::new(vec![Answer::Text {
+        value: Zeroizing::new(dst_dir.path().to_string_lossy().into_owned()),
+        remember: false,
+    }]));
+    let h = [hop("srv", s.port, key_auth("ed25519_plain", None))];
+    let sh = LiveShell::open(&h, &c, asker, std::env::temp_dir()).await;
+    sh.send(&format!("sz '{}'\n", big.display())).await;
+    wait_async("应该已经在收数据了", 20, || size_of(&part) > (1 << 20)).await;
+    // 关标签。原来：这一条排在队列里没人读，传输在后台一直传到完，会话也一直连着
+    sh.tx.send(Input::Close).await.unwrap();
+    let t0 = std::time::Instant::now();
+    let (reason, msg, _) = sh.finish(15).await;
+    assert_eq!((reason, msg.as_str()), (CloseReason::Closed, "已关闭"));
+    assert!(t0.elapsed() < Duration::from_secs(10), "{:?}", t0.elapsed());
+    assert!(!part.exists() && !dst_dir.path().join(&name).exists(), "没收完的文件不应该留下");
+    wait_async("服务器上的 sz 应该已经退出", 10, || !alive(&format!("sz .*{name}"))).await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn zmodem_stops_at_once_even_when_the_other_side_has_gone_quiet() {
+    if !has_lrzsz() {
+        eprintln!("跳过：未安装 lrzsz");
+        return;
+    }
+    let s = sshd("", "ed25519");
+    let e = env();
+    let c = ctx(&e, Arc::new(ScriptedAsker::new(vec![accept(false)])));
+    let src_dir = tempfile::tempdir().unwrap();
+    let dst_dir = tempfile::tempdir().unwrap();
+    let name = format!("qimen-quiet-{}.bin", std::process::id());
+    let big = big_file(src_dir.path(), &name);
+    let part = dst_dir.path().join(format!("{name}.qimen-part"));
+    let asker = Arc::new(ScriptedAsker::new(vec![Answer::Text {
+        value: Zeroizing::new(dst_dir.path().to_string_lossy().into_owned()),
+        remember: false,
+    }]));
+    let h = [hop("srv", s.port, key_auth("ed25519_plain", None))];
+    let sh = LiveShell::open(&h, &c, asker, std::env::temp_dir()).await;
+    sh.send(&format!("sz '{}'; echo SZ_EXIT=$?\n", big.display())).await;
+    wait_async("应该已经在收数据了", 20, || size_of(&part) > (1 << 20)).await;
+    // 对方不动了（网络卡住了）：把这条连接在服务器那头的进程冻住，等路上的数据收完。
+    // 不能去冻 sz 自己——交互式的 shell 会当成「任务被挂起」，接着往外输出提示符
+    let mark = format!("sz .*{name}");
+    let frozen = sshd_descendants(s.child.id());
+    assert!(!frozen.is_empty(), "应该找得到这条连接的 sshd 进程");
+    signal("-STOP", &frozen);
+    let mut last = size_of(&part);
+    let mut stalled = false;
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let now = size_of(&part);
+        if now == last {
+            stalled = true;
+            break;
+        }
+        last = now;
+    }
+    if !stalled {
+        signal("-CONT", &frozen);
+        panic!("数据应该停下来（连接没冻住？）");
+    }
+    // 这时候按 Ctrl+C：马上就停，不用等到「对方 10 秒没响应」那一下才发现
+    let t0 = std::time::Instant::now();
+    sh.send("\u{3}").await;
+    sh.wait_for("已取消", 20).await;
+    let took = t0.elapsed();
+    signal("-CONT", &frozen);
+    assert!(took < Duration::from_secs(6), "{took:?}");
+    assert!(!part.exists(), "没收完的临时文件应该删掉");
+    // 对方缓过来之后看到了中止，退出；shell 照常能用
+    wait_async("sz 应该退出", 20, || exit_code(&sh.text(), "SZ_EXIT").is_some()).await;
+    sh.send("echo AFTER_$((40+2)); exit\n").await;
+    let (reason, _, out) = sh.finish(30).await;
+    let text = String::from_utf8_lossy(&out);
+    assert_eq!(reason, CloseReason::Exited, "{text}");
+    assert!(text.contains("AFTER_42"), "{text}");
+    assert_eq!(exit_code(&text, "SZ_EXIT"), Some(false), "{text}");
+    wait_async("服务器上的 sz 应该已经退出", 10, || !alive(&mark)).await;
+}
+
+/// 这个 sshd 下面所有的 sshd 进程（每条连接一个，新版本的 OpenSSH 是两三层）。不包括 shell 和它起的程序
+fn sshd_descendants(root: u32) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut todo = vec![root.to_string()];
+    while let Some(pid) = todo.pop() {
+        let kids = Command::new("pgrep").args(["-P", &pid]).output().unwrap();
+        for kid in String::from_utf8_lossy(&kids.stdout).split_whitespace() {
+            let comm = Command::new("ps").args(["-o", "comm=", "-p", kid]).output().unwrap();
+            if String::from_utf8_lossy(&comm.stdout).contains("sshd") {
+                found.push(kid.to_string());
+                todo.push(kid.to_string());
+            }
+        }
+    }
+    found
+}
+
+fn signal(sig: &str, pids: &[String]) {
+    let _ = Command::new("kill").arg(sig).args(pids).status();
+}
+
+/// 输出里有没有 `NAME=<数字>`，以及是不是 0（命令行的回显里也有 `NAME=$?`，不能只找 `NAME=`）
+fn exit_code(text: &str, name: &str) -> Option<bool> {
+    text.split(&format!("{name}=")).skip(1).find_map(|rest| {
+        let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+        (!digits.is_empty()).then_some(digits == "0")
+    })
+}
+
+/// 问了不回答的「用户」（对话框开着，人不在）
+struct NeverAnswers(Arc<std::sync::atomic::AtomicBool>);
+
+impl Asker for NeverAnswers {
+    fn ask(&self, _session: &str, _prompt: Prompt) -> super::prompt::BoxFuture<'_, crate::error::AppResult<Answer>> {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(std::future::pending())
+    }
+}
+
+#[tokio::test]
+#[ignore]
+async fn zmodem_a_closed_tab_does_not_wait_for_the_save_dialog() {
+    if !has_lrzsz() {
+        eprintln!("跳过：未安装 lrzsz");
+        return;
+    }
+    let s = sshd("", "ed25519");
+    let e = env();
+    let c = ctx(&e, Arc::new(ScriptedAsker::new(vec![accept(false)])));
+    let src_dir = tempfile::tempdir().unwrap();
+    let name = format!("qimen-ask-{}.txt", std::process::id());
+    std::fs::write(src_dir.path().join(&name), b"hello").unwrap();
+    let asked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let h = [hop("srv", s.port, key_auth("ed25519_plain", None))];
+    let sh = LiveShell::open(&h, &c, Arc::new(NeverAnswers(asked.clone())), std::env::temp_dir()).await;
+    sh.send(&format!("sz '{}'\n", src_dir.path().join(&name).display())).await;
+    // 「保存到哪」的对话框开着
+    wait_async("应该问了保存到哪", 20, || asked.load(std::sync::atomic::Ordering::SeqCst)).await;
+    // 这时候关标签：会话马上结束。原来要等这个提问超时（3 分钟），这期间会话一直连着、sz 一直等着
+    sh.tx.send(Input::Close).await.unwrap();
+    let t0 = std::time::Instant::now();
+    let (reason, msg, _) = sh.finish(10).await;
+    assert_eq!((reason, msg.as_str()), (CloseReason::Closed, "已关闭"));
+    assert!(t0.elapsed() < Duration::from_secs(5), "{:?}", t0.elapsed());
+    wait_async("服务器上的 sz 应该已经退出", 10, || !alive(&format!("sz .*{name}"))).await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn zmodem_rz_upload_stops_on_ctrl_c() {
+    if !has_lrzsz() {
+        eprintln!("跳过：未安装 lrzsz");
+        return;
+    }
+    let s = sshd("", "ed25519");
+    let e = env();
+    let c = ctx(&e, Arc::new(ScriptedAsker::new(vec![accept(false)])));
+    let local = tempfile::tempdir().unwrap();
+    let remote = tempfile::tempdir().unwrap();
+    let name = format!("qimen-up-{}.bin", std::process::id());
+    let big = big_file(local.path(), &name);
+    let landed = remote.path().join(&name);
+    let asker = Arc::new(ScriptedAsker::new(vec![Answer::Texts { values: vec![Zeroizing::new(big.to_string_lossy().into_owned())] }]));
+    let h = [hop("srv", s.port, key_auth("ed25519_plain", None))];
+    let sh = LiveShell::open(&h, &c, asker, std::env::temp_dir()).await;
+    sh.send(&format!("cd '{}' && rz -y; echo RZ_EXIT=$?\n", remote.path().display())).await;
+    sh.wait_for(&format!("发送 {name}"), 20).await;
+    assert!(sh.text().contains("按 Ctrl+C 取消"), "{}", sh.text());
+    wait_async("应该已经在发数据了", 20, || size_of(&landed) > (1 << 20)).await;
+    sh.send("echo SHOULD_NOT_RUN\n").await;
+    let t0 = std::time::Instant::now();
+    // ZMODEM 自己约定的中止键是 Ctrl+X，也认
+    sh.send("\u{18}").await;
+    sh.wait_for("已取消", 20).await;
+    assert!(t0.elapsed() < Duration::from_secs(15), "{:?}", t0.elapsed());
+    sh.send("echo AFTER_$((40+2)); exit\n").await;
+    let (reason, _, out) = sh.finish(30).await;
+    let text = String::from_utf8_lossy(&out);
+    assert_eq!(reason, CloseReason::Exited, "{text}");
+    // 收了一半的文件：各发行版自带的老版本 rz 留着不删（本机这个新版本会删），所以只能说「可能」
+    assert!(text.contains(&format!("已取消。服务器上可能留着没传完的「{name}」，看一眼，有的话删掉或者重新传")), "{text}");
+    assert!(size_of(&landed) < (1 << 30), "不应该传完");
+    assert!(text.contains("AFTER_42"), "{text}");
+    assert!(!text.contains("发送完成") && !text.contains("SHOULD_NOT_RUN"), "{text}");
+    assert_eq!(exit_code(&text, "RZ_EXIT"), Some(false), "{text}");
+    assert!(!out.contains(&0x18), "终端里出现了协议数据");
+}
+
+#[tokio::test]
+#[ignore]
+async fn zmodem_download_stops_when_sz_dies_midway() {
+    if !has_lrzsz() {
+        eprintln!("跳过：未安装 lrzsz");
+        return;
+    }
+    let s = sshd("", "ed25519");
+    let e = env();
+    let c = ctx(&e, Arc::new(ScriptedAsker::new(vec![accept(false)])));
+    let src_dir = tempfile::tempdir().unwrap();
+    let dst_dir = tempfile::tempdir().unwrap();
+    let name = format!("qimen-szdead-{}.bin", std::process::id());
+    let big = big_file(src_dir.path(), &name);
+    let part = dst_dir.path().join(format!("{name}.qimen-part"));
+    let asker = Arc::new(ScriptedAsker::new(vec![Answer::Text {
+        value: Zeroizing::new(dst_dir.path().to_string_lossy().into_owned()),
+        remember: false,
+    }]));
+    let h = [hop("srv", s.port, key_auth("ed25519_plain", None))];
+    let sh = LiveShell::open(&h, &c, asker, std::env::temp_dir()).await;
+    // sz 后面跟一条会输出好几 KB 的命令：sz 没了之后来的东西够多，接收的状态机才会马上发现「这不是传输数据」
+    // （只有短短一个提示符的话它认不出来，要等到一分钟没动静才放弃——这一点和原来一样，没有改）
+    sh.send(&format!("sz '{}'; echo SZ_EXIT=$?; printf '%6000s\\n' | tr ' ' '#'\n", big.display())).await;
+    wait_async("应该已经在收数据了", 20, || size_of(&part) > (1 << 20)).await;
+    // 服务器上的 sz 中途被结束。它来得及的话退出之前会发一串 CAN（认得出来：「对方中止」）；
+    // 来不及的话后面直接就是 shell 的输出（「对方发来的不是传输数据」）。两种都要马上收尾、说清楚
+    assert!(Command::new("pkill").args(["-TERM", "-f", &format!("sz .*{name}")]).status().unwrap().success());
+    let t0 = std::time::Instant::now();
+    let said = |text: &str| {
+        [super::zmodem::PEER_CANCELLED, super::zmodem::GARBLED].iter().any(|why| text.contains(&format!("{why}。没收完的「{name}」没有保留")))
+    };
+    wait_async("应该说清是对方那边停了", 20, || said(&sh.text())).await;
+    assert!(t0.elapsed() < Duration::from_secs(8), "{:?}", t0.elapsed());
+    assert!(!part.exists() && !dst_dir.path().join(&name).exists(), "没收完的文件不应该留下");
+    // 它退出时说的话、之后的提示符照常显示；会话接着能用
+    sh.send("echo AFTER_$((40+2)); exit\n").await;
+    let (reason, _, out) = sh.finish(30).await;
+    let text = String::from_utf8_lossy(&out);
+    assert_eq!(reason, CloseReason::Exited, "{text}");
+    assert!(text.contains("AFTER_42"), "{text}");
+    // sz 没了之后 shell 说的话没有被吞掉
+    assert_eq!(exit_code(&text, "SZ_EXIT"), Some(false), "{text}");
+    assert!(text.contains(&"#".repeat(200)), "{text}");
+    assert!(!out.contains(&0x18), "终端里出现了传输数据 / 中止序列");
+}
+
+/// 换一个发送窗口，用完放回去（测试是一条一条跑的）
+struct SendWindow;
+
+impl SendWindow {
+    fn set(n: usize) -> Self {
+        super::zmodem::TEST_SEND_WINDOW.store(n, std::sync::atomic::Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for SendWindow {
+    fn drop(&mut self) {
+        super::zmodem::TEST_SEND_WINDOW.store(0, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[tokio::test]
+#[ignore]
+async fn zmodem_upload_keeps_reading_the_other_side_while_sending() {
+    if !has_lrzsz() {
+        eprintln!("跳过：未安装 lrzsz");
+        return;
+    }
+    // rz 收文件时终端开着流控：数据来得快，终端就不停地往回发 XOFF / XON，每个都是单独的一条。
+    // 发的时候不收的话，这条通道的队列（100 条）一满，整条 SSH 连接就卡死——
+    // 一口气发得越多越容易撞上，所以这里把发送窗口放到很大（1MB）来验
+    let _w = SendWindow::set(1024);
+    let s = sshd("", "ed25519");
+    let e = env();
+    let c = ctx(&e, Arc::new(ScriptedAsker::new(vec![accept(false)])));
+    let local = tempfile::tempdir().unwrap();
+    let remote = tempfile::tempdir().unwrap();
+    let f = local.path().join("wide.bin");
+    write_pattern(&f, 6 * 1024 * 1024 + 11);
+    let asker = Arc::new(ScriptedAsker::new(vec![Answer::Texts { values: vec![Zeroizing::new(f.to_string_lossy().into_owned())] }]));
+    let h = [hop("srv", s.port, key_auth("ed25519_plain", None))];
+    let script = format!("cd '{}' && rz -y; echo RZ_EXIT=$?; exit\n", remote.path().display());
+    let (_, _, out) = shell_with(&h, &c, "UTF-8", &script, asker, std::env::temp_dir()).await;
+    let text = String::from_utf8_lossy(&out);
+    assert!(text.contains("发送完成：1 个文件"), "{text}");
+    assert_eq!(exit_code(&text, "RZ_EXIT"), Some(true), "{text}");
+    assert_eq!(sha256(&f), sha256(&remote.path().join("wide.bin")));
+}
+
+#[tokio::test]
+#[ignore]
+async fn zmodem_upload_stops_when_rz_dies_midway() {
+    if !has_lrzsz() {
+        eprintln!("跳过：未安装 lrzsz");
+        return;
+    }
+    let s = sshd("", "ed25519");
+    let e = env();
+    let c = ctx(&e, Arc::new(ScriptedAsker::new(vec![accept(false)])));
+    let local = tempfile::tempdir().unwrap();
+    let remote = tempfile::tempdir().unwrap();
+    let name = format!("qimen-dead-{}.bin", std::process::id());
+    let big = big_file(local.path(), &name);
+    let landed = remote.path().join(&name);
+    let asker = Arc::new(ScriptedAsker::new(vec![Answer::Texts { values: vec![Zeroizing::new(big.to_string_lossy().into_owned())] }]));
+    let h = [hop("srv", s.port, key_auth("ed25519_plain", None))];
+    let sh = LiveShell::open(&h, &c, asker, std::env::temp_dir()).await;
+    // 给 rz 带一个只有这次测试才有的参数，好按命令行找到它（-M 只有和 -m 一起用才起作用，单独带着没有影响）
+    let mark = format!("rz -y -M {}", 100_000 + std::process::id());
+    sh.send(&format!("cd '{}' && {mark}; echo RZ_EXIT=$?\n", remote.path().display())).await;
+    sh.wait_for(&format!("发送 {name}"), 20).await;
+    wait_async("应该已经在发数据了", 20, || size_of(&landed) > (1 << 20)).await;
+    // rz 中途没了（被管理员结束）。它退出之前的中止序列有时候发得出来（「对方中止」），
+    // 有时候一个字都没有、后面直接是 shell 的输出（「对方…不再确认」）——在本机的 lrzsz 上两种都见过。
+    // 原来第二种是：把 shell 的输出当杂音跳过，干等一分钟才说「对方长时间无响应」
+    assert!(Command::new("pkill").args(["-TERM", "-f", &mark]).status().unwrap().success());
+    let t0 = std::time::Instant::now();
+    wait_async("应该说清是对方那边停了", 30, || {
+        let text = sh.text();
+        text.contains(super::zmodem::PEER_CANCELLED) || text.contains("对方发来的不是传输数据，也不再确认")
+    })
+    .await;
+    assert!(t0.elapsed() < Duration::from_secs(20), "{:?}", t0.elapsed());
+    assert!(sh.text().contains(&format!("服务器上可能留着没传完的「{name}」")), "{}", sh.text());
+    // rz 退出之后 shell 说的话没有被吞掉
+    wait_async("shell 的输出应该显示出来", 10, || exit_code(&sh.text(), "RZ_EXIT") == Some(false)).await;
+    // 会话照常能用。先按一下 Ctrl+C：rz 退出之后、我们停下之前发过去的那一点文件内容落在了命令行上
+    sh.send("\u{3}").await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    sh.send("echo AFTER_$((40+2)); exit\n").await;
+    let (reason, _, out) = sh.finish(40).await;
+    let text = String::from_utf8_lossy(&out);
+    assert_eq!(reason, CloseReason::Exited, "{}", &text[text.len().saturating_sub(600)..]);
+    assert!(text.contains("AFTER_42"), "{}", &text[text.len().saturating_sub(600)..]);
+    assert!(!text.contains("发送完成"), "不应该传完");
 }
 
 #[tokio::test]

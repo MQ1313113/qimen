@@ -1032,7 +1032,13 @@ function TransferList({ items, onCancel, onRemove, onClear, onRetry }: { items: 
                 {t.status === "running" && `${t.totalFiles > 1 ? `第 ${Math.min(t.filesDone + 1, t.totalFiles)} / ${t.totalFiles} 个 · ` : ""}${formatSize(t.transferred)} / ${formatSize(t.total)}${t.speed ? ` · ${formatSize(t.speed)}/s` : ""}`}
                 {t.status === "queued" && "排队中"}
                 {t.status === "done" &&
-                  (t.filesSkipped ? (
+                  (t.filesFailed ? (
+                    // 文件夹里有没传成的：别的照传了，但不能显示成「完成」
+                    <span className="text-danger" data-transfer-failed>
+                      {t.filesDone ? `传了 ${t.filesDone} 个，${t.filesFailed} 个没传成` : `${t.filesFailed} 个都没传成`}
+                      {t.filesSkipped ? `，跳过 ${t.filesSkipped} 个已存在的` : ""}
+                    </span>
+                  ) : t.filesSkipped ? (
                     // 有文件因为目标已存在没有传：不能和真的传完了显示成一个样
                     <span className="text-amber-700" data-transfer-skipped title="目标位置已经有同名的文件，按「已存在」的设置没有传。要重新传的话，把下面的「已存在」改成「覆盖」再传一次">
                       {t.filesDone ? `完成，跳过 ${t.filesSkipped} 个已存在的` : t.filesSkipped > 1 ? `没有传：${t.filesSkipped} 个都已存在` : "没有传：目标已存在"}
@@ -1043,7 +1049,7 @@ function TransferList({ items, onCancel, onRemove, onClear, onRetry }: { items: 
                 {t.status === "cancelled" && "已取消"}
                 {t.status === "error" && <span className="text-danger">失败</span>}
               </span>
-              {(t.status === "cancelled" || t.status === "error") && onRetry && (
+              {(t.status === "cancelled" || t.status === "error" || (t.status === "done" && t.filesFailed > 0)) && onRetry && (
                 <button className="rounded p-0.5 hover:bg-hover" title="再传一次（设置和上次一样）" aria-label={`重试 ${name}`} onClick={() => onRetry(t)}>
                   <RotateCw size={12} />
                 </button>
@@ -1064,12 +1070,45 @@ function TransferList({ items, onCancel, onRemove, onClear, onRetry }: { items: 
               </div>
             )}
             {t.status === "error" && <div className="selectable text-danger">{t.error}</div>}
+            {t.status === "done" && t.filesFailed > 0 && <FailedFiles t={t} />}
+            {t.status === "done" &&
+              t.notes.map((n) => (
+                <div key={n} className="selectable text-amber-700" data-transfer-note>
+                  {n}
+                </div>
+              ))}
           </div>
         );
       })}
     </div>
   );
 }
+
+/** 传文件夹时没传成的那几个：是谁、为什么。多了先列前几个，其余的点开看 */
+function FailedFiles({ t }: { t: Transfer }) {
+  const [all, setAll] = useState(false);
+  const shown = all ? t.failed : t.failed.slice(0, FAILED_BRIEF);
+  // 后端最多带一百个的名字和原因过来，个数是照实报的
+  const untold = t.filesFailed - t.failed.length;
+  return (
+    <div className="selectable text-danger" data-transfer-failures>
+      {shown.map((f) => (
+        <div key={f.name} className="break-all">
+          {f.name}：{f.message}
+        </div>
+      ))}
+      {t.failed.length > FAILED_BRIEF && (
+        <button className="text-accent hover:underline" onClick={() => setAll(!all)}>
+          {all ? "收起" : `其余 ${t.failed.length - FAILED_BRIEF} 个…`}
+        </button>
+      )}
+      {all && untold > 0 && <div className="text-muted">另外还有 {untold} 个没有列出来</div>}
+      <div className="text-muted">点右边的重试会把整个文件夹再传一遍（设置和上次一样）</div>
+    </div>
+  );
+}
+
+const FAILED_BRIEF = 3;
 
 const COL_LABEL: Record<keyof ColWidths, string> = { size: "大小", time: "修改时间", mode: "权限" };
 

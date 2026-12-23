@@ -1,4 +1,4 @@
-import { Loader2, Network, Rocket, Settings } from "lucide-react";
+import { Settings } from "lucide-react";
 import { listen } from "@tauri-apps/api/event";
 import { useEffect, useRef, useState } from "react";
 
@@ -8,44 +8,23 @@ import { ConnectionDialog, lastNewKind } from "./features/connections/Connection
 import { ConnectionTree } from "./features/connections/ConnectionTree";
 import { DeployPrompts } from "./features/deploy/DeployPrompts";
 import { DeployWorkspace } from "./features/deploy/DeployWorkspace";
+import { FlashWorkspace } from "./features/flash/FlashWorkspace";
+import { StressWorkspace } from "./features/stress/StressWorkspace";
+import { ToolsHome } from "./features/nav/ToolsHome";
+import { rememberWorkspace, WorkspaceNav, workspaceTitle, type Workspace } from "./features/nav/WorkspaceNav";
 import { QuickOpen } from "./features/connections/QuickOpen";
 import { TooltipLayer } from "./components/TooltipLayer";
 import { SettingsDialog } from "./features/settings/SettingsDialog";
+import { useAutoBackupTimer } from "./features/settings/AutoBackup";
 import { TabArea } from "./features/tabs/TabArea";
 import { formatShortcut, inTerminal, useShortcuts } from "./lib/shortcuts";
 import { useConnections } from "./stores/connections";
-import { useDeploy } from "./stores/deploy";
 import { loadSnapshot, useTabs } from "./stores/tabs";
 import { useSettings } from "./stores/settings";
+import { pendingVersion, useUpdate } from "./stores/update";
+import { useUpdateTimer } from "./features/settings/useUpdateTimer";
 
 const SIDEBAR_KEY = "qimen.sidebarWidth";
-
-/** 侧栏最上面的切换：连接（连接树 + 标签）/ 部署 */
-function WorkspaceSwitch({ deploy, onChange }: { deploy: boolean; onChange: (deploy: boolean) => void }) {
-  // 有部署命令正在执行：「部署」上转一个小圈——切到「连接」干别的时候也知道后台还在跑
-  const runs = useDeploy((s) => s.runs);
-  const busy = Object.values(runs).some((r) => r.status === "running");
-  const item = (on: boolean, label: string, hint: string, icon: React.ReactNode, target: boolean, spin = false) => (
-    <button
-      className={`flex h-6 flex-1 items-center justify-center gap-1 rounded text-[12px] ${on ? "bg-bg font-medium shadow-sm" : "text-muted hover:text-fg"}`}
-      title={hint}
-      aria-pressed={on}
-      onClick={() => onChange(target)}
-    >
-      {icon}
-      {label}
-      {spin && <Loader2 size={11} className="animate-spin text-accent" data-deploy-busy />}
-    </button>
-  );
-  return (
-    <div className="flex shrink-0 gap-1 border-b border-line bg-panel p-1.5" data-workspace-switch>
-      <div className="flex flex-1 gap-0.5 rounded-md bg-hover p-0.5">
-        {item(!deploy, "连接", "连接树和打开的标签", <Network size={13} />, false)}
-        {item(deploy, "部署", busy ? "有部署命令正在执行" : "把集群装到连接树里的服务器上", <Rocket size={13} />, true, busy)}
-      </div>
-    </div>
-  );
-}
 
 export default function App() {
   const { load, connections, loaded, toast, setToast } = useConnections();
@@ -53,10 +32,13 @@ export default function App() {
   const [quickOpen, setQuickOpen] = useState(false);
   const [newConn, setNewConn] = useState(false);
   /** 设置开着没有；"backup" = 开着，并且直接滚到「备份与恢复」那一节 */
-  const [settingsOpen, setSettingsOpen] = useState<boolean | "backup">(false);
+  const [settingsOpen, setSettingsOpen] = useState<boolean | "backup" | "update">(false);
   // 别处请它打开设置（连接树空白处右键的「备份 / 恢复…」）
   useEffect(() => {
-    const onOpen = (e: Event) => setSettingsOpen((e as CustomEvent<string>).detail === "backup" ? "backup" : true);
+    const onOpen = (e: Event) => {
+      const d = (e as CustomEvent<string>).detail;
+      setSettingsOpen(d === "backup" || d === "update" ? d : true);
+    };
     window.addEventListener("qimen:open-settings", onOpen);
     // macOS 应用菜单里的「设置…」（⌘,）是后端发事件过来的。和别的快捷键一样：有对话框开着的时候不理
     let off: (() => void) | undefined;
@@ -75,7 +57,13 @@ export default function App() {
       window.removeEventListener("qimen:open-settings", onOpen);
     };
   }, []);
-  const [deployOpen, setDeployOpen] = useState(false);
+  const [workspace, setWorkspace] = useState<Workspace>("conn");
+  // 定时自动备份：到点了在后台做一份（没开就什么都不做）
+  useAutoBackupTimer();
+  // 自动检查更新：启动一会儿之后，一天最多查一次；查到了底栏提示，不自己装
+  useUpdateTimer();
+  const newVersion = useUpdate((s) => pendingVersion(s.phase));
+  const deployOpen = workspace !== "conn";
 
   // 窗口标题跟着当前标签走：任务栏、「窗口」菜单、调度中心里看得出这个窗口开着的是哪个连接（原来永远是「Qimen」）
   const activeTab = tabs.tabs.find((x) => x.id === tabs.activeId);
@@ -86,7 +74,8 @@ export default function App() {
       : activeTab.adhoc
         ? `${activeTab.adhoc.username ? activeTab.adhoc.username + "@" : ""}${activeTab.adhoc.host}`
         : null;
-  const windowTitle = deployOpen ? "部署 — Qimen" : activeName ? `${activeName} — Qimen` : "Qimen";
+  const wsTitle = workspaceTitle(workspace);
+  const windowTitle = wsTitle ? `${wsTitle} — Qimen` : activeName ? `${activeName} — Qimen` : "Qimen";
   useEffect(() => {
     void import("@tauri-apps/api/window")
       .then(({ getCurrentWindow }) => getCurrentWindow().setTitle(windowTitle))
@@ -222,21 +211,26 @@ export default function App() {
     window.addEventListener("mouseup", onUp);
   };
 
+  const nav = <WorkspaceNav workspace={workspace} onChange={setWorkspace} />;
+
   return (
     <div className="flex h-full flex-col">
       {/* isolate：这一块自成一层。里面的部署页面再怎么垫高，也压不到对话框上面
           （对话框挂在 body 末尾；不隔开的话 z-20 的部署页面会把它盖住——踩过的坑） */}
       <div className="relative isolate flex min-h-0 flex-1">
         {/* 部署工作区盖在连接树和标签上面：下面的终端 / 查询标签不卸载，回来时原样还在 */}
-        {deployOpen && (
+        {workspace !== "conn" && (
           <div className="absolute inset-0 z-20">
-            <DeployWorkspace sidebarWidth={sidebar} switcher={<WorkspaceSwitch deploy onChange={setDeployOpen} />} />
+            {workspace === "deploy" && <DeployWorkspace sidebarWidth={sidebar} switcher={nav} />}
+            {workspace === "flash" && <FlashWorkspace sidebarWidth={sidebar} switcher={nav} />}
+            {workspace === "stress" && <StressWorkspace sidebarWidth={sidebar} switcher={nav} />}
+            {workspace === "tools" && <ToolsHome sidebarWidth={sidebar} switcher={nav} onOpen={(w) => { rememberWorkspace(w); setWorkspace(w); }} />}
           </div>
         )}
         {/* 被盖住的时候不接收键盘和鼠标，辅助技术也不读它 */}
         <div className="flex min-h-0 min-w-0 flex-1" inert={deployOpen} aria-hidden={deployOpen || undefined}>
           <aside style={{ width: sidebar }} className="flex shrink-0 flex-col border-r border-line">
-            <WorkspaceSwitch deploy={false} onChange={setDeployOpen} />
+            <WorkspaceNav workspace="conn" onChange={setWorkspace} />
             <div className="min-h-0 flex-1">
               <ConnectionTree searchRef={searchRef} />
             </div>
@@ -255,8 +249,18 @@ export default function App() {
             {toast}
           </span>
         )}
+        {newVersion && (
+          <button
+            className={`${toast ? "" : "ml-auto"} rounded px-1.5 text-accent hover:bg-hover`}
+            title="有新版本，点开看看更新了什么"
+            data-update-badge
+            onClick={() => setSettingsOpen("update")}
+          >
+            新版本 v{newVersion}
+          </button>
+        )}
         <button
-          className={`${toast ? "" : "ml-auto"} rounded p-0.5 hover:bg-hover hover:text-fg`}
+          className={`${toast || newVersion ? "" : "ml-auto"} rounded p-0.5 hover:bg-hover hover:text-fg`}
           title={`设置（${formatShortcut("mod+,")}）`}
           aria-label="设置"
           onClick={() => setSettingsOpen(true)}
@@ -264,12 +268,12 @@ export default function App() {
           <Settings size={13} />
         </button>
       </footer>
-      <SettingsDialog open={settingsOpen !== false} section={settingsOpen === "backup" ? "backup" : undefined} onClose={() => setSettingsOpen(false)} />
+      <SettingsDialog open={settingsOpen !== false} section={settingsOpen === true || settingsOpen === false ? undefined : settingsOpen} onClose={() => setSettingsOpen(false)} />
 
       {/* 在部署页面里用 ⌘K 打开连接：切回「连接」，不然标签开在部署页面后面，看着像没反应 */}
-      <QuickOpen open={quickOpen} onClose={() => setQuickOpen(false)} onOpened={() => setDeployOpen(false)} />
+      <QuickOpen open={quickOpen} onClose={() => setQuickOpen(false)} onOpened={() => setWorkspace("conn")} />
       {newConn && (
-        <ConnectionDialog target={{ editing: null, kind: lastNewKind(), groupId: null }} onClose={() => setNewConn(false)} onOpened={() => setDeployOpen(false)} />
+        <ConnectionDialog target={{ editing: null, kind: lastNewKind(), groupId: null }} onClose={() => setNewConn(false)} onOpened={() => setWorkspace("conn")} />
       )}
       <DeployPrompts />
       <TooltipLayer />

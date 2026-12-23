@@ -5,7 +5,9 @@ import { useEffect, useState } from "react";
 
 import { Button, Checkbox, FileInput, Modal } from "../../components/ui";
 import { dbApi, errorMessage, type ConnectionKind, type DbDumpOptions, type DbDumpSummary, type DbJobProgress, type DbRunFileSummary, type DbSchema, type DbTable } from "../../lib/ipc";
+import { useActivity, useBackground } from "./activity";
 import { canPickSchema } from "./dialect";
+import { BackgroundButton, JobChip } from "./JobChip";
 import { namespaceLabel } from "./Manage";
 
 let jobSeq = 0;
@@ -104,6 +106,10 @@ export function DumpDialog({ connId, kind, schema, only, tables, onClose }: { co
   // 整库时可以改成「只要其中几张」：null = 整个库
   const [picked, setPicked] = useState<Set<string> | null>(null);
   const job = useJob(state.phase === "running" ? state.jobId : null);
+  // 进行中可以放到后台；这条连接上别的语句要等它
+  const bg = useBackground(state.phase === "running" ? state.jobId : null);
+  useActivity(state.phase === "running", `转储 ${schema}`, { job: true, blocks: true });
+  const hidden = bg.hidden && state.phase !== "options";
   const ns = namespaceLabel(kind);
   const chosen = only ?? (picked ? [...picked] : null);
   const sameName = kind === "postgres" || kind === "kingbase" || kind === "click_house" || kind === "sql_server";
@@ -128,8 +134,9 @@ export function DumpDialog({ connId, kind, schema, only, tables, onClose }: { co
   };
 
   return (
+    <>
     <Modal
-      open
+      open={!hidden}
       onOpenChange={(o) => !o && state.phase !== "running" && onClose()}
       title="转储 SQL 文件"
       width={500}
@@ -142,7 +149,10 @@ export function DumpDialog({ connId, kind, schema, only, tables, onClose }: { co
             </Button>
           </>
         ) : state.phase === "running" ? (
-          <Button onClick={() => void dbApi.transferCancel(state.jobId)}>取消转储</Button>
+          <>
+            <BackgroundButton onClick={bg.hide} />
+            <Button onClick={() => void dbApi.transferCancel(state.jobId)}>取消转储</Button>
+          </>
         ) : (
           <>
             {state.phase === "done" && (
@@ -268,6 +278,23 @@ export function DumpDialog({ connId, kind, schema, only, tables, onClose }: { co
         )}
       </div>
     </Modal>
+      {hidden && (
+        <JobChip
+          title={`转储 ${schema}`}
+          state={state.phase === "running" ? "running" : state.phase === "done" ? "done" : "error"}
+          detail={
+            state.phase === "running"
+              ? job?.total
+                ? `第 ${Math.min((job.done ?? 0) + 1, job.total)} / ${job.total} 张表`
+                : "进行中"
+              : state.phase === "done"
+                ? "做完了，点开查看"
+                : "没做成，点开看原因"
+          }
+          onOpen={bg.show}
+        />
+      )}
+    </>
   );
 }
 
@@ -299,6 +326,10 @@ export function RunSqlFileDialog({
   const [keepGoing, setKeepGoing] = useState(false);
   const [sure, setSure] = useState(false);
   const job = useJob(state.phase === "running" ? state.jobId : null);
+  // 进行中可以放到后台。MySQL / PostgreSQL / SQL Server 是另开一条连接跑的，不挡着这条连接；ClickHouse / SQLite 是在这条连接上跑
+  const bg = useBackground(state.phase === "running" ? state.jobId : null);
+  useActivity(state.phase === "running", "运行 SQL 文件", { job: true, blocks: kind === "sqlite" || kind === "click_house" });
+  const hidden = bg.hidden && state.phase !== "options";
   const ns = namespaceLabel(kind);
   const fileName = path.split(/[\\/]/).pop() ?? "";
   // 在哪个库 / 模式里执行：从哪里进来的就默认是哪个，这里可以改
@@ -334,8 +365,9 @@ export function RunSqlFileDialog({
   const clean = s && s.failed === 0 && !s.cancelled && !s.stopped && !s.rolledBack;
 
   return (
+    <>
     <Modal
-      open
+      open={!hidden}
       onOpenChange={(o) => !o && state.phase !== "running" && close()}
       title="运行 SQL 文件"
       width={540}
@@ -348,7 +380,10 @@ export function RunSqlFileDialog({
             </Button>
           </>
         ) : state.phase === "running" ? (
-          <Button onClick={() => void dbApi.transferCancel(state.jobId)}>停止</Button>
+          <>
+            <BackgroundButton onClick={bg.hide} />
+            <Button onClick={() => void dbApi.transferCancel(state.jobId)}>停止</Button>
+          </>
         ) : (
           <>
             {state.phase === "error" && <Button onClick={() => setState({ phase: "options" })}>返回</Button>}
@@ -470,5 +505,14 @@ export function RunSqlFileDialog({
         )}
       </div>
     </Modal>
+      {hidden && (
+        <JobChip
+          title="运行 SQL 文件"
+          state={state.phase === "running" ? "running" : state.phase === "done" && clean ? "done" : "error"}
+          detail={state.phase === "running" ? `${fileName}：已执行 ${(job?.rows ?? 0).toLocaleString()} 条` : state.phase === "done" && clean ? "做完了，点开查看" : "没全做成，点开看结果"}
+          onOpen={bg.show}
+        />
+      )}
+    </>
   );
 }

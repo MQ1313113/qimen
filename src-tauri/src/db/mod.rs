@@ -57,6 +57,17 @@ pub struct ServerInfo {
     pub via_tunnel: bool,
     pub protected: bool,
     pub read_only: bool,
+    /// MySQL 的会话开着 NO_BACKSLASH_ESCAPES：界面拆语句（光标所在的那一条）时要照这个规矩
+    pub no_backslash_escapes: bool,
+}
+
+/// 会话此刻的状态（查询页执行前 / 改了 sql_mode 之后来问）
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionState {
+    /// MySQL：连接现在在哪个库里（没有就是 null）。别的库不报
+    pub database: Option<String>,
+    pub no_backslash_escapes: bool,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -187,7 +198,22 @@ pub trait Dialect: Send + Sync {
         sql.push_str(&format!(" LIMIT {limit} OFFSET {offset}"));
         sql
     }
+    /// `base` 后面接上排序（不分页：整表导出一条 SELECT 从头读到尾时用）
+    fn order_sql(&self, base: &str, order: Option<&Sort>) -> String {
+        match order {
+            Some(o) => format!("{base} ORDER BY {} {}", self.quote_ident(&o.column), if o.desc { "DESC" } else { "ASC" }),
+            None => base.to_string(),
+        }
+    }
     fn is_numeric_type(&self, type_name: &str) -> bool;
+    /// 引号里的反斜杠是不是「不是转义」（只有 MySQL 的会话开着 NO_BACKSLASH_ESCAPES 时是）
+    fn no_backslash(&self) -> bool {
+        false
+    }
+    /// 写进文件里的 SQL 要换一种写法时，换成哪种（见 [`NoBackslashDialect`]）。一般不用换
+    fn for_files(&self) -> Option<BacktickDialect> {
+        None
+    }
     /// 二进制字面量（`hex` 已确认只含十六进制字符）
     fn hex_literal(&self, hex: &str) -> String {
         format!("X'{hex}'")
@@ -248,6 +274,35 @@ impl Dialect for BacktickDialect {
     }
 }
 
+/// MySQL 的会话开着 `NO_BACKSLASH_ESCAPES` 时的写法：字符串里反斜杠就是反斜杠，引号写两遍。
+///
+/// 这种会话里还照 [`BacktickDialect`] 那样写（`\'`、`\\`）的话：`C:\temp` 存进去成了 `C:\\temp`；
+/// 更要紧的是 `\'` 不再是「引号」而是「一个反斜杠 + 字符串到此结束」——单元格里、CSV 里的一个值
+/// （`\'; DROP TABLE t; -- `）就能从引号里跑出来，后面的当成语句执行
+pub struct NoBackslashDialect {
+    pub numeric_prefixes: &'static [&'static str],
+}
+
+impl Dialect for NoBackslashDialect {
+    fn quote_ident(&self, s: &str) -> String {
+        format!("`{}`", s.replace('`', "``"))
+    }
+    fn quote_str(&self, s: &str) -> String {
+        format!("'{}'", s.replace('\'', "''"))
+    }
+    fn is_numeric_type(&self, type_name: &str) -> bool {
+        BacktickDialect { numeric_prefixes: self.numeric_prefixes }.is_numeric_type(type_name)
+    }
+    fn no_backslash(&self) -> bool {
+        true
+    }
+    /// 导出的 SQL 文件不照这个会话的规矩写，照 MySQL 默认的写（反斜杠是转义）：服务器给的建表语句不管会话是什么模式
+    /// 都是那么写的（在真的 MySQL 上看过），文件里的数据要和它一致；文件开头另有一句把导入的会话调成这种读法
+    fn for_files(&self) -> Option<BacktickDialect> {
+        Some(BacktickDialect { numeric_prefixes: self.numeric_prefixes })
+    }
+}
+
 // ---------------- 驱动 ----------------
 
 /// 已连接的驱动（闭集枚举：新增数据库时加一个变体并实现同名方法）
@@ -299,6 +354,39 @@ impl Driver {
     /// 执行一条语句；`schema` 为当前库（可空）
     pub async fn execute(&self, sql: &str, schema: Option<&str>, limit: usize) -> AppResult<ResultSet> {
         dispatch!(self, d => d.execute(sql, schema, limit).await)
+    }
+    /// 在「没有选库」的查询页里执行。MySQL：连接这时候不在任何库里才执行（见 `MysqlDriver::execute_unselected`）；
+    /// 别的库没有这回事，照常执行
+    pub async fn execute_unselected(&self, sql: &str, limit: usize) -> AppResult<ResultSet> {
+        match self {
+            Driver::Mysql(d) => d.execute_unselected(sql, limit).await,
+            _ => self.execute(sql, None, limit).await,
+        }
+    }
+    /// 能不能把一条查询的结果从头到尾流式读出来（[`Self::stream_rows`]）。SQLite 没有
+    pub fn can_stream(&self) -> bool {
+        !matches!(self, Driver::Sqlite(_))
+    }
+    /// 把一条查询的全部行读出来，一批一批交给 `on_rows`（不整个放进内存、不分页）。`on_rows` 返回错误就停下
+    pub async fn stream_rows(&self, sql: &str, schema: Option<&str>, batch: usize, on_rows: RowSink<'_>) -> AppResult<u64> {
+        match self {
+            Driver::Mysql(d) => d.stream(sql, schema, batch, on_rows).await,
+            Driver::ClickHouse(d) => d.stream(sql, schema, batch, on_rows).await,
+            Driver::Pg(d) => d.stream(sql, schema, batch, on_rows).await,
+            Driver::Mssql(d) => d.stream(sql, batch, on_rows).await,
+            Driver::Sqlite(_) => Err(AppError::Internal("SQLite 没有流式读".into())),
+        }
+    }
+    /// MySQL 的会话现在是不是开着 NO_BACKSLASH_ESCAPES（引号里的反斜杠不是转义）。别的库一律 false
+    pub fn no_backslash(&self) -> bool {
+        matches!(self, Driver::Mysql(d) if d.no_backslash())
+    }
+    /// （这条连接现在在哪个库里, 会话是不是开着 NO_BACKSLASH_ESCAPES）。只有 MySQL 有的问
+    pub async fn session_state(&self) -> AppResult<(Option<String>, bool)> {
+        match self {
+            Driver::Mysql(d) => d.session_state().await,
+            _ => Ok((None, false)),
+        }
     }
     /// 取消正在执行的语句
     pub async fn cancel(&self) -> AppResult<bool> {
@@ -419,6 +507,20 @@ impl Session {
     }
 }
 
+/// 查询页里一条语句没做成时给用户看的话
+fn statement_error(e: &AppError, flavor: edit::Flavor) -> String {
+    match (e, flavor) {
+        (AppError::Cancelled, edit::Flavor::Mssql) => MSSQL_STOPPED.to_string(),
+        _ => e.to_string(),
+    }
+}
+
+/// MySQL：一批语句执行到一半，会话的 NO_BACKSLASH_ESCAPES 变了，后面的没有执行时给用户看的话
+pub const MODE_CHANGED: &str = "上一条语句执行之后，这个会话的 NO_BACKSLASH_ESCAPES（反斜杠是不是转义符）变了。这一批后面的语句是照原来的读法拆开、检查的，所以没有执行：把后面的再执行一次就行（会照现在的读法来）";
+
+/// SQL Server 上一条语句被停下（或者连接断了）之后给用户看的话
+pub const MSSQL_STOPPED: &str = "已停止。SQL Server 的「停止」结束的是整个会话（连接断开也是这个结果）：还没提交的事务已经回滚，临时表和会话里的设置（SET …）都没了；下一条语句会在新的会话里执行";
+
 #[derive(Default)]
 pub struct DbManager {
     sessions: Mutex<HashMap<String, Arc<Session>>>,
@@ -530,6 +632,7 @@ impl DbManager {
             via_tunnel: s._tunnel.is_some(),
             protected: s.protected,
             read_only: s.read_only,
+            no_backslash_escapes: s.driver.no_backslash(),
         })
     }
 
@@ -571,6 +674,13 @@ impl DbManager {
         meta(s.driver.ping()).await.map(|_| ())
     }
 
+    pub async fn session_state(&self, conn_id: &str) -> AppResult<SessionState> {
+        let s = self.get(conn_id)?;
+        let _gate = s.gate.read().await;
+        let (database, no_backslash_escapes) = meta(s.driver.session_state()).await?;
+        Ok(SessionState { database, no_backslash_escapes })
+    }
+
     /// 执行用户的 SQL，在会话记着的当前库里（`USE` 过会记住）。集成测试里用这个简短的写法
     #[cfg(test)]
     pub async fn query(&self, conn_id: String, sql: String, limit: Option<usize>, confirmed: bool) -> AppResult<Vec<ResultSet>> {
@@ -588,9 +698,23 @@ impl DbManager {
         let limit = limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
         // 按这个库自己的规矩拆（引号、注释、美元引号、DELIMITER、GO 各库不一样），每条语句顺带分好类
         let flavor = edit::Flavor::of(&s.driver);
-        let statements = guard::parse(&sql, flavor)?;
+        // MySQL 的会话开着 NO_BACKSLASH_ESCAPES 时，引号里的反斜杠不是转义：照服务器的读法拆。
+        // 不然 `SELECT 'C:\' AS p; DROP TABLE t` 在我们眼里是一条只读的 SELECT，服务器执行的却是两条
+        let nbe = s.driver.no_backslash();
+        let statements = guard::parse_with(&sql, flavor, nbe)?;
         if statements.is_empty() {
             return Err(AppError::Invalid("没有可执行的语句".into()));
+        }
+        // 这一批是照「现在」的规矩拆好、把好关才开始执行的：中间有一条改了 sql_mode，后面几条服务器就可能换一种读法。
+        // 牵涉到反斜杠那一项时（会话现在开着它，或者这一批里提到了它），改 sql_mode 的语句要单独执行
+        if flavor == edit::Flavor::Mysql
+            && statements.len() > 1
+            && (nbe || sql.to_ascii_uppercase().contains("NO_BACKSLASH_ESCAPES"))
+            && statements[..statements.len() - 1].iter().any(|st| guard::sets_sql_mode(&st.text))
+        {
+            return Err(AppError::Invalid(
+                "这一批里有改 sql_mode 的语句，而且牵涉到 NO_BACKSLASH_ESCAPES（反斜杠是不是转义符）：它一执行，后面的语句服务器就换了一种读法。请把它单独执行，再执行后面的（这一批都没有执行）".into(),
+            ));
         }
         // 先整体检查，避免执行到一半才被拦
         for st in &statements {
@@ -610,28 +734,58 @@ impl DbManager {
             }
         }
         let explicit = schema.as_deref().is_some_and(|x| !x.trim().is_empty());
-        let mut current = if explicit { schema } else { s.current_schema() };
+        // MySQL 的查询页没有选库（界面送来的是空字符串；不送 = 老的调用方式，用会话记着的库）。
+        // MySQL 没有「不在任何库里」的切法：这条连接上别的页面用过哪个库，它就还在哪个库里——
+        // 原来没选库的查询页里，不带库名的语句就悄悄落在那个库里（`DELETE FROM orders` 删的是谁的 orders？）
+        let unselected = flavor == edit::Flavor::Mysql && schema.as_deref().is_some_and(|x| x.trim().is_empty());
+        let mut current = if explicit {
+            schema
+        } else if unselected {
+            None
+        } else {
+            s.current_schema()
+        };
         let _gate = s.gate.read().await;
         let mut out = Vec::new();
-        for st in statements.into_iter().map(|st| st.text) {
-            let exec = tokio::time::timeout(QUERY_TIMEOUT, s.driver.execute(&st, current.as_deref(), limit))
+        let mut rest = statements.into_iter().map(|st| st.text).peekable();
+        while let Some(st) = rest.next() {
+            let switches = sqlfile::use_target(flavor, st.trim());
+            let exec = async {
+                // 没选库、这一批里前面也没有 USE 过：连接不在任何库里才执行。USE 自己不用管在哪
+                if unselected && current.is_none() && switches.is_none() {
+                    s.driver.execute_unselected(&st, limit).await
+                } else {
+                    s.driver.execute(&st, current.as_deref(), limit).await
+                }
+            };
+            let exec = tokio::time::timeout(QUERY_TIMEOUT, exec)
                 .await
                 .unwrap_or_else(|_| Err(AppError::Timeout(format!("语句执行超过 {} 秒，已放弃等待（可用「停止」取消服务端查询）", QUERY_TIMEOUT.as_secs()))));
             match exec {
                 Ok(set) => {
                     // USE xxx 成功：这一批后面的语句跟着换库；没有指定库的（老的调用方式）还要让会话记住
-                    if let Some(db) = sqlfile::use_target(flavor, st.trim()) {
-                        if !explicit && let Ok(mut cur) = s.schema.lock() {
+                    if let Some(db) = switches {
+                        if !explicit && !unselected && let Ok(mut cur) = s.schema.lock() {
                             *cur = Some(db.clone());
                         }
                         current = Some(db);
                     }
                     out.push(set);
+                    // 这一批是照开始时的读法拆好、把好关的。执行到这里，服务器说会话的读法变了
+                    // （上面那道检查认不出来的改法：值放在变量里、预处理语句……）：后面的是照旧读法拆的，不能再发
+                    if s.driver.no_backslash() != nbe
+                        && let Some(next) = rest.peek()
+                    {
+                        out.push(ResultSet { statement: next.clone(), error: Some(MODE_CHANGED.into()), ..Default::default() });
+                        break;
+                    }
                 }
                 Err(e) => {
                     // 传输层的错误（连接断了 / 被重置）做个记号
                     let lost = matches!(e, AppError::Ssh(_));
-                    out.push(ResultSet { statement: st, error: Some(e.to_string()), lost, ..Default::default() });
+                    // SQL Server 的「停止」是另开一条连接把这个会话整个结束掉（见 mssql.rs）：只说一句「已取消」的话，
+                    // 用户不知道前面 BEGIN TRAN 里改的已经回滚了，接着发 COMMIT 会报错、之后的语句各自直接生效
+                    out.push(ResultSet { statement: st, error: Some(statement_error(&e, flavor)), lost, ..Default::default() });
                     break;
                 }
             }
@@ -865,6 +1019,12 @@ pub async fn db_close(mgr: State<'_, DbManager>, conn_id: String) -> AppResult<(
 }
 
 /// 保活：见 `DbManager::ping`
+/// 会话此刻在哪个库里、反斜杠是不是转义（只有 MySQL 有的问）
+#[tauri::command]
+pub async fn db_session_state(mgr: State<'_, DbManager>, conn_id: String) -> AppResult<SessionState> {
+    mgr.session_state(&conn_id).await
+}
+
 #[tauri::command]
 pub async fn db_ping(mgr: State<'_, DbManager>, conn_id: String) -> AppResult<()> {
     mgr.ping(&conn_id).await
@@ -1025,12 +1185,15 @@ pub async fn db_create_table_apply(
 struct TransferProgress<'a> {
     job_id: &'a str,
     rows: u64,
+    /// 这个任务读完之前，这条连接上别的语句都要等它（整表导出一条 SELECT 从头读到尾时）
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    holds: bool,
 }
 
 fn progress_emitter(app: tauri::AppHandle, job_id: String) -> impl Fn(u64) + Send + Sync {
     use tauri::Emitter;
     move |rows| {
-        let _ = app.emit("db://transfer", TransferProgress { job_id: &job_id, rows });
+        let _ = app.emit("db://transfer", TransferProgress { job_id: &job_id, rows, holds: false });
     }
 }
 
@@ -1049,8 +1212,24 @@ pub async fn db_export_table(
     options: transfer::ExportOptions,
 ) -> AppResult<transfer::ExportSummary> {
     let cancel = mgr.job_begin(&job_id);
-    let progress = progress_emitter(app, job_id.clone());
-    let r = mgr.export_table(conn_id, schema, table, sort, filters.unwrap_or_default(), path, options, &cancel, &progress).await;
+    use tauri::Emitter;
+    // 这次导出是不是一条 SELECT 从头读到尾的：读完之前这条连接上别的语句都要等它，要告诉界面。
+    // 开始读的时候说一次，之后每次报进度都带着（界面的监听可能晚一拍才挂上，只说一次会错过）
+    let held = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let progress = {
+        let (app, job_id, held) = (app.clone(), job_id.clone(), held.clone());
+        move |rows: u64| {
+            let _ = app.emit("db://transfer", TransferProgress { job_id: &job_id, rows, holds: held.load(std::sync::atomic::Ordering::Relaxed) });
+        }
+    };
+    let holds = {
+        let job_id = job_id.clone();
+        move || {
+            held.store(true, std::sync::atomic::Ordering::Relaxed);
+            let _ = app.emit("db://transfer", TransferProgress { job_id: &job_id, rows: 0, holds: true });
+        }
+    };
+    let r = mgr.export_table_with(conn_id, schema, table, sort, filters.unwrap_or_default(), path, options, &cancel, &progress, &holds).await;
     mgr.job_end(&job_id);
     r
 }
@@ -1228,6 +1407,36 @@ pub async fn db_history_clear(state: State<'_, AppState>, conn_id: String) -> Ap
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mysql_literals_under_no_backslash_escapes_double_the_quote_and_leave_backslashes_alone() {
+        let d = NoBackslashDialect { numeric_prefixes: &["int"] };
+        // 这种会话里反斜杠就是反斜杠；引号写两遍。照老写法（\\、\'）的话值会被改掉，带引号的还能从字符串里跑出来
+        assert_eq!(d.quote_str(r"C:\temp\'; DROP TABLE t; -- \"), r"'C:\temp\''; DROP TABLE t; -- \'");
+        assert_eq!(d.quote_str("it's"), "'it''s'");
+        assert_eq!(d.quote_ident("a`b"), "`a``b`");
+        assert!(d.is_numeric_type("INT(11)") && !d.is_numeric_type("varchar(8)"));
+        // 默认的会话还是原来的写法
+        let plain = BacktickDialect { numeric_prefixes: &["int"] };
+        assert_eq!(plain.quote_str(r"a\b'c"), r"'a\\b\'c'");
+    }
+
+    #[test]
+    fn a_stopped_statement_on_sql_server_says_what_stopping_did() {
+        // SQL Server 的「停止」结束的是整个会话：只说「已取消」的话，用户不知道事务已经回滚了
+        let said = statement_error(&AppError::Cancelled, edit::Flavor::Mssql);
+        assert!(said.contains("结束的是整个会话") && said.contains("事务已经回滚"), "{said}");
+        // 别的库、别的错：照原样
+        assert_eq!(statement_error(&AppError::Cancelled, edit::Flavor::Mysql), "已取消");
+        assert_eq!(statement_error(&AppError::Sql("boom".into()), edit::Flavor::Mssql), "boom");
+    }
+
+    #[test]
+    fn a_whole_table_read_keeps_the_order_but_has_no_paging() {
+        let d = BacktickDialect { numeric_prefixes: &[] };
+        assert_eq!(d.order_sql("SELECT * FROM `t`", None), "SELECT * FROM `t`");
+        assert_eq!(d.order_sql("SELECT * FROM `t` WHERE (`a` = 1)", Some(&Sort { column: "na`me".into(), desc: true })), "SELECT * FROM `t` WHERE (`a` = 1) ORDER BY `na``me` DESC");
+    }
 
     #[test]
     fn integers_the_ui_cannot_hold_exactly_go_as_text() {

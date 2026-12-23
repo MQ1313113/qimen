@@ -21,6 +21,11 @@ impl AppState {
         Self { store: Mutex::new(store), key_source, vault: Mutex::new(None) }
     }
 
+    /// 自动备份要自己决定什么时候锁（没到时间就不锁）
+    pub fn store_mutex(&self) -> &Mutex<Store> {
+        &self.store
+    }
+
     pub fn store(&self) -> AppResult<MutexGuard<'_, Store>> {
         self.store.lock().map_err(|_| AppError::Internal("配置库锁已损坏".into()))
     }
@@ -164,20 +169,55 @@ pub async fn backup_export(
     state: State<'_, AppState>,
     path: String,
     password: String,
+    flash: Option<serde_json::Value>,
+    scope: Option<crate::backup::Scope>,
+    mode: Option<String>,
 ) -> AppResult<crate::backup::BackupSummary> {
+    let lock = crate::backup::Lock::pick(mode.as_deref(), &password)?;
     let vault = state.vault()?;
     let (text, summary) = {
         let store = state.store()?;
-        crate::backup::export(&store, &vault, &password)?
+        crate::backup::export_scoped(&store, &vault, lock, flash, scope.unwrap_or_default())?
     };
     std::fs::write(&path, text)?;
     Ok(summary)
 }
 
+/// 自动备份：现在的设置、上次的结果、文件夹里有哪些（不碰钥匙串）
 #[tauri::command]
-pub async fn backup_inspect(path: String, password: String) -> AppResult<crate::backup::BackupSummary> {
+pub async fn backup_auto_status(auto: State<'_, crate::autobackup::AutoBackup>) -> AppResult<crate::autobackup::Status> {
+    Ok(auto.status())
+}
+
+/// 自动备份：保存设置。`password` 有值才换口令（明文只进不出）
+#[tauri::command]
+pub async fn backup_auto_save(
+    state: State<'_, AppState>,
+    auto: State<'_, crate::autobackup::AutoBackup>,
+    settings: crate::autobackup::Settings,
+    password: Option<String>,
+) -> AppResult<crate::autobackup::Status> {
+    let pw = password.map(zeroize::Zeroizing::new);
+    auto.save(&settings, pw.as_deref().map(|s| s.as_str()), || state.vault())
+}
+
+/// 自动备份：做一次。`force = false` 时没开 / 没到时间直接返回（界面定时来问）
+#[tauri::command]
+pub async fn backup_auto_run(
+    state: State<'_, AppState>,
+    auto: State<'_, crate::autobackup::AutoBackup>,
+    flash: Option<serde_json::Value>,
+    force: bool,
+) -> AppResult<crate::autobackup::RunOutcome> {
+    auto.run(state.store_mutex(), || state.vault(), flash, force)
+}
+
+#[tauri::command]
+pub async fn backup_inspect(state: State<'_, AppState>, path: String, password: String) -> AppResult<crate::backup::BackupSummary> {
     let text = std::fs::read_to_string(&path).map_err(|e| AppError::Invalid(format!("无法读取备份文件：{e}")))?;
-    crate::backup::inspect(&text, &password)
+    // 设了口令的备份不碰钥匙串；没设口令的才要主密钥
+    let vault = if crate::backup::uses_keychain(&text) { Some(state.vault()?) } else { None };
+    crate::backup::inspect_with(&text, &password, vault.as_deref())
 }
 
 #[tauri::command]

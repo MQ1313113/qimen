@@ -56,10 +56,14 @@ pub enum AppError {
     /// 什么都还没做。前端据 code 把原因显示在原来的对话框里（填的东西留着），不记成一次失败的执行
     #[error("{0}")]
     NotStarted(String),
+
+    /// 检查 / 下载 / 安装新版本时出的错（话已经是给用户看的中文）
+    #[error("{0}")]
+    Update(String),
 }
 
 impl AppError {
-    fn code(&self) -> &'static str {
+    pub(crate) fn code(&self) -> &'static str {
         match self {
             AppError::Db(_) => "db",
             AppError::Io(_) => "io",
@@ -77,6 +81,7 @@ impl AppError {
             AppError::Cancelled => "cancelled",
             AppError::NeedsConfirm(_) => "needs_confirm",
             AppError::NotStarted(_) => "not_started",
+            AppError::Update(_) => "update",
         }
     }
 }

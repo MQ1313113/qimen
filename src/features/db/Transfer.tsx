@@ -5,6 +5,8 @@ import { CircleAlert, CircleCheck, Download, FolderOpen, Loader2, ShieldAlert, U
 import { useEffect, useMemo, useState } from "react";
 
 import { Button, Checkbox, Modal, Select } from "../../components/ui";
+import { useActivity, useBackground } from "./activity";
+import { BackgroundButton, JobChip } from "./JobChip";
 import {
   dbApi,
   errorMessage,
@@ -27,15 +29,21 @@ function fmtBytes(n: number): string {
   return `${(n / 1024 / 1024).toFixed(1)} MB`;
 }
 
-/** 订阅某个任务的进度（已处理的行数） */
-function useJobProgress(jobId: string | null): number {
-  const [p, setP] = useState<{ jobId: string; rows: number } | null>(null);
+/**
+ * 订阅某个任务的进度：已处理的行数；holds = 这个任务读完之前，这条连接上别的语句都要等它
+ * （整表导出遇到没有键的表、或者指定了排序时，是一条 SELECT 从头读到尾的）
+ */
+function useJobProgress(jobId: string | null): { rows: number; holds: boolean } {
+  const [p, setP] = useState<{ jobId: string; rows: number; holds: boolean } | null>(null);
   useEffect(() => {
     if (!jobId) return;
     let off: (() => void) | undefined;
     let gone = false;
-    listen<{ jobId: string; rows: number }>("db://transfer", (e) => {
-      if (e.payload.jobId === jobId) setP(e.payload);
+    listen<{ jobId: string; rows: number; holds?: boolean }>("db://transfer", (e) => {
+      const { jobId: id, rows, holds } = e.payload;
+      if (id !== jobId) return;
+      // 「占着连接」开始读的时候说一次，之后每次进度里都带着（这里的监听可能晚一拍才挂上）
+      setP((prev) => ({ jobId: id, rows: Math.max(rows, prev?.jobId === id ? prev.rows : 0), holds: !!holds || (prev?.jobId === id && prev.holds) }));
     })
       .then((un) => {
         if (gone) un();
@@ -47,7 +55,7 @@ function useJobProgress(jobId: string | null): number {
       off?.();
     };
   }, [jobId]);
-  return p && p.jobId === jobId ? p.rows : 0;
+  return p && p.jobId === jobId ? { rows: p.rows, holds: p.holds } : { rows: 0, holds: false };
 }
 
 async function reveal(path: string) {
@@ -75,7 +83,12 @@ type ExportState =
 /** 「导出」下拉按钮：选格式 → 选保存位置 → 导出（带进度、可取消） */
 export function ExportButton({ connId, source, disabled }: { connId: string; source: ExportSource; disabled?: boolean }) {
   const [state, setState] = useState<ExportState | null>(null);
-  const rows = useJobProgress(state?.phase === "running" ? state.jobId : null);
+  const { rows, holds } = useJobProgress(state?.phase === "running" ? state.jobId : null);
+  // 进行中可以放到后台（整表导出可能要好几分钟）
+  const bg = useBackground(state?.phase === "running" ? state.jobId : null);
+  const what = source.type === "table" ? source.table : "查询结果";
+  // 按键一页一页读的导出不占着连接（页与页之间别的语句插得进来）；一条 SELECT 读到底的那种占着
+  useActivity(state?.phase === "running", `导出 ${what}`, { job: true, blocks: holds });
   const scoped = source.type === "table" && source.filters.length > 0;
 
   const start = async (f: (typeof FORMATS)[number]) => {
@@ -87,6 +100,7 @@ export function ExportButton({ connId, source, disabled }: { connId: string; sou
     const path = await save({ title: "导出到", defaultPath: dir ? await join(dir, name) : name, filters: [{ name: f.label, extensions: [f.ext] }] }).catch(() => null);
     if (!path) return;
     const jobId = newJobId();
+    bg.show();
     setState({ phase: "running", jobId, path });
     // CSV 带 BOM：Excel 双击打开时中文不乱码；SQL 带建表语句
     const options = { format: f.value, bom: true, includeDdl: true };
@@ -137,13 +151,16 @@ export function ExportButton({ connId, source, disabled }: { connId: string; sou
 
       {state && (
         <Modal
-          open
+          open={!bg.hidden}
           onOpenChange={(o) => !o && state.phase !== "running" && setState(null)}
           title="导出"
           width={460}
           footer={
             state.phase === "running" ? (
-              <Button onClick={() => void dbApi.transferCancel(state.jobId)}>取消导出</Button>
+              <>
+                <BackgroundButton onClick={bg.hide} />
+                <Button onClick={() => void dbApi.transferCancel(state.jobId)}>取消导出</Button>
+              </>
             ) : (
               <>
                 {state.phase === "done" && (
@@ -182,6 +199,14 @@ export function ExportButton({ connId, source, disabled }: { connId: string; sou
             )}
           </div>
         </Modal>
+      )}
+      {state && bg.hidden && (
+        <JobChip
+          title={`导出 ${what}`}
+          state={state.phase === "running" ? "running" : state.phase === "done" ? "done" : "error"}
+          detail={state.phase === "running" ? `已写入 ${rows.toLocaleString()} 行` : state.phase === "done" ? "做完了，点开查看" : "没做成，点开看原因"}
+          onOpen={bg.show}
+        />
       )}
     </>
   );
@@ -254,7 +279,7 @@ function ImportDialog({
   const [columns, setColumns] = useState<DbColumnInfo[] | null>(null);
   const [mapOverride, setMapOverride] = useState<{ key: string; mapping: string[] } | null>(null);
   const [run, setRun] = useState<ImportRun | null>(null);
-  const done = useJobProgress(run?.phase === "running" ? run.jobId : null);
+  const { rows: done } = useJobProgress(run?.phase === "running" ? run.jobId : null);
 
   useEffect(() => {
     let alive = true;
@@ -291,8 +316,22 @@ function ImportDialog({
 
   const chosen = mapping.filter((m) => m !== SKIP);
   const dup = chosen.find((m, i) => chosen.indexOf(m) !== i);
-  const problem = !preview ? null : preview.totalRows === 0 ? "文件里没有数据行" : chosen.length === 0 ? "还没有选要导入的列" : dup ? `表的列「${dup}」被对应了两次` : null;
+  const problem = !preview
+    ? null
+    : preview.garbled
+      ? `按 ${preview.encoding} 读不通这个文件，换一个编码再试`
+      : preview.totalRows === 0
+        ? "文件里没有数据行"
+        : chosen.length === 0
+          ? "还没有选要导入的列"
+          : dup
+            ? `表的列「${dup}」被对应了两次`
+            : null;
   const running = run?.phase === "running";
+  // 进行中可以放到后台；导入是在这条连接上一口气做完的，别的语句要等它
+  const bg = useBackground(run?.phase === "running" ? run.jobId : null);
+  useActivity(running, `导入 ${table}`, { job: true, blocks: true });
+  const hidden = bg.hidden && !!run;
 
   const start = async () => {
     if (!preview || problem) return;
@@ -319,8 +358,9 @@ function ImportDialog({
 
   const fileName = path.split(/[\\/]/).pop() ?? path;
   return (
+    <>
     <Modal
-      open
+      open={!hidden}
       onOpenChange={(o) => !o && !running && onClose()}
       title={`导入 CSV → ${schema}.${table}`}
       width={720}
@@ -330,7 +370,10 @@ function ImportDialog({
             完成
           </Button>
         ) : running ? (
-          <Button onClick={() => void dbApi.transferCancel(run.jobId)}>取消导入</Button>
+          <>
+            <BackgroundButton onClick={bg.hide} />
+            <Button onClick={() => void dbApi.transferCancel(run.jobId)}>取消导入</Button>
+          </>
         ) : (
           <>
             {problem && <span className="mr-auto self-center text-[12px] text-danger">{problem}</span>}
@@ -364,6 +407,12 @@ function ImportDialog({
 
         {loadError && <div className="rounded bg-red-500/10 px-2 py-1 text-danger">{loadError}</div>}
         {!preview && !loadError && <div className="text-muted">正在读取文件…</div>}
+        {preview?.garbled && (
+          // 原来：解不出来的字节悄悄换成 �，照样导进去，表里就是乱码
+          <div className="mb-1 rounded bg-red-500/10 px-2 py-1 text-danger" data-import-garbled>
+            文件里有按 {preview.encoding} 解不出来的字节（下面显示成 � 的地方），照这样导进去就是乱码。在上面的「编码」里换一个再看；换了都不对的话是文件本身坏了。
+          </div>
+        )}
         {preview && columns && (
           <>
             <div className="mb-1 text-muted">
@@ -422,5 +471,14 @@ function ImportDialog({
         )}
       </div>
     </Modal>
+      {hidden && run && (
+        <JobChip
+          title={`导入 ${table}`}
+          state={run.phase === "running" ? "running" : run.phase === "done" ? "done" : "error"}
+          detail={run.phase === "running" ? `${done.toLocaleString()} / ${preview?.totalRows.toLocaleString() ?? "?"} 行` : run.phase === "done" ? "做完了，点开查看" : "没做成，点开看原因"}
+          onOpen={bg.show}
+        />
+      )}
+    </>
   );
 }

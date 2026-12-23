@@ -12,12 +12,37 @@ use mysql_async::{Column as MyColumn, Conn, Opts, OptsBuilder, Row, SslOpts, Val
 use serde_json::Value as J;
 use tokio::sync::Mutex as AsyncMutex;
 
-use super::{BacktickDialect, Column, ColumnInfo, DbSpec, Dialect, IndexInfo, ResultSet, SchemaInfo, TableInfo, bytes_cell};
+use super::{BacktickDialect, Column, ColumnInfo, DbSpec, Dialect, IndexInfo, NoBackslashDialect, ResultSet, SchemaInfo, TableInfo, bytes_cell};
 use crate::error::{AppError, AppResult, io_to_app};
 
-static DIALECT: BacktickDialect = BacktickDialect {
-    numeric_prefixes: &["tinyint", "smallint", "mediumint", "int", "bigint", "float", "double", "decimal", "numeric", "real", "bit", "year"],
-};
+const NUMERIC_TYPES: &[&str] = &["tinyint", "smallint", "mediumint", "int", "bigint", "float", "double", "decimal", "numeric", "real", "bit", "year"];
+
+static DIALECT: BacktickDialect = BacktickDialect { numeric_prefixes: NUMERIC_TYPES };
+/// 会话开着 NO_BACKSLASH_ESCAPES 时用的（见 [`NoBackslashDialect`]）
+static DIALECT_NBE: NoBackslashDialect = NoBackslashDialect { numeric_prefixes: NUMERIC_TYPES };
+
+/// 没选库的查询页里，连接却在某个库里时的拒绝
+fn unselected_refusal(db: &str) -> AppError {
+    AppError::Sql(format!(
+        "这个查询页没有选库，而这条连接现在在库「{db}」里（别的页面用过它）。这条语句没有执行——不带库名的表会落在「{db}」里，那不一定是你要的。在上面选好库再执行；就是要在「{db}」里执行的话，选它"
+    ))
+}
+
+/// sql_mode 里有没有 NO_BACKSLASH_ESCAPES
+fn has_nbe(mode: Option<&str>) -> bool {
+    mode.is_some_and(|m| m.split(',').any(|x| x.trim().eq_ignore_ascii_case("NO_BACKSLASH_ESCAPES")))
+}
+
+/// 语句在哪个库里执行
+#[derive(Clone, Copy)]
+enum In<'a> {
+    /// 连接现在在哪就在哪
+    Wherever,
+    /// 先切到这个库
+    Db(&'a str),
+    /// 连接不在任何库里才执行
+    NoDb,
+}
 
 const SYSTEM_SCHEMAS: &[&str] = &["information_schema", "performance_schema", "mysql", "sys"];
 
@@ -32,6 +57,9 @@ pub struct MysqlDriver {
     in_tx: std::sync::atomic::AtomicBool,
     /// 关掉了自动提交（`SET autocommit = 0`）：每条语句都在事务里，一直算「有」
     autocommit_off: std::sync::atomic::AtomicBool,
+    /// 会话现在是不是开着 NO_BACKSLASH_ESCAPES（引号里的反斜杠不是转义）。连上时问一次，
+    /// 之后照服务器每条语句应答里带的状态记（SERVER_STATUS_NO_BACKSLASH_ESCAPES），所以用户中途改 sql_mode 也跟得上
+    no_backslash: std::sync::atomic::AtomicBool,
 }
 
 /// 和事务有关的语句
@@ -177,6 +205,8 @@ impl MysqlDriver {
                 Ok(mut conn) => {
                     let thread_id = conn.id();
                     let vc: Option<Option<String>> = conn.query_first("SELECT @@version_comment").await.map_err(map_err)?;
+                    // 问不出来（不认这个变量的兼容服务器）不耽误连接：当成没开着
+                    let mode: Option<Option<String>> = conn.query_first("SELECT @@sql_mode").await.unwrap_or(None);
                     return Ok(Self {
                         opts,
                         conn: AsyncMutex::new(conn),
@@ -184,6 +214,7 @@ impl MysqlDriver {
                         version_comment: vc.flatten().unwrap_or_default(),
                         in_tx: Default::default(),
                         autocommit_off: Default::default(),
+                        no_backslash: has_nbe(mode.flatten().as_deref()).into(),
                     });
                 }
                 Err(raw) => {
@@ -205,7 +236,30 @@ impl MysqlDriver {
     }
 
     pub fn dialect(&self) -> &dyn Dialect {
-        &DIALECT
+        if self.no_backslash() { &DIALECT_NBE } else { &DIALECT }
+    }
+
+    /// 会话现在是不是开着 NO_BACKSLASH_ESCAPES
+    pub fn no_backslash(&self) -> bool {
+        self.no_backslash.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// 服务器在每条语句的应答里都带着「反斜杠现在是不是转义」：照它记
+    fn note_mode(&self, c: &Conn) {
+        if let Some(ok) = c.last_ok_packet() {
+            let nbe = ok.status_flags().contains(mysql_async::consts::StatusFlags::SERVER_STATUS_NO_BACKSLASH_ESCAPES);
+            self.no_backslash.store(nbe, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// （连接现在在哪个库里, 会话是不是开着 NO_BACKSLASH_ESCAPES）
+    pub async fn session_state(&self) -> AppResult<(Option<String>, bool)> {
+        let mut c = self.conn.lock().await;
+        let row: Option<(Option<String>, Option<String>)> = c.query_first("SELECT DATABASE(), @@sql_mode").await.map_err(map_err)?;
+        let (db, mode) = row.unwrap_or((None, None));
+        let nbe = has_nbe(mode.as_deref());
+        self.no_backslash.store(nbe, std::sync::atomic::Ordering::Relaxed);
+        Ok((db, nbe))
     }
 
     pub async fn ping(&self) -> AppResult<(String, String, Option<String>)> {
@@ -319,13 +373,23 @@ impl MysqlDriver {
     }
 
     pub async fn execute(&self, sql: &str, schema: Option<&str>, limit: usize) -> AppResult<ResultSet> {
+        self.run(sql, schema.map_or(In::Wherever, In::Db), limit).await
+    }
+
+    /// 在「没有选库」的查询页里执行：连接这时候不在任何库里才执行，不然拒绝并说清它在哪。
+    /// 「看一眼在哪」和执行是拿着同一把连接锁做的，中间不会被别的页面切走
+    pub async fn execute_unselected(&self, sql: &str, limit: usize) -> AppResult<ResultSet> {
+        self.run(sql, In::NoDb, limit).await
+    }
+
+    async fn run(&self, sql: &str, db: In<'_>, limit: usize) -> AppResult<ResultSet> {
         use std::sync::atomic::Ordering::Relaxed;
         let word = tx_word(sql);
         // 要开事务的先记上（这次执行被中途丢下的话，宁可记成「有」）
         if word == TxWord::Begin {
             self.in_tx.store(true, Relaxed);
         }
-        let r = self.execute_one(sql, schema, limit).await;
+        let r = self.execute_one(sql, db, limit).await;
         // 做成了才算数：没做成的 COMMIT / SET autocommit 什么都没改
         if r.is_ok() {
             match word {
@@ -342,13 +406,16 @@ impl MysqlDriver {
         r
     }
 
-    async fn execute_one(&self, sql: &str, schema: Option<&str>, limit: usize) -> AppResult<ResultSet> {
+    async fn execute_one(&self, sql: &str, db: In<'_>, limit: usize) -> AppResult<ResultSet> {
         let mut c = self.conn.lock().await;
-        // 会话库与前端认为的当前库不一致时同步一下（USE 过别的库）
-        if let Some(s) = schema {
+        if !matches!(db, In::Wherever) {
             let cur: Option<Option<String>> = c.query_first("SELECT DATABASE()").await.map_err(map_err)?;
-            if cur.flatten().as_deref() != Some(s) {
-                c.query_drop(format!("USE {}", DIALECT.quote_ident(s))).await.map_err(map_err)?;
+            let cur = cur.flatten();
+            match db {
+                // 会话库与前端认为的当前库不一致时同步一下（USE 过别的库）
+                In::Db(s) if cur.as_deref() != Some(s) => c.query_drop(format!("USE {}", DIALECT.quote_ident(s))).await.map_err(map_err)?,
+                In::NoDb if cur.is_some() => return Err(unselected_refusal(cur.as_deref().unwrap_or_default())),
+                _ => {}
             }
         }
         let started = Instant::now();
@@ -375,6 +442,7 @@ impl MysqlDriver {
             while result.next().await.map_err(map_err)?.is_some() {}
         }
         drop(result);
+        self.note_mode(&c);
         Ok(ResultSet {
             lost: false,
             statement: sql.to_string(),
@@ -452,6 +520,7 @@ impl MysqlDriver {
             while result.next().await.map_err(map_err)?.is_some() {}
         }
         drop(result);
+        self.note_mode(&c);
         if !buf.is_empty() {
             on_rows(&columns, buf)?;
         }

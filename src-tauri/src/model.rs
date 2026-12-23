@@ -115,6 +115,9 @@ pub struct Connection {
     pub updated_at: i64,
     /// 已保存的敏感字段（只告诉前端"有没有"，不回传内容）。
     pub saved_secrets: Vec<SecretField>,
+    /// 是「部署服务器」时属于哪个项目（在部署页面里按项目配置，只给那个项目的部署用；不在连接树里出现）
+    #[serde(default)]
+    pub deploy_project: Option<String>,
 }
 
 /// 新建 / 更新连接时前端提交的数据。
@@ -134,6 +137,9 @@ pub struct ConnectionInput {
     pub tunnel_id: Option<String>,
     #[serde(default = "empty_object")]
     pub options: serde_json::Value,
+    /// 部署服务器绑定的项目名（None = 普通连接）
+    #[serde(default)]
+    pub deploy_project: Option<String>,
 }
 
 fn empty_object() -> serde_json::Value {
@@ -154,6 +160,12 @@ impl ConnectionInput {
         }
         if !self.options.is_object() {
             return Err(AppError::Invalid("options 必须是对象".into()));
+        }
+        if self.deploy_project.as_ref().is_some_and(|p| p.trim().is_empty()) {
+            return Err(AppError::Invalid("部署服务器的项目不能为空".into()));
+        }
+        if self.deploy_project.is_some() && self.kind != ConnectionKind::Ssh {
+            return Err(AppError::Invalid("部署服务器只能是 SSH 连接".into()));
         }
         Ok(())
     }

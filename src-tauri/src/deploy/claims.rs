@@ -303,6 +303,8 @@ when = "VIP"
             id: id.into(),
             name: id.replace('#', " #"),
             host: "h".into(),
+            ssh_host: "h".into(),
+            user: "root".into(),
             ssh_port: 22,
             sudo: false,
             roles: roles.iter().map(|r| r.to_string()).collect(),

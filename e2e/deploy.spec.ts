@@ -11,20 +11,45 @@ test.beforeEach(async ({ page }) => {
   await page.goto("/");
 });
 
-async function newSshConn(page: Page, name: string, host: string) {
-  await page.getByTitle("新建连接").click();
-  const dlg = page.getByRole("dialog");
-  await dlg.getByPlaceholder("例如：生产-订单库").fill(name);
-  await dlg.getByPlaceholder("IP 或域名").fill(host);
-  await dlg.locator("select").nth(2).selectOption("key");
-  await dlg.getByRole("button", { name: "浏览…" }).click();
-  await dlg.getByRole("button", { name: "保存" }).click();
-  await expect(dlg).toBeHidden();
+/**
+ * 给项目配一台部署服务器（部署只能选本项目的服务器）。直接经模拟的后端建好再刷新页面——
+ * 界面上的配置流程另有专门的测试（「部署服务器绑定项目」那条）。要在新建任何部署之前调（刷新会清掉模拟的部署）
+ */
+async function newSshConn(page: Page, name: string, host: string, project = "默认", env: "local" | "prod" = "local") {
+  await page.evaluate(
+    async ([name, host, project, env]) => {
+      const ipc = (window as unknown as { __TAURI_INTERNALS__: { invoke: (cmd: string, args: unknown) => Promise<unknown> } }).__TAURI_INTERNALS__;
+      await ipc.invoke("create_connection", {
+        input: { groupId: null, kind: "ssh", name, host, port: 22, username: "root", env, driverMode: "native", tunnelId: null, options: { auth: "key", privateKeyPath: "/Users/me/.ssh/id_ed25519" }, deployProject: project },
+      });
+    },
+    [name, host, project, env],
+  );
+  await page.reload();
 }
 
 const workspace = (page: Page) => page.locator("[data-deploy-workspace]");
+
+/** 在部署页面里给项目添加一台服务器（项目标题上的服务器按钮 → 添加服务器），用户实际的做法 */
+async function addServer(page: Page, project: string, name: string, host: string, prod = false) {
+  await page.locator(`[data-project-group="${project}"]`).locator(":scope > div").first().getByRole("button", { name: "部署服务器" }).click();
+  const srv = page.getByRole("dialog", { name: `部署服务器 · ${project}` });
+  await srv.getByRole("button", { name: "添加服务器" }).click();
+  const conn = page.getByRole("dialog", { name: "新建连接" });
+  await expect(conn.locator("[data-deploy-server-note]")).toContainText(`项目「${project}」`);
+  await conn.getByPlaceholder("例如：生产-订单库").fill(name);
+  await conn.getByPlaceholder("IP 或域名").fill(host);
+  await conn.locator("select").filter({ has: page.locator('option[value="key"]') }).selectOption("key");
+  await conn.getByRole("button", { name: "浏览…" }).click();
+  if (prod) await conn.getByLabel(/生产环境/).check();
+  await conn.getByRole("button", { name: "保存" }).click();
+  await expect(conn).toBeHidden();
+  await expect(srv.locator(`[data-deploy-server="${name}"]`)).toBeVisible();
+  await srv.getByText("关闭", { exact: true }).click();
+  await expect(srv).toBeHidden();
+}
 // 侧栏最上面的「连接 / 部署」开关。部署页面打开时，用的是部署页面里的那一个（下面被盖住的那个不可操作）
-const openDeploy = (page: Page) => page.locator("[data-workspace-switch]").getByRole("button", { name: "部署", exact: true }).click();
+const openDeploy = (page: Page) => (async () => { await page.locator("[data-workspace-switch]").getByRole("button", { name: "服务器", exact: true }).click(); await page.locator("[data-workspace-switch]").getByRole("button", { name: "部署", exact: true }).click(); })();
 const closeDeploy = (page: Page) => workspace(page).locator("[data-workspace-switch]").getByRole("button", { name: "连接", exact: true }).click();
 const runPanel = (page: Page) => page.locator("[data-deploy-run]");
 const step = (page: Page, id: string) => page.locator(`[data-step="${id}"]`);
@@ -69,7 +94,7 @@ async function fillNodes(dlg: Locator, nodes: NodePlan[]) {
     await expect(row).toBeVisible();
     for (const r of n.roles) await row.getByLabel(r, { exact: true }).check();
     for (const [label, value] of Object.entries(n.fields ?? {})) await row.getByLabel(`${n.conn} 的${label}`).fill(value);
-    if (n.address) await row.getByLabel(`${n.conn} 的集群内地址`).fill(n.address);
+    if (n.address) await row.getByLabel(`${n.conn} 的内网地址`).fill(n.address);
   }
 }
 
@@ -97,7 +122,7 @@ test("部署：新建（草稿 → 补齐）、参数校验、安装的进度和
 
   await openDeploy(page);
   const ws = workspace(page);
-  await expect(ws.getByText("把集群部署到连接树里的服务器上")).toBeVisible();
+  await expect(ws.getByText("先给项目配置服务器（项目标题上的服务器图标）", { exact: false })).toBeVisible();
   await page.screenshot({ path: "e2e/shots/19-deploy-empty.png" });
   // 清单写坏的包不会悄悄消失：列出来并说明原因
   await expect(ws.locator("[data-broken-packs]")).toContainText("1 个部署包没有加载");
@@ -122,7 +147,8 @@ test("部署：新建（草稿 → 补齐）、参数校验、安装的进度和
   // 「文件」类型的参数：点「浏览…」从这台电脑上选，也可以直接粘贴路径
   await expect(dlg.getByLabel("离线镜像包")).toHaveValue("");
   await page.evaluate(() => Object.assign((window as unknown as { __QIMEN_MOCK__: Record<string, unknown> }).__QIMEN_MOCK__, { nextOpenPath: "/Users/test/Downloads/clickhouse-images.tar" }));
-  await dlg.getByRole("button", { name: "浏览…" }).click();
+  // 证书那几栏也有「浏览…」，第一项是离线镜像包
+  await dlg.getByRole("button", { name: "浏览…" }).first().click();
   await expect(dlg.getByLabel("离线镜像包")).toHaveValue("/Users/test/Downloads/clickhouse-images.tar");
   await page.evaluate(() => Object.assign((window as unknown as { __QIMEN_MOCK__: Record<string, unknown> }).__QIMEN_MOCK__, { nextOpenPath: null }));
   await dlg.getByRole("button", { name: "保存" }).click();
@@ -179,7 +205,7 @@ test("部署：新建（草稿 → 补齐）、参数校验、安装的进度和
   await expect(step(page, "up-proxy").locator("[data-node-state]")).toHaveCount(1);
   await expect(step(page, "up-proxy")).toContainText("node-3");
   await expect(log(page)).toContainText("[node-1] [check] 在 10.0.0.11 上执行");
-  // 填了集群内地址的节点，脚本拿到的是那个地址；密码在输出里是打码的
+  // 填了内网地址的节点，脚本拿到的是那个地址；密码在输出里是打码的
   await expect(log(page)).toContainText("[node-3] [up-proxy] 在 172.16.0.13 上执行");
   await expect(log(page)).toContainText("管理员密码 ******");
   await expect(log(page)).not.toContainText("My-Pass-123");
@@ -239,7 +265,9 @@ test("部署：新建（草稿 → 补齐）、参数校验、安装的进度和
   // 关掉部署工作区回到连接；再打开时选中的部署和上次的执行记录都还在
   await closeDeploy(page);
   await expect(ws).toHaveCount(0);
-  await expect(page.getByRole("treeitem", { name: /node-1/ })).toBeVisible();
+  // 部署服务器只在部署页面里，不进连接树
+  await expect(page.locator("[data-workspace-switch]")).toBeVisible();
+  await expect(page.locator('[role="treeitem"]').filter({ hasText: "node-1" })).toHaveCount(0);
   await openDeploy(page);
   await expect(ws.locator("[data-workspace-switch]").getByRole("button", { name: "部署", exact: true })).toHaveAttribute("aria-pressed", "true");
   // 被盖住的连接树不接收键盘和鼠标
@@ -262,7 +290,7 @@ test("部署：危险命令先确认、检查没过一台都不动、跳过检�
   await expect(detail.getByRole("button", { name: "副本再均衡" })).toBeVisible(); // 多机集群下有这条命令
   await detail.getByRole("button", { name: "滚动重启" }).click();
   // 写明要动的是哪几台（原来只有「2 台节点」，点「继续」之前没法核对）
-  await expect(confirm).toContainText("订单集群（2 台服务器：n1、n2）");
+  await expect(confirm).toContainText("订单集群（2 台服务器：n1（root@10.0.0.1）、n2（root@sick.local））");
   await expectOnTop(confirm);
   await expect(confirm).toContainText("会逐台重启 Keeper 和 ClickHouse");
   await confirm.getByRole("button", { name: "取消" }).click();
@@ -319,13 +347,13 @@ test("部署：危险命令先确认、检查没过一台都不动、跳过检�
   await expect(edit).toBeHidden();
   await expect(detail.getByText("生产", { exact: true })).toBeVisible();
   await detail.getByRole("button", { name: "滚动重启" }).click();
-  await expect(confirm).toContainText("【生产环境】订单集群（2 台服务器：n1、n2）");
+  await expect(confirm).toContainText("【生产环境】订单集群（2 台服务器：n1（root@10.0.0.1）、n2（root@sick.local））");
   await confirm.getByRole("button", { name: "取消" }).click();
   // 生产环境上的「安装」不是危险命令，也先问一句（一点就跑几十步，手滑点到要有个拦的）；取消就什么都不做
   const before = (await mock(page)).deployRuns!.length;
   await detail.getByRole("button", { name: "安装" }).click();
   const confirmInstall = page.getByRole("dialog", { name: "安装", exact: true });
-  await expect(confirmInstall).toContainText("【生产环境】订单集群（2 台服务器：n1、n2）");
+  await expect(confirmInstall).toContainText("【生产环境】订单集群（2 台服务器：n1（root@10.0.0.1）、n2（root@sick.local））");
   await expect(confirmInstall).toContainText("这套部署标着「生产环境」。确认执行「安装」？");
   await confirmInstall.getByRole("button", { name: "取消" }).click();
   await expect(confirmInstall).toBeHidden();
@@ -458,6 +486,7 @@ test("部署：跟着备份走——导出带部署和密码，删掉后恢复�
   await expect(settings).toContainText("部署（连同它们的密码）");
   await settings.getByRole("button", { name: "导出备份…" }).click();
   let dlg = page.getByRole("dialog", { name: "导出备份" });
+  await dlg.getByRole("radio", { name: /用口令加密/ }).check();
   await dlg.locator('input[type="password"]').nth(0).fill("secret-1");
   await dlg.locator('input[type="password"]').nth(1).fill("secret-1");
   await dlg.getByRole("button", { name: "选择位置并导出" }).click();
@@ -656,9 +685,9 @@ test("部署方式：单节点只挑一台服务器，角色自动安排、固�
   await expect(dlg.getByLabel("VIP 地址")).toHaveCount(0);
   await expect(dlg).toContainText("没有副本；适合开发、测试");
   await page.screenshot({ path: "e2e/shots/22-deploy-single.png" });
-  // 换一台、填服务地址
+  // 换一台、填内网地址
   await single.locator("select").selectOption({ label: "solo-2（10.0.0.32）" });
-  await dlg.getByLabel("服务地址").fill("172.16.0.32");
+  await dlg.getByLabel("内网地址").fill("172.16.0.32");
   await dlg.getByRole("button", { name: "保存" }).click();
   await expect(dlg).toBeHidden();
 
@@ -686,7 +715,7 @@ test("部署方式：单节点只挑一台服务器，角色自动安排、固�
   await expect(dlg.getByRole("radio", { name: "多机集群" })).toBeDisabled();
   await expect(dlg).toContainText("已有的部署不能改部署方式");
   await expect(dlg.locator("[data-deploy-single] select option:checked")).toHaveText("solo-2（10.0.0.32）");
-  await expect(dlg.getByLabel("服务地址")).toHaveValue("172.16.0.32");
+  await expect(dlg.getByLabel("内网地址")).toHaveValue("172.16.0.32");
   await dlg.getByRole("button", { name: "取消" }).click();
 
   // 单节点还没挑服务器也能先存；这时命令点不了，原因写在上面
@@ -694,7 +723,7 @@ test("部署方式：单节点只挑一台服务器，角色自动安排、固�
   dlg = page.getByRole("dialog", { name: "新建部署" });
   await dlg.getByLabel("部署名称").fill("还没挑机器");
   await dlg.getByRole("radio", { name: "单节点" }).click();
-  await expect(dlg.getByLabel("服务地址")).toBeDisabled();
+  await expect(dlg.getByLabel("内网地址")).toBeDisabled();
   await dlg.getByRole("button", { name: "保存" }).click();
   await expect(dlg).toBeHidden();
   const draft = page.locator('[data-deployment="还没挑机器"]');
@@ -1222,9 +1251,12 @@ test("部署：只是提醒的后续（没有下一条命令）；几台服务�
 });
 
 test("部署：左侧按项目分组，同名分在不同项目；名称不用填，按部署类型自动起", async ({ page }) => {
-  await newSshConn(page, "p-1", "10.0.0.1");
+  // 服务器绑定项目：每个项目各配各的
+  await newSshConn(page, "p-1", "10.0.0.1", "项目甲");
+  await newSshConn(page, "p-3", "10.0.0.3", "项目乙");
   await openDeploy(page);
   const one: NodePlan[] = [{ conn: "p-1", roles: ["数据节点", "协调节点"], fields: { 分片号: "1", 副本号: "1", "Keeper 编号": "1" } }];
+  const oneB: NodePlan[] = [{ conn: "p-3", roles: ["数据节点", "协调节点"], fields: { 分片号: "1", 副本号: "1", "Keeper 编号": "1" } }];
   // 名称留空：按部署包的名字自动起
   await createDeployment(page, "", one, "项目甲");
   const auto = await mock(page);
@@ -1233,7 +1265,7 @@ test("部署：左侧按项目分组，同名分在不同项目；名称不用�
   await createDeployment(page, "", one, "项目甲");
   expect((await mock(page)).deployments!.map((d) => d.name)).toEqual(["ClickHouse 高可用集群", "ClickHouse 高可用集群 2"]);
   // 换一个项目、名字也不填：各自从类型名开始（不同项目可以同名）
-  await createDeployment(page, "", one, "项目乙");
+  await createDeployment(page, "", oneB, "项目乙");
   const groups = page.locator("[data-project-group]");
   await expect(groups).toHaveCount(2);
   await expect(groups.nth(0)).toContainText("项目甲");
@@ -1251,6 +1283,10 @@ test("部署：左侧按项目分组，同名分在不同项目；名称不用�
   await expect(dlg.getByLabel("项目")).toHaveValue("项目甲");
   await dlg.getByLabel("项目").fill("项目乙");
   await dlg.getByLabel("部署名称").fill("ClickHouse 高可用集群");
+  // 换项目了：原来的服务器属于项目甲，不能再选；移走，换成项目乙的服务器
+  await expect(dlg.locator("[data-foreign-servers]")).toContainText("p-1");
+  await dlg.getByRole("button", { name: "移除 p-1" }).click();
+  await fillNodes(dlg, oneB);
   await dlg.getByRole("button", { name: "保存" }).click();
   await expect(dlg).toBeHidden();
   const moved = (await mock(page)).deployments!.filter((d) => d.project === "项目乙").map((d) => d.name).sort();
@@ -1258,27 +1294,19 @@ test("部署：左侧按项目分组，同名分在不同项目；名称不用�
 });
 
 test("部署：项目管理——新建、改名（部署跟着改）、上移下移、删除（部署挪到「默认」）", async ({ page }) => {
-  await newSshConn(page, "pm-1", "10.0.0.1");
+  // 两个项目各配一台服务器（配置服务器时项目自动建出来）
+  await newSshConn(page, "pm-a", "10.0.0.1", "项目甲");
+  await newSshConn(page, "pm-b", "10.0.0.2", "项目乙");
   await openDeploy(page);
-  const ws = workspace(page);
   const groups = page.locator("[data-project-group]");
   const names = async () => (await groups.evaluateAll((els) => els.map((e) => e.getAttribute("data-project-group")))) ?? [];
-
-  // 新建两个项目
-  for (const name of ["项目甲", "项目乙"]) {
-    await ws.getByRole("button", { name: "新建项目" }).click();
-    const dlg = page.getByRole("dialog", { name: "新建项目" });
-    await dlg.getByLabel("项目名称").fill(name);
-    await dlg.getByRole("button", { name: "确定" }).click();
-    await expect(dlg).toBeHidden();
-    await expect(groups.filter({ hasText: name })).toHaveCount(1);
-  }
   expect(await names()).toEqual(["项目甲", "项目乙"]);
 
   // 各自建一套部署（名称留空 = 按部署类型起）
-  const one: NodePlan[] = [{ conn: "pm-1", roles: ["数据节点", "协调节点"], fields: { 分片号: "1", 副本号: "1", "Keeper 编号": "1" } }];
+  const one: NodePlan[] = [{ conn: "pm-a", roles: ["数据节点", "协调节点"], fields: { 分片号: "1", 副本号: "1", "Keeper 编号": "1" } }];
+  const oneB: NodePlan[] = [{ conn: "pm-b", roles: ["数据节点", "协调节点"], fields: { 分片号: "1", 副本号: "1", "Keeper 编号": "1" } }];
   await createDeployment(page, "", one, "项目甲");
-  await createDeployment(page, "", one, "项目乙");
+  await createDeployment(page, "", oneB, "项目乙");
   await expect(groups.filter({ hasText: "项目甲" })).toContainText("ClickHouse 高可用集群");
   await expect(groups.filter({ hasText: "项目乙" })).toContainText("ClickHouse 高可用集群");
 
@@ -1311,6 +1339,19 @@ test("部署：项目管理——新建、改名（部署跟着改）、上移�
   await other.getByRole("option").click();
   await page.locator('[data-deployment="ClickHouse 高可用集群"]').getByRole("button", { name: "删除部署" }).click();
   await page.getByRole("dialog", { name: "删除部署" }).getByRole("button", { name: "删除", exact: true }).click();
+  // 部署没了、服务器还在：也不许删
+  await other.getByRole("button", { name: /项目乙/ }).click({ button: "right" });
+  await expect(page.getByRole("menuitem", { name: "删除项目" })).toContainText("里面还有 1 台服务器");
+  await page.keyboard.press("Escape");
+  // 从项目标题上的服务器按钮进去删掉那台服务器
+  await other.locator('button[aria-label="部署服务器"]').click();
+  const srv = page.getByRole("dialog", { name: "部署服务器 · 项目乙" });
+  await expect(srv.locator("[data-deploy-server]")).toHaveCount(1);
+  await srv.getByRole("button", { name: "删除 pm-b" }).click();
+  const sdel = page.getByRole("dialog", { name: "删除服务器" });
+  await sdel.getByRole("button", { name: "删除" }).click();
+  await expect(sdel).toBeHidden();
+  await srv.getByText("关闭", { exact: true }).click();
   await other.getByRole("button", { name: /项目乙/ }).click({ button: "right" });
   await page.getByRole("menuitem", { name: "删除项目" }).click();
   const del = page.getByRole("dialog", { name: "删除项目" });
@@ -1344,18 +1385,11 @@ test("部署：列表空白处右键就是新建项目 / 新建部署（不是�
 });
 
 test("部署：项目右键可以新建部署、新建子项目；子项目缩进显示，有部署时不许删项目", async ({ page }) => {
-  await newSshConn(page, "sp-1", "10.0.0.1");
+  await newSshConn(page, "sp-1", "10.0.0.1", "数据平台");
   await openDeploy(page);
-  const ws = workspace(page);
   const parent = page.locator('[data-project-group="数据平台"]');
   const child = page.locator('[data-project-group="消息队列"]');
   const one: NodePlan[] = [{ conn: "sp-1", roles: ["数据节点", "协调节点"], fields: { 分片号: "1", 副本号: "1", "Keeper 编号": "1" } }];
-
-  await ws.getByRole("button", { name: "新建项目" }).click();
-  const dlg = page.getByRole("dialog", { name: "新建项目" });
-  await dlg.getByLabel("项目名称").fill("数据平台");
-  await dlg.getByRole("button", { name: "确定" }).click();
-  await expect(parent).toHaveCount(1);
 
   // 项目右键：新建部署… / 新建子项目…
   await parent.getByRole("button", { name: /数据平台/ }).click({ button: "right" });
@@ -1398,10 +1432,15 @@ test("部署：项目右键可以新建部署、新建子项目；子项目缩�
   await expect(delItem).toContainText("里面还有 1 个部署");
   await page.keyboard.press("Escape");
 
-  // 把部署删掉之后就能删；子项目升到顶层（depth 0）
+  // 把部署和服务器都删掉之后就能删；子项目升到顶层（depth 0）
   await parent.locator(":scope > button[role='option']").first().click();
   await page.locator('[data-deployment="ClickHouse 高可用集群"]').getByRole("button", { name: "删除部署" }).click();
   await page.getByRole("dialog", { name: "删除部署" }).getByRole("button", { name: "删除", exact: true }).click();
+  await parent.locator(":scope > div").first().getByRole("button", { name: "部署服务器" }).click();
+  const srv = page.getByRole("dialog", { name: "部署服务器 · 数据平台" });
+  await srv.getByRole("button", { name: "删除 sp-1" }).click();
+  await page.getByRole("dialog", { name: "删除服务器" }).getByRole("button", { name: "删除" }).click();
+  await srv.getByText("关闭", { exact: true }).click();
   await parent.getByRole("button", { name: /数据平台/ }).click({ button: "right" });
   await page.getByRole("menuitem", { name: "删除项目" }).click();
   await page.getByRole("dialog", { name: "删除项目" }).getByRole("button", { name: "删除", exact: true }).click();
@@ -1431,8 +1470,8 @@ test("部署：保存报错时自动滚回顶部，错误一眼能看到", async
 });
 
 test("部署：项目的架构拓扑图——哪些服务器、每台上装了什么、哪套部署用到哪台；点部署直接打开", async ({ page }) => {
-  await newSshConn(page, "tp-1", "10.0.0.1");
-  await newSshConn(page, "tp-2", "10.0.0.2");
+  await newSshConn(page, "tp-1", "10.0.0.1", "平台");
+  await newSshConn(page, "tp-2", "10.0.0.2", "平台");
   await openDeploy(page);
   const role = (conn: string, replica: string, kid: string): NodePlan => ({ conn, roles: ["数据节点", "协调节点"], fields: { 分片号: "1", 副本号: replica, "Keeper 编号": kid } });
   // 「平台」：一套跨两台的；子项目「缓存」里一套只在 tp-2 上的
@@ -1442,15 +1481,17 @@ test("部署：项目的架构拓扑图——哪些服务器、每台上装了�
   await page.getByRole("menuitem", { name: "新建子项目…" }).click();
   await page.getByRole("dialog", { name: "新建子项目" }).getByLabel("项目名称").fill("缓存");
   await page.getByRole("dialog", { name: "新建子项目" }).getByRole("button", { name: "确定" }).click();
-  await createDeployment(page, "日志库", [role("tp-2", "1", "1")], "缓存");
+  // 子项目有自己的服务器：在它标题上的服务器按钮里添加
+  await addServer(page, "缓存", "tp-3", "10.0.0.3");
+  await createDeployment(page, "日志库", [role("tp-3", "1", "1")], "缓存");
 
   // 项目标题旁边的按钮打开拓扑图：画的是整棵子树
   await parent.locator(":scope > div").first().getByRole("button", { name: "架构拓扑图" }).click();
   const dlg = page.getByRole("dialog", { name: "「平台」的架构拓扑图" });
   const topo = dlg.locator("[data-topology]");
-  await expect(topo).toContainText("2 套部署、2 台服务器");
+  await expect(topo).toContainText("2 套部署、3 台服务器");
   await expect(topo.locator("[data-topo-deploy]")).toHaveCount(2);
-  await expect(topo.locator("[data-topo-server]")).toHaveCount(2);
+  await expect(topo.locator("[data-topo-server]")).toHaveCount(3);
   // 每台服务器的框里：地址 + 上面装了什么、担任什么角色
   const s1 = topo.locator('[data-topo-server="tp-1"]');
   const s2 = topo.locator('[data-topo-server="tp-2"]');
@@ -1458,13 +1499,14 @@ test("部署：项目的架构拓扑图——哪些服务器、每台上装了�
   await expect(s1.locator("[data-topo-item]")).toHaveCount(1);
   await expect(s1).toContainText("订单库（ClickHouse 高可用集群）");
   await expect(s1).toContainText("数据节点、协调节点");
-  await expect(s2.locator("[data-topo-item]")).toHaveCount(2);
-  await expect(s2).toContainText("日志库（ClickHouse 高可用集群）");
-  // 连线：订单库连两台，日志库只连 tp-2
+  await expect(s2.locator("[data-topo-item]")).toHaveCount(1);
+  const s3 = topo.locator('[data-topo-server="tp-3"]');
+  await expect(s3).toContainText("日志库（ClickHouse 高可用集群）");
+  // 连线：订单库连 tp-1、tp-2，日志库只连 tp-3
   await expect(topo.locator("[data-topo-edge]")).toHaveCount(3);
   await expect(topo.locator('[data-topo-edge="订单库→tp-1"]')).toHaveCount(1);
   await expect(topo.locator('[data-topo-edge="订单库→tp-2"]')).toHaveCount(1);
-  await expect(topo.locator('[data-topo-edge="日志库→tp-2"]')).toHaveCount(1);
+  await expect(topo.locator('[data-topo-edge="日志库→tp-3"]')).toHaveCount(1);
   await page.screenshot({ path: "e2e/shots/20-deploy-topology.png" });
   // 线连到服务器框里它自己那一行（左右两列，不是上下两排）：部署在左，服务器在右
   const dBox = (await topo.locator('[data-topo-deploy="订单库"]').boundingBox())!;
@@ -1547,7 +1589,7 @@ test("部署：项目的架构拓扑图——哪些服务器、每台上装了�
   await page.getByRole("menuitem", { name: "架构拓扑图…" }).click();
   const sub = page.getByRole("dialog", { name: "「缓存」的架构拓扑图" });
   await expect(sub.locator("[data-topo-deploy]")).toHaveCount(1);
-  await expect(sub.locator("[data-topo-server]")).toHaveText([/tp-2/]);
+  await expect(sub.locator("[data-topo-server]")).toHaveText([/tp-3/]);
   await sub.getByRole("button", { name: "关闭" }).click();
   // 右键菜单的「连接信息…」直接打开那一页
   await page.locator('[data-project-group="缓存"]').getByRole("button", { name: /缓存/ }).click({ button: "right" });
@@ -1723,11 +1765,12 @@ test("部署：一点就做的命令没执行成，原因显示在按钮上方�
 
 test("部署：切到「连接」再回来，选中的部署和收起的项目都还在；部署行右键能编辑、挪到别的项目、删除；项目重名直接说", async ({ page }) => {
   await newSshConn(page, "s-1", "10.0.0.1");
+  await newSshConn(page, "s-2", "10.0.0.2", "归档");
   await openDeploy(page);
   const one: NodePlan[] = [{ conn: "s-1", roles: ["数据节点", "协调节点"], fields: { 分片号: "1", 副本号: "1", "Keeper 编号": "1" } }];
   await createDeployment(page, "甲", one);
   await createDeployment(page, "乙", one);
-  await createDeployment(page, "丙", one, "归档");
+  await createDeployment(page, "丙", [{ ...one[0], conn: "s-2" }], "归档");
   const row = (name: string) => page.locator(`[data-deploy-row="${name}"]`);
   const archive = page.locator('[data-project-group="归档"]');
 
@@ -1746,13 +1789,15 @@ test("部署：切到「连接」再回来，选中的部署和收起的项目�
   await archive.getByRole("button", { name: /归档/ }).click();
   await expect(row("丙")).toBeVisible();
 
-  // 右键：挪到别的项目（原来只能进编辑框改「项目」那个文本框）
+  // 右键：挪到别的项目（原来只能进编辑框改「项目」那个文本框）。
+  // 服务器是绑定项目的：甲用的是「默认」的 s-1，挪到「归档」会被拦下并说明原因，部署留在原地
   await row("甲").click({ button: "right" });
   await page.getByRole("menuitem", { name: "移到项目" }).click();
   await expect(page.getByRole("menuitem", { name: /^默认/ })).toHaveAttribute("data-disabled");
   await page.getByRole("menuitem", { name: "归档", exact: true }).click();
-  await expect(archive.locator('[data-deploy-row="甲"]')).toBeVisible();
-  expect(((await mock(page)).deployments as unknown as { name: string; project: string }[]).find((d) => d.name === "甲")!.project).toBe("归档");
+  await expect(page.locator("[data-deploy-list-error]")).toContainText("「s-1」是项目「默认」的服务器");
+  expect(((await mock(page)).deployments as unknown as { name: string; project: string }[]).find((d) => d.name === "甲")!.project).toBe("默认");
+  await expect(page.locator('[data-project-group="默认"] [data-deploy-row="甲"]')).toBeVisible();
 
   // 新建项目：用了已有的名字直接说（原来框照常关掉，却什么也没多出来）；换个名字建成
   await workspace(page).getByRole("button", { name: "新建项目" }).click();
@@ -1829,12 +1874,14 @@ test("部署：命令区能收起并记住；按钮的说明悬停就出来、�
   await expect(dlg.getByLabel("t-2 的副本号")).toHaveValue("2");
 
   // 要用的服务器还不在连接里：在这个框上面直接新建（原来只能先取消、丢掉填了一半的东西）
-  await dlg.getByRole("button", { name: "新建 SSH 连接…" }).click();
+  await dlg.getByRole("button", { name: "新建服务器…" }).click();
   const conn = page.getByRole("dialog", { name: "新建连接" });
   await expectOnTop(conn);
   await conn.getByPlaceholder("例如：生产-订单库").fill("t-3");
   await conn.getByPlaceholder("IP 或域名").fill("10.0.0.3");
-  await conn.locator("select").nth(2).selectOption("key");
+  // 部署服务器固定是 SSH、不进分组：没有类型和分组这两个下拉框
+  await expect(conn.locator("[data-deploy-server-note]")).toContainText("项目「默认」");
+  await conn.locator("select").filter({ has: page.locator('option[value="key"]') }).selectOption("key");
   await conn.getByRole("button", { name: "浏览…" }).click();
   await conn.getByRole("button", { name: "保存" }).click();
   await expect(conn).toBeHidden();
@@ -1870,4 +1917,225 @@ test("部署：命令区能收起并记住；按钮的说明悬停就出来、�
   await expect(detail.locator("[data-deploy-commands]")).toHaveCount(0);
   await detail.locator("[data-commands-toggle]").click();
   await expect(detail.locator("[data-deploy-commands]")).toBeVisible();
+});
+
+test("部署：项目右键「导出…」——项目连同子项目里的部署、它们用到的服务器连接", async ({ page }) => {
+  await newSshConn(page, "node-1", "10.0.0.11", "项目甲");
+  await newSshConn(page, "node-2", "10.0.0.12", "项目乙");
+  await openDeploy(page);
+  await createDeployment(page, "甲的集群", [{ conn: "node-1", roles: ["数据节点", "协调节点"], fields: { 分片号: "1", 副本号: "1", "Keeper 编号": "1" } }], "项目甲");
+  await createDeployment(page, "乙的集群", [{ conn: "node-2", roles: ["数据节点", "协调节点"], fields: { 分片号: "1", 副本号: "1", "Keeper 编号": "1" } }], "项目乙");
+  await page.locator('[data-project-group="项目甲"]').getByRole("button", { name: /项目甲/ }).first().click({ button: "right" });
+  await page.getByRole("menuitem", { name: "导出…" }).click();
+  const dlg = page.getByRole("dialog", { name: "导出项目「项目甲」" });
+  await expect(dlg.locator('[data-export-scope="project"]')).toContainText("部署用到的服务器连接");
+  await dlg.getByRole("radio", { name: /用口令加密/ }).check();
+  await dlg.locator('input[type="password"]').nth(0).fill("secret-1");
+  await dlg.locator('input[type="password"]').nth(1).fill("secret-1");
+  await dlg.getByRole("button", { name: "选择位置并导出" }).click();
+  await expect(dlg.getByText(/已导出 1 个连接、0 个分组、1 个部署/)).toBeVisible();
+  const b = (await page.evaluate(() => (window as unknown as { __QIMEN_MOCK__: { backup: { scope: unknown; deployments: { name: string }[]; connections: { name: string }[]; projects: { name: string }[] } } }).__QIMEN_MOCK__.backup));
+  expect(b.scope).toEqual({ kind: "project", id: expect.any(String) });
+  expect(b.deployments.map((d) => d.name)).toEqual(["甲的集群"]);
+  expect(b.connections.map((c) => c.name)).toEqual(["node-1"]);
+  expect(b.projects.map((p) => p.name)).toEqual(["项目甲"]);
+});
+
+test("部署：证书直接用服务器上签好的 IP 证书；按网卡勾地址（多选的可选值从服务器上读）", async ({ page }) => {
+  await newSshConn(page, "cert-1", "10.0.0.1");
+  await openDeploy(page);
+  await createDeployment(page, "带证书的", [{ conn: "cert-1", roles: ["数据节点", "协调节点"], fields: { 分片号: "1", 副本号: "1", "Keeper 编号": "1" } }]);
+  const detail = page.locator('[data-deployment="带证书的"]');
+
+  // 「给 IP 签证书」：网卡的地址是到服务器上读出来的，勾几个就是几个（空格隔开）
+  await page.evaluate(() => {
+    (window as unknown as { __QIMEN_MOCK__: { paramOptions: unknown[] } }).__QIMEN_MOCK__.paramOptions = [
+      { value: "10.0.0.1", label: "网卡 eth0　10.0.0.1/24（内网，默认路由走这块）" },
+      { value: "203.0.113.9", label: "网卡 eth1　203.0.113.9/28（公网）" },
+      { value: "127.0.0.1", label: "本机回环" },
+    ];
+  });
+  await detail.getByRole("button", { name: "给 IP 签证书" }).click();
+  const cdlg = page.getByRole("dialog", { name: "给 IP 签证书" });
+  const boxes = cdlg.locator('[data-multi="IPCERT_IPS"]');
+  await expect(boxes.getByRole("checkbox")).toHaveCount(3);
+  await boxes.getByLabel(/203\.0\.113\.9/).check();
+  await boxes.getByLabel(/eth0/).check();
+  await cdlg.getByRole("button", { name: "执行" }).click();
+  await expect(runPanel(page)).toHaveAttribute("data-deploy-run", "ok");
+  // 按列表的先后，不按勾的先后
+  expect((await mock(page)).deployRuns!.at(-1)!).toMatchObject({ command: "ipcert", params: { IPCERT_IPS: "10.0.0.1 203.0.113.9" } });
+
+  // 编辑部署：证书那一栏点一下，证书、私钥、CA 三项一起换成服务器上的
+  await detail.getByRole("button", { name: "编辑" }).click();
+  const dlg = page.getByRole("dialog", { name: /编辑部署/ });
+  await dlg.locator('[data-use-ip-cert="TLS_CERT"]').click();
+  await expect(dlg.getByLabel("TLS 证书", { exact: true })).toHaveValue("服务器上的 /etc/qimen/ip-cert/fullchain.pem");
+  await expect(dlg.getByLabel("证书的私钥", { exact: true })).toHaveValue("服务器上的 /etc/qimen/ip-cert/server.key");
+  await expect(dlg.getByLabel("CA 证书", { exact: true })).toHaveValue("服务器上的 /etc/qimen/ip-cert/ca.crt");
+  await expect(dlg.locator("[data-use-ip-cert]")).toHaveCount(0);
+  await dlg.getByRole("button", { name: "保存" }).click();
+  await expect(dlg).toBeHidden();
+  const saved = (await mock(page)).deployments!.find((d) => d.name === "带证书的")!;
+  expect(saved.params).toMatchObject({ TLS_CERT: "server:/etc/qimen/ip-cert/fullchain.pem", TLS_KEY: "server:/etc/qimen/ip-cert/server.key", TLS_CA: "server:/etc/qimen/ip-cert/ca.crt" });
+
+  // 「不用了」：三项一起清掉
+  await detail.getByRole("button", { name: "编辑" }).click();
+  await dlg.getByRole("button", { name: "不用了" }).first().click();
+  await expect(dlg.locator("[data-server-file]")).toHaveCount(0);
+  await expect(dlg.locator("[data-use-ip-cert]")).toHaveCount(3);
+  await dlg.getByRole("button", { name: "保存" }).click();
+  await expect(dlg).toBeHidden();
+  const cleared = (await mock(page)).deployments!.find((d) => d.name === "带证书的")!;
+  expect(cleared.params.TLS_CERT ?? "").toBe("");
+  expect(cleared.params.TLS_CA ?? "").toBe("");
+});
+
+test("部署：服务之间走内网、对外给外网——选服务器时自动识别网卡填内网地址，内外网都能改", async ({ page }) => {
+  await newSshConn(page, "nat-1", "203.0.113.5");
+  await newSshConn(page, "nat-2", "8.8.8.8");
+  await page.evaluate(() => {
+    (window as unknown as { __QIMEN_MOCK__: Record<string, unknown> }).__QIMEN_MOCK__.nodeNetworks = {
+      "nat-1": {
+        lan: "192.168.1.10",
+        nics: [
+          { name: "eth0", address: "192.168.1.10", cidr: "192.168.1.10/24", private: true, default: true },
+          { name: "eth1", address: "203.0.113.5", cidr: "203.0.113.5/28", private: false, default: false },
+        ],
+      },
+    };
+  });
+  await openDeploy(page);
+  await workspace(page).getByRole("button", { name: "新建部署" }).first().click();
+  const dlg = page.getByRole("dialog", { name: "新建部署" });
+  await dlg.getByLabel("部署名称").fill("内外网");
+  const row = dlg.locator('tr[data-node="nat-1"]');
+  const picker = dlg.locator("[data-node-picker] select");
+  await picker.selectOption(await picker.locator("option").filter({ hasText: "nat-1（" }).first().getAttribute("value")!);
+  await dlg.getByRole("button", { name: "添加服务器" }).click();
+  await expect(row).toBeVisible();
+  // 加上去就读了这台服务器的网卡：内网地址自动填成私有网段那张网卡的地址；外网地址不填（默认是连接地址）
+  await expect(row.getByLabel("nat-1 的内网地址")).toHaveValue("192.168.1.10");
+  await expect(row.getByLabel("nat-1 的外网地址")).toHaveValue("");
+  await expect(row.getByLabel("nat-1 的外网地址")).toHaveAttribute("placeholder", "203.0.113.5");
+  await expect(row.locator("[data-nic-line]")).toContainText("eth0 192.168.1.10（内网，默认路由）");
+  await expect(row.locator("[data-nic-line]")).toContainText("eth1 203.0.113.5（公网）");
+  expect((await mock(page)).nodeNetworkCalls).toEqual(["nat-1"]);
+
+  // 点网卡上认出来的地址：公网的点进外网地址，内网的点进内网地址
+  await row.locator('[data-nic="203.0.113.5"]').click();
+  await expect(row.getByLabel("nat-1 的外网地址")).toHaveValue("203.0.113.5");
+  await row.locator('[data-nic="192.168.1.10"]').click();
+  await expect(row.getByLabel("nat-1 的内网地址")).toHaveValue("192.168.1.10");
+  await row.getByLabel("数据节点", { exact: true }).check();
+  await row.getByLabel("nat-1 的分片号").fill("1");
+  await row.getByLabel("nat-1 的副本号").fill("1");
+  await row.getByLabel("协调节点", { exact: true }).check();
+  await row.getByLabel("nat-1 的Keeper 编号").fill("1");
+  await dlg.getByRole("button", { name: "保存" }).click();
+  await expect(dlg).toBeHidden();
+
+  const saved = ((await mock(page)).deployments as unknown as { name: string; nodes: { address: string | null; publicAddress: string | null }[] }[]).find((d) => d.name === "内外网")!;
+  expect(saved.nodes[0]).toMatchObject({ address: "192.168.1.10", publicAddress: "203.0.113.5" });
+
+  // 执行：节点脚本拿到的是内网地址（服务之间一律用内网）
+  const detail = page.locator('[data-deployment="内外网"]');
+  await detail.getByRole("button", { name: "状态", exact: true }).click();
+  await expect(runPanel(page)).toHaveAttribute("data-deploy-run", "ok");
+  await expect(log(page)).toContainText("[nat-1] [status] 在 192.168.1.10 上执行");
+
+  // 连接信息：给外面用的写外网地址，另列内网地址
+  await detail.getByRole("button", { name: "连接信息", exact: true }).click();
+  const info = page.getByRole("dialog", { name: "「内外网」的连接信息" });
+  await expect(info.locator('[data-conn-row="HTTP 接口"]')).toContainText(/外网\s*http:\/\/203\.0\.113\.5:8123\s*nat-1/);
+  await expect(info.locator('[data-conn-row="HTTP 接口"]')).toContainText(/内网\s*http:\/\/192\.168\.1\.10:8123\s*nat-1/);
+  await info.getByText("关闭", { exact: true }).click();
+
+  // 外网地址可以改（云主机的公网 IP 不在网卡上，要自己填）；改成和连接地址不同也能用
+  await detail.getByRole("button", { name: "编辑部署" }).click();
+  const edit = page.getByRole("dialog", { name: "编辑部署「内外网」" });
+  await edit.getByLabel("nat-1 的外网地址").fill("198.51.100.7");
+  await edit.getByRole("button", { name: "保存" }).click();
+  await expect(edit).toBeHidden();
+  await detail.getByRole("button", { name: "连接信息", exact: true }).click();
+  await expect(info.locator('[data-conn-row="HTTP 接口"]')).toContainText(/外网\s*http:\/\/198\.51\.100\.7:8123\s*nat-1/);
+  await info.getByText("关闭", { exact: true }).click();
+
+  // 单节点：也是内网 + 外网两个地址；换一台服务器会重新识别网卡
+  await page.evaluate(() => {
+    (window as unknown as { __QIMEN_MOCK__: { nodeNetworks: Record<string, unknown> } }).__QIMEN_MOCK__.nodeNetworks["nat-2"] = {
+      lan: "172.16.5.6",
+      nics: [{ name: "eno1", address: "172.16.5.6", cidr: "172.16.5.6/16", private: true, default: true }],
+    };
+  });
+  await workspace(page).getByRole("button", { name: "新建部署" }).first().click();
+  const d2 = page.getByRole("dialog", { name: "新建部署" });
+  await d2.getByLabel("部署名称").fill("单机内外网");
+  await d2.getByRole("radio", { name: "单节点" }).click();
+  const single = d2.locator("[data-deploy-single]");
+  await expect(d2.getByLabel("内网地址")).toBeDisabled();
+  await single.locator("select").selectOption({ label: "nat-1（203.0.113.5）" });
+  await expect(d2.getByLabel("内网地址")).toHaveValue("192.168.1.10");
+  await single.locator("select").selectOption({ label: "nat-2（8.8.8.8）" });
+  // 换了服务器：上一个地址不带过来，填新那台的
+  await expect(d2.getByLabel("内网地址")).toHaveValue("172.16.5.6");
+  await expect(d2.getByLabel("外网地址")).toHaveValue("");
+  await expect(d2.getByLabel("外网地址")).toHaveAttribute("placeholder", "8.8.8.8");
+  await d2.getByLabel("外网地址").fill("1.1.1.1");
+  await d2.getByRole("button", { name: "保存" }).click();
+  await expect(d2).toBeHidden();
+  const one = ((await mock(page)).deployments as unknown as { name: string; nodes: { address: string | null; publicAddress: string | null }[] }[]).find((d) => d.name === "单机内外网")!;
+  expect(one.nodes[0]).toMatchObject({ address: "172.16.5.6", publicAddress: "1.1.1.1" });
+});
+
+test("部署：服务器按项目配置、绑定项目——不在连接树里，部署只能选本项目的；没配服务器不能新建；生产服务器自动按生产确认", async ({ page }) => {
+  // 两个项目各一台服务器（配置服务器时项目自动建出来）
+  await newSshConn(page, "other-1", "10.0.0.9", "别的项目");
+  await newSshConn(page, "mine-1", "10.0.0.1", "我的项目");
+  // 部署服务器不进连接树
+  await expect(page.locator('[role="treeitem"]').filter({ hasText: "mine-1" })).toHaveCount(0);
+  await expect(page.locator('[role="treeitem"]').filter({ hasText: "别的项目" })).toHaveCount(0);
+
+  await openDeploy(page);
+  const ws = workspace(page);
+
+  // 新项目还没配服务器：能打开新建部署，但保存被拦下，说清要先配置服务器
+  await ws.getByRole("button", { name: "新建项目" }).click();
+  const np = page.getByRole("dialog", { name: "新建项目" });
+  await np.getByLabel("项目名称").fill("空项目");
+  await np.getByRole("button", { name: "确定" }).click();
+  await ws.getByRole("button", { name: "新建部署" }).first().click();
+  const dlg = page.getByRole("dialog", { name: "新建部署" });
+  await dlg.getByLabel("项目").fill("空项目");
+  await dlg.getByLabel("部署名称").fill("不该建成的");
+  await expect(dlg.locator("[data-no-servers]")).toContainText("还没有配置服务器");
+  await dlg.getByRole("button", { name: "保存" }).click();
+  await expect(dlg.getByRole("alert")).toContainText("还没有配置服务器");
+  await expect(dlg).toBeVisible();
+  await dlg.getByRole("button", { name: "取消" }).click();
+
+  // 我的项目：候选里只有本项目的服务器，别的项目的看不到
+  await ws.getByRole("button", { name: "新建部署" }).first().click();
+  const d2 = page.getByRole("dialog", { name: "新建部署" });
+  await d2.getByLabel("项目").fill("我的项目");
+  const picker = d2.locator("[data-node-picker] select");
+  await expect(picker.locator("option")).toHaveText(["mine-1（10.0.0.1）"]);
+  await d2.getByRole("button", { name: "取消" }).click();
+
+  // 在项目的服务器对话框里加一台生产服务器：列表里标出来
+  await addServer(page, "我的项目", "prod-1", "10.0.0.2", true);
+  await page.locator('[data-project-group="我的项目"]').locator(":scope > div").first().getByRole("button", { name: "部署服务器" }).click();
+  const srv = page.getByRole("dialog", { name: "部署服务器 · 我的项目" });
+  await expect(srv.locator('[data-deploy-server="prod-1"]')).toContainText("生产环境");
+  await expect(srv.locator('[data-deploy-server="mine-1"]')).toContainText("普通");
+  await srv.getByText("关闭", { exact: true }).click();
+
+  // 用生产服务器建一套部署（部署本身没勾生产）：安装也要先确认，确认框写明是生产环境、哪台、什么账号和地址
+  await createDeployment(page, "生产库", [{ conn: "prod-1", roles: ["数据节点", "协调节点"], fields: { 分片号: "1", 副本号: "1", "Keeper 编号": "1" } }], "我的项目");
+  const detail = page.locator('[data-deployment="生产库"]');
+  await detail.getByRole("button", { name: "安装" }).click();
+  const confirm = page.getByRole("dialog", { name: "安装", exact: true });
+  await expect(confirm).toContainText("【生产环境】生产库（1 台服务器：prod-1（root@10.0.0.2））");
+  await expect(confirm).toContainText("prod-1 在连接设置里标着「生产环境」");
+  await confirm.getByRole("button", { name: "取消" }).click();
 });

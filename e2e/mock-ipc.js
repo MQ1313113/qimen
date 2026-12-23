@@ -70,6 +70,10 @@
           dp("APP_PASSWORD", "业务账号密码", "password", { group: "账号", generate: "password:24" }),
           dp("CH_HTTP_PORT", "HTTP 端口", "int", { default: "8123", group: "端口", min: 1, max: 65535 }),
           dp("VIP", "VIP 地址", "string", { default: "", group: "VIP", hint: "留空 = 不用 VIP" }),
+          // TLS 证书：可以选本机文件，也可以直接用「服务器准备」签好的 IP 证书（值是 server:<服务器上的路径>）
+          dp("TLS_CERT", "TLS 证书", "file", { group: "TLS" }),
+          dp("TLS_KEY", "证书的私钥", "file", { group: "TLS" }),
+          dp("TLS_CA", "CA 证书", "file", { group: "TLS" }),
           // 命令自己用的设置（清单里命令的 uses）：点命令时填，「编辑部署」里不出现
           dp("SWAP_SIZE", "swap 大小", "string", { default: "", group: "系统", hint: "如 4G" }),
           dp("TOOLS", "常用工具", "string", { default: "nano htop", group: "系统" }),
@@ -112,6 +116,8 @@
           // 和上一条是「反过来做」的一对（真实的包里：挂载 ⇄ 卸载）
           { id: "umount", label: "卸载数据盘", group: "数据盘", after: "mount", pair: "reverse", steps: ["status"], hint: null, danger: false, confirm: null, params: [] },
           // 用到全局设置的命令：点的时候摆出来填，执行时存回部署；needs 里的至少要填一项
+          // 多选的可选值也能到服务器上去读（真实的包里：「给 IP 签证书」按网卡勾地址）
+          { id: "ipcert", label: "给 IP 签证书", group: "证书", steps: ["status"], hint: null, danger: false, confirm: null, params: [dp("IPCERT_IPS", "写进证书的地址（按网卡）", "multi", { optionsFrom: "status", options: [] })] },
           { id: "swap", label: "配置 swap", group: "系统", steps: ["status"], hint: null, danger: false, confirm: null, uses: ["SWAP_SIZE"], needs: ["SWAP_SIZE"], params: [] },
           { id: "tools", label: "配工具", group: "系统", steps: ["status"], hint: null, danger: false, confirm: null, uses: ["TOOL_GROUPS", "TOOLS"], needs: ["TOOL_GROUPS", "TOOLS"], params: [] },
           // 只是提醒去做一件 Qimen 之外的事（没有「下一条命令」）
@@ -213,11 +219,18 @@
       db.groups = saved.groups ?? [];
       db.connections = saved.connections ?? [];
       db.secrets = saved.secrets ?? {};
+      if (saved.deployProjects) db.deployProjects = saved.deployProjects;
       n = saved.n ?? 0;
     }
   } catch {}
-  const persist = () => localStorage.setItem(DB_KEY, JSON.stringify({ groups: db.groups, connections: db.connections, secrets: db.secrets, n }));
+  // 部署服务器绑定的项目也跟着存（真实程序里建服务器时项目就建好了）；没有部署服务器时不存，免得别的测试里平白多出项目
+  const persist = () => localStorage.setItem(DB_KEY, JSON.stringify({ groups: db.groups, connections: db.connections, secrets: db.secrets, n, deployProjects: db.connections.some((c) => c.deployProject) ? db.deployProjects : undefined }));
   const err = (code, message) => Promise.reject({ code, message });
+
+  const autoStatus = () => {
+    const a = db.autoBackup ?? { enabled: false, dir: "", intervalHours: 24, keep: 30, password: null, lastCheckedAt: null, lastAt: null, lastFile: null, lastError: null, lastNote: null, files: [] };
+    return { enabled: a.enabled, usePassword: a.mode === "password" || (!a.mode && !!a.password), mode: a.mode ?? (a.password ? "password" : "keychain"), dir: a.dir, defaultDir: "/Users/me/Documents/Qimen备份", intervalHours: a.intervalHours, keep: a.keep, hasPassword: !!a.password, lastCheckedAt: a.lastCheckedAt, lastAt: a.lastAt, lastFile: a.lastFile, lastError: a.lastError, lastNote: a.lastNote, files: a.files };
+  };
   // 数据库：新建 / 删除库、表上的操作要执行的语句（真实程序在后端按各库的语法生成，这里只模拟 MySQL）
   const SYSTEM_DBS = ["mysql", "information_schema", "performance_schema", "sys"];
   const createDbSql = (def) => {
@@ -288,7 +301,7 @@
             : `INSERT INTO ${target} () VALUES ()`,
     );
   };
-  const withSecrets = (c) => ({ ...c, savedSecrets: Object.keys(db.secrets[c.id] || {}) });
+  const withSecrets = (c) => ({ ...c, deployProject: c.deployProject ?? null, savedSecrets: Object.keys(db.secrets[c.id] || {}) });
 
   // ---- 回调 / 事件 / Channel ----
   const callbacks = new Map();
@@ -382,7 +395,13 @@
     await new Promise((r) => setTimeout(r, 30));
     ev({ type: "progress", message: `正在连接 ${host}:22 …` });
     if (host.includes("fail")) {
-      ev({ type: "closed", reason: "failed", message: "连接被拒绝（端口未开放或被防火墙拦截）" });
+      ev({ type: "closed", reason: "failed", message: "连接被拒绝（端口未开放或被防火墙拦截）", code: "ssh" });
+      return;
+    }
+    // 测试用：接下来的 db.sshFailNext 次连接都连不上（默认是网络的原因；db.sshFail 可以换成别的说法和错误种类）
+    if (db.sshFailNext > 0) {
+      db.sshFailNext -= 1;
+      ev({ type: "closed", reason: "failed", message: "连接超时（主机不可达或被防火墙丢包）", code: "ssh", ...db.sshFail });
       return;
     }
     // 主机名里带 hang 的：一直连不上也不报错（对方不回应），用来测「连接中可以取消」
@@ -399,21 +418,27 @@
       });
       db.answers.push(a);
       if (a.type !== "accept") {
-        ev({ type: "closed", reason: "failed", message: "已拒绝服务器的主机指纹，连接已中止" });
+        ev({ type: "closed", reason: "failed", message: "已拒绝服务器的主机指纹，连接已中止", code: "host_key_rejected" });
         return;
       }
       if (a.save) knownHosts.add(host);
     }
     // 主机名里带 denied 的：密码登不上（这台服务器只认私钥）
     if (host.includes("denied")) {
-      ev({ type: "closed", reason: "failed", message: "认证失败：密码错误次数过多" });
+      ev({ type: "closed", reason: "failed", message: "认证失败：密码错误次数过多", code: "auth_failed" });
       return;
     }
     if (host.includes("pw")) {
       const a = await ask(sessionId, { type: "password", host, username: "root", retry: false });
       db.answers.push(a);
       if (a.type !== "text") {
-        ev({ type: "closed", reason: "failed", message: "已取消" });
+        ev({ type: "closed", reason: "failed", message: "已取消", code: "cancelled" });
+        return;
+      }
+      // 测试用：密码答完之后连接断了（问过用户了、没连上）
+      if (db.sshDropAfterAsk) {
+        db.sshDropAfterAsk = false;
+        ev({ type: "closed", reason: "failed", message: "连接被对方中断", code: "ssh" });
         return;
       }
     }
@@ -480,14 +505,27 @@
     },
     create_connection: ({ input }) => {
       if (!input.name.trim()) return err("invalid", "参数无效：连接名称不能为空");
+      if (input.deployProject) {
+        if (input.kind !== "ssh") return err("invalid", "参数无效：部署服务器只能是 SSH 连接");
+        if (input.groupId) return err("invalid", "参数无效：部署服务器不放进连接分组");
+        const p = input.deployProject.trim();
+        if (!p) return err("invalid", "参数无效：部署服务器的项目不能为空");
+        if (!ensureProjects().some((x) => x.name === p)) db.deployProjects.push({ id: `proj-${++n}`, name: p, parentId: null, sort: db.deployProjects.length });
+      }
       const now = Date.now();
-      const c = { ...input, id: id(), sort: db.connections.length, createdAt: now, updatedAt: now };
+      const c = { ...input, deployProject: input.deployProject ? input.deployProject.trim() : null, groupId: input.deployProject ? null : input.groupId, id: id(), sort: db.connections.length, createdAt: now, updatedAt: now };
       db.connections.push(c);
       return withSecrets(c);
     },
     update_connection: ({ id, input }) => {
       const c = db.connections.find((c) => c.id === id);
-      Object.assign(c, input, { updatedAt: Date.now() });
+      if (input.deployProject) {
+        if (input.kind !== "ssh") return err("invalid", "参数无效：部署服务器只能是 SSH 连接");
+        if (input.groupId) return err("invalid", "参数无效：部署服务器不放进连接分组");
+        const p = input.deployProject.trim();
+        if (!ensureProjects().some((x) => x.name === p)) db.deployProjects.push({ id: `proj-${++n}`, name: p, parentId: null, sort: db.deployProjects.length });
+      }
+      Object.assign(c, input, { deployProject: input.deployProject ? input.deployProject.trim() : null, groupId: input.deployProject ? null : input.groupId, updatedAt: Date.now() });
       return withSecrets(c);
     },
     move_connection: ({ id, groupId }) => void (db.connections.find((c) => c.id === id).groupId = groupId),
@@ -632,6 +670,12 @@
       db.transfers.push({ transferId, direction, local, remote, onExists });
       const total = 3 * 1024 * 1024;
       pushChannel(progress, { type: "start", totalBytes: total, totalFiles: 1 });
+      // 测试里放一份 db.sftpDone：传文件夹的结果（传成几个、哪几个没传成、哪些没照原样传），只管下一次
+      if (db.sftpDone) {
+        const done = db.sftpDone;
+        db.sftpDone = null;
+        return void setTimeout(() => pushChannel(progress, { type: "done", transferred: total, filesSkipped: 0, ...done }), 40);
+      }
       // 测试里把 db.sftpSkip 打开：模拟「目标已存在，按设置跳过了」
       if (db.sftpSkip) return void setTimeout(() => pushChannel(progress, { type: "done", transferred: 0, filesDone: 0, filesSkipped: 1 }), 40);
       let sent = 0;
@@ -702,20 +746,115 @@
       }
       return { created: items.length, groupsCreated: new Set(items.flatMap((i) => i.folder)).size, tunnelsCreated: tunnels.size, unresolvedJumps: items.some((i) => i.name === "web") && !items.some((i) => i.name === "jump") ? ["web → jump"] : [] };
     },
-    backup_export: ({ path, password }) => {
-      if (password.length < 6) return err("invalid", "参数无效：备份口令至少 6 个字符");
+    // 定时自动备份（后端 autobackup.rs）：口令只记在 mock 里，界面拿到的只有 hasPassword
+    backup_auto_status: () => autoStatus(),
+    backup_auto_save: ({ settings, password }) => {
+      const a = (db.autoBackup ??= { enabled: false, dir: "", intervalHours: 24, keep: 30, password: null, lastCheckedAt: null, lastAt: null, lastFile: null, lastError: null, lastNote: null, digest: null, files: [] });
+      const mode = settings.mode ?? (settings.usePassword ? "password" : "keychain");
+      if (!["password", "keychain", "plain"].includes(mode)) return err("invalid", `参数无效：不认识的加密方式：${mode}`);
+      if (settings.dir && settings.dir.startsWith("/Users/me/Library/Application Support/com.qimen.app")) return err("invalid", "参数无效：备份不要放在 Qimen 自己的数据目录里：那个目录被清掉时，备份会跟着一起没");
+      if (mode === "password") {
+        if (password != null) {
+          if (password.length < 6) return err("invalid", "参数无效：备份口令至少 6 个字符");
+          a.password = password;
+          a.digest = null;
+        }
+        if (!a.password) return err("invalid", "参数无效：选了「用口令加密」就要填一个口令；不想记口令可以选「不设口令」或「不加密」");
+      } else if (a.password) {
+        a.password = null;
+        a.digest = null;
+      }
+      if (a.dir !== settings.dir) a.digest = null;
+      Object.assign(a, settings, { mode, usePassword: mode === "password", lastError: null });
+      db.autoSaves = [...(db.autoSaves ?? []), { settings, password }];
+      return autoStatus();
+    },
+    backup_auto_run: ({ force }) => {
+      const a = db.autoBackup;
+      if (!a || (!force && !a.enabled)) return { kind: "disabled", file: null, summary: null, message: "自动备份没有打开" };
+      const now = Date.now() + (db.autoClockSkew ?? 0);
+      if (!force && a.lastCheckedAt && now - a.lastCheckedAt < a.intervalHours * 3600000) return { kind: "notDue", file: null, summary: null, message: "还没到时间" };
+      if (db.autoFail) {
+        a.lastError = db.autoFail;
+        a.lastCheckedAt = now;
+        return err("invalid", db.autoFail);
+      }
+      a.lastCheckedAt = now;
+      const conns = db.connections, deps = db.deployments ?? [];
+      const summary = { groups: db.groups.length, connections: conns.length, deployments: deps.length, favorites: 0, snippets: (db.snippets ?? []).length, secrets: 0, flash: false, createdAt: now };
+      const done = (kind, message, file = null) => ((a.lastNote = message), { kind, file, summary, message });
+      if (!conns.length && !deps.length && !summary.snippets && !summary.groups) return done("empty", "现在没有任何连接、部署、命令片段和查询收藏，没有备份（不拿空的配置去挤掉以前的备份）");
+      const digest = JSON.stringify([a.mode ?? "keychain", a.password, conns, deps]);
+      if (digest === a.digest && a.files.length) return done("unchanged", "和上一份比没有变化，没有写新文件", a.files[0].path);
+      const p2 = (n) => String(n).padStart(2, "0");
+      const d = new Date(now);
+      const name = `qimen-auto-${d.getFullYear()}${p2(d.getMonth() + 1)}${p2(d.getDate())}-${p2(d.getHours())}${p2(d.getMinutes())}${p2(d.getSeconds())}-${a.files.length + 1}.qimen-backup`;
+      const dir = a.dir || "/Users/me/Documents/Qimen备份";
+      a.files = [{ name, path: `${dir}/${name}`, size: 2048 + conns.length * 300, modifiedAt: now }, ...a.files].slice(0, a.keep);
+      a.digest = digest;
+      a.lastAt = now;
+      a.lastFile = name;
+      a.lastError = null;
+      // 和「导出备份」一样留一份内容，「从备份恢复」能用
+      db.backup = { path: `${dir}/${name}`, password: a.mode === "plain" ? "" : (a.password ?? ""), mode: a.mode ?? "keychain", scope: null, connections: conns.map((c) => ({ ...c })), groups: db.groups.map((g) => ({ ...g })), deployments: JSON.parse(JSON.stringify(deps)), deploySecrets: {}, favorites: {}, snippets: [], flash: null, projects: [] };
+      return done("written", `已备份 ${conns.length} 个连接、${deps.length} 个部署`, `${dir}/${name}`);
+    },
+    backup_export: ({ path, password, flash, scope, mode }) => {
+      const lockMode = mode ?? (password ? "password" : "keychain");
+      if (!["password", "keychain", "plain"].includes(lockMode)) return err("invalid", `参数无效：不认识的加密方式：${lockMode}`);
+      if (lockMode === "password" && (!password || password.length < 6)) return err("invalid", "参数无效：备份口令至少 6 个字符");
+      if (lockMode !== "password") password = "";
       const clone = (v) => JSON.parse(JSON.stringify(v ?? null));
-      db.backup = { path, password, connections: db.connections.map((c) => ({ ...c })), groups: db.groups.map((g) => ({ ...g })), deployments: clone(db.deployments) ?? [], deploySecrets: clone(db.deploySecrets) ?? {}, favorites: clone(db.favorites) ?? {}, snippets: clone(db.snippets) ?? [] };
+      // 只导出一部分（和后端 export_scoped 一样的选法）
+      let conns = db.connections, groups = db.groups, deps = db.deployments ?? [], snippets = db.snippets ?? [], projects = [];
+      if (scope) {
+        flash = null;
+        snippets = [];
+        const allProj = ensureProjects();
+        const withTunnels = (ids) => { let more = true; while (more) { more = false; for (const c of db.connections) if (ids.has(c.id) && c.tunnelId && !ids.has(c.tunnelId)) { ids.add(c.tunnelId); more = true; } } return ids; };
+        const ancestors = (gid, into) => { while (gid && !into.has(gid)) { into.add(gid); gid = db.groups.find((g) => g.id === gid)?.parentId ?? null; } };
+        let picked, gids = new Set();
+        if (scope.kind === "group") {
+          if (!db.groups.some((g) => g.id === scope.id)) return err("not_found", "未找到：分组（可能已被删除）");
+          gids.add(scope.id);
+          if (scope.recursive) { let more = true; while (more) { more = false; for (const g of db.groups) if (g.parentId && gids.has(g.parentId) && !gids.has(g.id)) { gids.add(g.id); more = true; } } }
+          picked = new Set(db.connections.filter((c) => c.groupId && gids.has(c.groupId)).map((c) => c.id));
+          deps = deps.filter((d) => d.nodes.some((x) => picked.has(x.connId)));
+          for (const g of [...gids]) ancestors(db.groups.find((x) => x.id === g)?.parentId ?? null, gids);
+        } else {
+          const root = allProj.find((p) => p.id === scope.id);
+          if (!root) return err("not_found", "未找到：项目（可能已被删除）");
+          const ids = new Set([root.id]);
+          let more = true;
+          while (more) { more = false; for (const p of allProj) if (p.parentId && ids.has(p.parentId) && !ids.has(p.id)) { ids.add(p.id); more = true; } }
+          projects = allProj.filter((p) => ids.has(p.id));
+          const names = new Set(projects.map((p) => p.name));
+          deps = deps.filter((d) => names.has(d.project || "默认"));
+          picked = new Set(deps.flatMap((d) => d.nodes.map((x) => x.connId)));
+        }
+        withTunnels(picked);
+        conns = db.connections.filter((c) => picked.has(c.id));
+        for (const c of conns) ancestors(c.groupId ?? null, gids);
+        groups = db.groups.filter((g) => gids.has(g.id));
+      }
+      const depIds = new Set(deps.map((d) => d.id));
+      db.backup = { path, password, mode: lockMode, scope: scope ?? null, connections: conns.map((c) => ({ ...c })), groups: groups.map((g) => ({ ...g })), deployments: clone(deps) ?? [], deploySecrets: Object.fromEntries(Object.entries(clone(db.deploySecrets) ?? {}).filter(([k]) => depIds.has(k))), favorites: Object.fromEntries(Object.entries(clone(db.favorites) ?? {}).filter(([k]) => conns.some((c) => c.id === k))), snippets: clone(snippets) ?? [], flash: clone(flash), projects: clone(projects) };
       const count = (m) => Object.values(m ?? {}).reduce((n, x) => n + Object.keys(x).length, 0);
-      return { groups: db.groups.length, connections: db.connections.length, deployments: db.backup.deployments.length, favorites: Object.values(db.backup.favorites).flat().length, snippets: db.backup.snippets.length, secrets: count(db.secrets) + count(db.backup.deploySecrets), createdAt: Date.now() };
+      return { groups: db.backup.groups.length, connections: db.backup.connections.length, deployments: db.backup.deployments.length, favorites: Object.values(db.backup.favorites).flat().length, snippets: db.backup.snippets.length, secrets: count(Object.fromEntries(Object.entries(db.secrets ?? {}).filter(([k]) => db.backup.connections.some((c) => c.id === k)))) + count(db.backup.deploySecrets), flash: !!flash, createdAt: Date.now() };
     },
     backup_inspect: ({ password }) => {
       if (!db.backup) return err("invalid", "这不是 Qimen 备份文件");
-      if (password !== db.backup.password) return err("auth_failed", "认证失败：口令错误，或备份文件已被改动");
-      return { groups: db.backup.groups.length, connections: db.backup.connections.length, deployments: db.backup.deployments.length, favorites: Object.values(db.backup.favorites).flat().length, snippets: db.backup.snippets.length, secrets: Object.values(db.backup.deploySecrets).reduce((n, x) => n + Object.keys(x).length, 0), createdAt: Date.now() - 86400000 };
+      if (db.backup.mode === "plain") {
+        const b = db.backup;
+        return { groups: b.groups.length, connections: b.connections.length, deployments: b.deployments.length, favorites: Object.values(b.favorites).flat().length, snippets: b.snippets.length, secrets: Object.values(b.deploySecrets).reduce((n, x) => n + Object.keys(x).length, 0), flash: !!b.flash, createdAt: Date.now() - 86400000 };
+      }
+      if (db.backup.password && !password) return err("invalid", "参数无效：这份备份设了口令，请输入口令");
+      if (password !== db.backup.password) return err("auth_failed", db.backup.password ? "认证失败：口令错误，或备份文件已被改动" : "认证失败：这份备份没有设口令，是用做备份那台电脑钥匙串里的 Qimen 主密钥加密的，只能在那台电脑上恢复");
+      return { groups: db.backup.groups.length, connections: db.backup.connections.length, deployments: db.backup.deployments.length, favorites: Object.values(db.backup.favorites).flat().length, snippets: db.backup.snippets.length, secrets: Object.values(db.backup.deploySecrets).reduce((n, x) => n + Object.keys(x).length, 0), flash: !!db.backup.flash, createdAt: Date.now() - 86400000 };
     },
     backup_restore: ({ password, conflict }) => {
-      if (password !== db.backup.password) return err("auth_failed", "认证失败：口令错误，或备份文件已被改动");
+      if (db.backup.mode !== "plain" && db.backup.password && !password) return err("invalid", "参数无效：这份备份设了口令，请输入口令");
+      if (db.backup.mode !== "plain" && password !== db.backup.password) return err("auth_failed", db.backup.password ? "认证失败：口令错误，或备份文件已被改动" : "认证失败：这份备份没有设口令，是用做备份那台电脑钥匙串里的 Qimen 主密钥加密的，只能在那台电脑上恢复");
       let created = 0, skipped = 0, updated = 0;
       for (const c of db.backup.connections) {
         const i = db.connections.findIndex((x) => x.id === c.id);
@@ -759,7 +898,7 @@
         if (old) old.content = s.content; else db.snippets.push({ ...s, id: ++n });
         snips++;
       }
-      return { groupsCreated: 0, connectionsCreated: created, connectionsUpdated: updated, deploymentsCreated: dCreated, deploymentsUpdated: dUpdated, deploymentsRenamed: renamed, favoritesRestored: favs, snippetsRestored: snips, skipped, secretsRestored: secrets };
+      return { groupsCreated: 0, connectionsCreated: created, connectionsUpdated: updated, deploymentsCreated: dCreated, deploymentsUpdated: dUpdated, deploymentsRenamed: renamed, favoritesRestored: favs, snippetsRestored: snips, skipped, secretsRestored: secrets, flash: db.backup.flash ?? null };
     },
     // ---- Redis（内存模拟）----
     redis_connect: ({ connId }) => {
@@ -1073,11 +1212,12 @@
           empty_db: {},
         };
       }
-      return { product: "MySQL", version: "8.0.36", currentSchema: c.options?.database || null, viaTunnel: !!c.tunnelId, protected: c.env === "prod", readOnly: !!c.options?.readOnly };
+      return { product: "MySQL", version: "8.0.36", currentSchema: c.options?.database || null, viaTunnel: !!c.tunnelId, protected: c.env === "prod", readOnly: !!c.options?.readOnly, noBackslashEscapes: !!db.dbNbe };
     },
     db_close: ({ connId }) => void (db.dbConnected = (db.dbConnected ?? []).filter((x) => x !== connId)),
     db_schemas: () => [...Object.keys(db.sql).map((name) => ({ name, isSystem: false })), { name: "information_schema", isSystem: true }, { name: "mysql", isSystem: true }],
-    db_tables: ({ schema }) => Object.entries(db.sql[schema] ?? {}).map(([name, t]) => ({ name, kind: t.kind, rows: t.rows.length, sizeBytes: t.rows.length * 120, engine: t.engine, comment: t.comment })),
+    // db.dbTablesFail：表列表读不出来的原因；表上的 estRows：数据库估的行数（不给就是真的行数）
+    db_tables: ({ schema }) => db.dbTablesFail ? err("sql", db.dbTablesFail) : Object.entries(db.sql[schema] ?? {}).map(([name, t]) => ({ name, kind: t.kind, rows: t.estRows ?? t.rows.length, sizeBytes: t.rows.length * 120, engine: t.engine, comment: t.comment })),
     db_columns: ({ schema, table }) => (db.sql[schema]?.[table]?.columns ?? []).map(({ numeric: _n, ...c }) => c),
     db_indexes: ({ schema, table }) => db.sql[schema]?.[table]?.indexes ?? [],
     db_ddl: ({ schema, table }) => `CREATE TABLE \`${table}\` (\n  \`id\` int unsigned NOT NULL AUTO_INCREMENT,\n  PRIMARY KEY (\`id\`)\n) ENGINE=InnoDB /* ${schema} */`,
@@ -1085,6 +1225,10 @@
       const t = db.sql[schema]?.[table];
       if (!t) return err("sql", `[1146] Table '${schema}.${table}' doesn't exist`);
       db.dbLastPage = { schema, table, sort, filters, limit, offset };
+      // 每次读表数据带没带「统计总数」
+      (db.dbCounted ??= []).push(!!withCount);
+      // 筛选的值写成 boom!：服务器报错（测试「读取失败之后筛选栏还改得回来」）
+      if ((filters ?? []).some((f) => f.value === "boom!")) return err("sql", "[1054] Unknown column 'boom!' in 'where clause'");
       let rows = [...t.rows];
       const idx = (name) => t.columns.findIndex((c) => c.name === name);
       for (const f of filters ?? []) {
@@ -1125,9 +1269,28 @@
       const stmts = sql.split(";").map((s) => s.trim()).filter(Boolean);
       db.dbQueries = [...(db.dbQueries ?? []), sql];
       // 每次执行带的是哪个库（查询页上选的那个）
-      db.dbQueryIn = [...(db.dbQueryIn ?? []), { sql, schema: schema ?? null }];
+      // （界面对 MySQL 没选库的查询页送的是空字符串，这里和「没送」记成一样的）
+      db.dbQueryIn = [...(db.dbQueryIn ?? []), { sql, schema: schema || null }];
+      // 送来的原样（空字符串 = 界面明说「这一页没选库」；null = 没送）
+      db.dbQueryRaw = [...(db.dbQueryRaw ?? []), schema ?? null];
       // 这一批语句所在的库：查询页选的 > 连接的默认库；批里 USE 过就跟着换
-      let cur = schema ?? conn?.options?.database ?? null;
+      let cur = (schema || null) ?? conn?.options?.database ?? null;
+      // 和真的后端一样：没选库（空字符串）而连接在某个库里（db.dbSessionDb），不是 USE 开头的就不执行
+      // （db.dbSessionDbLate：界面「看一眼连接在哪」之后、语句发过来之前，连接被别的页面切到了这个库）
+      const sessionDb = db.dbSessionDbLate ?? db.dbSessionDb;
+      if (schema === "" && sessionDb && !/^USE\s/i.test(stmts[0] ?? "")) {
+        return [{ statement: stmts[0], columns: [], rows: [], truncated: false, affected: null, elapsedMs: 1, error: `这个查询页没有选库，而这条连接现在在库「${sessionDb}」里（别的页面用过它）。这条语句没有执行` }];
+      }
+      // 测试用：db.dbModeFlip（true / false）= 这一批的第一条执行完，会话的 NO_BACKSLASH_ESCAPES 变成了这个值。
+      // 真的后端这时候不再发后面的语句，在结果里说明
+      if (db.dbModeFlip != null && stmts.length > 1) {
+        db.dbNbe = db.dbModeFlip;
+        db.dbModeFlip = null;
+        return [
+          { statement: stmts[0], columns: [], rows: [], truncated: false, affected: 0, elapsedMs: 1, error: null },
+          { statement: stmts[1], columns: [], rows: [], truncated: false, affected: null, elapsedMs: 0, error: "上一条语句执行之后，这个会话的 NO_BACKSLASH_ESCAPES（反斜杠是不是转义符）变了。这一批后面的语句是照原来的读法拆开、检查的，所以没有执行：把后面的再执行一次就行（会照现在的读法来）" },
+        ];
+      }
       const DANGER = /^(DROP|TRUNCATE)\b|^(DELETE|UPDATE)\b(?![\s\S]*\bWHERE\b)/i;
       for (const st of stmts) {
         if (conn?.options?.readOnly && !/^(SELECT|SHOW|EXPLAIN|DESC|WITH)/i.test(st)) return err("invalid", "参数无效：该连接是只读模式，不能执行写操作（可在连接设置里关闭只读）");
@@ -1152,6 +1315,8 @@
           out.push({ statement: st, columns: t.columns.map(({ name, typeName, numeric }) => ({ name, typeName, numeric })), rows: t.rows.slice(0, lim), truncated: t.rows.length > lim, affected: null, elapsedMs: 7, error: null });
           continue;
         }
+        // SET …（改会话的设置）：照常成功，没有结果集
+        if (/^SET\s/i.test(st)) { out.push({ statement: st, columns: [], rows: [], truncated: false, affected: 0, elapsedMs: 1, error: null }); continue; }
         if (/^(INSERT|UPDATE|DELETE|CREATE|DROP|TRUNCATE|ALTER)/i.test(st)) {
           if (/^DROP TABLE users/i.test(st)) delete db.sql.shop.users;
           out.push({ statement: st, columns: [], rows: [], truncated: false, affected: /^UPDATE/i.test(st) ? 1234 : 1, elapsedMs: 2, error: null });
@@ -1208,7 +1373,14 @@
     },
     // ---- 表设计：SQL 按 MySQL 写法简单拼；apply 真的改内存里的表 ----
     db_design_preview: ({ schema, table, ops }) => designSql(schema, table, ops),
-    db_design_apply: ({ connId, schema, table, ops, confirmed }) => {
+    // db.dbDesignHang：语句卡在服务器上，直到有人点「停止」（db_cancel）才以「已取消」结束。
+    // 类型写成 halfboom：做到这一条时失败，前面几条已经生效（MySQL 改表结构不能回滚）
+    db_design_apply: async ({ connId, schema, table, ops, confirmed }) => {
+      if (db.dbDesignHang) {
+        const before = db.dbCancelled ?? 0;
+        while ((db.dbCancelled ?? 0) === before) await new Promise((r) => setTimeout(r, 30));
+        return err("cancelled", "已取消");
+      }
       const c = db.connections.find((x) => x.id === connId);
       if (c?.options?.readOnly) return err("invalid", "参数无效：该连接是只读模式，不能修改表结构（可在连接设置里关闭只读）");
       const statements = designSql(schema, table, ops);
@@ -1218,7 +1390,9 @@
       if (ops.some((o) => (o.typeName ?? o.column?.typeName) === "boom")) return err("sql", `第 1 条语句没有成功，表结构没有变化。\n原因：[1064] You have an error in your SQL syntax near 'boom'\n${statements[0]}`);
       db.designs = [...(db.designs ?? []), { schema, table, ops, confirmed: !!confirmed }];
       const ci = (name) => t.columns.findIndex((x) => x.name === name);
-      for (const o of ops) {
+      for (const [n, o] of ops.entries()) {
+        if ((o.typeName ?? o.column?.typeName) === "halfboom")
+          return err("sql", `第 ${n + 1} 条语句没有成功。这个库的结构修改不能回滚，前 ${n} 条已经生效，请刷新后核对。\n原因：[1064] You have an error in your SQL syntax near 'halfboom'`);
         if (o.op === "dropIndex") t.indexes = t.indexes.filter((i) => i.name !== o.name);
         else if (o.op === "addIndex") t.indexes.push({ name: o.name, columns: o.columns, unique: o.unique, kind: "BTREE" });
         else if (o.op === "dropColumn") { const i = ci(o.name); t.columns.splice(i, 1); t.rows.forEach((r) => r.splice(i, 1)); }
@@ -1258,12 +1432,15 @@
       if (sort) { const i = ci(sort.column); rows.sort((a, b) => (a[i] > b[i] ? 1 : a[i] < b[i] ? -1 : 0) * (sort.desc ? -1 : 1)); }
       db.transferJobs ??= {};
       db.transferJobs[jobId] = { cancelled: false };
+      // 和真的后端一样：没有单列主键、或者指定了排序的，是一条 SELECT 从头读到尾——读完之前占着这条连接，开始时说一声
+      const holds = !!sort || t.columns.filter((c) => c.key === "PRI").length !== 1;
+      if (holds) emit("db://transfer", { jobId, rows: 0, holds: true });
       // 分几步推进度；table 名含 slow 时放慢，给测试留出点「取消」的时间
       const steps = table.includes("slow") ? 40 : 2;
       for (let i = 1; i <= steps; i++) {
         await new Promise((r) => setTimeout(r, table.includes("slow") ? 100 : 20));
         if (db.transferJobs[jobId].cancelled) return err("cancelled", "已取消");
-        emit("db://transfer", { jobId, rows: Math.floor((rows.length * i) / steps) });
+        emit("db://transfer", { jobId, rows: Math.floor((rows.length * i) / steps), ...(holds ? { holds: true } : {}) });
       }
       db.exports = [...(db.exports ?? []), { path, options, schema, table, sort, filters, rows: rows.length, first: rows[0] }];
       return { path, rows: rows.length, bytes: rows.length * 40, elapsedMs: 1234, note: null };
@@ -1272,6 +1449,8 @@
       db.exports = [...(db.exports ?? []), { path, options, name, columns: columns.map((c) => c.name), rows: rows.length, first: rows[0] }];
       return { path, rows: rows.length, bytes: rows.length * 40, elapsedMs: 5, note: null };
     },
+    // 测试用：db.dbSessionDb = 这条连接现在在哪个库里（MySQL）；db.dbNbe = 会话开着 NO_BACKSLASH_ESCAPES
+    db_session_state: () => ({ database: db.dbSessionDb ?? null, noBackslashEscapes: !!db.dbNbe }),
     db_import_preview: ({ path, options }) => {
       const f = db.csvFiles?.[path];
       if (!f) return err("invalid", "参数无效：无法读取文件：No such file or directory");
@@ -1281,7 +1460,10 @@
       const header = options?.header ?? true;
       const headers = header ? all[0] : Array.from({ length: width }, (_, i) => `第 ${i + 1} 列`);
       const rows = header ? all.slice(1) : all;
-      return { delimiter, encoding: options?.encoding ?? f.encoding ?? "UTF-8", headers, rows: rows.slice(0, 50), totalRows: rows.length };
+      const encoding = options?.encoding ?? f.encoding ?? "UTF-8";
+      // 测试用：文件上写了 garbledUnless = "GBK" 的，只有按这个编码读才读得通
+      const garbled = !!f.garbledUnless && encoding.toUpperCase() !== f.garbledUnless;
+      return { delimiter, encoding, headers, rows: rows.slice(0, 50), totalRows: rows.length, garbled };
     },
     db_import_csv: async ({ jobId, connId, schema, table, path, options, confirmed }) => {
       const c = db.connections.find((x) => x.id === connId);
@@ -1302,6 +1484,14 @@
           const v = lines[n][i] ?? "";
           row[ci(m)] = v === "" && options.emptyAsNull ? null : t.columns[ci(m)].numeric && /^-?\d+(\.\d+)?$/.test(v) ? Number(v) : v;
         });
+        // db.importSlow：每一行慢多少毫秒（测试「导入进行中放到后台」）
+        if (db.importSlow) {
+          db.transferJobs ??= {};
+          db.transferJobs[jobId] ??= { cancelled: false };
+          await new Promise((r) => setTimeout(r, db.importSlow));
+          if (db.transferJobs[jobId].cancelled) return err("cancelled", "已取消");
+          emit("db://transfer", { jobId, rows: n + 1 });
+        }
         // name 列出现 boom：模拟服务端报错，整批回滚（一行都不加）
         if (row.includes("boom")) return err("sql", `第 1–${lines.length} 行数据导入失败：[1062] Duplicate entry 'boom' for key 'uq_name'\n已全部回滚，表里的数据没有变化。`);
         added.push(row);
@@ -1505,6 +1695,7 @@
       if (!clean) return err("invalid", "参数无效：项目名称不能为空");
       if (list.some((x) => x.name === clean && x.id !== pid)) return err("invalid", `参数无效：已经有一个叫「${clean}」的项目`);
       for (const d of db.deployments ?? []) if ((d.project || "默认") === p.name) d.project = clean;
+      for (const c of db.connections ?? []) if (c.deployProject === p.name) c.deployProject = clean;
       p.name = clean;
     },
     deploy_project_delete: ({ id: pid }) => {
@@ -1521,6 +1712,8 @@
       const names = new Set(list.filter((x) => ids.has(x.id)).map((x) => x.name));
       const inside = (db.deployments ?? []).filter((d) => names.has(d.project || "默认")).length;
       if (inside > 0) return err("invalid", `参数无效：项目「${p.name}」里还有 ${inside} 个部署（包括子项目里的），先把它们移走或删掉，再删项目`);
+      const servers = (db.connections ?? []).filter((c) => names.has(c.deployProject)).length;
+      if (servers > 0) return err("invalid", `参数无效：项目「${p.name}」里还有 ${servers} 台部署服务器（包括子项目里的），先把它们删掉，再删项目`);
       // 空项目：子项目挂到上级
       for (const x of list) if (x.parentId === pid) x.parentId = p.parentId ?? null;
       db.deployProjects = list.filter((x) => x.id !== pid);
@@ -1561,6 +1754,15 @@
         // 存下来的只是「哪台服务器」；角色记预设节点的并集
         input.nodes.forEach((x) => Object.assign(x, { roles: [...new Set(lay.nodes.flatMap((p) => p.roles))], fields: lay.nodes.length === 1 ? { ...lay.nodes[0].fields } : {} }));
         for (const k of Object.keys(lay.params)) delete input.params[k];
+      }
+      // 部署只能选本项目的部署服务器（老的普通连接：这个部署原来就有的照样能用）
+      const legacyOk = new Set(before && (before.project || "默认") === project ? (before.nodes ?? []).map((x) => x.connId) : []);
+      for (const nd of input.nodes) {
+        const c = db.connections.find((x) => x.id === nd.connId);
+        if (!c) return err("invalid", "参数无效：节点清单里有一条连接已经被删除，请把它移出去");
+        if (c.kind !== "ssh") return err("invalid", `参数无效：「${c.name}」不是 SSH 连接，不能当节点`);
+        if (c.deployProject && c.deployProject !== project) return err("invalid", `参数无效：「${c.name}」是项目「${c.deployProject}」的服务器，不能用到项目「${project}」的部署里`);
+        if (!c.deployProject && !legacyOk.has(nd.connId)) return err("invalid", `参数无效：「${c.name}」不在项目「${project}」的部署服务器里：先在部署页面配置服务器，或从清单里移走`);
       }
       const bad = Object.entries(input.params).flatMap(([k, v]) => {
         const p = pack.params.find((x) => x.key === k);
@@ -1613,6 +1815,18 @@
         ]
       );
     },
+    // 读服务器的网卡：db.nodeNetworks[连接名] 可以指定；没指定时就是连接的主机地址那一块（私有地址算内网），不会让界面自动改地址
+    deploy_node_network: async ({ connId }) => {
+      const c = db.connections.find((x) => x.id === connId);
+      if (!c) return err("not_found", "未找到：连接");
+      (db.nodeNetworkCalls ??= []).push(c.name);
+      await new Promise((r) => setTimeout(r, db.nodeNetworkDelay ?? 20));
+      if (c.host.includes("down")) return err("ssh", `连不上 ${c.name}：连接被拒绝（端口未开放或被防火墙拦截）`);
+      const given = db.nodeNetworks?.[c.name];
+      if (given) return given;
+      const priv = /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(c.host);
+      return { lan: priv ? c.host : null, nics: /^\d+\.\d+\.\d+\.\d+$/.test(c.host) ? [{ name: "eth0", address: c.host, cidr: `${c.host}/24`, private: priv, default: true }] : [] };
+    },
     deploy_cancel: ({ runId }) => {
       const r = Object.values(db.deployRunning ?? {}).find((x) => x.runId === runId);
       if (r) r.cancelled = true;
@@ -1644,12 +1858,16 @@
         const ask = [];
         const clash = cmd.id === "install" ? deployClash(d.id) : [];
         if (clash.length) ask.push(`和 Qimen 里别的部署撞了，装上去多半会互相打架：\n${clash.map((c) => `· ${c}`).join("\n")}\n\n建议先取消，编辑部署把端口 / 目录错开。确认不要紧（比如那套部署已经不用了）再继续。`);
+        // 用到的服务器在连接设置里标着生产环境：部署没标也按生产对待
+        const conns = [...new Set(d.nodes.map((n) => n.connId.split("#")[0]))].map((id) => db.connections.find((c) => c.id === id));
+        const prodServers = conns.filter((c) => c?.env === "prod").map((c) => c.name);
+        const prod = d.prod || prodServers.length > 0;
         if (cmd.danger) ask.push(cmd.confirm ?? `确认执行「${cmd.label}」？`);
-        else if (cmd.id === "install" && d.prod && ask.length === 0) ask.push(`这套部署标着「生产环境」。确认执行「${cmd.label}」？`);
-        // 写明是哪几台服务器（同一台只算一次，多了只列前 4 台）
-        const names = [...new Set(d.nodes.map((n) => n.connId.split("#")[0]))].map((id) => db.connections.find((c) => c.id === id)?.name ?? id);
+        else if (cmd.id === "install" && prod && ask.length === 0) ask.push(d.prod ? `这套部署标着「生产环境」。确认执行「${cmd.label}」？` : `${prodServers.join("、")} 在连接设置里标着「生产环境」。确认执行「${cmd.label}」？`);
+        // 写明是哪几台服务器、账号和地址（同一台只算一次，多了只列前 4 台）
+        const names = conns.map((c) => (c ? `${c.name}（${c.username ? `${c.username}@` : ""}${c.host}${c.port && c.port !== 22 ? `:${c.port}` : ""}）` : "?"));
         const servers = `${names.length} 台服务器：${names.slice(0, 4).join("、")}${names.length > 4 ? " 等" : ""}`;
-        if (ask.length) return err("needs_confirm", `${d.prod ? "【生产环境】" : ""}${d.name}（${servers}）\n\n${ask.join("\n\n")}`);
+        if (ask.length) return err("needs_confirm", `${prod ? "【生产环境】" : ""}${d.name}（${servers}）\n\n${ask.join("\n\n")}`);
       }
       if (db.deployRunning[d.id]) return err("not_started", "这个部署正在执行另一条命令，等它结束（或先取消）再试");
       const me = (db.deployRunning[d.id] = { runId: req.runId, cancelled: false });
@@ -1769,7 +1987,276 @@
         db.deployHistory[d.id].length = Math.min(db.deployHistory[d.id].length, 50);
       }
     },
+    // ---- 版本号与自动更新（后端 updater.rs）----
+    // db.appVersion：当前版本；db.update：检查到的新版本（null = 已是最新）；db.updateFail：检查失败的原因；
+    // db.updateInstallFail：安装失败的原因；db.updateChecks：检查了几次；db.restarted：点了「立即重启」
+    app_version: () => db.appVersion ?? "0.1.0",
+    update_check: () => {
+      db.updateChecks = (db.updateChecks ?? 0) + 1;
+      if (db.updateFail) return err("update", db.updateFail);
+      db.updatePending = db.update ?? null;
+      return db.update ?? null;
+    },
+    update_install: ({ events }) => {
+      if (!db.updatePending) return err("update", "还没有检查到新版本，请先点「检查更新」");
+      return new Promise((resolve, reject) => {
+        const total = 3 * 1024 * 1024;
+        let got = 0;
+        const step = () => {
+          if (got < total) {
+            got += 1024 * 1024;
+            pushChannel(events, { kind: "progress", downloaded: got, total });
+            return void setTimeout(step, db.updateStepMs ?? 60);
+          }
+          pushChannel(events, { kind: "installing" });
+          setTimeout(() => {
+            if (db.updateInstallFail) return reject({ code: "update", message: db.updateInstallFail });
+            db.updatePending = null;
+            db.installed = true;
+            resolve(null);
+          }, 40);
+        };
+        setTimeout(step, 30);
+      });
+    },
+    app_restart: () => void (db.restarted = true),
     app_paths: () => ({ dataDir: "/Users/test/Library/Application Support/com.qimen.app", logDir: "/Users/test/Library/Logs/com.qimen.app", configDb: "/Users/test/Library/Application Support/com.qimen.app/qimen.db" }),
+
+    // ---- 烧录（MCU 经 CMSIS-DAP 探针、WIFI 模组经串口）----
+    // db.flashProbes / db.flashPorts：插着的探针 / 串口；db.flashFail：下一次操作失败的原因；
+    // db.flashSlow：烧录每一步慢多少毫秒（测「停止」用）；db.flashRuns：每次操作送来的请求
+    flash_chips: () => [
+      { id: "hc32f4a0", name: "HC32F4A0", vendor: "小华", ramBase: 0x1ffe0000, ramSize: 0x8000, flmName: "HC32F4A0_2M.FLM", hasFlm: true, note: "" },
+      { id: "hc32f460", name: "HC32F460", vendor: "小华", ramBase: 0x1fff8000, ramSize: 0x8000, flmName: "HC32F460_512K.FLM", hasFlm: true, note: "" },
+      { id: "custom", name: "自定义（加载 FLM）", vendor: "", ramBase: 0x20000000, ramSize: 0x8000, flmName: null, hasFlm: false, note: "选 Keil Pack 里的 .FLM，按芯片手册填 RAM" },
+    ],
+    flash_flm_info: ({ chipId, flmPath }) => {
+      if (flmPath && !/\.flm$/i.test(flmPath)) return err("invalid", "FLM 解析失败：不是 ELF 文件");
+      const big = chipId !== "hc32f460";
+      return { file: flmPath ? flmPath.split("/").pop() : big ? "HC32F4A0_2M.FLM（内置）" : "HC32F460_512K.FLM（内置）", name: big ? "HC32F4A0 2MB Flash" : "HC32F460 512kB Flash", devAdr: 0, szDev: big ? 0x200000 : 0x80000, szPage: big ? 2048 : 512, sectorSizes: [big ? 0x2000 : 0x2000], imageSize: 1668, sectorCount: big ? 256 : 64 };
+    },
+    flash_probes: () => db.flashProbes ?? [{ path: "DevSrvsID:4294970000", label: "CMSIS-DAP · ARM（C251:F00A）", vid: 0xc251, pid: 0xf00a, serial: "0001" }],
+    flash_mcu_connect: ({ path }) => {
+      if (db.flashFail) return err("invalid", "连接失败：" + db.flashFail);
+      db.flashConnected = path;
+      return { probe: "CMSIS-DAP", core: "Cortex-M4", cpuid: 0x410fc241, firmware: "2.1.0", packetSize: 64, dpidr: 0x2ba01477 };
+    },
+    flash_mcu_disconnect: () => void (db.flashConnected = null),
+    flash_firmware_info: ({ path, binAddress }) => {
+      if (path.includes("missing")) return err("invalid", `找不到文件 ${path}`);
+      const big = path.includes("huge");
+      const lo = binAddress ?? 0;
+      const size = big ? 0x300000 : 0x3100;
+      return { name: path.split("/").pop(), kind: /\.hex$/i.test(path) ? "hex" : "bin", segments: [{ address: lo, size }], total: size, lo, hi: lo + size, crc: 0x1a2b3c4d };
+    },
+    flash_mcu_run: async ({ request, events }) => {
+      (db.flashRuns ??= []).push(request);
+      db.flashCancelled = false;
+      const stages = request.op === "program" ? ["擦除扇区", "编程", "校验"] : request.op === "erase" ? ["整片擦除"] : [];
+      for (const st of stages) {
+        for (let i = 0; i <= 4; i++) {
+          await new Promise((r) => setTimeout(r, db.flashSlow ?? 5));
+          if (db.flashCancelled) return err("cancelled", "已取消");
+          pushChannel(events, { type: "progress", stage: st, done: i, total: 4 });
+        }
+      }
+      if (db.flashFail) return err("invalid", db.flashFail);
+      if (request.op === "program") pushChannel(events, { type: "log", text: "芯片端 CRC32 校验通过", level: "info" });
+      return { seconds: 1.2, crc: request.op === "program" ? 0x1a2b3c4d : null };
+    },
+    flash_cancel: () => void (db.flashCancelled = true),
+    flash_serial_ports: () => db.flashPorts ?? [{ path: "/dev/cu.usbserial-110", label: "cu.usbserial-110 · CP2102（10C4:EA60）", vid: 0x10c4, pid: 0xea60 }],
+    flash_esp_probe_file: ({ path, chipName }) => {
+      const name = path.split("/").pop().toLowerCase();
+      const merged = name.includes("merged");
+      const guess = merged ? 0 : name.includes("partition") ? 0x8000 : name.includes("bootloader") ? (chipName === "ESP32" ? 0x1000 : 0) : name.includes("ota_data") ? 0xd000 : 0x10000;
+      return { size: merged ? 0x200000 : 0x2000, merged, partitionTable: name.includes("partition"), guess, md5: "0123456789abcdef0123456789abcdef" };
+    },
+    flash_esp_run: async ({ request, events }) => {
+      (db.flashRuns ??= []).push(request);
+      db.flashCancelled = false;
+      pushChannel(events, { type: "phase", phase: "sync" });
+      await new Promise((r) => setTimeout(r, db.flashSlow ?? 5));
+      if (db.flashCancelled) return err("cancelled", "已取消");
+      if (db.flashFail) return err("invalid", db.flashFail);
+      const info = { chipName: "ESP32-C3", chip: "ESP32-C3 (revision v0.4)", mac: "a0:76:4e:12:34:56", features: "WiFi, BLE", crystal: "40 MHz", flashSize: "4MB" };
+      pushChannel(events, { type: "log", text: `芯片 ${info.chip}，MAC ${info.mac}，Flash ${info.flashSize}`, level: "ok" });
+      if (request.op === "write") {
+        pushChannel(events, { type: "phase", phase: "download" });
+        for (let i = 0; i <= 4; i++) pushChannel(events, { type: "progress", stage: "写入 " + request.files[0].name, done: i, total: 4 });
+        // 写完之后逐块校验 MD5，进度条从头再走一遍（db.flashVerifyHold：停在校验一半，测试里看进度条）
+        pushChannel(events, { type: "phase", phase: "verify" });
+        pushChannel(events, { type: "progress", stage: "校验 " + request.files[0].name, done: 2, total: 4 });
+        if (db.flashVerifyHold) await new Promise((r) => setTimeout(r, db.flashVerifyHold));
+        pushChannel(events, { type: "progress", stage: "校验 " + request.files[0].name, done: 4, total: 4 });
+      } else if (request.op === "erase") pushChannel(events, { type: "phase", phase: "erase" });
+      pushChannel(events, { type: "phase", phase: "finish" });
+      return { seconds: 3.4, info };
+    },
+    flash_esp_combine: ({ files, outPath }) => {
+      db.flashCombined = { files, outPath };
+      return Math.max(...files.map((f) => f.address + 0x2000));
+    },
+    flash_save_text: ({ path, text }) => void (db.flashSaved = { path, text }),
+
+    // ---- 串口日志 ----
+    // db.uartStarts：每次开始采集送来的设置；db.uartSent / uartMarks：发送 / 标记；db.uartFail：开始采集失败的原因；
+    // db.uartFeed(text, notice?)：模拟设备发来数据（notice = {level, text, beep} 再加一条事件）；db.uartDrop()：设备断开
+    uartlog_start: ({ options }) => {
+      if (db.uartFail) return err("invalid", db.uartFail);
+      if (!options.port) return err("invalid", "请选择串口");
+      (db.uartStarts ??= []).push(options);
+      const frame = `${options.baud}-${options.dataBits}${options.parity}${options.stopBits}`;
+      const ts = "20261222_101500";
+      const file = `/Users/test/Documents/Qimen串口日志/${options.port.split("/").pop()}_${ts}_part001.log`;
+      db.uart = { running: true, connected: true, waitReason: "", rx: 0, tx: 0, hits: 0, disconnects: 0, seconds: 0, file, size: 0, parts: 1, totalWrite: 0, eventsFile: "", hasEvents: false, logDir: "/Users/test/Documents/Qimen串口日志", diskFree: 50 * 2 ** 30, port: options.port, frame, files: [file] };
+      db.uartDisplay = `开始采集 ${options.port} ${frame}，日志文件：${file}\n`;
+      db.uartEvents = [{ level: "ok", text: `串口 ${options.port} 已打开 (${frame})，开始接收`, beep: false }];
+      // 和真的后端一样：开始的这几行在 start 返回之前就推出去了
+      emit("uartlog://push", { type: "data", text: db.uartDisplay });
+      emit("uartlog://push", { type: "notice", ...db.uartEvents[0] });
+      return { ...db.uart };
+    },
+    uartlog_stop: () => {
+      if (db.uart) db.uart = { ...db.uart, running: false, connected: false };
+      return { ...(db.uart ?? {}) };
+    },
+    uartlog_status: () => {
+      if (db.uart?.running) db.uart.seconds++;
+      return { ...(db.uart ?? { running: false, connected: false, waitReason: "", rx: 0, tx: 0, hits: 0, disconnects: 0, seconds: 0, file: "", size: 0, parts: 0, totalWrite: 0, eventsFile: "", hasEvents: false, logDir: "", diskFree: null, port: "", frame: "", files: [] }) };
+    },
+    uartlog_snapshot: () => ({ status: handlers.uartlog_status(), display: db.uartDisplay ?? "", events: db.uartEvents ?? [] }),
+    uartlog_send: ({ text, hex, eol, escape }) => {
+      if (!db.uart?.running) return err("invalid", "请先开始采集，再发送数据");
+      if (hex && /[^0-9a-fA-F\s]/.test(text)) return err("invalid", `HEX 格式不对：${text}`);
+      (db.uartSent ??= []).push({ text, hex, eol, escape });
+      db.uart.tx += text.length;
+    },
+    uartlog_mark: ({ text }) => {
+      if (!db.uart?.running) return err("invalid", "请先开始采集，再插入标记");
+      (db.uartMarks ??= []).push(text);
+      const n = { level: "info", text: `标记: ${text.trim() || "手动标记"}`, beep: false };
+      db.uartEvents.push(n);
+      emit("uartlog://push", { type: "notice", ...n });
+    },
+    uartlog_new_file: () => {
+      if (!db.uart?.running) return err("invalid", "请先开始采集，再新建文件");
+      db.uart.parts++;
+      db.uart.file = db.uart.file.replace(/part\d+/, `part${String(db.uart.parts).padStart(3, "0")}`);
+    },
+
+    // ---- 压测 ----
+    // db.stressFail：开始时报这个错；db.stressTickMs：推进一格的间隔（默认 120）；
+    // db.stressLoads / stressDevices：每次开始送来的配置；db.stressPublished：云端调试发出去的报文；
+    // db.stressSensors：整机模拟运行中从面板推过来的参数；db.stressTick()：手动推进一格（不自动推进时用）
+    stress_load_start: async ({ config, events }) => {
+      (db.stressLoads ??= []).push(config);
+      if (db.stressFail) return err("invalid", db.stressFail);
+      const at = () => new Date().toLocaleTimeString("zh-CN", { hour12: false });
+      const from = BigInt("0x" + config.startMac).toString(16).toUpperCase().padStart(12, "0");
+      const to = (BigInt("0x" + config.startMac) + BigInt(config.count - 1)).toString(16).toUpperCase().padStart(12, "0");
+      pushChannel(events, { type: "log", at: at(), text: `开始并发测试: 客户端数=${config.count} 起始MAC=${from} 结束MAC=${to} Broker=${config.host}:${config.port} 上报间隔=${config.reportIntervalMs}ms`, level: "info" });
+      const run = { stop: false };
+      db.stressRun = run;
+      let online = 0;
+      let sent = 0;
+      let received = 0;
+      let elapsed = 0;
+      const step = db.stressTickMs ?? 120;
+      const stats = (running) => ({ type: "stats", running, clients: config.count, online, connecting: config.count - online, waiting: online, connectedTotal: online, failed: 0, sent, received, sentBytes: sent * 80, recvBytes: received * 16, elapsedMs: elapsed });
+      // 先推一格（在线 0），开始之后马上就有点可看
+      db.stressStats = stats(true);
+      pushChannel(events, db.stressStats);
+      while (!run.stop) {
+        await new Promise((r) => setTimeout(r, step));
+        if (run.stop) break;
+        online = Math.min(config.count, online + Math.max(1, Math.ceil(config.count / 3)));
+        sent += online;
+        received += Math.floor(online / 2);
+        elapsed += step;
+        if (online === config.count && config.count <= 5 && !run.announced) {
+          run.announced = true;
+          pushChannel(events, { type: "log", at: at(), text: `客户端上线 ${online}/${config.count} (MAC=${from})`, level: "ok" });
+        }
+        db.stressStats = stats(true);
+        pushChannel(events, db.stressStats);
+      }
+      const fin = stats(false);
+      db.stressStats = fin;
+      pushChannel(events, { type: "log", at: at(), text: "并发测试已停止", level: "info" });
+      return fin;
+    },
+    stress_load_stop: () => {
+      if (db.stressRun) db.stressRun.stop = true;
+    },
+    stress_load_status: () => db.stressStats ?? null,
+    stress_device_start: async ({ config, events }) => {
+      (db.stressDevices ??= []).push(config);
+      if (db.stressFail) return err("invalid", db.stressFail);
+      const at = () => new Date().toLocaleTimeString("zh-CN", { hour12: false });
+      const run = { stop: false, online: false, frames: 0, params: [], sensor: { ...config.sensor }, events };
+      db.stressDeviceRun = run;
+      const sub = config.subscribe || `/sensor/${config.mac}`;
+      const base = { mac: config.mac, broker: `${config.host}:${config.port}`, subscribe: sub, error: null, connectedAt: null, frames: 0, last: null, params: [] };
+      const push = (phase, extra = {}) => {
+        const st = { type: "device", ...base, running: phase !== "stopped", phase, ...extra };
+        db.stressDeviceStatus = st;
+        pushChannel(events, st);
+      };
+      pushChannel(events, { type: "log", at: at(), text: `MQTT 正在连接 ${config.host}:${config.port} (ClientID=${config.mac})`, level: "info" });
+      push("connecting");
+      await new Promise((r) => setTimeout(r, 30));
+      if (run.stop) return void push("stopped");
+      pushChannel(events, { type: "log", at: at(), text: "MQTT CONNACK 成功", level: "ok" });
+      pushChannel(events, { type: "log", at: at(), text: `MQTT 订阅: ${sub}`, level: "info" });
+      pushChannel(events, { type: "log", at: at(), text: "已上报设备信息(0x25)", level: "ok" });
+      run.online = true;
+      run.connectedAt = new Date().toLocaleTimeString("zh-CN", { hour12: false });
+      push("online", { connectedAt: run.connectedAt });
+      const step = db.stressTickMs ?? 120;
+      while (!run.stop) {
+        await new Promise((r) => setTimeout(r, step));
+        if (run.stop) break;
+        const s = run.sensor;
+        run.frames++;
+        const last = { kind: "realtime", at: at(), bytes: 56, rate: s.rate, stateInBed: s.stateInBed, bodyMovement: s.bodyMovement, mergedAlarm: s.mergedAlarm };
+        pushChannel(events, { type: "log", at: at(), text: `实时帧 56B 呼吸=${s.rate} 在床=${s.stateInBed} 体动=${s.bodyMovement} 报警=${s.mergedAlarm}`, level: "info" });
+        push("online", { connectedAt: run.connectedAt, frames: run.frames, last, params: run.params });
+      }
+      push("stopped", { connectedAt: run.connectedAt, frames: run.frames, params: run.params });
+    },
+    stress_device_stop: () => {
+      if (db.stressDeviceRun) db.stressDeviceRun.stop = true;
+    },
+    stress_device_status: () => db.stressDeviceStatus ?? null,
+    stress_device_sensor: ({ sensor }) => {
+      (db.stressSensors ??= []).push(sensor);
+      if (db.stressDeviceRun) db.stressDeviceRun.sensor = { ...sensor };
+    },
+    stress_device_publish: ({ text }) => {
+      const run = db.stressDeviceRun;
+      if (!run || !run.online || run.stop) return err("invalid", "MQTT 还没连上，云端指令没发出去");
+      (db.stressPublished ??= []).push(text);
+      let msg = text;
+      try {
+        msg = JSON.parse(text);
+      } catch {
+        return err("invalid", `报文不是合法的 JSON：${text}`);
+      }
+      if (msg.Command === "0x25" && msg.PkgType === "NonPassthrough") {
+        pushChannel(run.events, { type: "log", at: new Date().toLocaleTimeString("zh-CN", { hour12: false }), text: `收到云端查询 0x25，回复设备信息`, level: "info" });
+      }
+      if (msg.Command === "0x30" && typeof msg.DataSum === "string") {
+        const m = /^FC([0-9a-fA-F]{2})([0-9a-fA-F]{2})$/.exec(msg.DataSum.trim());
+        if (m) {
+          const id = parseInt(m[1], 16);
+          const value = parseInt(m[2], 16);
+          const name = id === 0x16 ? "breath_th" : `0x${id.toString(16).padStart(2, "0")}`;
+          run.params = [...run.params.filter((p) => p.id !== id), { id, value, name }];
+          if (id === 0x16) run.sensor.breathTh = value;
+        }
+      }
+    },
 
     // ---- 插件 ----
     "plugin:opener|reveal_item_in_dir": ({ paths }) => void (db.revealed = paths[0]),
@@ -1804,6 +2291,12 @@
   db.sessionIds = [];
   const DRAG_EVENT = { enter: "tauri://drag-enter", over: "tauri://drag-over", drop: "tauri://drag-drop", leave: "tauri://drag-leave" };
   window.__QIMEN_DRAG__ = ({ type, ...payload }) => emit(DRAG_EVENT[type] ?? "tauri://drag-over", payload);
+  // 测试用：还在连接 / 登录中的那个会话（最后打开的）没成，后端说它结束了
+  db.failLatestOpen = (message = "连接被对方中断") => {
+    const sid = db.opens[db.opens.length - 1];
+    aborted.add(sid);
+    emit(`ssh://session/${sid}`, { type: "closed", reason: "failed", message, code: "ssh" });
+  };
   db.dropLatest = () => {
     const sid = db.sessionIds[db.sessionIds.length - 1];
     sessions.delete(sid);
@@ -1811,8 +2304,43 @@
   };
   // 测试用：模拟后端发来一个事件（比如 macOS 应用菜单里点了「设置…」）
   db.emitEvent = emit;
+  db.uartFeed = (text, notice) => {
+    db.uartDisplay = (db.uartDisplay ?? "") + text;
+    if (db.uart) db.uart.rx += text.length;
+    emit("uartlog://push", { type: "data", text });
+    if (notice) {
+      (db.uartEvents ??= []).push(notice);
+      if (notice.level === "hit" && db.uart) db.uart.hits++;
+      emit("uartlog://push", { type: "notice", ...notice });
+    }
+  };
+  db.uartDrop = () => {
+    if (!db.uart) return;
+    Object.assign(db.uart, { connected: false, waitReason: "设备已断开，正在自动重连", disconnects: db.uart.disconnects + 1 });
+    const n = { level: "alert", text: `串口 ${db.uart.port} 断开：设备已从系统中移除 —— 自动重连中`, beep: true };
+    db.uartEvents.push(n);
+    emit("uartlog://push", { type: "notice", ...n });
+  };
   window.__QIMEN_MOCK__ = db;
   window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener: () => {} };
+  // db.dbSerial：一条连接同时只执行一条语句（真的后端就是这样）——查询、读表数据排着队来。测试「等的时候说清在等谁」用
+  let dbTail = Promise.resolve();
+  for (const name of ["db_query", "db_table_rows"]) {
+    const real = handlers[name];
+    handlers[name] = async (args) => {
+      if (!db.dbSerial) return real(args);
+      const before = dbTail;
+      let done;
+      dbTail = new Promise((r) => (done = r));
+      await before;
+      try {
+        return await real(args);
+      } finally {
+        done();
+      }
+    };
+  }
+
   window.__TAURI_INTERNALS__ = {
     metadata: { currentWindow: { label: "main" }, currentWebview: { label: "main" } },
     transformCallback: (cb) => {

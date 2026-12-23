@@ -1,0 +1,789 @@
+# Nginx 网站 / 反向代理 / 负载均衡（Docker 部署）
+#
+# 一个部署 = 一个站点（一个入口）：一组域名 + 端口 + 「反向代理到后端 / 静态网站 / 跳转」+ 可选的 HTTPS 证书。
+# 同一台服务器上的所有站点共用一个 Nginx 容器（qimen-nginx，网络用 host），每个部署只往里放自己那个站点的配置：
+# 这样几个站点可以同时用 80 / 443（按域名区分）。服务器上的布局（部署目录默认 /opt/qimen-nginx，容器里是同一个路径）：
+#   nginx.conf            Qimen 生成的主配置（会被重写，不要改）
+#   sites/<站点>.conf     Qimen 按参数生成的站点配置（会被重写，不要改）
+#   conf.d/*.conf         你自己写的配置：Qimen 不碰，主配置会 include 它们；改完点「重新加载」
+#   certs/<站点>/         上传的证书和私钥
+#   html/<站点>/          静态网站的默认目录（「发布网站文件」放到这里）
+# 多台服务器（多机集群）：每台都装同一份站点配置；可选 keepalived VIP 在这几台之间漂移，坏一台不用改地址。
+# 节点侧脚本是 remote/agent.sh（一个脚本，按动作分）；node-prepare.sh / pull.sh / vip.sh / certs.sh 和别的包共用。
+
+[pack]
+id = "nginx"
+name = "Nginx 网站 / 反向代理"
+version = "0.1.0"
+description = "Nginx（Docker）：反向代理 + 负载均衡、静态网站、跳转，上传证书开 HTTPS；一个部署一个站点，同一台服务器上的站点共用一个 Nginx。多台服务器可加 keepalived VIP。"
+verified = []
+
+# ---------------- 站点 ----------------
+
+[[param]]
+key = "SITE_NAME"
+label = "站点名字"
+group = "站点"
+type = "string"
+default = "site"
+required = true
+pattern = "[a-z0-9][a-z0-9_-]{0,39}"
+hint = "只是个名字（用小写字母、数字、_ 和 -），配置文件、证书目录都按它起。同一台服务器上的几个站点名字不能相同"
+
+[[param]]
+key = "SERVER_NAMES"
+label = "域名"
+group = "站点"
+type = "string"
+default = ""
+pattern = "([A-Za-z0-9*][A-Za-z0-9.*-]*( +[A-Za-z0-9*][A-Za-z0-9.*-]*)*)?"
+hint = "访问这个站点用的域名，多个用空格隔开，如 example.com www.example.com（可以写 *.example.com）。留空 = 不按域名区分：这个端口上只有它一个站点时用"
+
+[[param]]
+key = "SITE_TYPE"
+label = "站点类型"
+group = "站点"
+type = "enum"
+options = ["proxy", "static", "redirect"]
+optionLabels = ["反向代理（转发到后端服务，可以多台做负载均衡）", "静态网站（前端打包出来的文件）", "跳转到别的地址"]
+default = "proxy"
+required = true
+
+[[param]]
+key = "HTTP_PORT"
+label = "HTTP 端口"
+group = "站点"
+type = "int"
+default = "80"
+min = 1
+max = 65535
+required = true
+
+[[param]]
+key = "DEFAULT_SITE"
+label = "作为这个端口的默认站点"
+group = "站点"
+type = "bool"
+default = "false"
+hint = "用 IP 访问、或者域名对不上任何站点时进这个站点。同一个端口上只能有一个默认站点"
+
+# ---------------- 反向代理 / 负载均衡 ----------------
+
+[[param]]
+key = "BACKENDS"
+label = "后端地址"
+group = "反向代理 / 负载均衡"
+type = "text"
+default = ""
+hint = "一行一个「地址:端口」，如 10.0.0.21:8080。写好几行就是负载均衡。行后面可以加权重（10.0.0.21:8080 3 = 分到 3 倍的请求）或 backup（备用：别的都不通时才用）。站点类型是「反向代理」时必填；「静态网站」填了它再配「接口路径」，就是前端 + 后端接口"
+
+[[param]]
+key = "LB_METHOD"
+label = "分配方式"
+group = "反向代理 / 负载均衡"
+type = "enum"
+options = ["round_robin", "least_conn", "ip_hash"]
+optionLabels = ["轮流分（按权重）", "谁的连接少给谁", "同一个 IP 固定到同一台（登录状态存在后端本机内存里的系统用）"]
+default = "round_robin"
+required = true
+
+[[param]]
+key = "MAX_FAILS"
+label = "连续失败几次算挂了"
+group = "反向代理 / 负载均衡"
+type = "int"
+default = "3"
+min = 0
+max = 100
+hint = "一台后端在下面那段时间里连续失败这么多次，就暂时不往它那里分，过了那段时间再试。0 = 不这么做"
+
+[[param]]
+key = "FAIL_TIMEOUT"
+label = "挂了之后暂停多久（秒）"
+group = "反向代理 / 负载均衡"
+type = "int"
+default = "30"
+min = 1
+max = 3600
+
+[[param]]
+key = "BACKEND_HTTPS"
+label = "后端是 HTTPS"
+group = "反向代理 / 负载均衡"
+type = "bool"
+default = "false"
+hint = "后端服务自己只收 HTTPS 时勾上（不校验后端的证书）"
+
+[[param]]
+key = "API_PATH"
+label = "接口路径（静态网站用）"
+group = "反向代理 / 负载均衡"
+type = "string"
+default = ""
+pattern = "(/[A-Za-z0-9._~/-]*)?"
+hint = "站点类型是「静态网站」时：以这个路径开头的请求转给上面的后端，如 /api/。留空 = 不转"
+
+[[param]]
+key = "API_STRIP"
+label = "转给后端时去掉接口路径"
+group = "反向代理 / 负载均衡"
+type = "bool"
+default = "false"
+hint = "勾上：/api/user 转过去是 /user；不勾：原样 /api/user"
+
+[[param]]
+key = "PASS_HOST"
+label = "把访问的域名原样带给后端"
+group = "反向代理 / 负载均衡"
+type = "bool"
+default = "true"
+hint = "后端按域名区分站点、或者要生成带域名的链接时需要。另外总会带上客户端的真实 IP（X-Real-IP / X-Forwarded-For）和协议（X-Forwarded-Proto）"
+
+[[param]]
+key = "WEBSOCKET"
+label = "支持 WebSocket"
+group = "反向代理 / 负载均衡"
+type = "bool"
+default = "true"
+hint = "后端用 WebSocket / SSE（服务器推送）时需要；不用也不影响"
+
+[[param]]
+key = "PROXY_TIMEOUT"
+label = "等后端回应最多多久（秒）"
+group = "反向代理 / 负载均衡"
+type = "int"
+default = "60"
+min = 1
+max = 86400
+hint = "后端有慢接口（导出报表）时调大；WebSocket 长连接也按这个时间断开空闲连接"
+
+# ---------------- 静态网站 / 跳转 ----------------
+
+[[param]]
+key = "SITE_ROOT"
+label = "网站目录"
+group = "静态网站 / 跳转"
+type = "string"
+default = ""
+pattern = "(/[A-Za-z0-9_./-]+)?"
+hint = "服务器上放网页文件的目录。留空 = <部署目录>/html/<站点名字>（「发布网站文件」就往这里放）"
+
+[[param]]
+key = "SPA"
+label = "单页应用（Vue / React 打包的前端）"
+group = "静态网站 / 跳转"
+type = "bool"
+default = "false"
+hint = "找不到的路径都返回 index.html，前端路由刷新页面才不会 404"
+
+[[param]]
+key = "REDIRECT_URL"
+label = "跳转到"
+group = "静态网站 / 跳转"
+type = "string"
+default = ""
+pattern = "(https?://[A-Za-z0-9._~:/?#@!&'()*+,;=%-]+)?"
+hint = "站点类型是「跳转」时必填，如 https://www.example.com"
+
+[[param]]
+key = "REDIRECT_KEEP_PATH"
+label = "跳转时带上原来的路径"
+group = "静态网站 / 跳转"
+type = "bool"
+default = "true"
+hint = "勾上：/a/b?x=1 跳到 <跳转到>/a/b?x=1；不勾：一律跳到「跳转到」那个地址"
+
+[[param]]
+key = "REDIRECT_PERMANENT"
+label = "永久跳转（301）"
+group = "静态网站 / 跳转"
+type = "bool"
+default = "true"
+hint = "不勾 = 临时跳转（302）。永久跳转会被浏览器记住，以后改了跳转地址老用户可能还去旧的"
+
+# ---------------- HTTPS ----------------
+
+[[param]]
+key = "TLS_CERT"
+label = "证书"
+group = "HTTPS"
+type = "file"
+serverFile = "/etc/qimen/ip-cert/fullchain.pem"
+hint = "选了证书和私钥就开 HTTPS。PEM 格式，要用带中间证书的那份（常叫 fullchain.pem、xxx_bundle.crt / .pem）。证书到期前换一份新的再点「更新配置」"
+
+[[param]]
+key = "TLS_KEY"
+label = "私钥"
+group = "HTTPS"
+type = "file"
+serverFile = "/etc/qimen/ip-cert/server.key"
+hint = "和证书配对的私钥（PEM，常叫 privkey.pem、xxx.key），不能带口令"
+
+[[param]]
+key = "HTTPS_PORT"
+label = "HTTPS 端口"
+group = "HTTPS"
+type = "int"
+default = "443"
+min = 1
+max = 65535
+
+[[param]]
+key = "FORCE_HTTPS"
+label = "HTTP 自动跳到 HTTPS"
+group = "HTTPS"
+type = "bool"
+default = "true"
+hint = "开了 HTTPS 时：用 http:// 访问一律跳到 https://"
+
+[[param]]
+key = "HTTP2"
+label = "开启 HTTP/2"
+group = "HTTPS"
+type = "bool"
+default = "true"
+
+[[param]]
+key = "HSTS"
+label = "HSTS（让浏览器以后只用 HTTPS）"
+group = "HTTPS"
+type = "bool"
+default = "false"
+hint = "开了之后浏览器一年内只用 HTTPS 访问这些域名：证书过期或者想退回 HTTP 时用户会打不开。确定一直用 HTTPS 再开"
+
+[[param]]
+key = "TLS_PROTOCOLS"
+label = "允许的 TLS 版本"
+group = "HTTPS"
+type = "enum"
+options = ["TLSv1.2 TLSv1.3", "TLSv1.3", "TLSv1 TLSv1.1 TLSv1.2 TLSv1.3"]
+optionLabels = ["TLS 1.2 和 1.3（推荐）", "只要 TLS 1.3", "连 1.0 / 1.1 也允许（很老的设备、系统要连时才用）"]
+default = "TLSv1.2 TLSv1.3"
+required = true
+
+# ---------------- 访问控制 ----------------
+
+[[param]]
+key = "ALLOW_IPS"
+label = "只允许这些地址访问"
+group = "访问控制"
+type = "string"
+default = ""
+pattern = "([0-9a-fA-F.:/]+( +[0-9a-fA-F.:/]+)*)?"
+hint = "IP 或网段，空格隔开，如 10.0.0.0/8 192.168.1.20。填了就只有这些地址能访问，别的一律 403。留空 = 不限制"
+
+[[param]]
+key = "DENY_IPS"
+label = "不许这些地址访问"
+group = "访问控制"
+type = "string"
+default = ""
+pattern = "([0-9a-fA-F.:/]+( +[0-9a-fA-F.:/]+)*)?"
+hint = "IP 或网段，空格隔开"
+
+[[param]]
+key = "AUTH_USER"
+label = "访问要输入的账号"
+group = "访问控制"
+type = "string"
+default = ""
+pattern = "([A-Za-z0-9_.@-]{1,64})?"
+hint = "填了就要先输账号密码才能打开（浏览器弹框，HTTP 基本认证）。留空 = 不要。没开 HTTPS 时密码在网络上是明文的"
+
+[[param]]
+key = "AUTH_PASSWORD"
+label = "访问要输入的密码"
+group = "访问控制"
+type = "password"
+generate = "alnum:16"
+pattern = "[A-Za-z0-9_.~!@#%^&*+=-]{6,64}"
+hint = "填了上面的账号才用。留空自动生成"
+
+[[param]]
+key = "RATE_LIMIT"
+label = "每个 IP 每秒最多几个请求"
+group = "访问控制"
+type = "int"
+default = "0"
+min = 0
+max = 100000
+hint = "超出的回 503（允许短时间突发到 2 倍）。0 = 不限制"
+
+# ---------------- 其它 ----------------
+
+[[param]]
+key = "MAX_BODY_MB"
+label = "上传大小上限（MB）"
+group = "其它"
+type = "int"
+default = "100"
+min = 0
+max = 102400
+hint = "一次请求最大多少（上传文件就看它）。超过的回 413。0 = 不限制"
+
+[[param]]
+key = "GZIP"
+label = "压缩文本内容（gzip）"
+group = "其它"
+type = "bool"
+default = "true"
+hint = "网页、JS、CSS、JSON 压缩后再发，打开更快"
+
+[[param]]
+key = "EXTRA_CONF"
+label = "追加到站点里的配置"
+group = "其它"
+type = "text"
+default = ""
+hint = "原样放进这个站点的 server { } 里，每行一条 Nginx 指令，如 add_header X-Frame-Options SAMEORIGIN; 或者整段 location /x/ { … }。写错了 Nginx 检查不过，配置会自动改回去"
+
+[[param]]
+key = "EXTRA_FILE"
+label = "追加的配置文件"
+group = "其它"
+type = "file"
+hint = "和上一项一样，只是写在一个文件里（内容长的时候方便）：传到每台服务器、放进这个站点的 server { } 里。改了文件内容后重新选一次、点「更新配置」"
+
+# ---------------- Nginx 本身（同一台服务器上的站点共用） ----------------
+
+[[param]]
+key = "NGINX_IMAGE"
+label = "Nginx 镜像"
+group = "Nginx 本身"
+type = "string"
+default = "nginx:1.30-alpine"
+required = true
+pattern = "[A-Za-z0-9._/:@-]+"
+hint = "官方镜像，许可 BSD，可以免费商用。同一台服务器上的站点共用一个 Nginx：以最后一次「安装 / 更新配置」的那个部署填的为准，几个部署最好填一样的。换了版本点「更新配置」就会换（容器重建，这台服务器上的站点会断一两秒）"
+
+[[param]]
+key = "MEM_LIMIT_MB"
+label = "内存上限（MB）"
+group = "Nginx 本身"
+type = "int"
+default = "512"
+min = 0
+hint = "整个 Nginx 容器最多用多少内存，0 = 不限制。同一台服务器上的站点共用"
+
+[[param]]
+key = "WORKER_CONNECTIONS"
+label = "每个工作进程最多连接数"
+group = "Nginx 本身"
+type = "int"
+default = "10240"
+min = 512
+max = 1000000
+
+[[param]]
+key = "BASE_DIR"
+label = "部署目录"
+group = "Nginx 本身"
+type = "string"
+default = "/opt/qimen-nginx"
+required = true
+pattern = "/[A-Za-z0-9_./-]+"
+hint = "服务器上放 Nginx 配置、证书、网页的目录（容器里是同一个路径）。同一台服务器上的几个站点要填一样的"
+
+[[param]]
+key = "TZ_NAME"
+label = "时区"
+group = "Nginx 本身"
+type = "string"
+default = "Asia/Shanghai"
+required = true
+pattern = "[A-Za-z0-9_/+-]+"
+
+[[param]]
+key = "IMAGE_TAR"
+label = "离线镜像包"
+group = "Nginx 本身"
+type = "file"
+hint = "服务器不能上网拉镜像时用：在能上网的机器上 docker pull 上面那个镜像，再 docker save -o nginx.tar 镜像名，在这里选这个文件"
+
+[[param]]
+key = "DOCKER_REPO"
+label = "Docker 安装源"
+group = "Nginx 本身"
+type = "string"
+default = "https://mirrors.aliyun.com/docker-ce"
+hint = "服务器上还没有 Docker 时从这里装。国内用阿里云镜像；官方源是 https://download.docker.com"
+
+[[param]]
+key = "REGISTRY_MIRROR"
+label = "镜像加速地址"
+group = "Nginx 本身"
+type = "string"
+default = ""
+hint = "如 https://docker.m.daocloud.io，多个用空格分隔"
+
+# ---------------- VIP（多台服务器时） ----------------
+
+[[param]]
+key = "VIP"
+label = "VIP 地址"
+group = "VIP"
+type = "string"
+default = ""
+pattern = "(([0-9]{1,3}\\.){3}[0-9]{1,3})?"
+hint = "多台服务器时用：填一个同网段没人用的 IP，它在这几台之间漂移，域名解析到它，坏一台不用改。留空 = 不用。同一组服务器上只要一个部署填 VIP（别的站点也走这个地址）"
+
+[[param]]
+key = "VIP_IFACE"
+label = "VIP 网卡"
+group = "VIP"
+type = "string"
+default = ""
+pattern = "[A-Za-z0-9_.:@-]*"
+hint = "如 eth0、ens192；每台服务器上都要有这个网卡名"
+
+[[param]]
+key = "VIP_ROUTER_ID"
+label = "VRRP 编号"
+group = "VIP"
+type = "int"
+default = "63"
+min = 1
+max = 255
+hint = "同一网段里有多套 keepalived 时要各不相同"
+
+[[param]]
+key = "VRRP_PASS"
+label = "VRRP 通告口令"
+group = "VIP"
+type = "password"
+generate = "alnum:8"
+pattern = "[A-Za-z0-9_]{1,8}"
+hint = "最多 8 位，自动生成即可"
+
+# ---------------- 角色 ----------------
+
+[[role]]
+id = "web"
+label = "Nginx 节点"
+min = 1
+
+# ---------------- 步骤 ----------------
+
+[[step]]
+id = "inventory"
+label = "校验参数"
+single = true
+action = "run"
+script = "remote/agent.sh"
+args = ["validate"]
+timeout = 60
+
+[[step]]
+id = "check"
+label = "检查每台服务器（Docker、端口、同名站点）"
+action = "run"
+script = "remote/agent.sh"
+args = ["check"]
+timeout = 120
+
+[[step]]
+id = "prepare"
+label = "准备服务器（Docker、内核参数、放行端口、keepalived）"
+mode = "serial"
+action = "run"
+script = "remote/node-prepare.sh"
+timeout = 1800
+
+[[step]]
+id = "vip-check"
+label = "检查 VIP 能力"
+when = "VIP"
+action = "run"
+script = "remote/vip.sh"
+args = ["check", "--owner", "qimen-nginx/${SITE_NAME}", "--vip", "${VIP}", "--iface", "${VIP_IFACE}"]
+timeout = 120
+
+[[step]]
+id = "cert-upload"
+label = "上传证书"
+action = "upload"
+file = "TLS_CERT"
+dest = "${BASE_DIR}/.upload/${SITE_NAME}/cert"
+timeout = 300
+
+[[step]]
+id = "key-upload"
+label = "上传私钥"
+action = "upload"
+file = "TLS_KEY"
+dest = "${BASE_DIR}/.upload/${SITE_NAME}/key"
+timeout = 300
+
+[[step]]
+id = "certs"
+label = "检查证书（格式、有没有过期、和私钥配不配、域名对不对）"
+when = "TLS_CERT"
+action = "run"
+script = "remote/certs.sh"
+args = ["${BASE_DIR}/.upload/${SITE_NAME}"]
+timeout = 120
+
+[[step]]
+id = "extra-upload"
+label = "上传追加的配置文件"
+action = "upload"
+file = "EXTRA_FILE"
+dest = "${BASE_DIR}/.upload/${SITE_NAME}/extra"
+timeout = 300
+
+[[step]]
+id = "image-upload"
+label = "上传离线镜像包"
+action = "upload"
+file = "IMAGE_TAR"
+dest = "${BASE_DIR}/.images"
+timeout = 7200
+
+[[step]]
+id = "image-load"
+label = "从离线镜像包导入镜像"
+when = "IMAGE_TAR"
+action = "run"
+script = "remote/pull.sh"
+args = ["${NGINX_IMAGE}"]
+timeout = 3600
+
+[[step]]
+id = "apply"
+label = "生成站点配置、检查、生效（检查不过自动改回去）"
+mode = "serial"
+action = "run"
+script = "remote/agent.sh"
+args = ["apply"]
+timeout = 1800
+
+[[step]]
+id = "vip-install"
+label = "安装 keepalived 配置"
+when = "VIP"
+action = "run"
+script = "remote/agent.sh"
+args = ["vip-render"]
+timeout = 120
+
+[[step]]
+id = "vip-conf"
+label = "放好 keepalived 配置"
+when = "VIP"
+action = "run"
+script = "remote/vip.sh"
+args = ["install", "--owner", "qimen-nginx/${SITE_NAME}", "--vip", "${VIP}", "--iface", "${VIP_IFACE}", "--src", "${BASE_DIR}/.keepalived/${SITE_NAME}"]
+timeout = 120
+
+[[step]]
+id = "vip-restart"
+label = "启用 VIP"
+when = "VIP"
+mode = "rolling"
+action = "run"
+script = "remote/vip.sh"
+args = ["restart", "--owner", "qimen-nginx/${SITE_NAME}", "--vip", "${VIP}"]
+timeout = 120
+settle = 5
+
+[[step]]
+id = "vip-release"
+label = "让出 VIP（参数里已经去掉了 VIP）"
+unless = "VIP"
+action = "run"
+script = "remote/vip.sh"
+args = ["release", "--owner", "qimen-nginx/${SITE_NAME}"]
+timeout = 120
+
+[[step]]
+id = "vip-drop"
+label = "让出 VIP"
+action = "run"
+script = "remote/vip.sh"
+args = ["release", "--owner", "qimen-nginx/${SITE_NAME}"]
+timeout = 120
+
+[[step]]
+id = "reload"
+label = "检查配置并重新加载"
+mode = "serial"
+action = "run"
+script = "remote/agent.sh"
+args = ["reload"]
+timeout = 300
+
+[[step]]
+id = "status"
+label = "状态"
+action = "run"
+script = "remote/agent.sh"
+args = ["status"]
+timeout = 300
+
+[[step]]
+id = "package-upload"
+label = "上传网站文件"
+action = "upload"
+file = "PACKAGE"
+dest = "${BASE_DIR}/.upload/${SITE_NAME}/package"
+timeout = 7200
+
+[[step]]
+id = "publish"
+label = "解开并换上新的网站文件"
+action = "run"
+script = "remote/agent.sh"
+args = ["publish"]
+timeout = 1800
+
+[[step]]
+id = "rollback-files"
+label = "换回上一版网站文件"
+action = "run"
+script = "remote/agent.sh"
+args = ["rollback-files"]
+timeout = 600
+
+[[step]]
+id = "restart"
+label = "重建 Nginx 容器"
+mode = "serial"
+action = "run"
+script = "remote/agent.sh"
+args = ["restart"]
+timeout = 600
+
+[[step]]
+id = "disable"
+label = "停用站点"
+mode = "serial"
+action = "run"
+script = "remote/agent.sh"
+args = ["disable"]
+timeout = 300
+
+[[step]]
+id = "uninstall"
+label = "卸载站点"
+mode = "serial"
+action = "run"
+script = "remote/agent.sh"
+args = ["uninstall"]
+timeout = 600
+
+# ---------------- 命令 ----------------
+
+[[command]]
+id = "install"
+label = "安装"
+steps = ["inventory", "check", "prepare", "vip-check", "cert-upload", "key-upload", "certs", "extra-upload", "image-upload", "image-load", "apply", "vip-install", "vip-conf", "vip-restart", "vip-release", "status"]
+checkConflicts = true
+hint = "校验 → 检查服务器 → 装 Docker、放行端口 → 传证书 → 生成站点配置并检查 → 启动 / 重新加载 Nginx。检查不过自动改回去，不影响这台服务器上别的站点。可以重复点"
+
+[[command]]
+id = "reconfigure"
+label = "更新配置"
+steps = ["inventory", "vip-check", "cert-upload", "key-upload", "certs", "extra-upload", "image-upload", "image-load", "apply", "vip-install", "vip-conf", "vip-restart", "vip-release"]
+hint = "改了参数、换了证书之后用：逐台重新生成站点配置，Nginx 检查通过就当场生效（不重启，不断连接）；检查不过这台改回去、后面的不动"
+
+[[command]]
+id = "reload"
+label = "重新加载"
+steps = ["reload"]
+hint = "你在服务器上手动改了配置（conf.d/ 下自己的文件）之后用：先 nginx -t 检查，通过才让 Nginx 读新配置；不通过原样报出来，什么都不动"
+
+[[command]]
+id = "status"
+label = "状态"
+steps = ["status"]
+hint = "Nginx 容器、版本、内存、配置检查结果、这台服务器上有哪些站点、证书还有几天到期、本机访问这个站点回什么"
+
+[[command]]
+id = "publish"
+label = "发布网站文件"
+steps = ["package-upload", "publish"]
+hint = "静态网站用：选前端打包好的压缩包（.zip / .tar.gz / .tgz / .tar），传到每台服务器解开、整个换上去；上一版留着，可以「换回上一版」"
+[[command.param]]
+key = "PACKAGE"
+label = "网站文件压缩包"
+type = "file"
+hint = "必须选。里面直接是 index.html 这些，或者只有一个文件夹（如 dist/）都行"
+
+[[command]]
+id = "rollback-files"
+label = "换回上一版网站文件"
+after = "publish"
+pair = "reverse"
+steps = ["rollback-files"]
+danger = true
+confirm = "会把每台服务器上这个站点的网站文件换回上一次发布之前的那一版（现在这版变成「上一版」，可以再换回来）。确认继续？"
+
+[[command]]
+id = "restart"
+label = "重启 Nginx"
+steps = ["restart"]
+danger = true
+confirm = "会逐台重建 Nginx 容器。这台服务器上的所有站点（不只是这一个）会断开一两秒，正在下载 / 上传的会中断。平常改配置用「更新配置」或「重新加载」就行，不用重启。确认继续？"
+
+[[command]]
+id = "disable"
+label = "停用站点"
+steps = ["disable"]
+danger = true
+confirm = "会把这个站点从每台服务器的 Nginx 里拿掉（配置留着，点「安装」或「更新配置」就恢复），访问它会打不开。同一台服务器上别的站点不受影响。确认继续？"
+
+[[command]]
+id = "uninstall"
+label = "卸载"
+after = "disable"
+steps = ["uninstall", "vip-drop"]
+danger = true
+confirm = "会把这个站点的配置、证书从每台服务器上删掉，访问它会打不开；这台服务器上没有别的站点了就连 Nginx 容器一起移除。\n默认网站文件留着；勾「同时删除网站文件」会删掉 <部署目录>/html/<站点名字>（自己指定的网站目录永远不删）。\n这个部署挂着 VIP 的话 VIP 也会让出来。确认继续？"
+[[command.param]]
+key = "PURGE"
+label = "同时删除网站文件"
+type = "bool"
+default = "false"
+hint = "只删默认目录 <部署目录>/html/<站点名字>，自己指定的网站目录不删"
+
+# ---------------- 部署方式 ----------------
+
+[[layout]]
+id = "single"
+label = "单节点"
+hint = "一台服务器。这台坏了网站就打不开"
+[[layout.node]]
+roles = ["web"]
+
+[[layout]]
+id = "cluster"
+label = "多机集群"
+hint = "挑两台以上服务器，每台装同一份站点配置。填了 VIP 就挂一个在它们之间漂移的地址（域名解析到它），坏一台不影响；不填 VIP 时要靠前面的负载均衡 / DNS 把请求分到各台"
+
+# ---------------- 在服务器上占什么 ----------------
+# 同一台服务器上的站点共用 Nginx 和 80 / 443，所以端口、目录都不算「占」。占的是站点名字（配置文件按它起）。
+
+[[claim]]
+kind = "exclusive"
+value = "Nginx 站点「${SITE_NAME}」（配置文件按站点名字起，同一台服务器上不能有两个同名的站点）"
+
+# ---------------- 装好之后怎么连 ----------------
+
+[[endpoint]]
+label = "网站（HTTP）"
+kind = "service"
+on = ["web"]
+scheme = "http"
+port = "${HTTP_PORT}"
+vip = "VIP"
+note = "配了域名的话用域名访问（域名要解析到这台服务器或 VIP）"
+
+[[endpoint]]
+label = "网站（HTTPS）"
+kind = "service"
+on = ["web"]
+scheme = "https"
+port = "${HTTPS_PORT}"
+vip = "VIP"
+when = "TLS_CERT"
+note = "证书是按域名签的，要用域名访问"

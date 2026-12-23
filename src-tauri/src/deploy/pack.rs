@@ -262,6 +262,10 @@ pub struct Param {
     /// `b64url:16` 是 16 个随机字节的 base64url（不带填充，22 个字符；Kafka 的 KRaft 集群 ID 就是这种）
     #[serde(default)]
     pub generate: Option<String>,
+    /// 文件类型参数：除了选这台电脑上的文件，还可以选**服务器上已有的这个文件**（绝对路径）。
+    /// 现在是「服务器准备」签好的 IP 证书（/etc/qimen/ip-cert/...），部署时在节点上直接复制一份过去
+    #[serde(default)]
+    pub server_file: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -616,7 +620,7 @@ fn check_params(params: &[Param], seen: &mut HashSet<String>, scope: &str, errs:
         if p.kind == ParamKind::Enum && p.options.is_empty() {
             errs.push(format!("{at}：enum 类型必须给出 options"));
         }
-        if p.kind == ParamKind::Multi && p.options.is_empty() {
+        if p.kind == ParamKind::Multi && p.options.is_empty() && p.options_from.is_none() {
             errs.push(format!("{at}：multi 类型必须给出 options"));
         }
         if !matches!(p.kind, ParamKind::Enum | ParamKind::Multi) && !p.options.is_empty() {
@@ -656,6 +660,14 @@ fn check_params(params: &[Param], seen: &mut HashSet<String>, scope: &str, errs:
             }
             if p.default.is_some() {
                 errs.push(format!("{at}：generate 和 default 不能同时写"));
+            }
+        }
+        if let Some(sf) = &p.server_file {
+            if p.kind != ParamKind::File {
+                errs.push(format!("{at}：serverFile 只能用在 file 类型上"));
+            }
+            if !sf.starts_with('/') || sf.ends_with('/') || sf.trim_start_matches('/').split('/').any(|seg| seg == ".." || seg.is_empty()) || !sf.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-')) || file_name_of(&format!("{SERVER_FILE}{sf}")).is_none() {
+                errs.push(format!("{at}：serverFile 要写成服务器上的绝对路径（字母、数字和 / . _ -）"));
             }
         }
         if p.kind == ParamKind::File && (p.default.is_some() || p.pattern.is_some()) {
@@ -703,9 +715,24 @@ pub fn check_value(p: &Param, v: &str) -> Result<(), String> {
                 return Err(format!("只能是：{}", p.options.join(" / ")));
             }
         }
+        // 选项到服务器上去问的多选：可选的值只有服务器知道，这里只管格式（由节点脚本再查一遍）
+        ParamKind::Multi if p.options_from.is_some() => {
+            if v.chars().any(|c| matches!(c, '\'' | '"' | '`' | '$' | '\\' | ';')) {
+                return Err("里面有引号、$、分号这类字符".into());
+            }
+        }
         ParamKind::Multi => {
             if let Some(bad) = v.split_whitespace().find(|t| !p.options.iter().any(|o| o == t)) {
                 return Err(format!("里面有不认识的选项「{bad}」（可以选的：{}）", p.options.join(" / ")));
+            }
+        }
+        ParamKind::File if server_file(v).is_some() => {
+            let path = server_file(v).unwrap_or_default();
+            if !path.starts_with('/') || path.ends_with('/') || path.split('/').any(|seg| seg == "..") || path.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '\'' | '"' | '`' | '$' | '\\')) {
+                return Err("服务器上的文件要写完整的绝对路径（不能有空白、引号、..）".into());
+            }
+            if file_name_of(path).is_none() {
+                return Err("服务器上那个文件的名字里有空白、引号这类字符".into());
             }
         }
         ParamKind::File => {
@@ -847,10 +874,24 @@ fn describe_pattern(pat: &str) -> Option<String> {
     }
 }
 
+/// 「文件」类型参数的值以这个开头 = 不是本机的文件，是**节点上已经有的文件**（绝对路径）：
+/// 上传那一步改成在节点上复制一份过去（「服务器准备」签好的 IP 证书就这么用，不用先拷回电脑再传上去）
+pub const SERVER_FILE: &str = "server:";
+
+/// 值是「节点上已有的文件」时给出那个路径
+pub fn server_file(v: &str) -> Option<&str> {
+    v.strip_prefix(SERVER_FILE)
+}
+
 /// 「文件」类型参数的值（本机路径）对应的文件名。只接受字母、数字、中日韩文字和 `. _ - + @`：
 /// 这个名字会交给节点脚本、拼进节点上的路径
 pub fn file_name_of(local: &str) -> Option<String> {
-    let name = Path::new(local).file_name()?.to_str()?;
+    let name = if let Some(path) = server_file(local) {
+        path.rsplit('/').next()?.to_string()
+    } else {
+        Path::new(local).file_name()?.to_str()?.to_string()
+    };
+    let name = name.as_str();
     let ok = !name.is_empty() && !name.starts_with('.') && !name.starts_with('-') && name.chars().all(|c| c.is_alphanumeric() || matches!(c, '.' | '_' | '-' | '+' | '@'));
     ok.then(|| name.to_string())
 }
@@ -1370,8 +1411,8 @@ impl Pack {
             for p in c.params.iter().filter(|p| p.options_from.is_some()) {
                 let sid = p.options_from.as_deref().unwrap_or_default();
                 let pat = format!("{at} 的参数 {}", p.key);
-                if p.kind != ParamKind::String {
-                    errs.push(format!("{pat}：optionsFrom 只能用在 string 类型上"));
+                if !matches!(p.kind, ParamKind::String | ParamKind::Multi) {
+                    errs.push(format!("{pat}：optionsFrom 只能用在 string / multi 类型上"));
                 }
                 match self.step(sid) {
                     None => errs.push(format!("{pat}：optionsFrom 指的步骤 {sid} 没有定义")),
@@ -2086,7 +2127,7 @@ default = ["plain"]
             ("optionsFrom = \"list\"", "optionsFrom = \"nope\"", "optionsFrom 指的步骤 nope 没有定义"),
             // 列选项的那一步是在填参数之前执行的：不能用到命令自己的参数
             ("optionsFrom = \"list\"", "optionsFrom = \"do\"", "只能用全局参数"),
-            ("type = \"string\"\noptionsFrom", "type = \"int\"\noptionsFrom", "optionsFrom 只能用在 string 类型上"),
+            ("type = \"string\"\noptionsFrom", "type = \"int\"\noptionsFrom", "optionsFrom 只能用在 string / multi 类型上"),
             ("label = \"全局\"\ntype = \"string\"", "label = \"全局\"\ntype = \"string\"\noptionsFrom = \"list\"", "optionsFrom 只能用在命令自己的参数上"),
             ("commands = [\"plain\"]", "commands = [\"plain\", \"pick\"]", "有自己的参数，不能放进顺序里"),
             ("commands = [\"plain\"]", "commands = [\"plain\", \"ghost\"]", "命令 ghost 没有定义"),
@@ -2125,7 +2166,7 @@ default = ["plain"]
     #[test]
     fn endpoints_are_checked_and_every_service_pack_has_some() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("packs");
-        for id in ["clickhouse", "emqx", "kafka", "minio", "mysql", "rabbitmq", "redis", "rocketmq"] {
+        for id in ["clickhouse", "emqx", "kafka", "minio", "mysql", "nginx", "rabbitmq", "redis", "rocketmq"] {
             let pack = Pack::load(&root.join(id)).unwrap();
             assert!(pack.endpoints.iter().any(|e| e.kind == EndpointKind::Service), "{id}：没有声明给业务系统连的端口");
             // 每种部署方式下至少有一个连得到的服务端口
@@ -2375,7 +2416,7 @@ label = "多机集群"
             ids.push(pack.meta.id.clone());
         }
         ids.sort();
-        assert_eq!(ids, ["clickhouse", "emqx", "kafka", "minio", "mysql", "rabbitmq", "redis", "rocketmq", "server"]);
+        assert_eq!(ids, ["clickhouse", "emqx", "kafka", "minio", "mysql", "nginx", "rabbitmq", "redis", "rocketmq", "server"]);
     }
 
     /// EMQX 包：节点清单的规则

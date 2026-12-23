@@ -555,6 +555,7 @@ pub fn apply(store: &Store, items: &[ImportItem], root_group: Option<&str>) -> A
                             driver_mode: DriverMode::Native,
                             tunnel_id: None,
                             options: serde_json::Value::Object(o),
+                            deploy_project: None,
                         })?;
                         tunnels_created += 1;
                         tunnel_ids.insert(key, c.id.clone());
@@ -582,6 +583,7 @@ pub fn apply(store: &Store, items: &[ImportItem], root_group: Option<&str>) -> A
             driver_mode,
             tunnel_id,
             options: serde_json::Value::Object(options),
+            deploy_project: None,
         };
         let c = store.create_connection(&input)?;
         created_ids.insert(it.name.clone(), c.id.clone());
@@ -607,6 +609,7 @@ pub fn apply(store: &Store, items: &[ImportItem], root_group: Option<&str>) -> A
             driver_mode: c.driver_mode,
             tunnel_id: c.tunnel_id,
             options: c.options,
+            deploy_project: None,
         };
         store.update_connection(conn_id, &input)?;
     }

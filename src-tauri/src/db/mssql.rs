@@ -91,6 +91,47 @@ pub fn map_err(e: tiberius::error::Error) -> AppError {
     }
 }
 
+/// SQL Server 把默认值存成带一层（或两层）括号的样子：`((0))`、`(getdate())`、`(N'x')`。去掉的只是最外面成对的那几层。
+/// 原来是把两头的括号字符全去掉：`(getdate())` 成了 `getdate`（少了函数调用的括号），`((1)+(2))` 成了 `1)+(2`
+fn strip_outer_parens(s: &str) -> &str {
+    let mut t = s.trim();
+    // 开头的 `(` 是不是和结尾的 `)` 配成一对（中间的引号、方括号里的括号不算）
+    fn wraps(t: &str) -> bool {
+        if !(t.starts_with('(') && t.ends_with(')')) {
+            return false;
+        }
+        let (mut depth, mut quote) = (0i32, None::<char>);
+        let last = t.len() - 1;
+        for (i, c) in t.char_indices() {
+            match quote {
+                Some(q) => {
+                    if c == q {
+                        quote = None;
+                    }
+                }
+                None => match c {
+                    '\'' | '"' => quote = Some(c),
+                    '[' => quote = Some(']'),
+                    '(' => depth += 1,
+                    ')' => {
+                        depth -= 1;
+                        // 开头那个括号在半路上就关掉了：两头的不是一对
+                        if depth == 0 && i < last {
+                            return false;
+                        }
+                    }
+                    _ => {}
+                },
+            }
+        }
+        depth == 0 && quote.is_none()
+    }
+    while wraps(t) {
+        t = t[1..t.len() - 1].trim();
+    }
+    t
+}
+
 /// 连接参数（重连 / KILL 用）
 #[derive(Clone)]
 struct ConnParams {
@@ -324,7 +365,7 @@ impl MssqlDriver {
                     name: r.get::<&str, _>(0).unwrap_or_default().to_string(),
                     type_name: full_type_name(base, max_len, precision, scale),
                     nullable: r.get::<bool, _>(5).unwrap_or(true),
-                    default: r.get::<&str, _>(6).map(|s| s.trim_matches(|c| c == '(' || c == ')').to_string()),
+                    default: r.get::<&str, _>(6).map(|s| strip_outer_parens(s).to_string()),
                     key: r.get::<&str, _>(9).map(str::to_string),
                     extra: if extra.is_empty() { None } else { Some(extra.join(" ")) },
                     comment: r.get::<&str, _>(10).map(str::to_string),
@@ -762,6 +803,30 @@ fn hms(ns: u64, scale: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_values_lose_only_their_wrapping_parentheses() {
+        for (stored, shown) in [
+            ("((0))", "0"),
+            ("(getdate())", "getdate()"),
+            ("(newid())", "newid()"),
+            ("(N'x')", "N'x'"),
+            ("('a)b')", "'a)b'"),
+            ("(')')", "')'"),
+            ("((1)+(2))", "(1)+(2)"),
+            ("(CONVERT([int],(0)))", "CONVERT([int],(0))"),
+            ("([dbo].[f]((1)))", "[dbo].[f]((1))"),
+            ("('it''s (ok)')", "'it''s (ok)'"),
+            ("( (3) )", "3"),
+            ("", ""),
+            ("getdate()", "getdate()"),
+            // 不成对的不动
+            ("(1", "(1"),
+            ("1)", "1)"),
+        ] {
+            assert_eq!(strip_outer_parens(stored), shown, "{stored}");
+        }
+    }
 
     #[test]
     fn dialect_quotes_and_paging() {

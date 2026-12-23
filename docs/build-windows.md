@@ -30,6 +30,14 @@ git --version
 
 ## 3. 打包
 
+先准备**更新包签名私钥**（和 Mac 上用的是同一把，见 `docs/release.md`）：把 Mac 上的 `~/.tauri/qimen.key` 拷到 Windows 的 `%USERPROFILE%\.tauri\qimen.key`；或者每次打包前在 PowerShell 里设：
+
+```powershell
+$env:TAURI_SIGNING_PRIVATE_KEY = "C:\path\to\qimen.key"
+```
+
+没有私钥时打包会直接停下并提示（不签名的包装上之后收不到自动更新）。
+
 ```powershell
 cd C:\src\qimen
 npm ci                       # 严格按 package-lock.json 安装，保证和 Mac 版本一致
@@ -43,7 +51,7 @@ npm run build:win-offline    # 离线版：内置 WebView2 离线安装器，适
 src-tauri\target\release\bundle\nsis\Qimen_0.1.0_x64-setup.exe
 ```
 
-（两个命令输出同名文件，先打一个拷走再打另一个。）
+（两个命令输出同名文件，先打一个拷走再打另一个。）旁边的 `Qimen_<版本>_x64-setup.exe.sig` 是自动更新要用的签名，发布时一起上传（见 `docs/release.md`）。
 
 ## 4. 验证
 

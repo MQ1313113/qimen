@@ -304,7 +304,7 @@ pub async fn ssh_open(
         async move {
             let link = match client::connect_chain(&hops, &ctx).await {
                 Ok(l) => Arc::new(l),
-                Err(e) => return (CloseReason::Failed, e.to_string()),
+                Err(e) => return (CloseReason::Failed, e.to_string(), Some(e.code())),
             };
             if let Ok(mut s) = link_slot.lock() {
                 *s = Some(link.clone());
@@ -349,23 +349,23 @@ pub async fn ssh_open(
             running.append(&mut Vec::new());
             let r = session::run_shell(link.clone(), opts, output, events, flow, rx).await;
             link.disconnect().await;
-            r
+            (r.0, r.1, None)
         }
     });
     let abort = inner.abort_handle();
     tokio::spawn({
         let (events, app, sid) = (events.clone(), app.clone(), session_id.clone());
         async move {
-            let (reason, message) = match inner.await {
+            let (reason, message, code) = match inner.await {
                 Ok(r) => r,
-                Err(e) if e.is_cancelled() => (CloseReason::Closed, "已取消".to_string()),
+                Err(e) if e.is_cancelled() => (CloseReason::Closed, "已取消".to_string(), None),
                 Err(e) => {
                     tracing::error!(session = %sid, "会话任务异常：{e}");
-                    (CloseReason::Failed, "内部错误，会话已结束（详情见日志）".to_string())
+                    (CloseReason::Failed, "内部错误，会话已结束（详情见日志）".to_string(), Some("internal"))
                 }
             };
             tracing::info!(session = %sid, ?reason, "SSH 会话结束：{message}");
-            events(SessionEvent::Closed { reason, message });
+            events(SessionEvent::Closed { reason, message, code });
             app.state::<SshManager>().remove(&sid);
         }
     });

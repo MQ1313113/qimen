@@ -11,6 +11,7 @@ import { useTabs } from "../../stores/tabs";
 import { copyText } from "../deploy/ConnInfo";
 import { QuickConnectBar } from "../ssh/QuickConnectBar";
 import { ConnectionDialog, groupOptions, lastNewKind, type ConnectionDialogTarget } from "./ConnectionDialog";
+import { ExportDialog } from "../settings/BackupSection";
 import { ImportDialog } from "./ImportDialog";
 
 type Dialog =
@@ -19,7 +20,8 @@ type Dialog =
   | { type: "renameGroup"; group: Group }
   | { type: "deleteGroup"; group: Group }
   | { type: "deleteConn"; conn: Connection }
-  | { type: "import" };
+  | { type: "import" }
+  | { type: "exportGroup"; group: Group; hasChildren: boolean };
 
 const menuCls = "min-w-[160px] rounded-md border border-line bg-bg p-1 text-[12px] shadow-lg";
 const itemCls = "flex cursor-default items-center rounded px-2 py-1 outline-none data-[highlighted]:bg-accent data-[highlighted]:text-white";
@@ -57,7 +59,9 @@ function addressOf(c: Connection): string {
 }
 
 export function ConnectionTree({ searchRef }: { searchRef: React.RefObject<HTMLInputElement | null> }) {
-  const { groups, connections, loaded, error, moveConnection, moveGroup } = useConnections();
+  const { groups, connections: allConnections, loaded, error, moveConnection, moveGroup } = useConnections();
+  // 部署服务器（绑定在部署项目上的 SSH 连接）只出现在部署页面里，不进连接树
+  const connections = useMemo(() => allConnections.filter((c) => c.deployProject == null), [allConnections]);
   const openTab = useTabs((s) => s.open);
   const tabs = useTabs((s) => s.tabs);
   /** 开着标签的连接：树上给个小圆点（原来看不出哪些已经打开了） */
@@ -160,7 +164,7 @@ export function ConnectionTree({ searchRef }: { searchRef: React.RefObject<HTMLI
     // 对话框的提交函数是异步的，拿到的 onClose 可能是保存前那次渲染的闭包；
     // 所以这里直接读 store 的最新数据，而不是用渲染时捕获的 connections / groups
     const latest = useConnections.getState();
-    const fresh = latest.connections.filter((c) => !snap.conns.has(c.id));
+    const fresh = latest.connections.filter((c) => c.deployProject == null && !snap.conns.has(c.id));
     for (const c of fresh) expandChain(c.groupId, latest.groups);
     for (const g of latest.groups) if (!snap.groups.has(g.id)) expandChain(g.parentId, latest.groups);
     // 新建了一个连接（不是导入的一批）：选中它、滚到看得见的地方（原来只展开分组，连接多的时候要自己去找）
@@ -480,6 +484,8 @@ export function ConnectionTree({ searchRef }: { searchRef: React.RefObject<HTMLI
                   </ContextMenu.Portal>
                 </ContextMenu.Sub>
               )}
+              <MenuItem onSelect={() => setDialog({ type: "exportGroup", group: g, hasChildren: groups.some((x) => x.parentId === g.id) })}>导出…</MenuItem>
+              <ContextMenu.Separator className="my-1 h-px bg-line" />
               <MenuItem
                 danger
                 disabled={countIn(g.id, groups, connections) > 0}
@@ -728,6 +734,13 @@ function TreeDialogs({ dialog, onClose }: { dialog: Dialog | null; onClose: () =
       );
     case "deleteConn":
       return <DeleteConnDialog conn={dialog.conn} onClose={onClose} />;
+    case "exportGroup":
+      return (
+        <ExportDialog
+          onClose={onClose}
+          target={{ scope: { kind: "group", id: dialog.group.id, recursive: true }, label: `分组「${dialog.group.name}」`, name: dialog.group.name, hasChildren: dialog.hasChildren }}
+        />
+      );
   }
 }
 

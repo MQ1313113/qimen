@@ -2,7 +2,7 @@
 import { Channel } from "@tauri-apps/api/core";
 import { create } from "zustand";
 
-import { errorMessage, sftpApi, type OnExists, type TransferDirection, type TransferEvent } from "../lib/ipc";
+import { errorMessage, sftpApi, type OnExists, type TransferDirection, type TransferEvent, type TransferFailure } from "../lib/ipc";
 
 export type TransferStatus = "queued" | "running" | "done" | "error" | "cancelled";
 
@@ -18,6 +18,11 @@ export interface Transfer {
   total: number;
   filesDone: number;
   filesSkipped: number;
+  /** 传文件夹时没传成的有几个（别的照传了）。failed 是其中前若干个和各自的原因 */
+  filesFailed: number;
+  failed: TransferFailure[];
+  /** 没有照原样传的地方（没跟进去的链接、跳过的特殊文件） */
+  notes: string[];
   totalFiles: number;
   current: string;
   /** 字节/秒（近 1 秒窗口） */
@@ -82,6 +87,9 @@ export const useTransfers = create<TransfersState>((set, get) => {
             transferred: e.transferred,
             filesDone: e.filesDone,
             filesSkipped: e.filesSkipped,
+            filesFailed: e.filesFailed ?? 0,
+            failed: e.failed ?? [],
+            notes: e.notes ?? [],
             finishedAt: Date.now(),
             speed: 0,
           });
@@ -130,6 +138,9 @@ export const useTransfers = create<TransfersState>((set, get) => {
         total: 0,
         filesDone: 0,
         filesSkipped: 0,
+        filesFailed: 0,
+        failed: [],
+        notes: [],
         totalFiles: 0,
         current: "",
         speed: 0,

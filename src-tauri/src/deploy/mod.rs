@@ -9,6 +9,7 @@
 
 pub mod claims;
 pub mod history;
+pub mod netinfo;
 pub mod pack;
 pub mod runner;
 pub mod transport;
@@ -31,7 +32,7 @@ use self::runner::{Connector, Emit, Event, Node, NodeState, Run, conn_of};
 use self::transport::{Sudo, SudoCheck, SudoProbe};
 use crate::commands::AppState;
 use crate::error::{AppError, AppResult};
-use crate::model::ConnectionKind;
+use crate::model::{ConnectionKind, Env};
 use crate::ssh::SshManager;
 use crate::ssh::client::{AuthSpec, ConnectCtx, HopSpec, Link, connect_chain};
 use crate::ssh::known_hosts::KnownHosts;
@@ -304,6 +305,12 @@ pub fn save(state: &AppState, mgr: &DeployManager, id: Option<&str>, mut input: 
         }
         match state.store()?.get_connection(&n.conn_id) {
             Ok(c) if c.kind != ConnectionKind::Ssh => errs.push(format!("「{}」不是 SSH 连接，不能当节点", c.name)),
+            Ok(c) if c.deploy_project.as_deref().is_some_and(|p| p != input.project) => errs.push(format!(
+                "「{}」是项目「{}」的服务器，不能用到项目「{}」的部署里",
+                c.name,
+                c.deploy_project.as_deref().unwrap_or(""),
+                input.project
+            )),
             Ok(_) => {}
             Err(_) => errs.push("节点清单里有一条连接已经被删除，请把它移出去".into()),
         }
@@ -369,6 +376,8 @@ pub struct Prepared {
     pub hops: HashMap<String, Vec<HopSpec>>,
     /// 这条命令做成之后要存进部署的密码（「修改账号密码」这类命令，见 `pack::Saves`）
     pub save: Option<SavePlan>,
+    /// 节点里有标着「生产环境」的服务器（连接设置里勾的）：哪怕部署本身没标生产，也按生产环境对待
+    pub prod_servers: Vec<String>,
 }
 
 /// 命令做成之后要存的密码：存到部署的哪个密码参数、值是什么、哪一步做完就存
@@ -390,6 +399,8 @@ pub const SAVE_STEP: &str = "save-secret";
 /// 有问题时把所有问题一次列出来
 /// 交给节点脚本的环境变量：Qimen 用什么方式登录这台服务器
 const NODE_AUTH: &str = "QIMEN_NODE_AUTH";
+/// 这台服务器对外的地址（外网）：没填时就是连接的主机地址。见 `DeployNode::public_address`
+const PUBLIC_HOST: &str = "QIMEN_PUBLIC_HOST";
 
 pub fn prepare(state: &AppState, mgr: &DeployManager, deploy_id: &str, command: Option<&str>, command_params: &BTreeMap<String, String>) -> AppResult<Prepared> {
     prepare_how(state, mgr, deploy_id, command, command_params, true)
@@ -501,6 +512,10 @@ fn prepare_how(state: &AppState, mgr: &DeployManager, deploy_id: &str, command: 
     if let Some(c) = cmd {
         for key in c.steps.iter().filter_map(|sid| pack.step(sid)).filter_map(|s| s.file.as_deref()) {
             let Some((_, path)) = params.iter().find(|(k, v)| k == key && !v.is_empty()) else { continue };
+            // 节点上已有的文件：在不在要到节点上才知道（复制那一步会说）
+            if pack::server_file(path).is_some() {
+                continue;
+            }
             let label = pack.params.iter().chain(&c.params).find(|p| p.key == key).map_or(key, |p| p.label.as_str());
             match std::fs::metadata(path) {
                 Ok(m) if m.is_file() => {}
@@ -513,6 +528,7 @@ fn prepare_how(state: &AppState, mgr: &DeployManager, deploy_id: &str, command: 
     // 节点
     let mut nodes = Vec::new();
     let mut hops = HashMap::new();
+    let mut prod_servers = Vec::new();
     for n in &deployment.nodes {
         let conn = match state.store()?.get_connection(&n.conn_id) {
             Ok(c) => c,
@@ -525,9 +541,22 @@ fn prepare_how(state: &AppState, mgr: &DeployManager, deploy_id: &str, command: 
             errs.push(format!("「{}」不是 SSH 连接，不能当节点", conn.name));
             continue;
         }
+        // 部署服务器绑定在项目上：别的项目的服务器不能拿来用（部署挪了项目、服务器没跟着挪的）
+        if let Some(p) = conn.deploy_project.as_deref().filter(|p| *p != deployment.project) {
+            errs.push(format!("「{}」是项目「{p}」的服务器，这套部署在项目「{}」里，不能用它", conn.name, deployment.project));
+            continue;
+        }
+        if conn.env == Env::Prod {
+            prod_servers.push(conn.name.clone());
+        }
         let host = n.address.as_deref().map(str::trim).filter(|a| !a.is_empty()).unwrap_or(conn.host.trim()).to_string();
         if host.is_empty() || host.chars().any(|c| c.is_whitespace()) {
             errs.push(format!("「{}」的地址不能为空，也不能含空白", conn.name));
+            continue;
+        }
+        let public = n.public_address.as_deref().map(str::trim).filter(|a| !a.is_empty()).unwrap_or(conn.host.trim()).to_string();
+        if public.chars().any(|c| c.is_whitespace()) {
+            errs.push(format!("「{}」的外网地址不能含空白", conn.name));
             continue;
         }
         let chain = if secrets { resolve_chain(state, &n.conn_id) } else { check_chain(state, &n.conn_id).map(|()| Vec::new()) };
@@ -544,13 +573,19 @@ fn prepare_how(state: &AppState, mgr: &DeployManager, deploy_id: &str, command: 
             id: n.conn_id.clone(),
             name: conn.name.clone(),
             host,
+            ssh_host: conn.host.trim().to_string(),
+            user: conn.username.clone(),
             ssh_port: conn.port.unwrap_or(22),
             sudo: !(conn.username.is_empty() || conn.username == "root"),
             roles: n.roles.clone(),
             fields: n.fields.clone(),
             // Qimen 用什么方式登录这台服务器（password / key / agent / interactive）：
             // 「禁止密码登录」之前节点脚本要靠它确认 Qimen 不是靠密码进来的
-            params: vec![(NODE_AUTH.to_string(), conn.options.get("auth").and_then(|v| v.as_str()).filter(|a| !a.is_empty()).unwrap_or("password").to_string())],
+            params: vec![
+                (NODE_AUTH.to_string(), conn.options.get("auth").and_then(|v| v.as_str()).filter(|a| !a.is_empty()).unwrap_or("password").to_string()),
+                // 对外的地址（外网）：服务之间互相访问一律用上面的 host（内网），只有要给外面的客户端通告地址时才用它
+                (PUBLIC_HOST.to_string(), public),
+            ],
         });
     }
     // 单节点 / 单机集群：用户挑的那一台服务器，按包里的预设展开成一个或几个节点
@@ -575,7 +610,7 @@ fn prepare_how(state: &AppState, mgr: &DeployManager, deploy_id: &str, command: 
     errs.extend(pack.check_nodes(&specs));
 
     if errs.is_empty() {
-        Ok(Prepared { deployment, pack, nodes, params, hops, save })
+        Ok(Prepared { deployment, pack, nodes, params, hops, save, prod_servers })
     } else {
         Err(AppError::Invalid(errs.join("\n")))
     }
@@ -599,13 +634,17 @@ pub fn preset_nodes(layout: &Layout, base: &Node, params: &[(String, String)]) -
                 return Err(AppError::Invalid(format!("「{}」第 {k} 个节点的地址不能为空，也不能含空白", layout.label)));
             }
             let mut overrides = p.params.iter().map(|(key, v)| Ok((key.clone(), substitute(v, params)?))).collect::<AppResult<Vec<_>>>()?;
-            // 节点所在的服务器的地址：单机集群里节点自己的地址是内部的，要对外通告时（Kafka 给外面的客户端用的监听）得用这个
-            overrides.push(("QIMEN_SERVER_HOST".to_string(), base.host.clone()));
-            overrides.extend(base.params.iter().filter(|(key, _)| key == NODE_AUTH).cloned());
+            // 节点所在的服务器对外的地址：单机集群里节点自己的地址是内部的，要对外通告时（Kafka 给外面的客户端用的监听）得用这个。
+            // 外面的客户端连的是服务器的外网地址（没填就是连接的主机地址）
+            let public = base.params.iter().find(|(key, _)| key == PUBLIC_HOST).map(|(_, v)| v.clone()).unwrap_or_else(|| base.host.clone());
+            overrides.push(("QIMEN_SERVER_HOST".to_string(), public));
+            overrides.extend(base.params.iter().filter(|(key, _)| key == NODE_AUTH || key == PUBLIC_HOST).cloned());
             Ok(Node {
                 id: if many { format!("{}#{k}", base.id) } else { base.id.clone() },
                 name: if many { format!("{} #{k}", base.name) } else { base.name.clone() },
                 host,
+                ssh_host: base.ssh_host.clone(),
+                user: base.user.clone(),
                 ssh_port: base.ssh_port,
                 sudo: base.sudo,
                 roles: p.roles.clone(),
@@ -643,7 +682,7 @@ fn holdings_of(state: &AppState, mgr: &DeployManager, d: &Deployment) -> Vec<cla
         .filter_map(|n| {
             let conn = store.get_connection(&n.conn_id).ok()?;
             let host = n.address.as_deref().map(str::trim).filter(|a| !a.is_empty()).unwrap_or(conn.host.trim()).to_string();
-            Some(Node { id: n.conn_id.clone(), name: conn.name, host, ssh_port: conn.port.unwrap_or(22), sudo: false, roles: n.roles.clone(), fields: n.fields.clone(), params: Vec::new() })
+            Some(Node { id: n.conn_id.clone(), name: conn.name, host, ssh_host: conn.host.clone(), user: conn.username.clone(), ssh_port: conn.port.unwrap_or(22), sudo: false, roles: n.roles.clone(), fields: n.fields.clone(), params: Vec::new() })
         })
         .collect();
     drop(store);
@@ -694,6 +733,8 @@ pub async fn run(state: &AppState, mgr: &DeployManager, known_hosts: Arc<KnownHo
     // 界面把原因显示在命令的对话框里，填的东西留着；不顶掉上一次执行的输出，也不记成一次失败
     let prepared = prepare(state, mgr, &req.deploy_id, Some(&req.command), &req.params).map_err(not_started)?;
     let command = prepared.pack.command(&req.command).expect("prepare 已经确认过命令存在");
+    // 部署标着生产，或者用到的服务器在连接设置里标着生产，都算
+    let prod = prepared.deployment.prod || !prepared.prod_servers.is_empty();
     if !req.confirmed {
         // 要用户先确认的几种情况：危险命令；安装类的命令和同一台服务器上别的部署撞了；生产环境上的安装类命令
         let mut ask: Vec<String> = Vec::new();
@@ -705,12 +746,16 @@ pub async fn run(state: &AppState, mgr: &DeployManager, known_hosts: Arc<KnownHo
         }
         if command.danger {
             ask.push(command.confirm.clone().unwrap_or_else(|| format!("确认执行「{}」？", command.label)));
-        } else if command.check_conflicts && prepared.deployment.prod && ask.is_empty() {
+        } else if command.check_conflicts && prod && ask.is_empty() {
             // 生产环境上的「安装」这类命令一点就跑几十步：手滑点到也先问一句（不是生产环境的照旧直接做）
-            ask.push(format!("这套部署标着「生产环境」。确认执行「{}」？", command.label));
+            ask.push(if prepared.deployment.prod {
+                format!("这套部署标着「生产环境」。确认执行「{}」？", command.label)
+            } else {
+                format!("{} 在连接设置里标着「生产环境」。确认执行「{}」？", prepared.prod_servers.join("、"), command.label)
+            });
         }
         if !ask.is_empty() {
-            let prefix = if prepared.deployment.prod { "【生产环境】" } else { "" };
+            let prefix = if prod { "【生产环境】" } else { "" };
             return Err(AppError::NeedsConfirm(format!("{prefix}{}（{}）\n\n{}", prepared.deployment.name, servers_text(&prepared.nodes), ask.join("\n\n"))));
         }
     }
@@ -734,17 +779,20 @@ fn not_started(e: AppError) -> AppError {
 /// 同一台服务器上的几个节点（单机集群）只算一台；多了只列前 4 台
 fn servers_text(nodes: &[Node]) -> String {
     let mut seen: Vec<&str> = Vec::new();
-    let mut names: Vec<&str> = Vec::new();
+    let mut names: Vec<String> = Vec::new();
     for n in nodes {
         let conn = runner::conn_of(&n.id);
         if seen.contains(&conn) {
             continue;
         }
         seen.push(conn);
-        // 「连接名 #序号」只留连接名
-        names.push(if runner::instance_of(&n.id).is_some() { n.name.rsplit_once(" #").map_or(n.name.as_str(), |(a, _)| a) } else { n.name.as_str() });
+        // 「连接名 #序号」只留连接名；后面带上实际连的账号和地址——名字起得像，地址才是核对的依据
+        let name = if runner::instance_of(&n.id).is_some() { n.name.rsplit_once(" #").map_or(n.name.as_str(), |(a, _)| a) } else { n.name.as_str() };
+        let user = if n.user.is_empty() { String::new() } else { format!("{}@", n.user) };
+        let port = if n.ssh_port == 22 { String::new() } else { format!(":{}", n.ssh_port) };
+        if n.ssh_host.is_empty() { names.push(name.to_string()); } else { names.push(format!("{name}（{user}{}{port}）", n.ssh_host)); }
     }
-    let shown = names.iter().take(4).copied().collect::<Vec<_>>().join("、");
+    let shown = names.iter().take(4).cloned().collect::<Vec<_>>().join("、");
     format!("{} 台服务器：{shown}{}", names.len(), if names.len() > 4 { " 等" } else { "" })
 }
 
@@ -1224,6 +1272,32 @@ pub async fn deploy_run(app: AppHandle, state: State<'_, AppState>, mgr: State<'
 pub async fn deploy_param_options(state: State<'_, AppState>, mgr: State<'_, DeployManager>, ssh: State<'_, SshManager>, id: String, command: String, key: String, session_id: String) -> AppResult<Vec<ParamOption>> {
     let prepared = prepare(&state, &mgr, &id, None, &BTreeMap::new())?;
     param_options_on(&mgr, ssh.known_hosts.clone(), ssh.asker.clone(), prepared, &command, &key, &session_id).await
+}
+
+/// 读一台服务器的网卡（选服务器时给「内网地址」填默认值）。不是部署的一部分：不需要先保存部署、不用 sudo、不进执行记录
+pub async fn node_network(state: &AppState, known_hosts: Arc<KnownHosts>, asker: Arc<dyn Asker>, conn_id: &str, session: &str) -> AppResult<netinfo::NodeNetwork> {
+    let conn = state.store()?.get_connection(conn_id)?;
+    if conn.kind != ConnectionKind::Ssh {
+        return Err(AppError::Invalid(format!("「{}」不是 SSH 连接", conn.name)));
+    }
+    let hops = resolve_chain(state, conn_id)?;
+    let ctx = ConnectCtx { session_id: session.to_string(), forwarded: None, known_hosts, asker, save_secret: None, progress: Arc::new(|_: String| {}) };
+    let link = connect_chain(&hops, &ctx).await.map_err(|e| match e {
+        AppError::Cancelled => AppError::Cancelled,
+        e => AppError::Ssh(format!("连不上 {}：{e}", conn.name)),
+    })?;
+    let got = link.capture(netinfo::PROBE, std::time::Duration::from_secs(15), 64 * 1024).await;
+    link.disconnect().await;
+    let got = got?;
+    if got.refused {
+        return Err(AppError::Ssh(format!("{} 不让执行命令，读不了网卡", conn.name)));
+    }
+    Ok(netinfo::parse(&String::from_utf8_lossy(&got.out)))
+}
+
+#[tauri::command]
+pub async fn deploy_node_network(state: State<'_, AppState>, ssh: State<'_, SshManager>, conn_id: String, session_id: String) -> AppResult<netinfo::NodeNetwork> {
+    node_network(&state, ssh.known_hosts.clone(), ssh.asker.clone(), &conn_id, &session_id).await
 }
 
 #[tauri::command]

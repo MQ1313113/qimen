@@ -414,7 +414,10 @@ test("设置：恢复默认先问一句，而且不动文件面板的偏好；�
   await expect(dlg.getByText("历史行数")).toBeVisible();
   // 长的勾选项是「标题一行 + 说明一行」（原来说明都在括号里，一项折成两行，几项上下贴在一起）
   await expect(dlg.locator("label", { hasText: "重启后恢复上次打开的标签" }).locator("[data-checkbox-hint]")).toHaveText("只恢复标签和连接，不恢复终端里的历史输出");
-  await expect(dlg.locator("[data-checkbox-hint]")).toHaveCount(5);
+  // 自动备份、版本与更新那两块各有一个带说明的勾选框，不算在「终端行为」里
+  await expect(dlg.locator("[data-checkbox-hint]")).toHaveCount(5 + 1 + 1);
+  await expect(dlg.locator("[data-update-section] [data-checkbox-hint]")).toHaveCount(1);
+  await expect(dlg.locator("[data-auto-backup] [data-checkbox-hint]")).toHaveCount(1);
   await dlg.getByLabel("字号").fill("20");
   await dlg.getByLabel("关闭已连接的标签 / 分屏窗格前先确认").uncheck();
   await reset.click();
@@ -520,4 +523,52 @@ test("窗口标题跟着当前标签走（原来永远是「Qimen」）", async 
   await expect.poll(title).toBe("cache-b — Qimen");
   await page.getByRole("tab", { name: /cache-b/ }).getByLabel("关闭标签").click();
   await expect.poll(title).toBe("Qimen");
+});
+
+test("连接树：分组右键「导出…」——只导出这个分组（可选连同子分组），连同经过的跳板机和上级分组", async ({ page }) => {
+  await seed(page);
+  const t = ui(page);
+  await t.row(/^生产/).click({ button: "right" });
+  await page.getByRole("menuitem", { name: "导出…" }).click();
+  const dlg = page.getByRole("dialog", { name: "导出分组「生产」" });
+  await expect(dlg.locator('[data-export-scope="group"]')).toContainText("经过的跳板机");
+  await expect(dlg.getByLabel("连同子分组")).toBeChecked();
+  await dlg.getByRole("radio", { name: /用口令加密/ }).check();
+  await dlg.locator('input[type="password"]').nth(0).fill("secret-1");
+  await dlg.locator('input[type="password"]').nth(1).fill("secret-1");
+  await dlg.getByRole("button", { name: "选择位置并导出" }).click();
+  // 生产（web-01）+ 子分组订单（order-db / order-cache）+ web-01 的跳板 jump
+  await expect(dlg.getByText(/已导出 4 个连接/)).toBeVisible();
+  await expect(dlg.getByText(/qimen-生产-\d{8}-\d{4}\.qimen-backup/)).toBeVisible();
+  let b = (await mock(page)) as unknown as { backup: { scope: unknown; connections: Conn[]; groups: { name: string }[]; snippets: unknown[]; flash: unknown } };
+  expect(b.backup.scope).toEqual({ kind: "group", id: expect.any(String), recursive: true });
+  expect(b.backup.connections.map((c) => c.name).sort()).toEqual(["jump", "order-cache", "order-db", "web-01"]);
+  expect(b.backup.groups.map((g) => g.name).sort()).toEqual(["归档", "订单", "生产"].sort());
+  expect([b.backup.snippets, b.backup.flash]).toEqual([[], null]);
+  await dlg.getByRole("button", { name: "完成" }).click();
+
+  // 不带子分组：只有生产里的 web-01 和它的跳板
+  await t.row(/^生产/).click({ button: "right" });
+  await page.getByRole("menuitem", { name: "导出…" }).click();
+  await dlg.getByLabel("连同子分组").uncheck();
+  await dlg.getByRole("radio", { name: /用口令加密/ }).check();
+  await dlg.locator('input[type="password"]').nth(0).fill("secret-1");
+  await dlg.locator('input[type="password"]').nth(1).fill("secret-1");
+  await dlg.getByRole("button", { name: "选择位置并导出" }).click();
+  await expect(dlg.getByText(/已导出 2 个连接/)).toBeVisible();
+  b = (await mock(page)) as unknown as typeof b;
+  expect(b.backup.connections.map((c) => c.name).sort()).toEqual(["jump", "web-01"]);
+  await dlg.getByRole("button", { name: "完成" }).click();
+
+  // 没有子分组的分组：不给那个勾；子分组导出时带着上级（恢复回原来的层级）
+  await t.row(/^生产/).click();
+  await t.row(/^订单/).click({ button: "right" });
+  await page.getByRole("menuitem", { name: "导出…" }).click();
+  const sub = page.getByRole("dialog", { name: "导出分组「订单」" });
+  await expect(sub.getByLabel("连同子分组")).toHaveCount(0);
+  await sub.getByRole("radio", { name: /用口令加密/ }).check();
+  await sub.locator('input[type="password"]').nth(0).fill("secret-1");
+  await sub.locator('input[type="password"]').nth(1).fill("secret-1");
+  await sub.getByRole("button", { name: "选择位置并导出" }).click();
+  await expect(sub.getByText(/已导出 2 个连接、2 个分组/)).toBeVisible();
 });

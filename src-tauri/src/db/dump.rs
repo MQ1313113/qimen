@@ -830,7 +830,14 @@ async fn dump_pg(d: &PgDriver, schema: &str, opts: &DumpOptions, c: &mut Ctx<'_>
     for sql in ["SELECT pg_catalog.set_config('search_path', '', false)", "SET DateStyle = ISO", "SET IntervalStyle = postgres", "SET extra_float_digits = 3", "SET bytea_output = hex"] {
         let _ = d.rows_text(sql).await;
     }
+    // 整个转储在同一个只读的快照里做（pg_dump 也是这样）。原来每条查询各看各的：转储期间别人改了数据的话，
+    // 先读的表是改之前的、后读的表是改之后的——文件里的表互相对不上（子表里有了行，父表里还没有）
+    let snapshot = d.rows_text("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY").await.is_ok();
     let r = pg_body(d, schema, opts, c, server).await;
+    if snapshot {
+        // 什么都没改，提交和回滚是一回事；中途出错 / 取消时事务已经作废，只能回滚
+        let _ = d.rows_text(if r.is_ok() { "COMMIT" } else { "ROLLBACK" }).await;
+    }
     for sql in ["RESET DateStyle", "RESET IntervalStyle", "RESET extra_float_digits", "RESET bytea_output", "RESET search_path"] {
         let _ = d.rows_text(sql).await;
     }
@@ -913,15 +920,24 @@ async fn pg_body(d: &PgDriver, schema: &str, opts: &DumpOptions, c: &mut Ctx<'_>
 
     if opts.structure() && opts.drop_first {
         c.banner("先删掉同名的对象")?;
+        // 不带 CASCADE。原来带着：这个文件范围之外还有东西依赖这些表的话（别的模式里的视图、别的表指过来的外键），
+        // 导回原库时它们会被悄悄一起删掉，文件里又没有它们，导完就少了东西。
+        // 现在遇到这种情况是在这里报错停下；整段放在一个事务里，有一个删不掉就一个都不删
+        c.line("-- 范围之外还有东西依赖下面这些对象时（别的模式里的视图、别的表的外键），会在这里报错停下、一个都不删。")?;
+        c.line("-- 用 psql 导入请加 -v ON_ERROR_STOP=1，不然它会不管这个报错接着往下执行。")?;
+        c.line("START TRANSACTION;")?;
         for v in views.iter().rev() {
-            c.line(&format!("DROP {} IF EXISTS {} CASCADE;", if txt(v, 2) == "m" { "MATERIALIZED VIEW" } else { "VIEW" }, q(txt(v, 1))))?;
+            c.line(&format!("DROP {} IF EXISTS {};", if txt(v, 2) == "m" { "MATERIALIZED VIEW" } else { "VIEW" }, q(txt(v, 1))))?;
         }
-        for t in tables.iter().rev() {
-            c.line(&format!("DROP TABLE IF EXISTS {} CASCADE;", q(&t.name)))?;
+        // 表写在同一条 DROP 里：这几张表互相之间的外键不碍事（一条语句里一起删的对象之间的依赖不算），
+        // 用不着知道谁指着谁、该先删哪张
+        if !tables.is_empty() {
+            c.line(&format!("DROP TABLE IF EXISTS {};", tables.iter().map(|t| q(&t.name)).collect::<Vec<_>>().join(", ")))?;
         }
-        for s in &seqs {
-            c.line(&format!("DROP SEQUENCE IF EXISTS {} CASCADE;", q(txt(s, 0))))?;
+        if !seqs.is_empty() {
+            c.line(&format!("DROP SEQUENCE IF EXISTS {};", seqs.iter().map(|s| q(txt(s, 0))).collect::<Vec<_>>().join(", ")))?;
         }
+        c.line("COMMIT;")?;
     }
 
     // ---- 类型、函数（整个模式时才带；它们得在表前面）----

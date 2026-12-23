@@ -14,8 +14,12 @@ use serde_json::Value as J;
 use super::{ColumnInfo, DbManager, Dialect, Driver, IndexInfo, Session, cell_u64, meta};
 use crate::error::{AppError, AppResult};
 
-/// 单条修改语句的等待上限（锁等待可能较久，但不能无限挂着独占会话）
-const EDIT_TIMEOUT: Duration = Duration::from_secs(60);
+/// 单条修改语句的等待上限（锁等待可能较久，但不能无限挂着独占会话）。测试里短一些（见 DDL_TIMEOUT 的测试）
+const EDIT_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 5 } else { 60 });
+/// 改表结构的语句等多久。大表上的 ALTER 要把整张表重建一遍，几十分钟都正常——
+/// 原来和改一行数据用同一个 60 秒：到点就请服务器取消，报的还是「可能被别的事务锁住」，大表的结构在这里永远改不成。
+/// 现在只留一个很长的兜底；不想等了，界面上有「停止」
+pub(super) const DDL_TIMEOUT: Duration = Duration::from_secs(4 * 3600);
 /// 一次最多提交多少处改动
 const MAX_EDITS: usize = 5000;
 
@@ -289,12 +293,17 @@ async fn plan(s: &Session, schema: &str, table: &str, edits: &[RowEdit]) -> AppR
 }
 
 pub(super) async fn run(s: &Session, sql: &str, schema: &str) -> AppResult<super::ResultSet> {
-    match tokio::time::timeout(EDIT_TIMEOUT, s.driver.execute(sql, Some(schema), 1)).await {
+    run_within(s, sql, schema, EDIT_TIMEOUT).await
+}
+
+pub(super) async fn run_within(s: &Session, sql: &str, schema: &str, limit: Duration) -> AppResult<super::ResultSet> {
+    match tokio::time::timeout(limit, s.driver.execute(sql, Some(schema), 1)).await {
         Ok(r) => r,
         Err(_) => {
             // 语句还占着连接：先取消，后面的 ROLLBACK 才发得出去
             let _ = tokio::time::timeout(Duration::from_secs(10), s.driver.cancel()).await;
-            Err(AppError::Timeout(format!("等待超过 {} 秒（可能被别的事务锁住）", EDIT_TIMEOUT.as_secs())))
+            let waited = if limit.as_secs() >= 3600 { format!("{} 小时", limit.as_secs() / 3600) } else { format!("{} 秒", limit.as_secs()) };
+            Err(AppError::Timeout(format!("等待超过 {waited}（可能被别的事务锁住）")))
         }
     }
 }

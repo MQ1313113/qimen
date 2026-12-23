@@ -9,9 +9,12 @@
     "preview": "vite preview",
     "tauri": "tauri",
     "lint": "eslint . && tsc --noEmit",
-    "build:mac": "tauri build --target universal-apple-darwin",
-    "build:win": "tauri build",
-    "build:win-offline": "tauri build --config src-tauri/tauri.offline.conf.json"
+    "build:mac": "node scripts/tauri-build.mjs --target universal-apple-darwin",
+    "build:win": "node scripts/tauri-build.mjs",
+    "build:win-offline": "node scripts/tauri-build.mjs --config src-tauri/tauri.offline.conf.json",
+    "version:set": "node scripts/set-version.mjs",
+    "update:repo": "node scripts/set-update-repo.mjs",
+    "release:latest-json": "node scripts/make-latest-json.mjs"
   },
   "dependencies": {
     "@codemirror/autocomplete": "^6.20.4",

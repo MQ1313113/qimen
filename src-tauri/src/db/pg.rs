@@ -629,6 +629,27 @@ impl PgDriver {
         Ok(total)
     }
 
+    /// 同 [`Self::stream_text`]，每个值按列的类型转好（和 `execute` 给的一样）。整表导出用
+    pub async fn stream(&self, sql: &str, schema: Option<&str>, batch: usize, on_rows: super::RowSink<'_>) -> AppResult<u64> {
+        self.ensure_open()?;
+        self.apply_schema(schema).await?;
+        // 列的名字和类型：prepare 一次（不执行）
+        let st = self.client.prepare(sql).await.map_err(map_err)?;
+        let types: Vec<Type> = st.columns().iter().map(|c| c.type_().clone()).collect();
+        let columns: Vec<Column> = st
+            .columns()
+            .iter()
+            .map(|c| {
+                let tn = type_name(c.type_());
+                Column { numeric: DIALECT.is_numeric_type(&tn), name: c.name().to_string(), type_name: tn }
+            })
+            .collect();
+        self.stream_text(sql, batch, &mut |rows| {
+            on_rows(&columns, rows.into_iter().map(|r| r.into_iter().zip(types.iter()).map(|(v, t)| cell_json(v, Some(t))).collect()).collect())
+        })
+        .await
+    }
+
     /// `COPY … FROM stdin`：语句发过去之后，把 `next` 给的数据一块一块送进去，直到它返回 None。返回写进去的行数。
     /// 中途出错（数据不合格式）时这次 COPY 整个不算数
     pub async fn copy_in(&self, sql: &str, schema: Option<&str>, next: &mut (dyn FnMut() -> AppResult<Option<String>> + Send)) -> AppResult<u64> {

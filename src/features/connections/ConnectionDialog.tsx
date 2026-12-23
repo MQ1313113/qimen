@@ -37,6 +37,8 @@ export interface ConnectionDialogTarget {
   copyOf?: Connection;
   /** 保存成功后的回调 */
   onSaved?: (conn: Connection) => void;
+  /** 作为某个项目的「部署服务器」来建：只能是 SSH、不放进连接分组、保存后绑定这个项目（部署页面用） */
+  deployProject?: string;
 }
 
 const LAST_KIND_KEY = "qimen.conn.lastKind";
@@ -78,7 +80,9 @@ export function ConnectionDialog({ target, onClose, onOpened }: { target: Connec
   /** 各项一开始的值从哪来：正在编辑的连接，或者照着复制的那个 */
   const from = editing ?? target.copyOf ?? null;
 
-  const [kind, setKind] = useState<ConnectionKind>(from?.kind ?? target.kind);
+  const [kind, setKind] = useState<ConnectionKind>(target.deployProject ? "ssh" : (from?.kind ?? target.kind));
+  /** 这个对话框是在配置部署服务器（绑在某个项目上）：类型固定 SSH、不选分组 */
+  const deployProject = target.deployProject ?? (editing?.deployProject || null);
   const meta = KINDS[kind];
   const [name, setName] = useState(editing?.name ?? (target.copyOf ? `${target.copyOf.name} 副本` : (target.prefill?.name ?? "")));
   const [groupId, setGroupId] = useState(editing?.groupId ?? target.groupId ?? "");
@@ -97,7 +101,7 @@ export function ConnectionDialog({ target, onClose, onOpened }: { target: Connec
   /** 这次新建已经把连接建出来了（密码没存上，停在对话框里）：再点保存是改它，不是再建一条 */
   const [createdId, setCreatedId] = useState<string | null>(null);
   /** 新建完顺手打开（记住上次的选择）。从别处带着自己的后续动作进来的（保存快速连接、部署里新建服务器）不提供 */
-  const canOpenAfter = !editing && !target.onSaved;
+  const canOpenAfter = !editing && !target.onSaved && !deployProject;
   const [openAfter, setOpenAfter] = useState(() => localStorage.getItem(OPEN_AFTER_KEY) === "1");
   const hostRef = useRef<HTMLInputElement>(null);
   const portRef = useRef<HTMLInputElement>(null);
@@ -135,7 +139,7 @@ export function ConnectionDialog({ target, onClose, onOpened }: { target: Connec
   const sshConns = useMemo(
     () =>
       connections
-        .filter((c) => c.kind === "ssh" && c.id !== editing?.id && c.id !== createdId)
+        .filter((c) => c.kind === "ssh" && c.deployProject == null && c.id !== editing?.id && c.id !== createdId)
         .sort((a, b) => byName.compare(a.name, b.name))
         .map((c) => ({ c, path: groupPath(groups, c.groupId) })),
     [connections, groups, editing?.id, createdId],
@@ -188,7 +192,7 @@ export function ConnectionDialog({ target, onClose, onOpened }: { target: Connec
     }
 
     return {
-      groupId: groupId || null,
+      groupId: deployProject ? null : groupId || null,
       kind,
       // 名字没填就用主机地址（SQLite 用文件名）：很多时候名字就是主机，不用再打一遍
       name: name.trim() || host.trim() || baseName(String(opt("filePath", ""))) || meta.label,
@@ -200,6 +204,7 @@ export function ConnectionDialog({ target, onClose, onOpened }: { target: Connec
       driverMode,
       tunnelId: tunnelId || null,
       options,
+      deployProject,
     };
   };
 
@@ -241,7 +246,7 @@ export function ConnectionDialog({ target, onClose, onOpened }: { target: Connec
     setBusy(true);
     try {
       const saved = await saveConnection(editing?.id ?? createdId, input, changes);
-      if (!editing) localStorage.setItem(LAST_KIND_KEY, kind);
+      if (!editing && !deployProject) localStorage.setItem(LAST_KIND_KEY, kind);
       target.onSaved?.(saved);
       onClose();
       if (canOpenAfter && openAfter) {
@@ -667,30 +672,40 @@ export function ConnectionDialog({ target, onClose, onOpened }: { target: Connec
             {target.copyOf.savedSecrets.length > 0 ? "，只有保存的密码 / 口令没带（明文取不出来），要用的话在下面重新填" : ""}。
           </div>
         )}
-        <Field label="类型">
-          <span className="flex items-center gap-2">
-            <KindIcon kind={kind} size={20} />
-            <span className="flex-1">
-              <Select
-                value={kind}
-                onChange={changeKind}
-                disabled={!!editing}
-                options={KIND_ORDER.map((k) => ({ value: k, label: `${KINDS[k].category} · ${KINDS[k].label}` }))}
-              />
+        {deployProject ? (
+          <div className="mb-2.5 rounded bg-panel px-2 py-1.5 text-[11px] leading-relaxed text-muted" data-deploy-server-note>
+            部署服务器 · 项目「{deployProject}」：只在部署页面里配置和选用（不进连接树），别的项目、别的部署看不到它。
+          </div>
+        ) : (
+          <Field label="类型">
+            <span className="flex items-center gap-2">
+              <KindIcon kind={kind} size={20} />
+              <span className="flex-1">
+                <Select
+                  value={kind}
+                  onChange={changeKind}
+                  disabled={!!editing}
+                  options={KIND_ORDER.map((k) => ({ value: k, label: `${KINDS[k].category} · ${KINDS[k].label}` }))}
+                />
+              </span>
             </span>
-          </span>
-        </Field>
+          </Field>
+        )}
         <Field label="名称">
           <TextInput autoFocus={!editing} value={name} onChange={(e) => setName(e.target.value)} placeholder="例如：生产-订单库（不填就用主机地址）" />
         </Field>
-        <Field label="分组">
-          <Select value={groupId} onChange={setGroupId} options={groupOptions(groups)} />
-        </Field>
+        {!deployProject && (
+          <Field label="分组">
+            <Select value={groupId} onChange={setGroupId} options={groupOptions(groups)} />
+          </Field>
+        )}
         {/* 原来这一栏和下面「只读模式」那一栏都叫「安全」；说明不分类型，SSH 连接上也写着 FLUSHDB / DROP */}
         <Field
           label="环境"
           hint={
-            meta.layout === "ssh"
+            deployProject
+              ? "勾选后这台服务器算生产服务器：用它跑的部署命令按生产环境对待（安装类命令先确认，确认框里标【生产环境】，并写明账号和地址）"
+            : meta.layout === "ssh"
               ? "勾选后连接标红；把命令一起发给几个终端、同步键盘输入时，里面有它就要先确认"
               : meta.layout === "redis"
                 ? "勾选后连接标红；清库（FLUSHDB / FLUSHALL）、改配置这类危险命令，以及删集合里的项，要二次确认"

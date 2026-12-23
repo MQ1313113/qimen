@@ -32,14 +32,15 @@ interface Rules {
   trigger: boolean;
 }
 
-function rulesOf(kind: ConnectionKind): Rules {
+/** noBackslash：MySQL 的会话开着 NO_BACKSLASH_ESCAPES（引号里的反斜杠不是转义）。后端拆语句时也看这个 */
+function rulesOf(kind: ConnectionKind, noBackslash = false): Rules {
   const mysql = kind === "mysql";
   const ch = kind === "click_house";
   const pg = kind === "postgres" || kind === "kingbase";
   const sqlite = kind === "sqlite";
   const mssql = kind === "sql_server";
   return {
-    backslash: mysql || ch,
+    backslash: (mysql && !noBackslash) || ch,
     hash: mysql || ch,
     dashSpace: mysql,
     dollar: pg || ch,
@@ -233,18 +234,28 @@ function spans(text: string, r: Rules): Span[] {
  * 这段文字里的每一条语句。plain = 普通的一条：没用自己的结束符、正文里也没有分号
  * （存储过程、触发器这类不是：给它前面加上别的词之后，后端就认不出正文到哪里结束了）
  */
-export function statementsIn(text: string, kind: ConnectionKind): { text: string; plain: boolean }[] {
-  return spans(text, rulesOf(kind))
+export function statementsIn(text: string, kind: ConnectionKind, noBackslash = false): { text: string; plain: boolean }[] {
+  return spans(text, rulesOf(kind, noBackslash))
     .filter((s) => s.code)
     .map((s) => ({ text: text.slice(s.from, s.to).trim(), plain: s.delim === ";" && !s.inner }));
+}
+
+/**
+ * 往这段文字后面接一条新语句之前要不要先补一个结束符：最后一条语句后面没有结束符时，给出该补的那个（通常是 ;），否则 null。
+ * 不补的话，接上去的那条会和前面那条连成一条语句
+ */
+export function missingTerminator(text: string, kind: ConnectionKind, noBackslash = false): string | null {
+  const all = spans(text, rulesOf(kind, noBackslash));
+  const last = all[all.length - 1];
+  return last && last.code && last.to === text.length ? last.delim : null;
 }
 
 /**
  * 光标所在的那条语句。光标在两条语句之间时算后面那条；在最后一个结束符后面（后面只有空白 / 注释）时算前面那条——
  * 原来这时候按执行什么都不发生
  */
-export function statementAt(text: string, pos: number, kind: ConnectionKind): string {
-  const all = spans(text, rulesOf(kind));
+export function statementAt(text: string, pos: number, kind: ConnectionKind, noBackslash = false): string {
+  const all = spans(text, rulesOf(kind, noBackslash));
   let at = all.findIndex((s) => pos <= s.to);
   if (at < 0) at = all.length - 1;
   while (at > 0 && !all[at].code) at -= 1;

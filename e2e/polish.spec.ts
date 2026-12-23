@@ -302,6 +302,7 @@ test("备份：导出需口令一致；恢复校验口令，跳过已存在的�
   await page.getByRole("button", { name: "设置" }).click();
   await page.getByRole("button", { name: "导出备份…" }).click();
   dlg = page.getByRole("dialog", { name: "导出备份" });
+  await dlg.getByRole("radio", { name: /用口令加密/ }).check();
   await dlg.locator('input[type="password"]').nth(0).fill("secret-1");
   await dlg.locator('input[type="password"]').nth(1).fill("secret-2");
   await dlg.getByRole("button", { name: "选择位置并导出" }).click();
@@ -349,6 +350,7 @@ test("备份：查询收藏和命令片段也跟着走；本机改过的同名�
   const exportBackup = async () => {
     await settings.getByRole("button", { name: "导出备份…" }).click();
     dlg = page.getByRole("dialog", { name: "导出备份" });
+    await dlg.getByRole("radio", { name: /用口令加密/ }).check();
     await dlg.locator('input[type="password"]').nth(0).fill("secret-1");
     await dlg.locator('input[type="password"]').nth(1).fill("secret-1");
     await dlg.getByRole("button", { name: "选择位置并导出" }).click();

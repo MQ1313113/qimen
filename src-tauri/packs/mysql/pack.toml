@@ -122,6 +122,7 @@ layouts = ["local", "cluster"]
 label = "TLS 证书"
 group = "TLS 证书"
 type = "file"
+serverFile = "/etc/qimen/ip-cert/fullchain.pem"
 hint = "一般不用选：MySQL 自带一张自己签的证书，连接默认就是加密的。只有应用要校验服务器证书时，才在这里换成你自己的（PEM 格式，公共机构签的要用带中间证书的那份）。选好后点「应用 TLS 证书」"
 
 [[param]]
@@ -130,6 +131,7 @@ layouts = ["local", "cluster"]
 label = "证书的私钥"
 group = "TLS 证书"
 type = "file"
+serverFile = "/etc/qimen/ip-cert/server.key"
 hint = "和证书配对的私钥（PEM 格式），不能带口令。和证书要一起选"
 
 [[param]]
@@ -138,6 +140,7 @@ layouts = ["local", "cluster"]
 label = "CA 证书"
 group = "TLS 证书"
 type = "file"
+serverFile = "/etc/qimen/ip-cert/ca.crt"
 hint = "一般不用选。选了的话 MySQL 用它来验证客户端出示的证书（给要求客户端证书的账号用）"
 
 [[param]]

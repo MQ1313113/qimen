@@ -39,9 +39,12 @@ export function ObjectList({
   onDump,
   onRunFile,
   onTableOp,
+  error,
 }: {
   schema: string;
   tables: DbTable[] | "loading" | undefined;
+  /** 表列表读不出来的原因 */
+  error?: string;
   readOnly: boolean;
   onOpen: (table: DbTable, view: "data" | "structure") => void;
   onDesign: (table: DbTable) => void;
@@ -111,7 +114,14 @@ export function ObjectList({
       </div>
       <div className="min-h-0 flex-1 overflow-auto">
         {!list ? (
-          <div className="p-3 text-muted">读取中…</div>
+          error && tables !== "loading" ? (
+            <div className="flex flex-col items-start gap-2 p-3" data-objects-error>
+              <div className="selectable break-words whitespace-pre-wrap text-danger">这个库的表读不出来：{error}</div>
+              <Button onClick={onRefresh}>重试</Button>
+            </div>
+          ) : (
+            <div className="p-3 text-muted">读取中…</div>
+          )
         ) : (
           <table className="w-full border-collapse">
             <thead className="sticky top-0 z-10 bg-panel text-left text-[11px] text-muted select-none">

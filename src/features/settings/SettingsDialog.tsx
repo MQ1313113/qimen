@@ -5,6 +5,7 @@ import { api } from "../../lib/ipc";
 import { isMac } from "../../lib/shortcuts";
 import { useSettings } from "../../stores/settings";
 import { BackupSection } from "./BackupSection";
+import { UpdateSection } from "./UpdateSection";
 import { DEFAULT_SETTINGS, FONT_PRESETS, FONT_SIZE_MAX, FONT_SIZE_MIN, PALETTES, resolveTheme, type PaletteId, type ThemeMode } from "../ssh/terminalSettings";
 
 const PREVIEW_LINES = [
@@ -13,16 +14,17 @@ const PREVIEW_LINES = [
   "中文显示测试 · 字体对齐 ⌘ ⚡",
 ];
 
-export function SettingsDialog({ open, section, onClose }: { open: boolean; /** 打开时直接滚到这一节 */ section?: "backup"; onClose: () => void }) {
+export function SettingsDialog({ open, section, onClose }: { open: boolean; /** 打开时直接滚到这一节 */ section?: "backup" | "update"; onClose: () => void }) {
   const { terminal: s, update, reset } = useSettings();
   /** 正在问「恢复默认？」 */
   const [asking, setAsking] = useState(false);
   const changed = JSON.stringify(s) !== JSON.stringify(DEFAULT_SETTINGS);
   const backupRef = useRef<HTMLHeadingElement>(null);
+  const updateRef = useRef<HTMLHeadingElement>(null);
   useEffect(() => {
-    if (!open || section !== "backup") return;
+    if (!open || !section) return;
     // 对话框的内容要晚一拍才挂上去（Radix 的 Portal 先空渲染一遍），所以等下一帧再滚
-    const t = requestAnimationFrame(() => backupRef.current?.scrollIntoView({ block: "start" }));
+    const t = requestAnimationFrame(() => (section === "backup" ? backupRef : updateRef).current?.scrollIntoView({ block: "start" }));
     return () => cancelAnimationFrame(t);
   }, [open, section]);
   const [fontText, setFontText] = useState(s.fontFamily);
@@ -191,6 +193,11 @@ export function SettingsDialog({ open, section, onClose }: { open: boolean; /** 
         备份与恢复
       </h3>
       <BackupSection />
+
+      <h3 ref={updateRef} className="mt-4 mb-2 text-[12px] font-semibold text-muted">
+        版本与更新
+      </h3>
+      <UpdateSection />
 
       <h3 className="mt-4 mb-2 text-[12px] font-semibold text-muted">诊断</h3>
       <div className="ml-[104px] flex flex-col gap-1 text-[12px]">

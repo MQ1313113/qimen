@@ -143,6 +143,10 @@ const MIGRATIONS: &[&str] = &[
     r#"
     ALTER TABLE deploy_projects ADD COLUMN parent_id TEXT REFERENCES deploy_projects(id) ON DELETE SET NULL;
     "#,
+    // v10：部署服务器绑定项目（在部署页面里按项目配置；不是 NULL 的连接只属于那个项目的部署，不出现在连接树里）
+    r#"
+    ALTER TABLE connections ADD COLUMN deploy_project TEXT;
+    "#,
 ];
 
 pub const LATEST: i64 = MIGRATIONS.len() as i64;

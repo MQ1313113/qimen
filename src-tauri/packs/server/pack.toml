@@ -7,7 +7,7 @@
 id = "server"
 name = "服务器准备"
 version = "0.1.0"
-description = "装集群之前先把服务器备好：检查环境、配置软件源、装常用工具 / Docker / Nginx；系统设置：防火墙、SSH 端口、登录密码、固定 IP。每件事一个按钮，互不牵连。"
+description = "装集群之前先把服务器备好：检查环境、配置软件源、装常用工具 / Docker；系统设置：防火墙、SSH 端口、登录密码、固定 IP。每件事一个按钮，互不牵连。"
 # 一个都还没有：这个包没在真实 Linux 服务器上跑过
 verified = []
 
@@ -184,97 +184,6 @@ type = "string"
 default = ""
 pattern = "(https?://[A-Za-z0-9._/:#?=&+-]+)?"
 hint = "软件源里装不上 compose 插件时才会用到：从这个地址下载官方独立二进制，放进 Docker 的插件目录（docker compose 一样能用）。国内服务器不一定下得动，可以自己下载后手动放"
-
-[[param]]
-key = "NGINX_CONF"
-label = "Nginx 配置文件"
-group = "Nginx"
-type = "file"
-hint = "可不选（只安装）。选了就放到服务器的 /etc/nginx/conf.d/ 下，文件名要以 .conf 结尾，里面写 server { … } 这样的内容；Nginx 检查不通过会自动改回去"
-
-[[param]]
-key = "SITE_NAME"
-label = "站点名字"
-group = "Nginx"
-type = "string"
-default = ""
-pattern = "[A-Za-z0-9_-]*"
-hint = "「生成 Nginx 站点」用：生成 /etc/nginx/conf.d/<名字>.conf。不填 = 不做这一步"
-
-[[param]]
-key = "SITE_DOMAIN"
-label = "域名"
-group = "Nginx"
-type = "string"
-default = ""
-pattern = "[A-Za-z0-9._*-]*"
-hint = "如 www.example.com 或 *.example.com；不填 = 默认站点（_）"
-
-[[param]]
-key = "SITE_TYPE"
-label = "站点类型"
-group = "Nginx"
-type = "enum"
-default = "static"
-options = ["static", "proxy"]
-optionLabels = ["静态文件", "反向代理到别的服务"]
-hint = "静态文件 = 把下面的目录发布出去；反向代理 = 把请求转给下面填的地址"
-
-[[param]]
-key = "SITE_ROOT"
-label = "网站目录（静态）"
-group = "Nginx"
-type = "string"
-default = "/usr/share/nginx/html"
-pattern = "/[A-Za-z0-9._/-]*"
-hint = "服务器上的完整路径，只能有字母、数字和 . _ / -，如 /var/www/site"
-
-[[param]]
-key = "SITE_BACKEND"
-label = "后端地址（反向代理）"
-group = "Nginx"
-type = "string"
-default = ""
-pattern = "([A-Za-z0-9.:_-]*)"
-hint = "如 127.0.0.1:8080。Nginx 会把它作为 proxy_pass 的目标，并带上 Host / X-Forwarded-For 这些头"
-
-[[param]]
-key = "SITE_PORT"
-label = "HTTP 端口"
-group = "Nginx"
-type = "string"
-default = "80"
-pattern = "[0-9]*"
-
-[[param]]
-key = "SITE_TLS"
-label = "启用 HTTPS"
-group = "Nginx"
-type = "bool"
-default = "false"
-hint = "开了要把下面两个文件选上：站点用这张证书，HTTP 端口自动跳转到 HTTPS"
-
-[[param]]
-key = "SITE_TLS_CERT"
-label = "站点证书"
-group = "Nginx"
-type = "file"
-hint = "PEM 格式（可以是 fullchain）。文件复制到 /etc/nginx/qimen-certs/，名字跟站点走"
-
-[[param]]
-key = "SITE_TLS_KEY"
-label = "站点私钥"
-group = "Nginx"
-type = "file"
-hint = "不能带口令"
-
-[[param]]
-key = "SITE_HTTPS_PORT"
-label = "HTTPS 端口"
-group = "Nginx"
-type = "string"
-default = "443"
-pattern = "[0-9]*"
 
 [[param]]
 key = "FIREWALL_PORTS"
@@ -706,22 +615,6 @@ args = ["docker"]
 timeout = 1800
 
 [[step]]
-id = "nginx-upload"
-label = "上传 Nginx 配置文件"
-action = "upload"
-file = "NGINX_CONF"
-dest = "/var/lib/qimen/server/upload"
-timeout = 300
-
-[[step]]
-id = "nginx"
-label = "安装 Nginx、放好配置"
-action = "run"
-script = "remote/agent.sh"
-args = ["nginx"]
-timeout = 1800
-
-[[step]]
 id = "fw-open"
 label = "防火墙放行端口"
 action = "run"
@@ -816,6 +709,38 @@ args = ["ip-confirm"]
 timeout = 120
 
 [[step]]
+id = "ipcert-choices"
+label = "看这台服务器有哪些网卡地址"
+action = "run"
+script = "remote/agent.sh"
+args = ["ipcert-choices"]
+timeout = 60
+
+[[step]]
+id = "ipcert-ca-cert-upload"
+label = "上传 CA 证书"
+action = "upload"
+file = "IPCERT_CA_CERT"
+dest = "/var/lib/qimen/server/upload/ipcert/ca-cert"
+timeout = 300
+
+[[step]]
+id = "ipcert-ca-key-upload"
+label = "上传 CA 私钥"
+action = "upload"
+file = "IPCERT_CA_KEY"
+dest = "/var/lib/qimen/server/upload/ipcert/ca-key"
+timeout = 300
+
+[[step]]
+id = "ipcert"
+label = "签证书"
+action = "run"
+script = "remote/agent.sh"
+args = ["ipcert"]
+timeout = 300
+
+[[step]]
 id = "hostname"
 label = "修改主机名"
 action = "run"
@@ -906,30 +831,6 @@ action = "run"
 script = "remote/agent.sh"
 args = ["sshd"]
 timeout = 300
-
-[[step]]
-id = "site-cert-upload"
-label = "上传站点证书"
-action = "upload"
-file = "SITE_TLS_CERT"
-dest = "/var/lib/qimen/server/upload"
-timeout = 300
-
-[[step]]
-id = "site-key-upload"
-label = "上传站点私钥"
-action = "upload"
-file = "SITE_TLS_KEY"
-dest = "/var/lib/qimen/server/upload"
-timeout = 300
-
-[[step]]
-id = "nginx-site"
-label = "生成 Nginx 站点"
-action = "run"
-script = "remote/agent.sh"
-args = ["nginx-site"]
-timeout = 600
 
 [[step]]
 id = "swap"
@@ -1061,7 +962,7 @@ id = "check"
 label = "检查环境"
 group = "先看一眼"
 steps = ["check"]
-hint = "只看不改：系统、能不能上网和离线软件源、常用工具、Docker（含 daemon.json）、Nginx、防火墙（含限来源的规则）、SSH、Qimen 写过的系统设置、网络"
+hint = "只看不改：系统、能不能上网和离线软件源、常用工具、Docker（含 daemon.json）、防火墙（含限来源的规则）、SSH、Qimen 写过的系统设置、网络"
 
 [[command]]
 id = "disk-list"
@@ -1082,7 +983,7 @@ id = "offline-repo"
 label = "配置离线软件源"
 group = "离线安装"
 steps = ["iso-upload", "offline-repo"]
-hint = "服务器不能上网时用：把系统安装光盘挂成软件源。配好之后，这台服务器上「安装常用工具 / Nginx / 对时」这些就只从它这里装，不再去连网上的源。只读挂载，开机自动挂上；当场验证，用不了就撤掉。下面两项填一项就行"
+hint = "服务器不能上网时用：把系统安装光盘挂成软件源。配好之后，这台服务器上「安装常用工具 / 对时」这些就只从它这里装，不再去连网上的源。只读挂载，开机自动挂上；当场验证，用不了就撤掉。下面两项填一项就行"
 [[command.param]]
 key = "OFFLINE_ISO"
 label = "系统安装光盘 ISO"
@@ -1302,24 +1203,6 @@ uses = ["DOCKER_PKG", "COMPOSE_BIN", "DOCKER_REPO", "REGISTRY_MIRROR", "DOCKER_D
 hint = "安装 Docker 和 Compose 插件，设成开机启动（服务器不能上网时，在参数里选好 Docker 离线安装包和 Compose 离线文件，会先传上去再装）；参数里的镜像加速、数据目录、日志轮转、地址池会写进 daemon.json（只在服务器上还没有这个文件时写），指定了用户就加进 docker 组。已经装了的不重装"
 
 [[command]]
-id = "nginx"
-label = "安装 Nginx"
-group = "软件"
-steps = ["nginx-upload", "nginx"]
-uses = ["NGINX_CONF"]
-hint = "安装 Nginx 并设成开机启动；参数里选了配置文件就一起放好（检查不通过自动改回去）。改了配置文件后再点一次就是更新配置"
-
-[[command]]
-id = "nginx-site"
-label = "生成 Nginx 站点"
-group = "软件"
-steps = ["site-cert-upload", "site-key-upload", "nginx-site"]
-after = "nginx"
-uses = ["SITE_NAME", "SITE_DOMAIN", "SITE_TYPE", "SITE_ROOT", "SITE_BACKEND", "SITE_PORT", "SITE_TLS", "SITE_TLS_CERT", "SITE_TLS_KEY", "SITE_HTTPS_PORT"]
-needs = ["SITE_NAME"]
-hint = "按参数生成 /etc/nginx/conf.d/<站点名字>.conf；Nginx 检查不通过自动改回去。参数里选了 HTTPS 的证书和私钥会先传上去（文件复制到 /etc/nginx/qimen-certs/）"
-
-[[command]]
 id = "jdk"
 label = "安装 JDK"
 group = "开发环境"
@@ -1367,6 +1250,49 @@ group = "网络和防火墙"
 steps = ["ip-confirm"]
 after = "ip-static"
 hint = "换完固定 IP、用新地址连上之后点它：取消「到点自动改回去」。能执行到这一步，就说明 Qimen 用新设置连得上。超时已经改回去了的话，会明说"
+
+[[command]]
+id = "ipcert"
+label = "给 IP 签证书"
+group = "网络和防火墙"
+steps = ["ipcert-ca-cert-upload", "ipcert-ca-key-upload", "ipcert"]
+hint = "给这台服务器的 IP 签一张自签名的 HTTPS / TLS 证书（没有域名、只用 IP 访问时用）。有好几块网卡的，按网卡勾选要写进证书的地址。签好放在 /etc/qimen/ip-cert/，部署 Nginx、EMQX 这些服务时，证书那一栏点「用服务器上签好的 IP 证书」就行。客户端要信任输出里的 ca.crt"
+[[command.param]]
+key = "IPCERT_IPS"
+label = "写进证书的地址（按网卡）"
+type = "multi"
+optionsFrom = "ipcert-choices"
+hint = "列出来的是这台服务器上每块网卡的地址。一个都不勾 = 所有网卡的地址都写进去。多台服务器时每台各签各的，只能勾每台都有的（一般就是 127.0.0.1）——多台各自的地址都不勾，让每台用自己网卡上的"
+[[command.param]]
+key = "IPCERT_EXTRA"
+label = "另外加上（公网 IP / 域名）"
+type = "string"
+pattern = "[A-Za-z0-9.:*, -]*"
+hint = "空格或逗号分隔。云主机的公网 IP 不在网卡上（是平台映射进来的），要从公网用 IP 访问就把它填在这里；也可以填域名（*.example.com 这种通配也行）"
+[[command.param]]
+key = "IPCERT_DAYS"
+label = "有效天数"
+type = "int"
+default = "825"
+min = 1
+max = 3650
+hint = "默认 825 天（约两年零三个月）：苹果设备不认超过 825 天的证书。到期前再点一次重新签（CA 不变，客户端不用重新信任）"
+[[command.param]]
+key = "IPCERT_CA_CERT"
+label = "用自己的 CA 签：CA 证书"
+type = "file"
+hint = "可以不选。不选 = 用这台服务器自己的 CA（第一次会生成一个，以后一直沿用）。几台服务器要互相信任（集群节点之间开着 TLS 校验）时，选同一个 CA 给每台签"
+[[command.param]]
+key = "IPCERT_CA_KEY"
+label = "用自己的 CA 签：CA 私钥"
+type = "file"
+hint = "和上面的 CA 证书配对、不带口令的私钥。签完就从服务器上删掉，不留"
+[[command.param]]
+key = "IPCERT_NEW_CA"
+label = "重新生成 CA"
+type = "bool"
+default = "false"
+hint = "这台服务器自己的 CA 换一个新的（原来信任过旧 CA 的客户端要改成信任新的）。一般不用勾"
 
 [[command]]
 id = "fw-enable"
@@ -1573,7 +1499,7 @@ hint = "点的时候填一段 bash，在每台服务器上执行"
 id = "prepare"
 label = "按顺序准备"
 hint = "从上到下一条一条做。不想做的不勾；某一条失败了会记下来，接着做后面的。勾上的每一条下面可以直接改它的设置（会记住，下次还在）。服务器不能上网的话，先单独点一次「配置离线软件源」再来"
-commands = ["check", "ip-static", "timezone", "timesync", "repo", "repo-file", "swap", "sysctl-extra", "limits", "hosts-extra", "epel", "tools", "docker", "jdk", "maven", "python", "nginx", "nginx-site", "fw-enable", "fw-open", "sshd", "custom"]
+commands = ["check", "ip-static", "timezone", "timesync", "repo", "repo-file", "swap", "sysctl-extra", "limits", "hosts-extra", "epel", "tools", "docker", "jdk", "maven", "python", "fw-enable", "fw-open", "sshd", "custom"]
 default = ["check", "timezone", "timesync", "tools", "docker"]
 
 # ---------------- 部署方式 ----------------

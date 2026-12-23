@@ -207,11 +207,11 @@ export function Select<T extends string>(props: {
   );
 }
 
-export function Checkbox(props: { checked: boolean; onChange: (v: boolean) => void; label: string; /** 补充说明：另起一行、小一号的灰字（原来都塞在括号里，和标题挤成一长串） */ hint?: string }) {
+export function Checkbox(props: { checked: boolean; onChange: (v: boolean) => void; label: string; /** 补充说明：另起一行、小一号的灰字（原来都塞在括号里，和标题挤成一长串） */ hint?: string; disabled?: boolean }) {
   // label 元素：点文字也能切换，且辅助技术 / 测试能按文字找到它
   return (
-    <label className="flex min-h-7 items-start gap-1.5 py-1.5 text-[12px] leading-4">
-      <input type="checkbox" className="mt-px shrink-0" checked={props.checked} onChange={(e) => props.onChange(e.target.checked)} />
+    <label className={`flex min-h-7 items-start gap-1.5 py-1.5 text-[12px] leading-4 ${props.disabled ? "opacity-50" : ""}`}>
+      <input type="checkbox" className="mt-px shrink-0" checked={props.checked} disabled={props.disabled} onChange={(e) => props.onChange(e.target.checked)} />
       <span className="min-w-0">
         {props.label}
         {props.hint && (

@@ -623,6 +623,38 @@ pub async fn upload_file(link: &Link, local: &Path, dest_dir: &str, name: &str, 
     Ok(Uploaded::Sent)
 }
 
+/// 节点上已经有的文件 `src` 复制成 `dest_dir/name`（先复制成临时文件再改名，权限 600）。
+/// 给「选了节点上已有的文件」用：「服务器准备」签好的 IP 证书在 /etc/qimen/ip-cert 下，部署时直接拿
+pub async fn copy_on_node(link: &Link, src: &str, dest_dir: &str, name: &str, sudo: &Sudo, timeout: Duration, cancel: &CancellationToken) -> AppResult<()> {
+    if !dest_dir.starts_with('/') || dest_dir.contains('\0') || dest_dir.contains('\n') {
+        return Err(AppError::Invalid(format!("目标目录必须是绝对路径：{dest_dir}")));
+    }
+    if !src.starts_with('/') || src.contains('\0') || src.contains('\n') {
+        return Err(AppError::Invalid(format!("服务器上的文件必须是绝对路径：{src}")));
+    }
+    if !safe_rel_path(name) || name.contains('/') {
+        return Err(AppError::Invalid(format!("文件名不合法：{name}")));
+    }
+    let inner = "if [ ! -f \"$1\" ]; then echo \"这台服务器上没有 $1（是不是还没有在「服务器准备」里签证书？）\" >&2; exit 3; fi; \
+                 umask 077; mkdir -p \"$2\" || exit 1; t=\"$2/.$3.qimen-part\"; trap 'rm -f \"$t\"' EXIT; \
+                 cp -f \"$1\" \"$t\" || exit 1; chmod 600 \"$t\"; mv -f \"$t\" \"$2/$3\"";
+    let cmd = format!("{}sh -c {} sh {} {} {}", sudo.prefix(), sh_quote(inner), sh_quote(src), sh_quote(dest_dir), sh_quote(name));
+    let mut errors = Vec::new();
+    let exit = exec(link, cmd, Box::new(tokio::io::empty()), sudo, timeout, cancel, &mut |s, l| {
+        if s == Stream::Err && !l.trim().is_empty() && errors.len() < 20 {
+            errors.push(l.trim().to_string());
+        }
+    })
+    .await?;
+    if exit.ok() {
+        Ok(())
+    } else if errors.is_empty() {
+        Err(AppError::Ssh(format!("在服务器上复制 {src} 失败")))
+    } else {
+        Err(AppError::Ssh(errors.join("；")))
+    }
+}
+
 /// 把一段数据写到节点的 `dest_dir/name`：先写临时文件，在节点上算出的 SHA-256 和 `sha` 一致才改名换上去
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn send_verified(link: &Link, data: Box<dyn tokio::io::AsyncRead + Send + Unpin>, sha: &str, dest_dir: &str, name: &str, sudo: &Sudo, timeout: Duration, cancel: &CancellationToken) -> AppResult<()> {

@@ -1,6 +1,6 @@
 // 部署工作区：左边是部署列表，右边是选中的部署（命令按钮、密码、执行进度和日志）。
 import * as ContextMenu from "@radix-ui/react-context-menu";
-import { AlertTriangle, ArrowLeftRight, Cable, Check, ChevronDown, ChevronRight, ChevronUp, CircleSlash, Copy, FolderOpen, FolderPlus, History, KeyRound, ListChecks, Loader2, Minus, Network, Pencil, Plus, RefreshCw, Rocket, Trash2, X } from "lucide-react";
+import { AlertTriangle, ArrowLeftRight, Cable, Check, ChevronDown, ChevronRight, ChevronUp, CircleSlash, Copy, FolderOpen, FolderPlus, History, KeyRound, ListChecks, Loader2, Minus, Network, Pencil, Plus, RefreshCw, Rocket, Server, Trash2, X } from "lucide-react";
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 
 import { Button, Checkbox, ConfirmDialog, Field, FormError, Modal, PromptDialog, Select, TextInput } from "../../components/ui";
@@ -10,7 +10,9 @@ import { useDeploy, type DeployRun, type FollowUpReminder, type PlanItem, type P
 import { ConnectionDialog } from "../connections/ConnectionDialog";
 import { PromptHost } from "../ssh/PromptDialogs";
 import { ConnInfoPanel, connRowsOf, copyText } from "./ConnInfo";
-import { DeployEditor, ParamInput } from "./DeployEditor";
+import { ExportDialog } from "../settings/BackupSection";
+import { DeployEditor, ParamInput, SERVER_FILE } from "./DeployEditor";
+import { deployServersOf, DeployServersDialog } from "./DeployServers";
 import { ProjectTopology } from "./ProjectTopology";
 
 /** 项目标题的右键菜单项（和连接树里的一样） */
@@ -71,6 +73,10 @@ export function DeployWorkspace({ sidebarWidth, switcher }: { sidebarWidth: numb
   const [topo, setTopoId] = useState<string | null>(null);
   // 打开时先看哪一页：拓扑图，还是所有服务的连接信息
   const [topoTab, setTopoTab] = useState<"topology" | "connections">("topology");
+  // 正在配置哪个项目的部署服务器（项目名）
+  const [serversOf, setServersOf] = useState<string | null>(null);
+  // 正在导出哪个项目（连同子项目）
+  const [exporting, setExporting] = useState<{ id: string; name: string } | null>(null);
   const setTopo = (id: string | null, tab: "topology" | "connections" = "topology") => {
     setTopoTab(tab);
     setTopoId(id);
@@ -100,6 +106,9 @@ export function DeployWorkspace({ sidebarWidth, switcher }: { sidebarWidth: numb
   // 一个项目（连同子项目）里一共有几个部署：有部署就不让删
   const subtreeDeployments = (p: DeployProject): number =>
     deploymentsOf(p.name).length + (tree.byParent.get(p.id) ?? []).reduce((n, c) => n + subtreeDeployments(c), 0);
+  // 一个项目（连同子项目）里配了几台部署服务器：有服务器也不让删
+  const subtreeServers = (p: DeployProject): number =>
+    deployServersOf(connections, p.name).length + (tree.byParent.get(p.id) ?? []).reduce((n, c) => n + subtreeServers(c), 0);
   const broken = packs.filter((e) => e.error);
   const canCreate = packs.some((e) => e.pack);
 
@@ -208,6 +217,16 @@ export function DeployWorkspace({ sidebarWidth, switcher }: { sidebarWidth: numb
                 <span className="truncate">{p.name}</span>
                 <span className="shrink-0">（{items.length + children.length}）</span>
               </button>
+              <button
+                className="flex shrink-0 items-center gap-0.5 rounded p-1 text-[11px] text-muted hover:bg-hover"
+                title={`部署服务器：这个项目能用的服务器（${deployServersOf(connections, p.name).length} 台），新建部署前要先配好`}
+                aria-label="部署服务器"
+                data-project-servers={deployServersOf(connections, p.name).length}
+                onClick={() => setServersOf(p.name)}
+              >
+                <Server size={13} />
+                {deployServersOf(connections, p.name).length}
+              </button>
               <button className="shrink-0 rounded p-1 text-muted hover:bg-hover" title="架构拓扑图：这个项目用了哪些服务器、每台上装了什么" aria-label="架构拓扑图" onClick={() => setTopo(p.id)}>
                 <Network size={13} />
               </button>
@@ -218,9 +237,11 @@ export function DeployWorkspace({ sidebarWidth, switcher }: { sidebarWidth: numb
                 <ProjItem disabled={!canCreate} onSelect={() => setEditor({ editing: null, project: p.name })}>
                   新建部署…
                 </ProjItem>
+                <ProjItem onSelect={() => setServersOf(p.name)}>配置服务器…</ProjItem>
                 <ProjItem onSelect={() => setProjDialog({ type: "new", parentId: p.id })}>新建子项目…</ProjItem>
                 <ProjItem onSelect={() => setTopo(p.id)}>架构拓扑图…</ProjItem>
                 <ProjItem onSelect={() => setTopo(p.id, "connections")}>连接信息…</ProjItem>
+                <ProjItem onSelect={() => setExporting({ id: p.id, name: p.name })}>导出…</ProjItem>
                 <ContextMenu.Separator className="my-1 h-px bg-line" />
                 <ProjItem onSelect={() => setProjDialog({ type: "rename", id: p.id, name: p.name })}>重命名…</ProjItem>
                 <ProjItem onSelect={() => void moveProject(p.id, true)}>上移</ProjItem>
@@ -228,8 +249,8 @@ export function DeployWorkspace({ sidebarWidth, switcher }: { sidebarWidth: numb
                 <ContextMenu.Separator className="my-1 h-px bg-line" />
                 <ProjItem
                   danger
-                  disabled={p.name === "默认" || subtreeDeployments(p) > 0}
-                  reason={p.name === "默认" ? "「默认」不能删" : `里面还有 ${subtreeDeployments(p)} 个部署，先移走或删掉`}
+                  disabled={p.name === "默认" || subtreeDeployments(p) > 0 || subtreeServers(p) > 0}
+                  reason={p.name === "默认" ? "「默认」不能删" : subtreeDeployments(p) > 0 ? `里面还有 ${subtreeDeployments(p)} 个部署，先移走或删掉` : `里面还有 ${subtreeServers(p)} 台服务器，先删掉`}
                   onSelect={() => setProjDialog({ type: "delete", id: p.id, name: p.name })}
                 >
                   删除项目
@@ -328,7 +349,7 @@ export function DeployWorkspace({ sidebarWidth, switcher }: { sidebarWidth: numb
           loaded && (
             <div className="flex h-full flex-col items-center justify-center gap-3 text-muted">
               <Rocket size={28} />
-              <div>把集群部署到连接树里的服务器上：选一个部署包、填参数、挑服务器、点「安装」</div>
+              <div>先给项目配置服务器（项目标题上的服务器图标），再新建部署：选一个部署包、填参数、挑服务器、点「安装」</div>
               {!canCreate && <div className="text-danger">没有可用的部署包，暂时不能新建</div>}
             </div>
           )
@@ -365,6 +386,13 @@ export function DeployWorkspace({ sidebarWidth, switcher }: { sidebarWidth: numb
           }
           onClose={() => setProjDialog(null)}
           onConfirm={async () => { await deleteProject(projDialog.id); setProjDialog(null); }}
+        />
+      )}
+      {serversOf && <DeployServersDialog project={serversOf} onClose={() => setServersOf(null)} />}
+      {exporting && (
+        <ExportDialog
+          onClose={() => setExporting(null)}
+          target={{ scope: { kind: "project", id: exporting.id }, label: `项目「${exporting.name}」`, name: exporting.name }}
         />
       )}
       {topoProject && (
@@ -854,7 +882,7 @@ function chosenValues(pack: DeployPack, d: Deployment, cmd: DeployCommand, param
         .map((o) => (p.optionLabels?.[p.options.indexOf(o)] || o).replace(/（.*）$/, ""))
         .join("、");
     // 文件只说文件名（本机的目录不用给人看）
-    if (p.type === "file") return v.split(/[\\/]/).pop() || v;
+    if (p.type === "file") return v.startsWith(SERVER_FILE) ? `服务器上的 ${v.slice(SERVER_FILE.length)}` : v.split(/[\\/]/).pop() || v;
     const lines = v.split("\n");
     return lines.length > 1 ? `${lines[0]} …（共 ${lines.length} 行）` : v;
   };
@@ -1280,8 +1308,24 @@ function RemoteParamInput({ deployId, command, param, value, onChange }: { deplo
           <span className="flex h-7 flex-1 items-center gap-1.5 text-muted" role="status">
             <Loader2 size={13} className="animate-spin" /> 正在从服务器上读取…
           </span>
+        ) : param.type === "multi" && options.length > 0 && !manual ? (
+          // 多选：每个选项一个勾选框（「按网卡勾地址」这种）
+          <span className={`grid flex-1 gap-x-4 ${options.length > 6 ? "grid-cols-2" : ""}`} data-multi={param.key}>
+            {options.map((o) => {
+              const picked = value.split(/\s+/).filter(Boolean);
+              return (
+                <Checkbox
+                  key={o.value}
+                  label={o.missing?.length ? `${o.label}（${o.missing.join("、")} 上没有）` : o.label}
+                  disabled={!!o.missing?.length}
+                  checked={picked.includes(o.value)}
+                  onChange={(on) => onChange(options.map((x) => x.value).filter((x) => (x === o.value ? on : picked.includes(x))).join(" "))}
+                />
+              );
+            })}
+          </span>
         ) : manual || options.length === 0 ? (
-          <TextInput aria-label={param.label} value={value} onChange={(e) => onChange(e.target.value)} />
+          <TextInput aria-label={param.label} value={value} placeholder={param.type === "multi" ? "几个值用空格隔开" : undefined} onChange={(e) => onChange(e.target.value)} />
         ) : (
           <span className="flex-1" aria-label={param.label}>
             <Select

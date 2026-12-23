@@ -16,7 +16,7 @@ use futures_util::future::{BoxFuture, join_all};
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
-use super::pack::{Action, Mode, Pack, Probe, Step, file_name_of, substitute};
+use super::pack::{Action, Mode, Pack, Probe, Step, file_name_of, server_file, substitute};
 use super::transport::{self, Script, Stream};
 use crate::error::{AppError, AppResult};
 use crate::ssh::client::Link;
@@ -30,6 +30,9 @@ pub struct Node {
     pub name: String,
     /// 节点之间互相访问用的地址
     pub host: String,
+    /// Qimen 实际连的那台服务器（SSH 的地址、账号）：确认框里给人核对用
+    pub ssh_host: String,
+    pub user: String,
     pub ssh_port: u16,
     /// 登录账号不是 root：命令要经 sudo 执行（免密还是要密码，见 `Run::sudos`）
     pub sudo: bool,
@@ -192,8 +195,10 @@ impl Run {
         let files = self.pack.file_keys();
         let mut env: Vec<(String, String)> = self.params_for(node).into_iter().map(|(k, v)| if files.contains(k.as_str()) { (k, file_name_of(&v).unwrap_or_default()) } else { (k, v) }).collect();
         // 节点所在的服务器的地址：一般就是节点自己的地址；单机集群时由预设给出（见 `preset_nodes`）
+        // QIMEN_SERVER_HOST = 这台服务器对外的地址（外网，给外面的客户端通告用）；节点自己的 QIMEN_NODE_HOST 是内网地址
         if !env.iter().any(|(k, _)| k == "QIMEN_SERVER_HOST") {
-            env.push(("QIMEN_SERVER_HOST".to_string(), node.host.clone()));
+            let public = env.iter().find(|(k, _)| k == "QIMEN_PUBLIC_HOST").map(|(_, v)| v.clone()).filter(|v| !v.is_empty()).unwrap_or_else(|| node.host.clone());
+            env.push(("QIMEN_SERVER_HOST".to_string(), public));
         }
         // 同一台服务器上的第几个节点：容器名之类要靠它错开（QIMEN_SUFFIX 形如 -2；只有一个节点时两个都是空的）
         let instance = instance_of(&node.id).unwrap_or_default();
@@ -464,6 +469,12 @@ impl Run {
                 let name = file_name_of(local).ok_or_else(|| AppError::Invalid(format!("文件名不合法：{local}")))?;
                 let dest = substitute(step.dest.as_deref().unwrap_or_default(), &self.params_for(node))?;
                 let link = (self.connector)(node.clone()).await?;
+                // 选的是节点上已有的文件（「服务器准备」签好的 IP 证书）：在节点上复制过去，不从这台电脑传
+                if let Some(src) = server_file(local) {
+                    transport::copy_on_node(&link, src, &dest, &name, &self.sudo_of(node), Duration::from_secs(step.timeout), &self.cancel).await?;
+                    say(format!("已把这台服务器上的 {src} 复制到 {dest}/{name}"));
+                    return Ok(());
+                }
                 // 进度：每 10% 说一声
                 let (emit, step_id, node_id, shown) = (self.emit.clone(), step.id.clone(), node.id.clone(), name.clone());
                 let mut last = 0u64;
@@ -652,7 +663,7 @@ mod tests {
 
     #[test]
     fn rolling_order_puts_leaders_and_unknowns_last() {
-        let node = |h: &str| Node { id: h.into(), name: h.into(), host: h.into(), ssh_port: 22, sudo: false, roles: vec![], fields: BTreeMap::new(), params: vec![] };
+        let node = |h: &str| Node { id: h.into(), name: h.into(), host: h.into(), ssh_host: h.into(), user: "root".into(), ssh_port: 22, sudo: false, roles: vec![], fields: BTreeMap::new(), params: vec![] };
         let all: Vec<Node> = ["a", "b", "c", "d", "e"].into_iter().map(node).collect();
         let targets: Vec<&Node> = all.iter().collect();
         let ids = [Some("follower".to_string()), Some("leader".to_string()), None, Some("follower".to_string()), Some("standalone".to_string())];

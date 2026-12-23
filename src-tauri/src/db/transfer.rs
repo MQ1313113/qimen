@@ -1,9 +1,12 @@
 //! 导出（CSV / Excel / SQL）与导入 CSV。
 //!
 //! 导出：
-//! - 整表导出按页从服务端读（每页 [`PAGE`] 行），边读边写文件，内存里只有一页。
-//!   有单列主键 / 唯一键且用户没指定排序时用「键集翻页」（`WHERE 键 > 上一页最后一行 ORDER BY 键`），
-//!   大表不会越翻越慢，导出期间有写入也不会重复或漏掉已有的行；否则退回 OFFSET 翻页。
+//! - 整表导出边读边写文件，内存里只有一批（[`PAGE`] 行）。
+//!   有单列主键 / 唯一键且用户没指定排序时用「键集翻页」（`WHERE 键 > 上一页最后一行 ORDER BY 键`）：
+//!   大表不会越翻越慢，导出期间有写入也不会重复或漏掉已有的行，页与页之间别的语句还能用这条连接。
+//!   别的情况（没有这样的键、指定了排序）是一条 SELECT 从头读到尾——不能用 LIMIT / OFFSET 一页一页读：
+//!   各页是各查各的，没有 ORDER BY 时服务器不保证两次扫描的顺序一样，有 ORDER BY 时同值的行先后也不定，
+//!   页与页之间会重复、会漏行。只有 SQLite 还是 OFFSET 翻页（本地文件，没有流式读；它按 rowid 顺序扫，是稳定的）。
 //! - 先写到 `<目标>.qimen-part`，全部写完才改名成目标文件；失败或取消时删掉，不留半截文件。
 //! - Excel 自己写（xlsx 就是 zip 里放几份 XML），不引新依赖；超过行数上限直接报错，不悄悄截断。
 //!
@@ -140,9 +143,16 @@ fn xlsx_number(v: &J, numeric: bool) -> Option<String> {
     (digits <= 15).then(|| s.trim_start_matches('+').to_string())
 }
 
+/// MySQL 的会话开着 NO_BACKSLASH_ESCAPES 时，导出的 SQL 文件开头的那一句。文件里的字符串不照这个会话的规矩写：
+/// 服务器给的建表语句不管会话是什么模式都是照「反斜杠是转义」写的，数据跟它一致，再由这一句把导入的会话调成这种读法
+/// （和 mysqldump 在文件开头换 sql_mode 是一个道理；这里只去掉这一项，别的照导入的会话原来的）。
+/// 照这个会话的规矩写的话，文件换一台普通的服务器导入时 `C:\temp` 就成了「C: 制表符 emp」，以反斜杠结尾的值还会把后面的吞进去
+const MYSQL_FILE_HEAD: &str = "-- 导出时这个会话开着 NO_BACKSLASH_ESCAPES。文件里的字符串是照 MySQL 默认的规矩写的（反斜杠是转义）；\n-- 下面这一句让导入的会话也照这个读法来，文件末尾再放回去。请整个文件一起执行（「运行 SQL 文件」或 mysql 命令行），不要只拷其中几行\nSET @QIMEN_OLD_SQL_MODE = @@SQL_MODE, SQL_MODE = TRIM(BOTH ',' FROM REPLACE(CONCAT(',', @@SQL_MODE, ','), ',NO_BACKSLASH_ESCAPES,', ','));";
+const MYSQL_FILE_TAIL: &str = "SET SQL_MODE = @QIMEN_OLD_SQL_MODE;";
+
 enum Sink {
     Csv(BufWriter<File>),
-    Sql { w: BufWriter<File>, target: String, cols: String },
+    Sql { w: BufWriter<File>, target: String, cols: String, restore_mode: bool },
     Xlsx { zip: Box<zip::ZipWriter<BufWriter<File>>>, truncated: u64 },
 }
 
@@ -200,11 +210,14 @@ impl Writer {
             }
             Format::Sql => {
                 writeln!(w, "-- 由 Qimen 导出：{}", super::dump::one_line(sheet))?;
+                if dialect.no_backslash() {
+                    writeln!(w, "{MYSQL_FILE_HEAD}")?;
+                }
                 if let Some(d) = ddl {
                     writeln!(w, "\n{};\n", d.trim().trim_end_matches(';'))?;
                 }
                 let cols = columns.iter().map(|c| dialect.quote_ident(&c.name)).collect::<Vec<_>>().join(", ");
-                Sink::Sql { w, target: dialect.quote_ident(sheet), cols }
+                Sink::Sql { w, target: dialect.quote_ident(sheet), cols, restore_mode: dialect.no_backslash() }
             }
             Format::Xlsx => {
                 let mut zip = zip::ZipWriter::new(w);
@@ -256,7 +269,13 @@ impl Writer {
                 buf.push_str("\r\n");
                 w.write_all(buf.as_bytes())?;
             }
-            Sink::Sql { w, target, cols } => {
+            Sink::Sql { w, target, cols, .. } => {
+                // 文件里的字面量：MySQL 一律照默认的规矩写（见 MYSQL_FILE_HEAD）
+                let for_files = dialect.for_files();
+                let dialect: &dyn Dialect = match &for_files {
+                    Some(d) => d,
+                    None => dialect,
+                };
                 buf.push_str(&format!("INSERT INTO {target} ({cols}) VALUES ("));
                 for (i, v) in row.iter().enumerate() {
                     if i > 0 {
@@ -310,7 +329,12 @@ impl Writer {
         let mut note = None;
         match self.sink {
             Sink::Csv(mut w) => w.flush()?,
-            Sink::Sql { mut w, .. } => w.flush()?,
+            Sink::Sql { mut w, restore_mode, .. } => {
+                if restore_mode {
+                    writeln!(w, "{MYSQL_FILE_TAIL}")?;
+                }
+                w.flush()?
+            }
             Sink::Xlsx { mut zip, truncated } => {
                 zip.write_all(b"</sheetData></worksheet>")?;
                 let mut w = zip.finish().map_err(io_err)?;
@@ -369,6 +393,7 @@ impl DbManager {
 
     /// 把一张表（可带筛选和排序）导出到文件。`progress` 每写完一页回调一次已写行数。
     #[allow(clippy::too_many_arguments)]
+    #[cfg(test)]
     pub async fn export_table(
         &self,
         conn_id: String,
@@ -380,6 +405,24 @@ impl DbManager {
         opts: ExportOptions,
         cancel: &AtomicBool,
         progress: &(dyn Fn(u64) + Send + Sync),
+    ) -> AppResult<ExportSummary> {
+        self.export_table_with(conn_id, schema, table, sort, filters, path, opts, cancel, progress, &|| {}).await
+    }
+
+    /// 同 [`Self::export_table`]。`holds`：这次是一条 SELECT 从头读到尾的（读完之前这条连接上别的语句都要等）时，开始读之前调一次
+    #[allow(clippy::too_many_arguments)]
+    pub async fn export_table_with(
+        &self,
+        conn_id: String,
+        schema: String,
+        table: String,
+        sort: Option<Sort>,
+        filters: Vec<Filter>,
+        path: String,
+        opts: ExportOptions,
+        cancel: &AtomicBool,
+        progress: &(dyn Fn(u64) + Send + Sync),
+        holds: &(dyn Fn() + Send + Sync),
     ) -> AppResult<ExportSummary> {
         let s = self.get(&conn_id)?;
         let dest = PathBuf::from(&path);
@@ -397,6 +440,42 @@ impl DbManager {
             };
             let ddl = if opts.format == Format::Sql && opts.include_ddl { Some(meta(s.driver.ddl(&schema, &table)).await?) } else { None };
             let from = format!("SELECT * FROM {}", d.qualified(&schema, &table));
+            // 没有能拿来翻页的键、或者用户指定了排序：一条 SELECT 从头读到尾（为什么不分页见文件开头）。
+            // PostgreSQL 上用户自己开的事务还没结束时不这么读：中途取消要请服务器中断查询，那会把用户的事务一起作废
+            let whole = key.is_none() && s.driver.can_stream() && !(matches!(s.driver, super::Driver::Pg(_)) && s.driver.open_tx().await == Some(true));
+            if whole {
+                holds();
+                let base = if where_sql.is_empty() { from.clone() } else { format!("{from} WHERE ({where_sql})") };
+                let sql = d.order_sql(&base, sort.as_ref());
+                let mut writer: Option<Writer> = None;
+                {
+                    let _gate = s.gate.read().await;
+                    s.driver
+                        .stream_rows(&sql, Some(&schema), PAGE, &mut |columns, rows| {
+                            cancelled(cancel)?;
+                            if writer.is_none() {
+                                writer = Some(Writer::begin(&dest, &opts, columns, &table, d, ddl.as_deref())?);
+                            }
+                            let w = writer.as_mut().expect("上面刚创建");
+                            for row in &rows {
+                                w.row(d, row)?;
+                            }
+                            progress(w.rows);
+                            Ok(())
+                        })
+                        .await?;
+                }
+                cancelled(cancel)?;
+                // 一行都没有：表头照表的列写
+                let w = match writer {
+                    Some(w) => w,
+                    None => {
+                        let columns: Vec<Column> = cols.iter().map(|c| Column { name: c.name.clone(), type_name: c.type_name.clone(), numeric: d.is_numeric_type(&c.type_name) }).collect();
+                        Writer::begin(&dest, &opts, &columns, &table, d, ddl.as_deref())?
+                    }
+                };
+                return w.finish();
+            }
             let mut writer: Option<Writer> = None;
             let mut last_key: Option<J> = None;
             let mut offset = 0usize;
@@ -493,26 +572,36 @@ pub struct CsvPreview {
     pub rows: Vec<Vec<String>>,
     /// 数据行总数（不含表头）
     pub total_rows: u64,
+    /// 文件里有按这个编码解不出来的字节（预览里显示成 �）。这样的文件不让导入：换一个编码，或者先把文件修好
+    pub garbled: bool,
 }
 
-/// 字节 → 文本：BOM 优先，其次合法的 UTF-8，否则按 GBK（GB18030）
-fn decode(bytes: &[u8], forced: Option<&str>) -> AppResult<(String, String)> {
+/// 字节 → 文本：BOM 优先，其次合法的 UTF-8，否则按 GBK（GB18030）。
+/// 第三项：有没有解不出来的字节（它们变成了 �）
+fn decode(bytes: &[u8], forced: Option<&str>) -> AppResult<(String, String, bool)> {
     if let Some(name) = forced.map(str::trim).filter(|n| !n.is_empty()) {
         let enc = encoding_rs::Encoding::for_label(name.as_bytes()).ok_or_else(|| AppError::Invalid(format!("不支持的编码 {name}")))?;
-        let (text, _, _) = enc.decode(bytes);
-        return Ok((text.into_owned(), name.to_string()));
+        let (text, _, bad) = enc.decode(bytes);
+        return Ok((text.into_owned(), name.to_string(), bad));
     }
     if let Some((enc, bom_len)) = encoding_rs::Encoding::for_bom(bytes) {
-        let (text, _) = enc.decode_without_bom_handling(&bytes[bom_len..]);
-        return Ok((text.into_owned(), enc.name().to_string()));
+        let (text, bad) = enc.decode_without_bom_handling(&bytes[bom_len..]);
+        return Ok((text.into_owned(), enc.name().to_string(), bad));
     }
     match std::str::from_utf8(bytes) {
-        Ok(s) => Ok((s.to_string(), "UTF-8".into())),
+        Ok(s) => Ok((s.to_string(), "UTF-8".into(), false)),
         Err(_) => {
-            let (text, _, _) = encoding_rs::GB18030.decode(bytes);
-            Ok((text.into_owned(), "GBK".into()))
+            let (text, _, bad) = encoding_rs::GB18030.decode(bytes);
+            Ok((text.into_owned(), "GBK".into(), bad))
         }
     }
+}
+
+/// 导入一个有解不出来的字节的文件时的拒绝
+fn garbled_refusal(encoding: &str) -> AppError {
+    AppError::Invalid(format!(
+        "文件里有按「{encoding}」解不出来的字节（预览里显示成 � 的地方），照这样导进去就是乱码，所以没有导入。在上面换一个编码再试；换了都不对的话是文件本身坏了，要先修好"
+    ))
 }
 
 /// 第一行里（引号外）出现最多的候选分隔符
@@ -536,8 +625,15 @@ fn detect_delimiter(text: &str) -> char {
 
 /// RFC 4180：字段可用双引号包起来，里面的引号写两遍，引号内可以有分隔符和换行。行尾 \r\n / \n / \r 都认。
 /// 完全空白的行跳过。
+#[cfg(test)]
 pub fn parse_csv(text: &str, delimiter: char) -> AppResult<Vec<Vec<String>>> {
+    Ok(parse_csv_lines(text, delimiter)?.0)
+}
+
+/// 同 [`parse_csv`]，另外给出空白行都在哪：每一项是「它后面那一行在结果里的下标」（末尾的空白行 = 结果的长度）
+fn parse_csv_lines(text: &str, delimiter: char) -> AppResult<(Vec<Vec<String>>, Vec<usize>)> {
     let mut rows: Vec<Vec<String>> = Vec::new();
+    let mut blanks: Vec<usize> = Vec::new();
     let mut row: Vec<String> = Vec::new();
     let mut field = String::new();
     let mut chars = text.chars().peekable();
@@ -549,7 +645,9 @@ pub fn parse_csv(text: &str, delimiter: char) -> AppResult<Vec<Vec<String>>> {
         let blank = row.len() == 1 && row[0].is_empty() && !*was_quoted;
         *was_quoted = false;
         let r = std::mem::take(row);
-        if !blank {
+        if blank {
+            blanks.push(rows.len());
+        } else {
             rows.push(r);
         }
     };
@@ -599,12 +697,33 @@ pub fn parse_csv(text: &str, delimiter: char) -> AppResult<Vec<Vec<String>>> {
     if !field.is_empty() || !row.is_empty() || was_quoted {
         end_row(&mut row, &mut field, &mut was_quoted);
     }
-    Ok(rows)
+    Ok((rows, blanks))
+}
+
+/// 只有一列的文件里，空行不是「分隔用的空行」，是一个空的值（导出一张只有一列的表，值是空的 / NULL 的那几行就是空行）：
+/// 放回去。开头的和末尾的空行不算（文件最后多敲的回车）。原来一律跳过——导进去的行数比文件里的少，还对不上号
+fn keep_blank_values(rows: Vec<Vec<String>>, blanks: &[usize]) -> Vec<Vec<String>> {
+    if blanks.is_empty() || rows.iter().any(|r| r.len() != 1) {
+        return rows;
+    }
+    let mut out = Vec::with_capacity(rows.len() + blanks.len());
+    let mut next = blanks.iter().peekable();
+    for (i, r) in rows.into_iter().enumerate() {
+        // 排在这一行前面的空行（下标是从小到大的，轮到第 i 行时比它小的都已经取走了）
+        while next.next_if(|&&at| at <= i).is_some() {
+            if i > 0 {
+                out.push(vec![String::new()]);
+            }
+        }
+        out.push(r);
+    }
+    out
 }
 
 struct Parsed {
     delimiter: char,
     encoding: String,
+    garbled: bool,
     headers: Vec<String>,
     rows: Vec<Vec<String>>,
 }
@@ -615,7 +734,7 @@ fn load_csv(path: &str, opts: &CsvOptions) -> AppResult<Parsed> {
         return Err(AppError::Invalid(format!("文件有 {} MB，超过导入上限 {} MB，请拆分后再导入", size / 1024 / 1024, MAX_IMPORT_BYTES / 1024 / 1024)));
     }
     let bytes = std::fs::read(path).map_err(|e| AppError::Invalid(format!("无法读取文件：{e}")))?;
-    let (text, encoding) = decode(&bytes, opts.encoding.as_deref())?;
+    let (text, encoding, garbled) = decode(&bytes, opts.encoding.as_deref())?;
     drop(bytes);
     let delimiter = match opts.delimiter.as_deref() {
         Some("\\t") | Some("tab") => '\t',
@@ -623,7 +742,8 @@ fn load_csv(path: &str, opts: &CsvOptions) -> AppResult<Parsed> {
         Some(d) if !d.is_empty() => return Err(AppError::Invalid(format!("分隔符只能是一个字符：{d}"))),
         _ => detect_delimiter(&text),
     };
-    let mut rows = parse_csv(&text, delimiter)?;
+    let (rows, blanks) = parse_csv_lines(&text, delimiter)?;
+    let mut rows = keep_blank_values(rows, &blanks);
     if rows.is_empty() {
         return Err(AppError::Invalid("文件是空的".into()));
     }
@@ -641,7 +761,7 @@ fn load_csv(path: &str, opts: &CsvOptions) -> AppResult<Parsed> {
     } else {
         (0..width).map(|i| format!("第 {} 列", i + 1)).collect()
     };
-    Ok(Parsed { delimiter, encoding, headers, rows })
+    Ok(Parsed { delimiter, encoding, garbled, headers, rows })
 }
 
 pub fn csv_preview(path: &str, opts: &CsvOptions) -> AppResult<CsvPreview> {
@@ -652,6 +772,7 @@ pub fn csv_preview(path: &str, opts: &CsvOptions) -> AppResult<CsvPreview> {
         total_rows: p.rows.len() as u64,
         rows: p.rows.into_iter().take(PREVIEW_ROWS).collect(),
         headers: p.headers,
+        garbled: p.garbled,
     })
 }
 
@@ -754,6 +875,9 @@ impl DbManager {
             let (p, o) = (path.clone(), opts.csv.clone());
             tokio::task::spawn_blocking(move || load_csv(&p, &o)).await.map_err(|e| AppError::Internal(format!("读取文件失败：{e}")))??
         };
+        if parsed.garbled {
+            return Err(garbled_refusal(&parsed.encoding));
+        }
         if parsed.rows.is_empty() {
             return Err(AppError::Invalid("文件里没有数据行".into()));
         }
@@ -856,7 +980,7 @@ mod tests {
         let (_d, path, _, _) = export(Format::Csv, true, None);
         let bytes = std::fs::read(&path).unwrap();
         assert!(bytes.starts_with(b"\xEF\xBB\xBF"));
-        let (text, enc) = decode(&bytes, None).unwrap();
+        let (text, enc, _) = decode(&bytes, None).unwrap();
         assert_eq!(enc, "UTF-8");
         assert!(!text.starts_with('\u{feff}'), "BOM 不应留在内容里");
         let parsed = parse_csv(&text, ',').unwrap();
@@ -872,6 +996,35 @@ mod tests {
         // 不带 BOM
         let (_d, path, _, _) = export(Format::Csv, false, None);
         assert!(std::fs::read(&path).unwrap().starts_with(b"id,"));
+    }
+
+    /// MySQL 的会话开着 NO_BACKSLASH_ESCAPES 时导出的 SQL 文件：字面量还是照默认的规矩写（和服务器给的建表语句一致），
+    /// 文件自己在开头把导入的会话调成这种读法、末尾放回去
+    #[test]
+    fn sql_exported_from_a_no_backslash_session_pins_how_it_is_read() {
+        use super::super::NoBackslashDialect;
+        const N: NoBackslashDialect = NoBackslashDialect { numeric_prefixes: &["int", "decimal"] };
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("out.sql");
+        let opts = ExportOptions { format: Format::Sql, bom: false, include_ddl: true };
+        let mut w = Writer::begin(&dest, &opts, &cols()[..2], "t", &N, Some("CREATE TABLE `t` (id int, `na,me` varchar(9) DEFAULT 'a\\\\b');")).unwrap();
+        w.row(&N, &[json!(1), json!(r"C:\dir\it's\")]).unwrap();
+        w.finish().unwrap();
+        let text = std::fs::read_to_string(&dest).unwrap();
+        let lines: Vec<&str> = text.lines().filter(|l| !l.is_empty()).collect();
+        assert_eq!(lines[0], "-- 由 Qimen 导出：t");
+        assert!(lines[1].starts_with("-- ") && lines[1].contains("NO_BACKSLASH_ESCAPES") && lines[2].starts_with("-- "), "{text}");
+        assert_eq!(lines[3], "SET @QIMEN_OLD_SQL_MODE = @@SQL_MODE, SQL_MODE = TRIM(BOTH ',' FROM REPLACE(CONCAT(',', @@SQL_MODE, ','), ',NO_BACKSLASH_ESCAPES,', ','));");
+        assert_eq!(lines[4], r"CREATE TABLE `t` (id int, `na,me` varchar(9) DEFAULT 'a\\b');");
+        // 反斜杠写两遍、引号前面加反斜杠：就是默认规矩下的写法
+        assert_eq!(lines[5], r"INSERT INTO `t` (`id`, `na,me`) VALUES (1, 'C:\\dir\\it\'s\\');");
+        assert_eq!(lines[6], "SET SQL_MODE = @QIMEN_OLD_SQL_MODE;");
+        assert_eq!(lines.len(), 7);
+        // 文件里的每一句在两种读法下拆出来都是同样的几条（开头那一句里没有反斜杠；它执行之后才轮到后面的）
+        // 普通的会话导出的文件和原来一样：不带这两句
+        let (_d, path, _, _) = export(Format::Sql, false, None);
+        let plain = std::fs::read_to_string(&path).unwrap();
+        assert!(!plain.contains("SQL_MODE") && !plain.contains("NO_BACKSLASH_ESCAPES"), "{plain}");
     }
 
     #[test]
@@ -985,12 +1138,67 @@ mod tests {
     }
 
     #[test]
+    fn bytes_that_do_not_decode_are_reported_not_silently_replaced() {
+        // 规规矩矩的 GBK、UTF-8、带 BOM 的 UTF-16：没有解不出来的
+        let (gbk, _, _) = encoding_rs::GBK.encode("名称,值\n张三,1\n");
+        assert_eq!(decode(&gbk, None).unwrap(), ("名称,值\n张三,1\n".to_string(), "GBK".to_string(), false));
+        assert!(!decode("名称,a".as_bytes(), None).unwrap().2);
+        assert!(!decode(&gbk, Some("gbk")).unwrap().2);
+        // 不是 UTF-8、按 GBK 也读不通（半个字）：原来悄悄换成 �，照样导进去
+        let broken = [&gbk[..], &[0x81]].concat();
+        let (text, enc, bad) = decode(&broken, None).unwrap();
+        assert!(bad && enc == "GBK" && text.contains('\u{fffd}'), "{text:?}");
+        // 选错了编码（GBK 的文件按 UTF-8 读）
+        assert!(decode(&gbk, Some("utf-8")).unwrap().2);
+        // 带 BOM 的文件里有解不出来的字节
+        assert!(decode(&[0xEF, 0xBB, 0xBF, b'a', 0x80], None).unwrap().2);
+        assert!(!decode(&[0xEF, 0xBB, 0xBF, b'a'], None).unwrap().2);
+        // 文件里本来就有 � 这个字符（合法的 UTF-8）：不算
+        assert!(!decode("a,\u{fffd}".as_bytes(), None).unwrap().2);
+
+        // 预览照样给（好让人换编码），带着记号
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("broken.csv");
+        std::fs::write(&path, &broken).unwrap();
+        let p = csv_preview(path.to_str().unwrap(), &CsvOptions { delimiter: None, encoding: None, header: true }).unwrap();
+        assert!(p.garbled && p.rows.last().is_some_and(|r| r[0] == "\u{fffd}"), "{p:?}");
+        assert!(garbled_refusal("GBK").to_string().contains("按「GBK」解不出来的字节"));
+        std::fs::write(&path, &gbk).unwrap();
+        assert!(!csv_preview(path.to_str().unwrap(), &CsvOptions { delimiter: None, encoding: None, header: true }).unwrap().garbled);
+    }
+
+    #[test]
+    fn blank_lines_in_a_single_column_file_are_empty_values() {
+        let load = |text: &str| {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("one.csv");
+            std::fs::write(&path, text).unwrap();
+            let p = load_csv(path.to_str().unwrap(), &CsvOptions { delimiter: None, encoding: None, header: true }).unwrap();
+            (p.headers, p.rows)
+        };
+        let one = |v: &[&str]| v.iter().map(|s| vec![s.to_string()]).collect::<Vec<_>>();
+        // 只有一列：中间的空行是空的值（导出时 NULL / 空字符串就是这么写的）；末尾多的回车不算
+        let (h, rows) = load("name\n\na\n\n\nb\n\n\n");
+        assert_eq!(h, ["name"]);
+        assert_eq!(rows, one(&["", "a", "", "", "b"]));
+        // 开头的空行不算（表头前面的）；\r\n 一样
+        assert_eq!(load("\r\n\r\nname\r\nx\r\n\r\ny\r\n").1, one(&["x", "", "y"]));
+        // 带引号的空值本来就留着
+        assert_eq!(load("name\n\"\"\nz\n").1, one(&["", "z"]));
+        // 不止一列：空行还是跳过（它不是一行数据）
+        let (_, rows) = load("a,b\n\n1,2\n\n3,4\n");
+        assert_eq!(rows, vec![vec!["1".to_string(), "2".to_string()], vec!["3".to_string(), "4".to_string()]]);
+        // 没有空行的照旧
+        assert_eq!(load("name\na\nb").1, one(&["a", "b"]));
+    }
+
+    #[test]
     fn detects_encoding_and_delimiter() {
-        assert_eq!(decode("名称,a".as_bytes(), None).unwrap(), ("名称,a".to_string(), "UTF-8".to_string()));
+        assert_eq!(decode("名称,a".as_bytes(), None).unwrap(), ("名称,a".to_string(), "UTF-8".to_string(), false));
         let (gbk, _, _) = encoding_rs::GBK.encode("名称,值");
-        assert_eq!(decode(&gbk, None).unwrap(), ("名称,值".to_string(), "GBK".to_string()));
+        assert_eq!(decode(&gbk, None).unwrap(), ("名称,值".to_string(), "GBK".to_string(), false));
         let utf16: Vec<u8> = [0xFF, 0xFE].into_iter().chain("名,b".encode_utf16().flat_map(u16::to_le_bytes)).collect();
-        assert_eq!(decode(&utf16, None).unwrap(), ("名,b".to_string(), "UTF-16LE".to_string()));
+        assert_eq!(decode(&utf16, None).unwrap(), ("名,b".to_string(), "UTF-16LE".to_string(), false));
         assert_eq!(decode(&gbk, Some("gbk")).unwrap().0, "名称,值");
         assert!(decode(b"x", Some("no-such")).is_err());
         assert_eq!(detect_delimiter("a;b;c\n1,2;3"), ';');

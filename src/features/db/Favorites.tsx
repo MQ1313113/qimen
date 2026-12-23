@@ -3,11 +3,29 @@ import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import { Star, Trash2 } from "lucide-react";
 import { useState } from "react";
 
-import { Button, Field, Modal, TextInput } from "../../components/ui";
+import { Button, ConfirmDialog, Field, Modal, TextInput } from "../../components/ui";
 import { dbApi, errorMessage, type DbFavorite } from "../../lib/ipc";
 
-export function Favorites({ connId, getSql, onLoad }: { connId: string; /** 取编辑器当前的全部内容 */ getSql: () => string; onLoad: (sql: string) => void }) {
+export function Favorites({
+  connId,
+  getSql,
+  onLoad,
+  onSaved,
+  onCloseFocus,
+}: {
+  connId: string;
+  /** 取编辑器当前的全部内容 */
+  getSql: () => string;
+  onLoad: (sql: string) => void;
+  /** 收藏成了：这段 SQL 已经存下来了 */
+  onSaved?: (sql: string) => void;
+  /** 收藏夹的菜单关掉之后把键盘交给谁（编辑器）；不给就照默认回到按钮上 */
+  onCloseFocus?: () => void;
+}) {
   const [list, setList] = useState<DbFavorite[]>([]);
+  const [open, setOpen] = useState(false);
+  /** 要删的那一条：先问一句（删掉就找不回来了，原来一点就删） */
+  const [deleting, setDeleting] = useState<DbFavorite | null>(null);
   const [saving, setSaving] = useState<{ sql: string; name: string; busy?: boolean; error?: string } | null>(null);
 
   const load = () =>
@@ -30,6 +48,7 @@ export function Favorites({ connId, getSql, onLoad }: { connId: string; /** 取�
     setSaving({ ...saving, busy: true, error: undefined });
     try {
       await dbApi.favoriteSave(connId, saving.name.trim(), saving.sql, !!existing);
+      onSaved?.(saving.sql);
       setSaving(null);
     } catch (err) {
       setSaving((s) => (s ? { ...s, busy: false, error: errorMessage(err) } : s));
@@ -41,12 +60,27 @@ export function Favorites({ connId, getSql, onLoad }: { connId: string; /** 取�
       <button className="rounded p-1 text-muted hover:bg-hover" title="收藏当前 SQL" aria-label="收藏当前 SQL" onClick={() => void startSave()}>
         <Star size={14} />
       </button>
-      <DropdownMenu.Root onOpenChange={(o) => o && void load()}>
+      <DropdownMenu.Root
+        open={open}
+        onOpenChange={(o) => {
+          setOpen(o);
+          if (o) void load();
+        }}
+      >
         <DropdownMenu.Trigger asChild>
           <button className="rounded px-1.5 py-0.5 text-[11px] text-muted hover:bg-hover">收藏夹</button>
         </DropdownMenu.Trigger>
         <DropdownMenu.Portal>
-          <DropdownMenu.Content align="end" className="max-h-[360px] w-[420px] overflow-auto rounded-md border border-line bg-bg p-1 text-[12px] shadow-lg" data-favorites>
+          <DropdownMenu.Content
+            align="end"
+            className="max-h-[360px] w-[420px] overflow-auto rounded-md border border-line bg-bg p-1 text-[12px] shadow-lg"
+            data-favorites
+            onCloseAutoFocus={(e) => {
+              if (!onCloseFocus) return;
+              e.preventDefault();
+              onCloseFocus();
+            }}
+          >
             {list.length === 0 && <div className="px-2 py-1 text-muted">还没有收藏。写好 SQL 后点旁边的星标保存。</div>}
             {list.map((f) => (
               <DropdownMenu.Item
@@ -68,7 +102,8 @@ export function Favorites({ connId, getSql, onLoad }: { connId: string; /** 取�
                   onClick={(e) => {
                     e.stopPropagation();
                     e.preventDefault();
-                    void dbApi.favoriteDelete(connId, f.id).then(load);
+                    setOpen(false);
+                    setDeleting(f);
                   }}
                 >
                   <Trash2 size={12} />
@@ -79,6 +114,23 @@ export function Favorites({ connId, getSql, onLoad }: { connId: string; /** 取�
         </DropdownMenu.Portal>
       </DropdownMenu.Root>
 
+      {deleting && (
+        <ConfirmDialog
+          open
+          title="删除收藏"
+          message={
+            <>
+              删除收藏「{deleting.name}」？删掉就找不回来了。
+              <pre className="mt-2 max-h-32 overflow-auto rounded bg-panel p-2 font-mono text-[11.5px] whitespace-pre-wrap break-all">{deleting.sql.trim()}</pre>
+            </>
+          }
+          confirmText="删除"
+          onClose={() => setDeleting(null)}
+          onConfirm={async () => {
+            await dbApi.favoriteDelete(connId, deleting.id);
+          }}
+        />
+      )}
       {saving && (
         <Modal
           open

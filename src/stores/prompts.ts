@@ -26,6 +26,12 @@ export const usePrompts = create<PromptsState>((set) => ({
 /** 已结束（关闭 / 重连替换）的会话：之后才到达的提问直接取消，不再显示 */
 const finished = new Set<string>();
 
+/** 问过用户的会话（指纹、密码、口令…） */
+const asked = new Set<string>();
+
+/** 这个会话有没有问过用户。自动重连用：问过了还没连上的，是要人来处理的事，不该自己一遍遍再试 */
+export const wasAsked = (sessionId: string) => asked.has(sessionId);
+
 let installed = false;
 
 /** 应用启动时调用一次 */
@@ -33,6 +39,7 @@ export function installPromptListener() {
   if (installed) return;
   installed = true;
   listen<PromptEvent>("ssh://prompt", (e) => {
+    asked.add(e.payload.sessionId);
     if (finished.has(e.payload.sessionId)) {
       // 让后端尽快结束等待，而不是等 3 分钟超时
       sshApi.answer(e.payload.id, { type: "cancel" }).catch(() => false);

@@ -3,10 +3,12 @@ import { Eye, EyeOff, Plus, Trash2 } from "lucide-react";
 import { useMemo, useState } from "react";
 
 import { Button, Checkbox, Field, FileInput, FormError, Modal, Select, TextInput } from "../../components/ui";
-import { deployParamValue, errorMessage, type DeployNode, type DeployPack, type DeployPackEntry, type DeployParam, type Deployment } from "../../lib/ipc";
+import { deployApi, deployParamValue, errorMessage, type DeployNode, type DeployNodeNetwork, type DeployPack, type DeployPackEntry, type DeployParam, type Deployment } from "../../lib/ipc";
 import { useConnections } from "../../stores/connections";
 import { useDeploy } from "../../stores/deploy";
 import { ConnectionDialog } from "../connections/ConnectionDialog";
+import { PromptHost } from "../ssh/PromptDialogs";
+import { deployServersOf, DeployServersDialog } from "./DeployServers";
 
 /** 新建时默认的部署方式：有「多机集群」就选它，否则选包里写的第一种 */
 function defaultLayout(pack: DeployPack | null | undefined): string {
@@ -58,7 +60,53 @@ function PasswordInput({ label, value, placeholder, onChange }: { label: string;
   );
 }
 
-export function ParamInput({ param, value, onChange, saved }: { param: DeployParam; value: string; onChange: (v: string) => void; saved?: boolean }) {
+/** 文件类参数的值以它开头 = 不是这台电脑上的文件，是服务器上已经有的（后端 `pack::SERVER_FILE`） */
+export const SERVER_FILE = "server:";
+/** 「服务器准备」→「给 IP 签证书」签好的文件在服务器上的位置；各服务包的证书三项都叫这几个名字 */
+export const IP_CERT_FILES: Record<string, string> = {
+  TLS_CERT: `${SERVER_FILE}/etc/qimen/ip-cert/fullchain.pem`,
+  TLS_KEY: `${SERVER_FILE}/etc/qimen/ip-cert/server.key`,
+  TLS_CA: `${SERVER_FILE}/etc/qimen/ip-cert/ca.crt`,
+};
+
+/** 文件类参数：这台电脑上的文件，或者（证书那几项）服务器上签好的 IP 证书 */
+function FileParam({ param, value, onChange, onFill }: { param: DeployParam; value: string; onChange: (v: string) => void; onFill?: (kv: Record<string, string>) => void }) {
+  if (value.startsWith(SERVER_FILE)) {
+    const path = value.slice(SERVER_FILE.length);
+    return (
+      <span className="flex items-center gap-2" data-server-file={param.key}>
+        {/* 只读的框放在前面：外层 Field 是 <label>，点标签文字时落到它上面，不会误点「不用了」 */}
+        <TextInput readOnly aria-label={param.label} title={path} value={`服务器上的 ${path}`} />
+        <button
+          type="button"
+          aria-label="不用了"
+          className="inline-flex h-7 shrink-0 items-center justify-center rounded border border-line bg-panel px-3 text-[12px] whitespace-nowrap hover:bg-hover"
+          onClick={() => (onFill && param.key in IP_CERT_FILES ? onFill(Object.fromEntries(Object.keys(IP_CERT_FILES).map((k) => [k, ""]))) : onChange(""))}
+        >
+          不用了
+        </button>
+      </span>
+    );
+  }
+  return (
+    <span className="flex flex-col gap-1">
+      <FileInput label={param.label} title={`选择${param.label}`} value={value} onChange={onChange} placeholder="这台电脑上的文件（不选 = 不上传）" />
+      {param.key in IP_CERT_FILES && (
+        <button
+          type="button"
+          className="self-start text-[11px] text-accent hover:underline"
+          data-use-ip-cert={param.key}
+          title="用「服务器准备」→「给 IP 签证书」在每台服务器上签好的证书（/etc/qimen/ip-cert），部署时在服务器上直接复制，不从这台电脑传"
+          onClick={() => (onFill ? onFill(IP_CERT_FILES) : onChange(IP_CERT_FILES[param.key]))}
+        >
+          用服务器上签好的 IP 证书
+        </button>
+      )}
+    </span>
+  );
+}
+
+export function ParamInput({ param, value, onChange, saved, onFill }: { param: DeployParam; value: string; onChange: (v: string) => void; saved?: boolean; onFill?: (kv: Record<string, string>) => void }) {
   const label = param.label;
   switch (param.type) {
     case "bool":
@@ -97,12 +145,81 @@ export function ParamInput({ param, value, onChange, saved }: { param: DeployPar
         />
       );
     case "file":
-      return <FileInput label={label} title={`选择${label}`} value={value} onChange={onChange} placeholder="这台电脑上的文件（不选 = 不上传）" />;
+      return <FileParam param={param} value={value} onChange={onChange} onFill={onFill} />;
     case "password":
       return <PasswordInput label={label} value={value} placeholder={saved ? "已保存（留空 = 保持不变）" : param.generate ? "留空 = 自动生成" : ""} onChange={onChange} />;
     default:
       return <TextInput aria-label={label} inputMode={param.type === "int" ? "numeric" : undefined} value={value} onChange={(e) => onChange(e.target.value)} />;
   }
+}
+
+type NetState = { loading: true } | { loading: false; data: DeployNodeNetwork } | { loading: false; error: string };
+
+/**
+ * 一台服务器的网卡（`deployApi.nodeNetwork` 读回来的）：一排小按钮，点私有地址 = 填进内网地址，点公网地址 = 填进外网地址。
+ * 读的时候 / 读不出来时说一句，并给「重新识别」
+ */
+function NicLine({ title, state, onProbe, onPick }: { title: string; state: NetState | undefined; onProbe: () => void; onPick: (nic: { address: string; private: boolean }) => void }) {
+  if (!state)
+    return (
+      <button type="button" className="text-[11px] text-accent hover:underline" title="连上这台服务器读一下它有哪几块网卡、各是什么地址（只读）" onClick={onProbe} data-nic-probe={title}>
+        识别网卡
+      </button>
+    );
+  if (state.loading) return <span className="text-[11px] text-muted" data-nic-line={title}>正在读这台服务器的网卡…</span>;
+  if ("error" in state)
+    return (
+      <span className="text-[11px] text-muted" data-nic-line={title}>
+        没能读出网卡：{state.error}
+        <button type="button" className="ml-2 text-accent hover:underline" onClick={onProbe}>
+          重新识别
+        </button>
+      </span>
+    );
+  const nics = state.data.nics;
+  return (
+    <span className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-muted" data-nic-line={title}>
+      {nics.length === 0 ? "没读到网卡地址（不是 Linux，或者没有 ip 命令）" : "网卡："}
+      {nics.map((n) => (
+        <button
+          key={`${n.name}-${n.address}`}
+          type="button"
+          className="rounded border border-line px-1 hover:bg-hover"
+          title={n.private ? "点一下填进「内网地址」" : "点一下填进「外网地址」"}
+          data-nic={n.address}
+          onClick={() => onPick(n)}
+        >
+          {n.name} {n.address}（{n.private ? "内网" : "公网"}
+          {n.default ? "，默认路由" : ""}）
+        </button>
+      ))}
+      <button type="button" className="text-accent hover:underline" onClick={onProbe}>
+        重新识别
+      </button>
+    </span>
+  );
+}
+
+/** 服务器那一段下面的一句话：项目还没有服务器时醒目地说要先配置（部署只能选本项目的服务器） */
+function ServerNotice({ project, servers, foreign, onManage, onNew, className }: { project: string; servers: number; foreign: string[]; onManage: () => void; onNew: () => void; className?: string }) {
+  return (
+    <div className={className} data-server-notice>
+      {servers === 0 && foreign.length === 0 ? (
+        <div className="mb-1 rounded bg-amber-500/10 px-2 py-1 text-[11px] text-amber-800" data-no-servers>
+          项目「{project}」还没有配置服务器。新建部署前，要先在部署页面里配置这个项目的服务器连接信息（地址、账号、密码 / 私钥）。
+        </div>
+      ) : null}
+      <span className="text-[11px] text-muted">
+        要用的服务器不在这里？
+        <button type="button" className="ml-1 text-accent hover:underline" onClick={onManage}>
+          配置服务器…
+        </button>
+        <button type="button" className="ml-2 text-accent hover:underline" onClick={onNew} data-new-deploy-server>
+          新建服务器…
+        </button>
+      </span>
+    </div>
+  );
 }
 
 export function DeployEditor({ editing, packs, defaultProject, onClose, onSaved }: { editing: Deployment | null; packs: DeployPackEntry[]; defaultProject: string; onClose: () => void; onSaved: (d: Deployment) => void }) {
@@ -113,6 +230,8 @@ export function DeployEditor({ editing, packs, defaultProject, onClose, onSaved 
   const projectRows = useDeploy((s) => s.projects);
   // 在这个框上面直接新建 SSH 连接（要用的服务器还不在连接里时，不用先取消、丢掉填了一半的东西）
   const [newConn, setNewConn] = useState(false);
+  // 这个项目的部署服务器清单（管理对话框）
+  const [serversOpen, setServersOpen] = useState(false);
 
   const [packId, setPackId] = useState(editing?.packId ?? usable[0]?.id ?? "");
   const pack = usable.find((e) => e.id === packId)?.pack ?? null;
@@ -131,6 +250,26 @@ export function DeployEditor({ editing, packs, defaultProject, onClose, onSaved 
   const [secrets, setSecrets] = useState<Record<string, string>>({});
   const [nodes, setNodes] = useState<DeployNode[]>(editing?.nodes ?? []);
   const [pick, setPick] = useState("");
+  // 各台服务器读出来的网卡（只在这次编辑里有效，不保存）
+  const [nets, setNets] = useState<Record<string, NetState>>({});
+  const [netSession] = useState(() => `deploy-net-${crypto.randomUUID()}`);
+  /**
+   * 到服务器上读网卡。读到了、内网地址还空着、建议的内网地址又不是连接的主机地址时，自动填进去
+   * （服务之间默认走内网；连接的主机地址就是内网地址的话不用填）
+   */
+  const probe = (connId: string) => {
+    setNets((s) => ({ ...s, [connId]: { loading: true } }));
+    deployApi
+      .nodeNetwork(connId, `${netSession}-${connId}`)
+      .then((data) => {
+        setNets((s) => ({ ...s, [connId]: { loading: false, data } }));
+        const host = connections.find((c) => c.id === connId)?.host.trim() ?? "";
+        if (data.lan && data.lan !== host) setNodes((ns) => ns.map((n) => (n.connId === connId && !n.address?.trim() ? { ...n, address: data.lan } : n)));
+      })
+      .catch((e) => setNets((s) => ({ ...s, [connId]: { loading: false, error: errorMessage(e) } })));
+  };
+  const pickNic = (connId: string, nic: { address: string; private: boolean }) =>
+    setNodes((ns) => ns.map((n) => (n.connId === connId ? (nic.private ? { ...n, address: nic.address } : { ...n, publicAddress: nic.address }) : n)));
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -147,9 +286,14 @@ export function DeployEditor({ editing, packs, defaultProject, onClose, onSaved 
   // 换部署方式不动已经选好的服务器和角色：点一下「单节点」看看再点回「多机集群」，原来选的几台、勾的角色都还在。
   // 只用一台服务器的方式下用的是第一台，角色照预设来（保存时才整理，见 submit）
   const chooseLayout = (id: string) => setLayoutId(id);
-  const sshConns = connections.filter((c) => c.kind === "ssh");
+  // 能选的服务器只有两种：绑定在这个项目上的部署服务器；以及老部署里已经用着的普通 SSH 连接（兼容老数据，不绑项目）
+  const projectServers = deployServersOf(connections, project);
+  const legacyIds = new Set((editing?.nodes ?? []).map((n) => n.connId).filter((id) => connections.find((c) => c.id === id)?.deployProject == null));
+  const sshConns = [...projectServers, ...connections.filter((c) => c.kind === "ssh" && legacyIds.has(c.id) && !projectServers.some((p) => p.id === c.id))];
   const free = sshConns.filter((c) => !nodes.some((n) => n.connId === c.id));
   const picked = free.some((c) => c.id === pick) ? pick : (free[0]?.id ?? "");
+  // 选了几台已经不属于这个项目的服务器（部署挪了项目 / 项目名改了）：保存前拦下
+  const foreign = nodes.map((n) => connections.find((c) => c.id === n.connId)).filter((c) => c && !sshConns.some((x) => x.id === c.id));
   const patchNode = (i: number, patch: Partial<DeployNode>) => setNodes((ns) => ns.map((n, j) => (j === i ? { ...n, ...patch } : n)));
 
   // 节点表里的字段列：各角色字段的并集（同名的只占一列）
@@ -160,13 +304,21 @@ export function DeployEditor({ editing, packs, defaultProject, onClose, onSaved 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!pack) return;
+    if (!editing && projectServers.length === 0) {
+      setError(`项目「${project || "默认"}」还没有配置服务器。先点「配置服务器…」把这个项目要用的服务器（地址、账号、密码 / 私钥）配好，再新建部署`);
+      return;
+    }
+    if (foreign.length > 0) {
+      setError(`「${foreign.map((c) => c!.name).join("」「")}」不是项目「${project}」的部署服务器。先在部署页面给这个项目配置服务器（「配置服务器…」），或者把它们从服务器清单里移走`);
+      return;
+    }
     setBusy(true);
     setError(null);
     try {
       // 没勾的角色用不到的字段不保存
       const cleaned = preset
-        ? nodes.slice(0, 1).map((n) => ({ ...n, address: n.address?.trim() || null, roles: [...preset.roles], fields: { ...preset.fields } }))
-        : nodes.map((n) => ({ ...n, address: n.address?.trim() || null, fields: Object.fromEntries(Object.entries(n.fields).filter(([k, v]) => v.trim() && fieldEnabled(n, k))) }));
+        ? nodes.slice(0, 1).map((n) => ({ ...n, address: n.address?.trim() || null, publicAddress: n.publicAddress?.trim() || null, roles: [...preset.roles], fields: { ...preset.fields } }))
+        : nodes.map((n) => ({ ...n, address: n.address?.trim() || null, publicAddress: n.publicAddress?.trim() || null, fields: Object.fromEntries(Object.entries(n.fields).filter(([k, v]) => v.trim() && fieldEnabled(n, k))) }));
       const typed = Object.fromEntries(Object.entries(secrets).filter(([, v]) => v));
       // 这种部署方式下固定的参数不送（后端以包里写的为准）
       const open = Object.fromEntries(Object.entries(params).filter(([k]) => !(layout && k in layout.params)));
@@ -244,30 +396,43 @@ export function DeployEditor({ editing, packs, defaultProject, onClose, onSaved 
           <>
             <h3 className="mt-4 mb-2 font-semibold">服务器</h3>
             <div className="grid grid-cols-2 gap-x-6" data-deploy-single>
-              <Field label="装在哪台" hint="从连接树里的 SSH 连接里挑一台">
+              <Field label="装在哪台" hint="从本项目的部署服务器里挑一台（在部署页面里按项目配置）">
                 <Select
                   value={nodes[0]?.connId ?? ""}
                   // 只换第一台；在「多机集群」下选好的其余几台留着（切回去还在）
-                  onChange={(id) => setNodes((ns) => (id ? [{ connId: id, address: ns[0]?.address ?? null, roles: [], fields: {} }, ...ns.slice(1).filter((n) => n.connId !== id)] : []))}
-                  options={[{ value: "", label: sshConns.length ? "（还没有选）" : "连接树里还没有 SSH 连接" }, ...sshConns.map((c) => ({ value: c.id, label: `${c.name}（${c.host}）` }))]}
+                  onChange={(id) => {
+                    // 换了服务器：地址是那台的，不带过去；读一下新那台的网卡
+                    setNodes((ns) => (id ? [{ connId: id, address: null, publicAddress: null, roles: [], fields: {} }, ...ns.slice(1).filter((n) => n.connId !== id)] : []));
+                    if (id) probe(id);
+                  }}
+                  options={[{ value: "", label: sshConns.length ? "（还没有选）" : "这个项目还没有配置服务器" }, ...sshConns.map((c) => ({ value: c.id, label: `${c.name}（${c.host}）` }))]}
                 />
               </Field>
-              <Field label="服务地址" hint="别的机器连这个服务用的地址。不填就是连接的主机地址；Qimen 是经公网连它、别的机器走内网时，填它的内网地址">
+              <Field label="内网地址" hint="别的服务连它用的地址（服务之间一律走内网）。选服务器时会读它的网卡自动填；不填就是连接的主机地址">
                 <TextInput
-                  aria-label="服务地址"
+                  aria-label="内网地址"
                   disabled={!nodes[0]}
                   value={nodes[0]?.address ?? ""}
                   placeholder={connections.find((c) => c.id === nodes[0]?.connId)?.host ?? ""}
                   onChange={(e) => patchNode(0, { address: e.target.value })}
                 />
               </Field>
+              <Field label="外网地址" hint="外面的人 / 系统连这个服务用的地址，连接信息里给的就是它。不填就是连接的主机地址；云主机的公网 IP 不在网卡上，要自己填">
+                <TextInput
+                  aria-label="外网地址"
+                  disabled={!nodes[0]}
+                  value={nodes[0]?.publicAddress ?? ""}
+                  placeholder={connections.find((c) => c.id === nodes[0]?.connId)?.host ?? ""}
+                  onChange={(e) => patchNode(0, { publicAddress: e.target.value })}
+                />
+              </Field>
             </div>
-            <div className="mb-1 ml-[104px] text-[11px] text-muted">
-              要用的服务器还不在连接里？
-              <button type="button" className="ml-1 text-accent hover:underline" onClick={() => setNewConn(true)}>
-                新建 SSH 连接…
-              </button>
-            </div>
+            {nodes[0] && (
+              <div className="mb-1 ml-[104px]">
+                <NicLine title={connections.find((c) => c.id === nodes[0].connId)?.name ?? ""} state={nets[nodes[0].connId]} onProbe={() => probe(nodes[0].connId)} onPick={(nic) => pickNic(nodes[0].connId, nic)} />
+              </div>
+            )}
+            <ServerNotice project={project} servers={projectServers.length} foreign={foreign.map((c) => c!.name)} onManage={() => setServersOpen(true)} onNew={() => setNewConn(true)} className="mb-1 ml-[104px]" />
             <div className="mb-1 ml-[104px] text-[11px] text-muted" data-preset-roles>
               {layout && layout.nodes.length > 1 ? (
                 <>
@@ -289,13 +454,21 @@ export function DeployEditor({ editing, packs, defaultProject, onClose, onSaved 
         {pack && !preset && (
           <>
             <h3 className="mt-4 mb-2 font-semibold">服务器与角色</h3>
+            {projectServers.length === 0 && foreign.length === 0 && (
+              <div className="mb-2 rounded bg-amber-500/10 px-2 py-1 text-[11px] text-amber-800" data-no-servers>
+                项目「{project}」还没有配置服务器。新建部署前，要先在部署页面里配置这个项目的服务器连接信息（下面的「配置服务器…」）。
+              </div>
+            )}
             <div className="overflow-x-auto rounded border border-line">
               <table className="w-full border-collapse" data-deploy-nodes>
                 <thead className="bg-panel text-left text-muted">
                   <tr>
                     <th className="px-2 py-1 font-normal">服务器</th>
-                    <th className="px-2 py-1 font-normal" title="节点之间互相访问用的地址。经公网连接、集群内部走内网时填内网地址；不填就用连接的主机地址">
-                      集群内地址
+                    <th className="px-2 py-1 font-normal" title="服务之间互相访问用的地址（一律走内网）。加服务器时会读它的网卡自动填；不填就用连接的主机地址">
+                      内网地址
+                    </th>
+                    <th className="px-2 py-1 font-normal" title="外面的人 / 系统连服务用的地址，连接信息里给的就是它。不填就用连接的主机地址；云主机的公网 IP 不在网卡上，要自己填">
+                      外网地址
                     </th>
                     <th className="px-2 py-1 font-normal">角色</th>
                     {columns.map((c) => (
@@ -309,8 +482,8 @@ export function DeployEditor({ editing, packs, defaultProject, onClose, onSaved 
                 <tbody>
                   {nodes.length === 0 && (
                     <tr>
-                      <td colSpan={4 + columns.length} className="px-2 py-3 text-center text-muted">
-                        还没有选服务器。从下面挑一条 SSH 连接加进来
+                      <td colSpan={5 + columns.length} className="px-2 py-3 text-center text-muted">
+                        还没有选服务器。从下面挑一台本项目的部署服务器加进来
                       </td>
                     </tr>
                   )}
@@ -322,9 +495,17 @@ export function DeployEditor({ editing, packs, defaultProject, onClose, onSaved 
                         <td className={`px-2 py-1 ${conn ? "" : "text-danger"}`}>
                           {title}
                           {conn && <span className="ml-1 text-muted">{conn.host}</span>}
+                          {conn && (
+                            <span className="block">
+                              <NicLine title={title} state={nets[n.connId]} onProbe={() => probe(n.connId)} onPick={(nic) => pickNic(n.connId, nic)} />
+                            </span>
+                          )}
                         </td>
                         <td className="w-36 px-2 py-1">
-                          <TextInput aria-label={`${title} 的集群内地址`} value={n.address ?? ""} placeholder={conn?.host ?? ""} onChange={(e) => patchNode(i, { address: e.target.value })} />
+                          <TextInput aria-label={`${title} 的内网地址`} value={n.address ?? ""} placeholder={conn?.host ?? ""} onChange={(e) => patchNode(i, { address: e.target.value })} />
+                        </td>
+                        <td className="w-36 px-2 py-1">
+                          <TextInput aria-label={`${title} 的外网地址`} value={n.publicAddress ?? ""} placeholder={conn?.host ?? ""} onChange={(e) => patchNode(i, { publicAddress: e.target.value })} />
                         </td>
                         <td className="px-2 py-1">
                           <span className="flex flex-wrap gap-x-3">
@@ -354,15 +535,29 @@ export function DeployEditor({ editing, packs, defaultProject, onClose, onSaved 
                 </tbody>
               </table>
             </div>
+            {foreign.length > 0 && (
+              <div className="mb-1 text-[11px] text-danger" data-foreign-servers>
+                「{foreign.map((c) => c!.name).join("」「")}」不属于项目「{project}」：请先把它移走，或在上面把项目改回原来的
+              </div>
+            )}
             <div className="mt-2 flex items-center gap-2">
               <span className="w-64" data-node-picker>
-                <Select value={picked} onChange={setPick} disabled={free.length === 0} options={free.length ? free.map((c) => ({ value: c.id, label: `${c.name}（${c.host}）` })) : [{ value: "", label: sshConns.length ? "所有 SSH 连接都已加入" : "连接树里还没有 SSH 连接" }]} />
+                <Select value={picked} onChange={setPick} disabled={free.length === 0} options={free.length ? free.map((c) => ({ value: c.id, label: `${c.name}（${c.host}）` })) : [{ value: "", label: sshConns.length ? "本项目的服务器都已加入" : "这个项目还没有配置服务器" }]} />
               </span>
-              <Button disabled={!picked} onClick={() => setNodes((ns) => [...ns, { connId: picked, address: null, roles: [], fields: {} }])}>
+              <Button
+                disabled={!picked}
+                onClick={() => {
+                  setNodes((ns) => [...ns, { connId: picked, address: null, publicAddress: null, roles: [], fields: {} }]);
+                  probe(picked);
+                }}
+              >
                 <Plus size={13} /> 添加服务器
               </Button>
-              <button type="button" className="text-[11px] text-accent hover:underline" title="要用的服务器还不在连接里：在这里直接建，不用先关掉这个框" onClick={() => setNewConn(true)}>
-                新建 SSH 连接…
+              <button type="button" className="text-[11px] text-accent hover:underline" title="在部署页面里配置这个项目的服务器（增删改、密码 / 私钥）" onClick={() => setServersOpen(true)} data-manage-servers>
+                配置服务器…
+              </button>
+              <button type="button" className="text-[11px] text-accent hover:underline" title="要用的服务器还不在里面：在这里直接建成这个项目的部署服务器，不用先关掉这个框" onClick={() => setNewConn(true)}>
+                新建服务器…
               </button>
               <span className="ml-auto flex flex-wrap justify-end gap-x-3 text-[11px]" data-role-counts>
                 {pack.roles.map((r) => {
@@ -401,7 +596,13 @@ export function DeployEditor({ editing, packs, defaultProject, onClose, onSaved 
                       {p.type === "password" ? (
                         <ParamInput param={p} value={secrets[p.key] ?? ""} saved={editing?.secretKeys.includes(p.key)} onChange={(v) => setSecrets((s) => ({ ...s, [p.key]: v }))} />
                       ) : (
-                        <ParamInput param={p} value={params[p.key] ?? ""} onChange={(v) => setParams((s) => ({ ...s, [p.key]: v }))} />
+                        <ParamInput
+                          param={p}
+                          value={params[p.key] ?? ""}
+                          onChange={(v) => setParams((s) => ({ ...s, [p.key]: v }))}
+                          // 证书、私钥、CA 一起换成服务器上签好的（包里没有的那项不填）
+                          onFill={(kv) => setParams((s) => ({ ...s, ...Object.fromEntries(Object.entries(kv).filter(([k]) => pack.params.some((x) => x.key === k))) }))}
+                        />
                       )}
                     </Field>
                   ))}
@@ -411,7 +612,21 @@ export function DeployEditor({ editing, packs, defaultProject, onClose, onSaved 
           </>
         )}
       </form>
-      {newConn && <ConnectionDialog target={{ editing: null, kind: "ssh", groupId: null }} onClose={() => setNewConn(false)} />}
+      {/* 读网卡时连服务器要问的（主机指纹、密码…） */}
+      <PromptHost sessionPrefix={netSession} visible context="正在读这台服务器的网卡（给内网地址填默认值）" />
+      {newConn && (
+        <ConnectionDialog
+          target={{ editing: null, kind: "ssh", groupId: null, deployProject: project, onSaved: (c) => setPick(c.id) }}
+          onClose={() => setNewConn(false)}
+        />
+      )}
+      {serversOpen && (
+        <DeployServersDialog
+          project={project}
+          onClose={() => setServersOpen(false)}
+          onPicked={(c) => setNodes((ns) => (ns.some((n) => n.connId === c.id) ? ns : [...ns, { connId: c.id, address: null, publicAddress: null, roles: [], fields: {} }]))}
+        />
+      )}
     </Modal>
   );
 }

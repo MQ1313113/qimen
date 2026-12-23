@@ -35,7 +35,7 @@ fn parse_col<T: std::str::FromStr<Err = AppError>>(row: &Row, idx: usize) -> rus
     })
 }
 
-const CONN_COLS: &str = "id, group_id, kind, name, host, port, username, env, driver_mode, tunnel_id, options_json, sort, created_at, updated_at";
+const CONN_COLS: &str = "id, group_id, kind, name, host, port, username, env, driver_mode, tunnel_id, options_json, sort, created_at, updated_at, deploy_project";
 
 fn row_to_connection(row: &Row) -> rusqlite::Result<Connection> {
     let options_json: String = row.get(10)?;
@@ -55,6 +55,7 @@ fn row_to_connection(row: &Row) -> rusqlite::Result<Connection> {
         created_at: row.get(12)?,
         updated_at: row.get(13)?,
         saved_secrets: Vec::new(),
+        deploy_project: row.get(14)?,
     })
 }
 
@@ -202,6 +203,13 @@ impl Store {
     }
 
     fn check_refs(&self, input: &ConnectionInput, self_id: Option<&str>) -> AppResult<()> {
+        if let Some(p) = &input.deploy_project {
+            if input.group_id.is_some() {
+                return Err(AppError::Invalid("部署服务器不放进连接分组".into()));
+            }
+            // 项目还没建（新建部署时填的新项目名）：先建出来
+            self.ensure_deploy_project(p.trim())?;
+        }
         if let Some(g) = &input.group_id {
             self.ensure_group(g)?;
         }
@@ -231,7 +239,7 @@ impl Store {
             |r| r.get(0),
         )?;
         self.db.execute(
-            &format!("INSERT INTO connections ({CONN_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13)"),
+            &format!("INSERT INTO connections ({CONN_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13, ?14)"),
             params![
                 id,
                 input.group_id,
@@ -246,6 +254,7 @@ impl Store {
                 input.options.to_string(),
                 sort,
                 now,
+                input.deploy_project.as_deref().map(str::trim),
             ],
         )?;
         self.get_connection(&id)
@@ -256,7 +265,7 @@ impl Store {
         self.check_refs(input, Some(id))?;
         let n = self.db.execute(
             "UPDATE connections SET group_id = ?2, kind = ?3, name = ?4, host = ?5, port = ?6, username = ?7, env = ?8,
-             driver_mode = ?9, tunnel_id = ?10, options_json = ?11, updated_at = ?12 WHERE id = ?1",
+             driver_mode = ?9, tunnel_id = ?10, options_json = ?11, updated_at = ?12, deploy_project = ?13 WHERE id = ?1",
             params![
                 id,
                 input.group_id,
@@ -270,6 +279,7 @@ impl Store {
                 input.tunnel_id,
                 input.options.to_string(),
                 now_ms(),
+                input.deploy_project.as_deref().map(str::trim),
             ],
         )?;
         if n == 0 {
@@ -325,7 +335,7 @@ impl Store {
             _ => None,
         };
         self.db.execute(
-            &format!("INSERT INTO connections ({CONN_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, ?10, ?11, ?12, ?13)"),
+            &format!("INSERT INTO connections ({CONN_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, ?10, ?11, ?12, ?13, ?14)"),
             params![
                 id,
                 group_id,
@@ -340,6 +350,7 @@ impl Store {
                 sort,
                 created_at,
                 now_ms(),
+                input.deploy_project.as_deref().map(str::trim),
             ],
         )?;
         Ok(())
@@ -561,6 +572,7 @@ mod tests {
             driver_mode: DriverMode::Native,
             tunnel_id: None,
             options: serde_json::json!({ "auth": "password" }),
+            deploy_project: None,
         }
     }
 

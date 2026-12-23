@@ -37,11 +37,23 @@ pub struct Stmt {
 /// 把一段 SQL 拆成一条条语句并分好类。有执行不了的东西（psql 的 `\命令`、带数据的 `COPY … FROM stdin`）时
 /// 整批拒绝并说明，一条都不执行
 pub fn parse(sql: &str, flavor: Flavor) -> AppResult<Vec<Stmt>> {
-    parse_at(sql, flavor, 0)
+    parse_with(sql, flavor, false)
 }
 
-fn parse_at(sql: &str, flavor: Flavor, depth: usize) -> AppResult<Vec<Stmt>> {
-    let mut sp = Splitter::new(sql.as_bytes(), encoding_rs::UTF_8, Rules::for_query(flavor)).tracking();
+/// 同 [`parse`]。`no_backslash`：MySQL 的会话开着 NO_BACKSLASH_ESCAPES（引号里的反斜杠不是转义）——
+/// 拆语句、分类都要照服务器实际的读法来，不然把关把的是另一段 SQL
+pub fn parse_with(sql: &str, flavor: Flavor, no_backslash: bool) -> AppResult<Vec<Stmt>> {
+    parse_at(sql, flavor, no_backslash, 0)
+}
+
+/// 这条语句是不是在改 sql_mode（`SET … sql_mode = …`，包括写在会被执行的注释里的）
+pub fn sets_sql_mode(stmt: &str) -> bool {
+    let t = stmt.trim_start().to_ascii_lowercase();
+    (t.starts_with("set") || t.starts_with("/*!")) && t.contains("sql_mode")
+}
+
+fn parse_at(sql: &str, flavor: Flavor, nbe: bool, depth: usize) -> AppResult<Vec<Stmt>> {
+    let mut sp = Splitter::new(sql.as_bytes(), encoding_rs::UTF_8, Rules::for_query(flavor).no_backslash(nbe)).tracking();
     let mut out = Vec::new();
     while let Some(item) = sp.next_item()? {
         let raw = match item {
@@ -73,9 +85,9 @@ fn parse_at(sql: &str, flavor: Flavor, depth: usize) -> AppResult<Vec<Stmt>> {
         // MySQL 会被执行的注释（`/*!50003 … */`）：里面的内容也会执行，取最重的那一档。
         // 只认开头是语句的（`/*!40000 ALTER TABLE … */`）；`/*!40001 SQL_NO_CACHE */` 这种半截的修饰不算
         for inner in &x.exec {
-            let parts = if depth < 3 { parse_at(inner, flavor, depth + 1).unwrap_or_default() } else { Vec::new() };
+            let parts = if depth < 3 { parse_at(inner, flavor, nbe, depth + 1).unwrap_or_default() } else { Vec::new() };
             for (part, s) in parts.iter().enumerate() {
-                let known = part > 0 || tokens(&bare_of(&s.text, flavor)).first().is_some_and(|t| STATEMENT_VERBS.contains(&t.word.as_str()));
+                let known = part > 0 || tokens(&bare_of(&s.text, flavor, nbe)).first().is_some_and(|t| STATEMENT_VERBS.contains(&t.word.as_str()));
                 if known {
                     class = worse(class, s.class.clone());
                 }
@@ -92,8 +104,8 @@ fn parse_at(sql: &str, flavor: Flavor, depth: usize) -> AppResult<Vec<Stmt>> {
 }
 
 /// 一条语句的代码骨架（只给上面分辨「注释里的内容是不是一条语句」用）
-fn bare_of(stmt: &str, flavor: Flavor) -> String {
-    let mut sp = Splitter::new(stmt.as_bytes(), encoding_rs::UTF_8, Rules::for_query(flavor)).tracking();
+fn bare_of(stmt: &str, flavor: Flavor, nbe: bool) -> String {
+    let mut sp = Splitter::new(stmt.as_bytes(), encoding_rs::UTF_8, Rules::for_query(flavor).no_backslash(nbe)).tracking();
     match sp.next_item() {
         Ok(Some(Item::Statement { .. })) => sp.extra().bare.clone(),
         _ => String::new(),
@@ -360,6 +372,43 @@ mod tests {
                 Class::Dangerous(_) => 'D',
             })
             .collect()
+    }
+
+    /// MySQL 的会话开着 NO_BACKSLASH_ESCAPES：引号里的反斜杠不是转义，拆语句、分类都照这个读法来
+    #[test]
+    fn mysql_statements_are_read_the_servers_way_under_no_backslash_escapes() {
+        let texts = |sql: &str, nbe: bool| parse_with(sql, Flavor::Mysql, nbe).unwrap().into_iter().map(|s| s.text).collect::<Vec<_>>();
+        let sql = r"SELECT 'C:\' AS p; DROP TABLE t";
+        // 默认的读法：\' 是转义的引号，字符串一直没有结束——整段是一条
+        assert_eq!(texts(sql, false).len(), 1);
+        // 这种会话里 'C:\' 是一个完整的字符串，后面是另一条语句：危险的那一条要认得出来
+        let got = parse_with(sql, Flavor::Mysql, true).unwrap();
+        assert_eq!(got.iter().map(|s| s.text.as_str()).collect::<Vec<_>>(), [r"SELECT 'C:\' AS p", "DROP TABLE t"]);
+        assert!(matches!(got[0].class, Class::ReadOnly) && matches!(got[1].class, Class::Dangerous(_)));
+        // 双引号的字符串一样
+        let dq = r#"SELECT "a\"; DELETE FROM t"#;
+        assert_eq!((texts(dq, true).len(), texts(dq, false).len()), (2, 1));
+        // 反过来：这种会话里 \' 不是引号，'it\'s; x' 在第二个引号那里就结束了，后面的分号是真的分号
+        assert_eq!(texts(r"SELECT 'it\'s; x'", false).len(), 1);
+        assert_eq!(texts(r"SELECT 'it\' AS a; SELECT 's'", true), [r"SELECT 'it\' AS a", "SELECT 's'"]);
+        // 写在会被执行的注释里的也照这个读法
+        let inner = parse_with(r"/*!50003 SELECT 'C:\' */; DROP TABLE t", Flavor::Mysql, true).unwrap();
+        assert!(inner.len() == 2 && matches!(inner[1].class, Class::Dangerous(_)), "{}", inner.len());
+        // 会被执行的注释里面的也照这个读法拆：里面藏着的第二条语句要认得出来
+        let hidden = parse_with(r"/*!50003 SELECT 'C:\'; DROP TABLE t */", Flavor::Mysql, true).unwrap();
+        assert!(hidden.iter().any(|s| matches!(s.class, Class::Dangerous(_))), "注释里的 DROP 没认出来");
+        let plain = parse_with(r"/*!50003 SELECT 'C:\'; DROP TABLE t */", Flavor::Mysql, false).unwrap();
+        assert!(!plain.iter().any(|s| matches!(s.class, Class::Dangerous(_))), "默认的读法下那是字符串里的字");
+        // 别的库没有这个模式，本来就不把反斜杠当转义
+        assert_eq!(parse_with(sql, Flavor::Pg, false).unwrap().len(), 2);
+
+        // 哪些语句是在改 sql_mode
+        for yes in ["SET SESSION sql_mode = ''", "set @a = 1, SQL_MODE = 'x'", "/*!40101 SET SQL_MODE = '' */", "  SET @@sql_mode = CONCAT(@@sql_mode, ',NO_BACKSLASH_ESCAPES')"] {
+            assert!(sets_sql_mode(yes), "{yes}");
+        }
+        for no in ["SELECT @@sql_mode", "SET NAMES utf8mb4", "INSERT INTO t VALUES ('sql_mode')"] {
+            assert!(!sets_sql_mode(no), "{no}");
+        }
     }
 
     #[test]

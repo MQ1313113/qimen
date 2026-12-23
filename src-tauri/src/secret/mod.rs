@@ -65,6 +65,8 @@ impl KeySource for KeyringSource {
 /// 加解密器，持有已解锁的主密钥。
 pub struct Vault {
     cipher: Aes256Gcm,
+    /// 「不设口令的备份」用的钥匙：由主密钥单向派生（拿到它推不回主密钥），只有这台电脑的钥匙串里有
+    backup_key: Zeroizing<[u8; 32]>,
     /// 本次启动新生成了主密钥（若库里已有密文，说明旧密钥丢失）。
     pub newly_created: bool,
 }
@@ -90,7 +92,27 @@ impl Vault {
             return Err(AppError::Keyring(format!("主密钥长度异常：{} 字节", key.len())));
         }
         let cipher = Aes256Gcm::new_from_slice(&key).map_err(|e| AppError::Internal(e.to_string()))?;
-        Ok(Self { cipher, newly_created })
+        let backup_key = {
+            use sha2::Digest;
+            let mut h = sha2::Sha256::new();
+            h.update(b"qimen-backup-keychain-v1\0");
+            h.update(&key[..]);
+            let mut k = Zeroizing::new([0u8; 32]);
+            k.copy_from_slice(&h.finalize());
+            k
+        };
+        Ok(Self { cipher, backup_key, newly_created })
+    }
+
+    /// 不设口令的备份文件用的钥匙（每个文件再混进自己的 salt）
+    pub fn backup_key(&self, salt: &[u8]) -> Zeroizing<[u8; 32]> {
+        use sha2::Digest;
+        let mut h = sha2::Sha256::new();
+        h.update(&self.backup_key[..]);
+        h.update(salt);
+        let mut k = Zeroizing::new([0u8; 32]);
+        k.copy_from_slice(&h.finalize());
+        k
     }
 
     pub fn seal(&self, aad: &str, plaintext: &[u8]) -> AppResult<Sealed> {

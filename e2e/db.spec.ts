@@ -909,8 +909,11 @@ test("数据库：对象列表页（汇总 / 排序 / 筛选 / 打开表）与�
   await expect(fav).toHaveCount(2);
   await expect(fav.filter({ hasText: "全部用户" })).toContainText("SELECT 1");
   await page.screenshot({ path: "e2e/shots/28-db-favorites.png" });
-  // 删除一条：菜单不关，编辑器内容不变
+  // 删除一条：先问一句（删掉就找不回来了），确认了才删；编辑器内容不变
   await page.getByRole("button", { name: "删除收藏「另一条」" }).click();
+  await page.getByRole("dialog", { name: "删除收藏" }).getByRole("button", { name: "删除" }).click();
+  await expect(page.getByRole("dialog", { name: "删除收藏" })).toBeHidden();
+  await q.getByRole("button", { name: "收藏夹" }).click();
   await expect(fav).toHaveCount(1);
   await page.keyboard.press("Escape");
   await expect(q.locator(".cm-content")).toHaveText("SELECT 1");
@@ -1923,4 +1926,724 @@ test("数据库：清空 / 删表执行中写明正在执行，左边的按钮�
   await dlg.getByRole("button", { name: "清空", exact: true }).click();
   await expect(dlg).toBeHidden();
   expect(((await mock(page)).sql.shop.orders as { rows: unknown[] }).rows.length).toBe(0);
+});
+
+test("数据库查询页：没执行过也没收藏的 SQL，关标签之前先问；从历史 / 收藏取回来的接在后面，不把写了一半的换掉；删收藏、清空历史先问", async ({ page }) => {
+  await openMysql(page, { database: "shop" });
+  const strip = page.getByRole("tablist", { name: "数据库标签" });
+  const outer = page.getByRole("tab", { name: /shop-db/ });
+  const q = page.locator("[data-query-tab]:visible");
+  const editor = q.locator(".cm-content");
+  const text = () => editor.evaluate((el) => (el as HTMLElement).innerText.replace(/\u00a0/g, " "));
+  const run = "Meta+Enter";
+
+  // 写了、执行过的：在查询历史里找得回来，关的时候不问
+  await page.getByRole("button", { name: /新建查询/ }).click();
+  await editor.click();
+  await page.keyboard.type("SELECT 1");
+  await expect(strip.locator("[data-tab-draft]")).toHaveCount(1);
+  await page.keyboard.press(run);
+  await expect(q.locator("[data-result-status]")).toContainText("ms");
+  await expect(strip.locator("[data-tab-draft]")).toHaveCount(0);
+  await strip.getByRole("tab", { name: "查询 1" }).getByLabel("关闭").click();
+  await expect(strip.getByRole("tab")).toHaveCount(0);
+
+  // 写了还没执行的：点叉、⌘W 都先问；取消的话一个字都不丢
+  await page.getByRole("button", { name: /新建查询/ }).click();
+  await editor.click();
+  await page.keyboard.type("SELECT 1;\nUPDATE users SET score = 9 WHERE id = 7");
+  await page.keyboard.press("ArrowUp");
+  await page.keyboard.press("Home");
+  await page.keyboard.press(run);
+  await expect.poll(async () => (await mock(page)).dbQueries.at(-1)).toBe("SELECT 1");
+  // 两条里只执行过第一条：第二条关掉就没了
+  await expect(strip.locator("[data-tab-draft]")).toHaveCount(1);
+  await strip.getByRole("tab", { name: "查询 2" }).getByLabel("关闭").click();
+  const ask = page.getByRole("dialog", { name: "关闭这个查询页？" });
+  await expect(ask).toContainText("还没执行过、也没收藏");
+  await ask.getByRole("button", { name: "取消" }).click();
+  await expect(strip.getByRole("tab", { name: "查询 2" })).toBeVisible();
+  expect(await text()).toContain("UPDATE users SET score = 9 WHERE id = 7");
+  await editor.click();
+  await page.keyboard.press("Meta+w");
+  await expect(ask).toBeVisible();
+  await ask.getByRole("button", { name: "取消" }).click();
+  // 关整个连接标签也先问
+  await outer.getByLabel("关闭标签").click();
+  const askOuter = page.getByRole("dialog", { name: "关闭标签" });
+  await expect(askOuter).toContainText("「shop-db」里有 1 个查询页的 SQL 还没执行过、也没收藏，关闭后就找不回来了");
+  await askOuter.getByRole("button", { name: "取消" }).click();
+  await expect(outer).toHaveCount(1);
+
+  // 从历史里取一条：接在后面并选中，原来写的还在；按执行跑的就是取回来的那条
+  await q.getByRole("button", { name: "查询历史" }).click();
+  await page.getByRole("menu").getByText("SELECT 1", { exact: true }).first().click();
+  expect(await text()).toBe("SELECT 1;\nUPDATE users SET score = 9 WHERE id = 7;\n\nSELECT 1");
+  await expect(editor).toBeFocused();
+  const before = (await mock(page)).dbQueries.length;
+  await page.keyboard.press(run);
+  await expect.poll(async () => (await mock(page)).dbQueries.length).toBe(before + 1);
+  expect((await mock(page)).dbQueries.at(-1)).toBe("SELECT 1");
+  // 历史 / 收藏里取来的不算「没执行过」：这时候编辑器里没执行过的还是那条 UPDATE
+  await expect(strip.locator("[data-tab-draft]")).toHaveCount(1);
+
+  // 收藏了：整段 SQL 存下来了，关的时候不问
+  await q.getByRole("button", { name: "收藏当前 SQL" }).click();
+  const save = page.getByRole("dialog", { name: "收藏查询" });
+  await save.getByPlaceholder("例如：每日订单统计").fill("改分数");
+  await save.getByRole("button", { name: "保存" }).click();
+  await expect(save).toBeHidden();
+  await expect(strip.locator("[data-tab-draft]")).toHaveCount(0);
+  // 再改一个字又算没存的
+  await editor.click();
+  await page.keyboard.press("Meta+ArrowDown");
+  await page.keyboard.type(";\nDELETE FROM users WHERE id = 8");
+  await expect(strip.locator("[data-tab-draft]")).toHaveCount(1);
+
+  // 从收藏夹取：编辑器是空的就直接放进去，不是空的接在后面
+  await page.getByRole("button", { name: /新建查询/ }).click();
+  await q.getByRole("button", { name: "收藏夹" }).click();
+  await page.locator("[data-favorites]").getByRole("menuitem", { name: /改分数/ }).click();
+  expect(await text()).toBe("SELECT 1;\nUPDATE users SET score = 9 WHERE id = 7;\n\nSELECT 1");
+  await expect(strip.locator("[data-tab-draft]")).toHaveCount(1);
+  // 这一页里的全是收藏里的原样：不算没存的，直接关
+  await strip.getByRole("tab", { name: "查询 3" }).getByLabel("关闭").click();
+  await expect(strip.getByRole("tab", { name: "查询 3" })).toHaveCount(0);
+
+  // 取回来的那条本来就在历史里：接上去之后这一页里没有「关掉就找不回来」的东西，直接关
+  await page.getByRole("button", { name: /新建查询/ }).click();
+  await editor.click();
+  await page.keyboard.type("SELECT 7");
+  await page.keyboard.press(run);
+  await expect.poll(async () => (await mock(page)).dbQueries.at(-1)).toBe("SELECT 7");
+  await q.getByRole("button", { name: "查询历史" }).click();
+  await page.getByRole("menu").getByText("SELECT 1", { exact: true }).first().click();
+  expect(await text()).toBe("SELECT 7;\n\nSELECT 1");
+  await strip.getByRole("tab", { name: "查询 4" }).getByLabel("关闭").click();
+  await expect(strip.getByRole("tab", { name: "查询 4" })).toHaveCount(0);
+
+  // 最后一行是注释时，补的分号另起一行（接在行尾会落进注释里）
+  await page.getByRole("button", { name: /新建查询/ }).click();
+  await editor.click();
+  await page.keyboard.type("SELECT 2 -- 备注");
+  await q.getByRole("button", { name: "查询历史" }).click();
+  await page.getByRole("menu").getByText("SELECT 1", { exact: true }).first().click();
+  expect(await text()).toBe("SELECT 2 -- 备注\n;\n\nSELECT 1");
+
+  // 删收藏先问：取消不删，确认才删
+  await q.getByRole("button", { name: "收藏夹" }).click();
+  await page.getByRole("button", { name: "删除收藏「改分数」" }).click();
+  const del = page.getByRole("dialog", { name: "删除收藏" });
+  await expect(del).toContainText("删除收藏「改分数」？");
+  await del.getByRole("button", { name: "取消" }).click();
+  await q.getByRole("button", { name: "收藏夹" }).click();
+  await expect(page.locator("[data-favorites]").getByRole("menuitem", { name: /改分数/ })).toBeVisible();
+  await page.getByRole("button", { name: "删除收藏「改分数」" }).click();
+  await del.getByRole("button", { name: "删除" }).click();
+  await expect(del).toBeHidden();
+  await q.getByRole("button", { name: "收藏夹" }).click();
+  await expect(page.locator("[data-favorites]")).toContainText("还没有收藏");
+  await page.keyboard.press("Escape");
+
+  // 清空历史先问
+  await q.getByRole("button", { name: "查询历史" }).click();
+  await page.getByRole("menuitem", { name: "清空历史" }).click();
+  const clear = page.getByRole("dialog", { name: "清空查询历史" });
+  await expect(clear).toContainText("都会清掉");
+  await clear.getByRole("button", { name: "取消" }).click();
+  await q.getByRole("button", { name: "查询历史" }).click();
+  await expect(page.getByRole("menu").getByText("SELECT 1", { exact: true }).first()).toBeVisible();
+  await page.getByRole("menuitem", { name: "清空历史" }).click();
+  await clear.getByRole("button", { name: "清空" }).click();
+  await expect(clear).toBeHidden();
+  await q.getByRole("button", { name: "查询历史" }).click();
+  await expect(page.getByRole("menu")).toContainText("没有历史");
+});
+
+test("数据库表数据页：改着的时候外面刷新过，放弃修改之后照样读得出来；筛选条件写错了还改得回来；表列表读不出来时说原因、能重试；大表先不数总数；连接设置改过之后说一声", async ({ page }) => {
+  type M2 = { dbCounted?: boolean[]; dbTablesFail?: string | null; dbConnected: string[]; sql: Record<string, Record<string, { estRows?: number }>> };
+  const m2 = () => page.evaluate(() => {
+    const d = (window as unknown as { __QIMEN_MOCK__: M2 }).__QIMEN_MOCK__;
+    return { counted: d.dbCounted ?? [], connected: d.dbConnected.length };
+  });
+  await openMysql(page, { database: "shop" });
+  // orders 这张表：数据库估计有五百万行（示例数据是连上之后才有的；改完把表列表重新读一遍）
+  await page.evaluate(() => void ((window as unknown as { __QIMEN_MOCK__: M2 }).__QIMEN_MOCK__.sql.shop.orders.estRows = 5_000_000));
+  const tree = page.getByRole("tree", { name: "数据库对象" });
+  await tree.getByRole("treeitem", { name: "shop", exact: true }).click();
+  await page.getByRole("button", { name: "刷新库列表" }).click();
+  await tree.getByRole("treeitem", { name: "shop.users", exact: true }).dblclick();
+  const grid = page.locator("[data-grid]:visible");
+  const refresh = page.locator('button[aria-label="刷新数据"]:visible');
+  await expect(grid.getByRole("gridcell", { name: "user1", exact: true })).toBeVisible();
+  // 小表照旧数总数（开发模式下刚挂上去时会读两遍）
+  const first = (await m2()).counted;
+  expect(first.length > 0 && first.every(Boolean)).toBe(true);
+
+  // ---- 改着的时候外面刷新过（这里是新建了一个库，建完会把整个连接的东西重新读一遍）：不算在读；放弃修改之后把那次读取补上 ----
+  await grid.getByRole("gridcell", { name: "user1", exact: true }).dblclick();
+  await page.keyboard.type("renamed");
+  await page.keyboard.press("Enter");
+  await expect(page.locator("[data-pending]")).toContainText("1 处修改未提交");
+  await page.getByRole("button", { name: "新建数据库" }).click();
+  const create = page.getByRole("dialog", { name: "新建数据库" });
+  await create.getByLabel("名称").fill("extra_db");
+  await create.getByRole("button", { name: "创建" }).click();
+  await expect(create).toBeHidden();
+  await expect(tree.getByRole("treeitem", { name: "extra_db", exact: true })).toBeVisible();
+  await page.waitForTimeout(300);
+  await expect(refresh.locator("svg")).not.toHaveClass(/animate-spin/);
+  await expect(grid.getByRole("gridcell", { name: "renamed", exact: true })).toBeVisible();
+  const reads = (await m2()).counted.length;
+  await page.locator("[data-pending]").getByRole("button", { name: "放弃" }).click();
+  // 原来：一直转圈，刷新按钮永远是灰的，只能关掉标签重开
+  await expect(grid.getByRole("gridcell", { name: "user1", exact: true })).toBeVisible();
+  await expect.poll(async () => (await m2()).counted.length).toBe(reads + 1);
+  await expect(refresh).toBeEnabled();
+  await expect(refresh.locator("svg")).not.toHaveClass(/animate-spin/);
+
+  // ---- 筛选条件写错了（服务器报错）：筛选栏里列的下拉框还在，改得回来 ----
+  await page.getByRole("button", { name: /^筛选/ }).click();
+  const bar = page.locator("[data-filter-bar]:visible");
+  await bar.locator("select").first().selectOption("name");
+  await bar.getByRole("textbox").fill("boom!");
+  await bar.getByRole("button", { name: "应用" }).click();
+  await expect(page.getByText("[1054] Unknown column")).toBeVisible();
+  // 原来这时候列的下拉框是空的
+  await expect(bar.locator("select").first().locator("option")).not.toHaveCount(0);
+  await expect(bar.locator("select").first()).toHaveValue("name");
+  await bar.getByRole("textbox").fill("user2");
+  await bar.getByRole("button", { name: "应用" }).click();
+  await expect(grid.getByRole("gridcell", { name: "user2", exact: true })).toBeVisible();
+  await expect(grid.getByRole("gridcell", { name: "user1", exact: true })).toHaveCount(0);
+
+  // ---- 大表（估计超过一百万行）打开时先不数总数；勾了「统计总数」才数，这个选择记着 ----
+  await tree.getByRole("treeitem", { name: "shop.orders", exact: true }).dblclick();
+  await expect(page.locator("[data-rows-estimate]:visible")).toHaveText("，大约 5,000,000 行（估计）");
+  expect((await m2()).counted.at(-1)).toBe(false);
+  const count = page.getByLabel("统计总数").locator("visible=true");
+  await expect(count).not.toBeChecked();
+  await count.check();
+  await expect.poll(async () => (await m2()).counted.at(-1)).toBe(true);
+  await expect(page.locator("[data-rows-estimate]:visible")).toHaveCount(0);
+  expect(await page.evaluate(() => localStorage.getItem("qimen.db.withCount"))).toBe("on");
+  // 去掉：别的表（哪怕是小表）也不数了——照用户自己的来
+  await count.uncheck();
+  expect(await page.evaluate(() => localStorage.getItem("qimen.db.withCount"))).toBe("off");
+  await tree.getByRole("treeitem", { name: "shop.v_users", exact: true }).dblclick();
+  await expect(page.locator("[data-grid]:visible").getByRole("gridcell").first()).toBeVisible();
+  expect((await m2()).counted.at(-1)).toBe(false);
+
+  // ---- 表列表读不出来：对象列表页说原因、给「重试」（原来一直停在「读取中…」） ----
+  await tree.getByRole("treeitem", { name: "shop", exact: true }).click({ button: "right" });
+  await page.getByRole("menuitem", { name: "对象列表" }).click();
+  await expect(page.getByText("共 ", { exact: false }).locator("visible=true").first()).toBeVisible();
+  await page.evaluate(() => void ((window as unknown as { __QIMEN_MOCK__: M2 }).__QIMEN_MOCK__.dbTablesFail = "[1045] Access denied for user 'ro'"));
+  await page.locator('button[aria-label="刷新对象列表"]:visible').click();
+  const bad = page.locator("[data-objects-error]:visible");
+  await expect(bad).toContainText("这个库的表读不出来：");
+  await expect(bad).toContainText("[1045] Access denied");
+  await page.evaluate(() => void ((window as unknown as { __QIMEN_MOCK__: M2 }).__QIMEN_MOCK__.dbTablesFail = null));
+  await bad.getByRole("button", { name: "重试" }).click();
+  await expect(bad).toHaveCount(0);
+  await expect(page.getByRole("row", { name: /orders/ }).locator("visible=true").first()).toBeVisible();
+
+  // ---- 连接设置改过了：这里还是按原来的连着，说一声并给「重新连接」 ----
+  await expect(page.locator("[data-db-stale]")).toHaveCount(0);
+  // 只改名字不算（和怎么连没关系）
+  await page.getByRole("treeitem", { name: /shop-db/ }).click({ button: "right" });
+  await page.getByRole("menuitem", { name: "编辑…" }).click();
+  const edit = page.getByRole("dialog", { name: /编辑连接/ });
+  await edit.getByPlaceholder("例如：生产-订单库").fill("shop-db2");
+  await edit.getByRole("button", { name: "保存" }).click();
+  await expect(edit).toBeHidden();
+  await expect(page.locator("[data-db-stale]")).toHaveCount(0);
+  await page.getByRole("treeitem", { name: /shop-db2/ }).click({ button: "right" });
+  await page.getByRole("menuitem", { name: "编辑…" }).click();
+  await edit.getByText("只读模式（禁止写操作）").click();
+  await edit.getByRole("button", { name: "保存" }).click();
+  await expect(edit).toBeHidden();
+  const stale = page.locator("[data-db-stale]");
+  await expect(stale).toContainText("这个连接的设置改过了");
+  const connected = (await m2()).connected;
+  await stale.getByRole("button", { name: "重新连接" }).click();
+  await expect(stale).toHaveCount(0);
+  expect((await m2()).connected).toBe(connected + 1);
+});
+
+test("数据库表设计器：执行中可以停止；做到一半失败、表已经变了的时候不让照旧的清单再执行，重新读取表结构接着改", async ({ page }) => {
+  type M3 = { dbCancelled?: number; dbDesignHang?: boolean };
+  const setHang = (on: boolean) => page.evaluate((v) => void ((window as unknown as { __QIMEN_MOCK__: M3 }).__QIMEN_MOCK__.dbDesignHang = v), on);
+  await openMysql(page, { database: "shop" });
+  const tree = page.getByRole("tree", { name: "数据库对象" });
+  await tree.getByRole("treeitem", { name: "shop", exact: true }).click();
+  // 后面开着这张表的结构页：表变了它要跟着刷新
+  await tree.getByRole("treeitem", { name: "shop.users", exact: true }).dblclick();
+  await page.getByRole("button", { name: "结构", exact: true }).click();
+  await expect(page.locator("[data-structure]")).toContainText("email");
+  await tree.getByRole("treeitem", { name: "shop.users", exact: true }).click({ button: "right" });
+  await page.getByRole("menuitem", { name: "设计表…" }).click();
+  const dlg = page.getByRole("dialog");
+  const rows = dlg.locator("[data-design-columns] tbody tr");
+  await expect(rows).toHaveCount(5);
+  // 两处改动：改一列的注释（会成）、加一列（类型写错，做到它时失败）
+  await rows.nth(1).getByLabel("注释").fill("新的注释");
+  await dlg.getByRole("button", { name: "加一列" }).click();
+  await rows.nth(5).getByLabel("列名").fill("extra");
+  await rows.nth(5).getByLabel("类型").fill("halfboom");
+  await dlg.getByRole("button", { name: "预览 SQL…" }).click();
+
+  // 执行中：左边的按钮是「停止」（大表上改结构可能要很久）；点了之后请数据库中断这条语句
+  await setHang(true);
+  await dlg.getByRole("button", { name: "执行 2 条语句" }).click();
+  await expect(dlg.getByRole("button", { name: "执行中…" })).toBeDisabled();
+  await expect(dlg.getByRole("button", { name: "返回修改" })).toHaveCount(0);
+  await dlg.getByRole("button", { name: "停止", exact: true }).click();
+  await expect(dlg.locator("[data-design-error]")).toContainText("已取消");
+  expect(await page.evaluate(() => (window as unknown as { __QIMEN_MOCK__: M3 }).__QIMEN_MOCK__.dbCancelled)).toBe(1);
+  // 一条都没做成、表没变：照旧可以返回修改、再执行
+  await expect(dlg.locator("[data-design-drift]")).toHaveCount(0);
+  await expect(dlg.getByRole("button", { name: "返回修改" })).toBeVisible();
+  await setHang(false);
+
+  // 做到第 2 条失败，第 1 条已经生效（MySQL 改表结构不能回滚）：表已经变了，这份清单不能再执行
+  await dlg.getByRole("button", { name: "执行 2 条语句" }).click();
+  await expect(dlg.locator("[data-design-error]")).toContainText("前 1 条已经生效");
+  await expect(dlg.locator("[data-design-drift]")).toContainText("表的结构已经和打开设计器的时候不一样了");
+  await expect(dlg.getByRole("button", { name: "执行 2 条语句" })).toBeDisabled();
+  await expect(dlg.getByRole("button", { name: "返回修改" })).toHaveCount(0);
+  // 后面的结构页已经是表现在的样子（对话框开着，按角色找不到后面的东西，用选择器）
+  await expect(page.locator("[data-structure]")).toContainText("新的注释");
+  // 重新读取：回到设计器，是表现在的样子——注释已经是新的，没加成的那一列不在；这时候「没有任何修改」
+  await dlg.getByRole("button", { name: "重新读取表结构" }).click();
+  await expect(rows).toHaveCount(5);
+  await expect(rows.nth(1).getByLabel("注释")).toHaveValue("新的注释");
+  await dlg.getByRole("button", { name: "预览 SQL…" }).click();
+  await expect(dlg.getByText("还没有任何修改")).toBeVisible();
+  // 接着改：这一次一条都没做成（服务器拒绝），表没变——不说「表已经变了」（比的是重新读取之后的样子）
+  await rows.nth(2).getByLabel("类型").fill("boom");
+  await dlg.getByRole("button", { name: "预览 SQL…" }).click();
+  await dlg.getByRole("button", { name: "执行 1 条语句" }).click();
+  await expect(dlg.locator("[data-design-error]")).toContainText("表结构没有变化");
+  await expect(dlg.locator("[data-design-drift]")).toHaveCount(0);
+  await dlg.getByRole("button", { name: "返回修改" }).click();
+  await dlg.getByRole("button", { name: "取消" }).click();
+  await expect(dlg).toBeHidden();
+});
+
+test("数据库：导出、转储进行中可以放到后台接着用别的；关掉它所在的标签、整个连接之前先问（会中断它）；同一条连接上排着队的说清在等谁", async ({ page }) => {
+  // 里面有几个要等几秒的任务：整条测试给长一点，单个动作给短一点（卡住的时候说得出卡在哪）
+  test.setTimeout(90_000);
+  page.setDefaultTimeout(8000);
+  type M4 = { exports?: unknown[]; dumps?: unknown[]; transferJobs?: Record<string, { cancelled: boolean }> };
+  const m4 = () => page.evaluate(() => {
+    const d = (window as unknown as { __QIMEN_MOCK__: M4 }).__QIMEN_MOCK__;
+    return { exports: d.exports?.length ?? 0, dumps: d.dumps?.length ?? 0, cancelled: Object.values(d.transferJobs ?? {}).filter((j) => j.cancelled).length };
+  });
+  await openMysql(page, { database: "shop" });
+  const tree = page.getByRole("tree", { name: "数据库对象" });
+  const strip = page.getByRole("tablist", { name: "数据库标签" });
+  const outer = page.getByRole("tab", { name: /shop-db/ });
+  const chip = page.locator("[data-job-chip]");
+  await tree.getByRole("treeitem", { name: "shop", exact: true }).click();
+  await tree.getByRole("treeitem", { name: "shop.slow_big", exact: true }).dblclick();
+  await expect(page.locator("[data-grid]:visible").getByRole("gridcell").first()).toBeVisible();
+
+  // ---- 导出：进行中放到后台，对话框收起来、右下角留一个小条，别的照常能用 ----
+  const exp = page.getByRole("dialog", { name: "导出" });
+  const startExport = async () => {
+    await page.locator('button:visible:text-is("导出")').click();
+    await page.getByRole("menuitem", { name: /^SQL/ }).click();
+    await expect(exp.locator("[data-export]")).toHaveAttribute("data-export", "running");
+  };
+  await startExport();
+  await exp.getByRole("button", { name: "放到后台" }).click();
+  await expect(exp).toBeHidden();
+  await expect(chip).toHaveAttribute("data-job-chip", "running");
+  await expect(chip).toContainText("导出 slow_big");
+  // 原来这时候整个应用都点不了。现在：打开另一张表、看数据都行
+  await tree.getByRole("treeitem", { name: "shop.users", exact: true }).dblclick();
+  await expect(page.locator("[data-grid]:visible").getByRole("gridcell", { name: "user1", exact: true })).toBeVisible();
+  await expect(chip).toContainText(/已写入 [1-9][\d,]* 行/);
+
+  // 关掉正在导出的那个标签：先问（关了导出就断了）；取消就什么都不动
+  await strip.getByRole("tab", { name: "slow_big" }).click();
+  await strip.getByRole("tab", { name: "slow_big" }).getByLabel("关闭").click();
+  const askTab = page.getByRole("dialog", { name: "中断正在进行的任务？" });
+  await expect(askTab).toContainText("这个标签里的「导出 slow_big」还在进行，关闭标签会中断它");
+  await askTab.getByRole("button", { name: "取消" }).click();
+  // 关整个连接也先问
+  await outer.getByLabel("关闭标签").click();
+  const askOuter = page.getByRole("dialog", { name: "关闭标签" });
+  await expect(askOuter).toContainText("「shop-db」里「导出 slow_big」还在进行，关闭会中断它");
+  await askOuter.getByRole("button", { name: "取消" }).click();
+  await expect(chip).toHaveAttribute("data-job-chip", "running");
+  expect((await m4()).cancelled).toBe(0);
+
+  // 点小条回到对话框（进度接着走）；再放到后台，做完之后小条说做完了，点开是结果
+  await chip.click();
+  await expect(exp.locator("[data-export]")).toHaveAttribute("data-export", "running");
+  await exp.getByRole("button", { name: "放到后台" }).click();
+  await expect(chip).toHaveAttribute("data-job-chip", "done", { timeout: 10_000 });
+  await expect(chip).toContainText("做完了，点开查看");
+  await chip.click();
+  await expect(exp).toContainText("导出完成");
+  await exp.getByText("关闭", { exact: true }).click();
+  await expect(chip).toHaveCount(0);
+  expect((await m4()).exports).toBe(1);
+  // 没有任务了：关标签不问
+  await strip.getByRole("tab", { name: "users" }).click();
+  await strip.getByRole("tab", { name: "users" }).getByLabel("关闭").click();
+  await expect(strip.getByRole("tab", { name: "users" })).toHaveCount(0);
+
+  // 再导出一次，放到后台，这回确认关掉标签：任务被取消，小条也没了，没有多出一份导出
+  await startExport();
+  await exp.getByRole("button", { name: "放到后台" }).click();
+  await strip.getByRole("tab", { name: "slow_big" }).click();
+  await strip.getByRole("tab", { name: "slow_big" }).getByLabel("关闭").click();
+  await askTab.getByRole("button", { name: "中断并关闭" }).click();
+  await expect(strip.getByRole("tab", { name: "slow_big" })).toHaveCount(0);
+  await expect(chip).toHaveCount(0);
+  await expect.poll(async () => (await m4()).cancelled).toBe(1);
+  await page.waitForTimeout(300);
+  expect((await m4()).exports).toBe(1);
+
+  // ---- 转储：放到后台之后还能开别的对话框，后台那个不受影响 ----
+  await setMock(page, { dumpSlow: true });
+  await tree.getByRole("treeitem", { name: "shop", exact: true }).click({ button: "right" });
+  await page.getByRole("menuitem", { name: "转储 SQL 文件…" }).click();
+  const dump = page.getByRole("dialog", { name: "转储 SQL 文件" });
+  await dump.getByRole("button", { name: "选择保存位置并开始" }).click();
+  await expect(dump.locator("[data-dump]")).toHaveAttribute("data-dump", "running");
+  await dump.getByRole("button", { name: "放到后台" }).click();
+  await expect(dump).toBeHidden();
+  await expect(chip).toContainText("转储 shop");
+  await page.getByRole("button", { name: "新建数据库" }).click();
+  const create = page.getByRole("dialog", { name: "新建数据库" });
+  await expect(create).toBeVisible();
+  await create.getByRole("button", { name: "取消" }).click();
+  // 原来转储和别的对话框共用一个位置：一开别的，转储的对话框就被换掉了
+  await expect(chip).toHaveAttribute("data-job-chip", "running");
+  // 这时候关整个连接：说清是哪个任务会被中断
+  await outer.getByLabel("关闭标签").click();
+  await expect(askOuter).toContainText("「shop-db」里「转储 shop」还在进行，关闭会中断它");
+  await askOuter.getByRole("button", { name: "取消" }).click();
+  await chip.click();
+  await expect(dump).toContainText(/第 \d \/ 4 张/);
+  await dump.getByRole("button", { name: "取消转储" }).click();
+  await expect(dump.locator("[data-dump]")).toHaveAttribute("data-dump", "options");
+  await dump.getByRole("button", { name: "取消" }).click();
+  await expect(dump).toBeHidden();
+  await expect(chip).toHaveCount(0);
+  expect((await m4()).dumps).toBe(0);
+
+  // ---- 一条连接同时只执行一条语句：排着队的说清在等谁（原来只有一个转圈） ----
+  await setMock(page, { dbSerial: true, dbQueryDelay: 4000 });
+  const q = page.locator("[data-query-tab]:visible");
+  await page.getByRole("button", { name: /新建查询/ }).click();
+  await q.locator(".cm-content").click();
+  await page.keyboard.type("SELECT 1");
+  await page.keyboard.press("Meta+Enter");
+  await expect(q.getByText("执行中…")).toBeVisible();
+  // 它自己是在执行，不是在等谁
+  await expect(q.locator("[data-waiting-on]")).toHaveCount(0);
+  await page.getByRole("button", { name: /新建查询/ }).click();
+  await q.locator(".cm-content").click();
+  await page.keyboard.type("SELECT 2");
+  await page.keyboard.press("Meta+Enter");
+  await expect(q.locator("[data-waiting-on]")).toHaveText("在等这条连接上的「查询 1」做完（一条连接同时只执行一条语句）");
+  // 回头看查询 1：它是正在执行的那个，不是在等查询 2
+  await strip.getByRole("tab", { name: "查询 1" }).click();
+  await expect(q.getByText("执行中…")).toBeVisible();
+  await expect(q.locator("[data-waiting-on]")).toHaveCount(0);
+  // 这时候打开一张表：数据要等前面的查询做完，工具条上说在等谁
+  await tree.getByRole("treeitem", { name: "shop.orders", exact: true }).dblclick();
+  await expect(page.locator("[data-waiting-on]:visible")).toHaveText("在等「查询 1」做完…");
+  // 都做完之后提示自己没了，数据出来了
+  await expect(page.locator("[data-grid]:visible").getByRole("gridcell").first()).toBeVisible({ timeout: 15_000 });
+  await expect(page.locator("[data-waiting-on]")).toHaveCount(0);
+});
+
+test("数据库：导入、运行 SQL 文件进行中也可以放到后台，做完了小条会说，点开是结果", async ({ page }) => {
+  test.setTimeout(60_000);
+  page.setDefaultTimeout(8000);
+  await openMysql(page, { database: "shop" });
+  const tree = page.getByRole("tree", { name: "数据库对象" });
+  const chip = page.locator("[data-job-chip]");
+  await tree.getByRole("treeitem", { name: "shop", exact: true }).click();
+  await tree.getByRole("treeitem", { name: "shop.users", exact: true }).dblclick();
+  await expect(page.locator("[data-grid]:visible").getByRole("gridcell", { name: "user1", exact: true })).toBeVisible();
+
+  // ---- 导入 ----
+  await setMock(page, { importSlow: 500, nextOpenPath: "/tmp/people.csv", csvFiles: { "/tmp/people.csv": { text: "name,score\nimp1,11\nimp2,22\nimp3,33\nimp4,44", delimiter: ",", encoding: "UTF-8" } } });
+  await page.locator('button:visible:text-is("导入")').click();
+  const imp = page.getByRole("dialog", { name: /导入 CSV/ });
+  await imp.getByRole("button", { name: /^导入 4 行/ }).click();
+  await expect(imp).toContainText("正在导入…");
+  await imp.getByRole("button", { name: "放到后台" }).click();
+  await expect(imp).toBeHidden();
+  await expect(chip).toHaveAttribute("data-job-chip", "running");
+  await expect(chip).toContainText("导入 users");
+  await expect(chip).toHaveAttribute("data-job-chip", "done", { timeout: 10_000 });
+  await chip.click();
+  await expect(imp).toContainText("导入完成：4 行");
+  await imp.getByRole("button", { name: "完成" }).click();
+  await expect(chip).toHaveCount(0);
+  await setMock(page, { importSlow: 0 });
+
+  // ---- 运行 SQL 文件 ----
+  await setMock(page, { nextOpenPath: "/tmp/slow.sql", sqlFiles: { "/tmp/slow.sql": { statements: 30, slow: 80 }, "/tmp/bad.sql": { statements: 30, slow: 60, failAt: 20 } } });
+  await tree.getByRole("treeitem", { name: "shop", exact: true }).click({ button: "right" });
+  await page.getByRole("menuitem", { name: "运行 SQL 文件…" }).click();
+  const run = page.getByRole("dialog", { name: "运行 SQL 文件" });
+  await run.getByRole("button", { name: "浏览…" }).click();
+  await run.getByRole("button", { name: "开始" }).click();
+  await expect(run.locator("[data-run-file]")).toHaveAttribute("data-run-file", "running");
+  await run.getByRole("button", { name: "放到后台" }).click();
+  await expect(run).toBeHidden();
+  await expect(chip).toContainText("运行 SQL 文件");
+  await expect(chip).toContainText(/slow\.sql：已执行 \d+ 条/);
+  await expect(chip).toHaveAttribute("data-job-chip", "done", { timeout: 10_000 });
+  await chip.click();
+  await expect(run.locator("[data-run-result]")).toHaveText("运行完成：成功 30 条");
+  await run.getByText("关闭", { exact: true }).click();
+  await expect(chip).toHaveCount(0);
+  // 没全做成的：小条是红的，点开看结果
+  await setMock(page, { nextOpenPath: "/tmp/bad.sql" });
+  await tree.getByRole("treeitem", { name: "shop", exact: true }).click({ button: "right" });
+  await page.getByRole("menuitem", { name: "运行 SQL 文件…" }).click();
+  await run.getByRole("button", { name: "浏览…" }).click();
+  await run.getByRole("button", { name: "开始" }).click();
+  await run.getByRole("button", { name: "放到后台" }).click();
+  await expect(chip).toHaveAttribute("data-job-chip", "error", { timeout: 10_000 });
+  await expect(chip).toContainText("没全做成，点开看结果");
+  await chip.click();
+  await expect(run.locator("[data-run-result]")).toContainText("出错后停下了");
+  await run.getByText("关闭", { exact: true }).click();
+});
+
+test("数据库导入 CSV：按选的编码读不通的文件说清楚、不让导入，换对了编码才行", async ({ page }) => {
+  page.setDefaultTimeout(8000);
+  await openMysql(page, { database: "shop" });
+  const tree = page.getByRole("tree", { name: "数据库对象" });
+  await tree.getByRole("treeitem", { name: "shop", exact: true }).click();
+  await tree.getByRole("treeitem", { name: "shop.users", exact: true }).dblclick();
+  await expect(page.locator("[data-grid]:visible").getByRole("gridcell", { name: "user1", exact: true })).toBeVisible();
+  // 这个文件只有按 GBK 才读得通；自动识别成了 UTF-8（模拟：文件里有解不出来的字节）
+  await setMock(page, { nextOpenPath: "/tmp/gbk.csv", csvFiles: { "/tmp/gbk.csv": { text: "name,score\n张三,11\n李四,22", delimiter: ",", encoding: "UTF-8", garbledUnless: "GBK" } } });
+  await page.locator('button:visible:text-is("导入")').click();
+  const imp = page.getByRole("dialog", { name: /导入 CSV/ });
+  // 原来：解不出来的字节悄悄换成 �，照样能点「导入」，表里就是乱码
+  await expect(imp.locator("[data-import-garbled]")).toContainText("有按 UTF-8 解不出来的字节");
+  const go = imp.getByRole("button", { name: /^导入 2 行/ });
+  await expect(go).toBeDisabled();
+  await expect(imp).toContainText("按 UTF-8 读不通这个文件，换一个编码再试");
+  // 预览还在（好对着看换哪个编码）
+  await expect(imp.locator("[data-import-map]")).toBeVisible();
+  // 换成 GBK：提示没了，可以导入
+  await imp.locator("select").filter({ has: page.locator('option[value="GBK"]') }).selectOption("GBK");
+  await expect(imp.locator("[data-import-garbled]")).toHaveCount(0);
+  await expect(go).toBeEnabled();
+  await go.click();
+  await expect(imp).toContainText("导入完成：2 行");
+});
+
+test("数据库查询页（MySQL）：没选库时不会悄悄落进连接所在的那个库；会话的反斜杠规矩变了，光标所在的语句跟着变", async ({ page }) => {
+  page.setDefaultTimeout(8000);
+  type M = { dbQueryIn?: { sql: string; schema: string | null }[]; dbQueries?: string[]; dbQueryRaw?: (string | null)[] };
+  const m = () => page.evaluate(() => (window as unknown as { __QIMEN_MOCK__: M }).__QIMEN_MOCK__);
+  const run = () => page.keyboard.press(process.platform === "darwin" ? "Meta+Enter" : "Control+Enter");
+  // 这个连接没有设默认库
+  await openMysql(page);
+  await page.getByRole("button", { name: /新建查询/ }).click();
+  const q = page.locator("[data-query-tab]");
+  const picker = q.getByLabel("执行所在的数据库");
+  await expect(picker.locator("option:checked")).toHaveText("（没选）");
+  const where = page.getByRole("dialog", { name: "这个查询页没有选库" });
+
+  // 连接还不在任何库里：照常执行，不问
+  await q.locator(".cm-content").click();
+  await page.keyboard.type("SELECT 1");
+  await run();
+  await expect(q.locator("[data-result-status]")).toContainText("1 行");
+  await expect(where).toHaveCount(0);
+  // 界面送去的是「这一页没选库」（空字符串），不是什么都不送：后端执行之前会自己再看一次连接在哪
+  expect((await m()).dbQueryRaw!.at(-1)).toBe("");
+  // 界面刚看过（不在任何库里）、语句还没发到，连接就被别的页面切到了 shop：后端不执行，说清原因
+  await setMock(page, { dbSessionDbLate: "shop" });
+  await run();
+  await expect(q.locator("[data-result-error]")).toContainText("这条连接现在在库「shop」里");
+  await expect(q.locator("[data-result-error]")).toContainText("没有执行");
+  await setMock(page, { dbSessionDbLate: null });
+
+  // 别的页面把连接切到了 shop（看表数据就会）。这时候这一页再执行：原来悄悄就在 shop 里执行了
+  await setMock(page, { dbSessionDb: "shop" });
+  const before = (await m()).dbQueries!.length;
+  await run();
+  await expect(where).toBeVisible();
+  await expect(where.locator("[data-query-where]")).toHaveAttribute("data-query-where", "shop");
+  await expect(where).toContainText("这条连接现在在库「shop」里");
+  expect((await m()).dbQueries!.length).toBe(before); // 还没有发出去
+  // 取消：什么都不执行，这一页还是没选库
+  await where.getByRole("button", { name: "取消" }).click();
+  await expect(where).toHaveCount(0);
+  expect((await m()).dbQueries!.length).toBe(before);
+  await expect(picker).toHaveValue("");
+  // 确认：就在 shop 里执行，这一页以后也在 shop 里（工具条上看得到），之后不再问
+  await q.locator(".cm-content").click();
+  await run();
+  await where.getByRole("button", { name: "在 shop 里执行" }).click();
+  await expect.poll(async () => (await m()).dbQueryIn!.at(-1)).toEqual({ sql: "SELECT 1", schema: "shop" });
+  await expect(picker).toHaveValue("shop");
+  await q.locator(".cm-content").click();
+  await run();
+  await expect.poll(async () => (await m()).dbQueries!.length).toBe(before + 2);
+  await expect(where).toHaveCount(0);
+  // 自己选了库的：不问
+  await picker.selectOption("empty_db");
+  await q.locator(".cm-content").click();
+  await run();
+  await expect.poll(async () => (await m()).dbQueryIn!.at(-1)).toEqual({ sql: "SELECT 1", schema: "empty_db" });
+  await expect(where).toHaveCount(0);
+
+  // ---- 反斜杠是不是转义 ----
+  const mod = process.platform === "darwin" ? "Meta" : "Control";
+  await q.locator(".cm-content").click();
+  await page.keyboard.press(`${mod}+a`);
+  await page.keyboard.type("SELECT 'C:\\' AS p; SELECT 2");
+  // 默认的会话里 \' 是转义的引号：整段是一条没写完的语句，光标在前半截时执行的是整段
+  for (let i = 0; i < 12; i++) await page.keyboard.press("ArrowLeft");
+  await run();
+  await expect.poll(async () => (await m()).dbQueries!.at(-1)).toBe("SELECT 'C:\\' AS p; SELECT 2");
+  // 用户改了 sql_mode（界面会去问一次会话现在的状态）：之后 'C:\' 是一个完整的字符串，后面是另一条
+  await setMock(page, { dbNbe: true });
+  await page.keyboard.press(`${mod}+a`);
+  await page.keyboard.type("SET sql_mode = 'NO_BACKSLASH_ESCAPES'");
+  await run();
+  await expect.poll(async () => (await m()).dbQueries!.at(-1)).toBe("SET sql_mode = 'NO_BACKSLASH_ESCAPES'");
+  await page.keyboard.press(`${mod}+a`);
+  await page.keyboard.type("SELECT 'C:\\' AS p; SELECT 2");
+  for (let i = 0; i < 12; i++) await page.keyboard.press("ArrowLeft");
+  await run();
+  await expect.poll(async () => (await m()).dbQueries!.at(-1)).toBe("SELECT 'C:\\' AS p");
+});
+
+test("数据库整表导出：一条 SELECT 读到底的（指定了排序 / 表没有单列主键）占着连接，排在后面的查询说清在等它；按主键一页一页读的不占", async ({ page }) => {
+  test.setTimeout(60_000);
+  page.setDefaultTimeout(8000);
+  await openMysql(page, { database: "shop" });
+  const tree = page.getByRole("tree", { name: "数据库对象" });
+  await tree.getByRole("treeitem", { name: "shop", exact: true }).click();
+  await tree.getByRole("treeitem", { name: "shop.slow_big", exact: true }).dblclick();
+  const grid = page.locator("[data-grid]:visible");
+  await expect(grid.getByRole("gridcell").first()).toBeVisible();
+  await page.getByRole("button", { name: /新建查询/ }).click();
+  const q = page.locator("[data-query-tab]");
+  const tabs = page.getByRole("tablist", { name: "数据库标签" });
+  const run = () => page.keyboard.press(process.platform === "darwin" ? "Meta+Enter" : "Control+Enter");
+  const chip = page.locator("[data-job-chip]");
+  const dlg = page.getByRole("dialog");
+  await q.locator(".cm-content").click();
+  await page.keyboard.type("SELECT 1");
+  await setMock(page, { dbQueryDelay: 1500 });
+
+  // 没指定排序、表有单列主键：按主键一页一页读，页与页之间别的语句插得进来——查询不算在等它
+  await tabs.getByRole("tab", { name: /slow_big/ }).click();
+  await page.getByRole("button", { name: "导出", exact: true }).click();
+  await page.getByRole("menuitem", { name: /^CSV/ }).click();
+  await dlg.getByRole("button", { name: "放到后台" }).click();
+  await expect(chip).toHaveAttribute("data-job-chip", "running");
+  await tabs.getByRole("tab", { name: /查询/ }).click();
+  await q.locator(".cm-content").click();
+  await run();
+  await expect(q).toContainText("执行中");
+  // （查「没有」不能用会重试的断言：它在那行字还没画出来的时候就通过了。等一下——查询要 1.5 秒、导出要 4 秒，这时候两个都还在进行——再数一次）
+  await page.waitForTimeout(600);
+  await expect(q).toContainText("执行中");
+  await expect(chip).toHaveAttribute("data-job-chip", "running");
+  expect(await q.locator("[data-waiting-on]").count()).toBe(0);
+  await expect(q.locator("[data-result-status]")).toContainText("1 行");
+  await expect(chip).toHaveAttribute("data-job-chip", "done", { timeout: 15_000 });
+  await chip.click();
+  await dlg.getByRole("button", { name: /关闭|完成/ }).first().click();
+
+  // 指定了排序：一条 SELECT 从头读到尾，读完之前这条连接上别的语句都要等它
+  await tabs.getByRole("tab", { name: /slow_big/ }).click();
+  await grid.getByRole("columnheader", { name: /^id/ }).click();
+  await expect(grid.getByRole("columnheader", { name: /^id/ })).toHaveAttribute("aria-sort", "ascending");
+  await page.getByRole("button", { name: "导出", exact: true }).click();
+  await page.getByRole("menuitem", { name: /^CSV/ }).click();
+  await dlg.getByRole("button", { name: "放到后台" }).click();
+  await expect(chip).toHaveAttribute("data-job-chip", "running");
+  await tabs.getByRole("tab", { name: /查询/ }).click();
+  await q.locator(".cm-content").click();
+  await run();
+  await expect(q.locator("[data-waiting-on]")).toContainText("在等这条连接上的「导出 slow_big」做完");
+});
+
+test("数据库（MySQL）：会话开着 NO_BACKSLASH_ESCAPES 时，复制为 INSERT 的字符串换成两种读法都读得对的写法；普通的会话里还是原来的写法", async ({ page }) => {
+  page.setDefaultTimeout(8000);
+  const clipboard = () => page.evaluate(() => (window as unknown as { __QIMEN_MOCK__: { clipboard?: string } }).__QIMEN_MOCK__.clipboard);
+  const run = () => page.keyboard.press(process.platform === "darwin" ? "Meta+Enter" : "Control+Enter");
+  // 这台服务器全局开着这个模式：一连上就知道
+  await setMock(page, { dbNbe: true });
+  await openMysql(page, { database: "shop" });
+  const path = "C:\\temp\\it's\\";
+  await page.evaluate((p) => {
+    const m = (window as unknown as { __QIMEN_MOCK__: { sql: { shop: { logs: { rows: unknown[][] } } } } }).__QIMEN_MOCK__;
+    m.sql.shop.logs.rows = [[p, 1], ["plain 'q'", 2], ["\\\\", 3]];
+  }, path);
+  const tree = page.getByRole("tree", { name: "数据库对象" });
+  await tree.getByRole("treeitem", { name: "shop", exact: true }).click();
+  await tree.getByRole("treeitem", { name: "shop.logs", exact: true }).dblclick();
+  const grid = page.locator("[data-grid]");
+  const copyRow = async (cell: string) => {
+    await grid.getByRole("gridcell", { name: cell, exact: true }).click({ button: "right" });
+    await page.getByRole("menuitem", { name: "复制整行为 INSERT" }).click();
+  };
+  const insert = (v: string, n: number) => `INSERT INTO \`shop\`.\`logs\` (\`msg\`, \`level\`) VALUES (${v}, ${n});`;
+  // 反斜杠不写进引号里（单独写成 _utf8mb4 0x5C 再拼起来），引号写两遍：这种会话里、普通的会话里读出来都是原来的值
+  await copyRow(path);
+  await expect.poll(clipboard).toBe(insert("CONCAT('C:', _utf8mb4 0x5C, 'temp', _utf8mb4 0x5C, 'it''s', _utf8mb4 0x5C)", 1));
+  await copyRow("plain 'q'");
+  await expect.poll(clipboard).toBe(insert("'plain ''q'''", 2));
+  await copyRow("\\\\");
+  await expect.poll(clipboard).toBe(insert("_utf8mb4 0x5C5C", 3));
+  await grid.getByRole("gridcell", { name: "plain 'q'", exact: true }).click({ button: "right" });
+  await page.getByRole("menuitem", { name: "复制全部为 INSERT" }).click();
+  await expect.poll(clipboard).toBe([insert("CONCAT('C:', _utf8mb4 0x5C, 'temp', _utf8mb4 0x5C, 'it''s', _utf8mb4 0x5C)", 1), insert("'plain ''q'''", 2), insert("_utf8mb4 0x5C5C", 3)].join("\n"));
+
+  // 在查询页里把这个模式关掉（界面会去问一次会话现在的状态）：复制出来的回到原来的写法
+  await setMock(page, { dbNbe: false });
+  await page.getByRole("button", { name: /新建查询/ }).click();
+  const q = page.locator("[data-query-tab]");
+  await q.locator(".cm-content").click();
+  await page.keyboard.type("SET SESSION sql_mode = ''");
+  await run();
+  await expect(q.getByText(/执行成功/)).toBeVisible();
+  await page.getByRole("tablist", { name: "数据库标签" }).getByRole("tab", { name: /logs/ }).click();
+  // （界面是在语句执行完之后才去问会话的状态的，晚一拍：没换过来就再复制一次）
+  await expect(async () => {
+    await copyRow(path);
+    expect(await clipboard()).toBe(insert("'C:\\\\temp\\\\it\\'s\\\\'", 1));
+  }).toPass({ timeout: 5000 });
+  await copyRow("plain 'q'");
+  await expect.poll(clipboard).toBe(insert("'plain \\'q\\''", 2));
+
+  // 这一批里没有 sql_mode 的字样，可执行到一半服务器说读法变了（值放在变量里、预处理语句）：
+  // 后端不再发后面的、在结果里说明；界面看到这句说明也去问一次会话现在的状态
+  await setMock(page, { dbModeFlip: true });
+  await page.getByRole("tablist", { name: "数据库标签" }).getByRole("tab", { name: /查询/ }).click();
+  await q.locator(".cm-content").click();
+  const mod = process.platform === "darwin" ? "Meta" : "Control";
+  await page.keyboard.press(`${mod}+a`);
+  await page.keyboard.type("EXECUTE flip; SELECT 2");
+  await page.keyboard.press(`${mod}+a`);
+  await run();
+  await expect(q.locator("[data-result-error]")).toContainText("后面的语句是照原来的读法拆开、检查的，所以没有执行");
+  await page.getByRole("tablist", { name: "数据库标签" }).getByRole("tab", { name: /logs/ }).click();
+  await expect(async () => {
+    await copyRow("plain 'q'");
+    expect(await clipboard()).toBe(insert("'plain ''q'''", 2));
+  }).toPass({ timeout: 5000 });
 });

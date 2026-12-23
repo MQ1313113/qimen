@@ -1420,6 +1420,20 @@ async fn transfer_scenario(m: &DbManager, ro: &DbManager, prod: &DbManager, sche
     assert!(matches!(e, AppError::Cancelled), "{e}");
     assert_eq!(count("dst").await, 2);
 
+    // 文件里有按这个编码解不出来的字节（GBK 的文件末尾断了半个字 / 选错了编码）：不导入，说清原因。
+    // 原来悄悄换成 � 照样导进去——表里存进去的就是乱码
+    let half = dir.path().join("half.csv");
+    let (bytes, _, _) = encoding_rs::GBK.encode("编号;忽略;名称\n7;x;丙\n8;y;丁");
+    std::fs::write(&half, [&bytes[..], &[0x81]].concat()).unwrap();
+    let mut o = all(vec![Some("id"), None, Some("name")]);
+    o.empty_as_null = false;
+    let e = m.import_csv(id.clone(), sc.clone(), "dst".into(), half.to_str().unwrap().into(), o.clone(), false, &never, &progress).await.unwrap_err();
+    assert!(matches!(e, AppError::Invalid(ref t) if t.contains("按「GBK」解不出来的字节") && t.contains("没有导入")), "{e}");
+    o.csv.encoding = Some("utf-8".into());
+    let e = m.import_csv(id.clone(), sc.clone(), "dst".into(), gbk.to_str().unwrap().into(), o, false, &never, &progress).await.unwrap_err();
+    assert!(matches!(e, AppError::Invalid(ref t) if t.contains("按「utf-8」解不出来的字节")), "{e}");
+    assert_eq!(count("dst").await, 2, "读不通的文件一行都不应该导进去");
+
     // 只读拒绝；生产要确认
     let e = ro.import_csv(id.clone(), sc.clone(), "dst".into(), gbk.to_str().unwrap().into(), map3(), true, &never, &progress).await.unwrap_err();
     assert!(matches!(e, AppError::Invalid(ref t) if t.contains("只读")), "{e}");
@@ -2316,11 +2330,14 @@ async fn postgres_dump_and_run_sql_file() {
         "SELECT pg_catalog.setval('\"src\".\"ticket_seq\"', 110, true);",
         "ALTER SEQUENCE \"src\".\"parent_id_seq\" OWNED BY src.parent.id;",
         "REFRESH MATERIALIZED VIEW \"src\".\"mv_totals\";",
-        "DROP TABLE IF EXISTS \"src\".\"child\" CASCADE;",
+        "START TRANSACTION;\nDROP ",
+        "\nDROP TABLE IF EXISTS \"src\".\"",
+        "\"src\".\"child\", ",
     ] {
         assert!(text.contains(must), "文件里没有：{must}\n{}", &text[..text.len().min(3000)]);
     }
     assert!(!text.contains("\"doubled\") VALUES") && !text.contains("\"doubled\") OVERRIDING"), "生成列不该出现在 INSERT 里");
+    assert!(!text.lines().any(|l| l.starts_with("DROP ") && l.contains("CASCADE")), "DROP 不带 CASCADE（见 postgres_dump_file_never_drops_things_outside_its_scope）");
     // 转储期间改过的会话设置都放回去了
     assert_eq!(m.table_rows(id.clone(), "src".into(), "parent".into(), None, vec![], 10, 0, true).await.unwrap().total, Some(2));
     assert_eq!(one(&m, "SHOW extra_float_digits").await, "1");
@@ -3270,4 +3287,507 @@ async fn mysql_sql_files_in_other_encodings() {
     let e = m.run_sql_file(id.clone(), file("rawbin.sql").to_str().unwrap().into(), RunFileOptions { schema: Some("dst".into()), ..Default::default() }, true, &never, &quiet).await.unwrap_err();
     assert!(matches!(&e, AppError::Invalid(t) if t.contains("--hex-blob")), "{e}");
     assert_eq!(one(&m, "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = 'dst' AND table_name = 'never_bin'").await, "0");
+}
+
+/// 改表结构的语句可以等很久（大表要重建、要等别的事务放开表）：不再像改一行数据那样到点就掐掉
+#[tokio::test]
+#[ignore]
+async fn mysql_table_designer_waits_for_slow_ddl() {
+    let srv = mysqld();
+    let sp = spec(ConnectionKind::Mysql, srv.port, "root", None, None);
+    let (m, id) = session(&sp, false, false).await;
+    let (other, oid) = session(&sp, false, false).await;
+    sql_ok(&m, "CREATE DATABASE slow; CREATE TABLE slow.t (id INT PRIMARY KEY, name VARCHAR(20)); INSERT INTO slow.t VALUES (1, 'a')").await;
+    // 另一条连接在事务里读过这张表：它不结束，ALTER 就一直等着（「Waiting for table metadata lock」）
+    let held = other.query(oid.clone(), "BEGIN; SELECT * FROM slow.t".into(), None, true).await.unwrap();
+    assert!(held.iter().all(|x| x.error.is_none()));
+    let add = vec![DesignOp::AddColumn { column: ColumnDef { name: "extra".into(), type_name: "INT".into(), nullable: true, default: None, comment: None, primary: false, auto_increment: false } }];
+    let t0 = std::time::Instant::now();
+    // 7 秒之后那边才提交——比测试里「改一行数据」的 5 秒时限长。原来改表结构用的也是那个时限：到点就被取消，表结构改不成
+    let (r, _) = tokio::join!(m.design_apply(id.clone(), "slow".into(), "t".into(), add, true), async {
+        tokio::time::sleep(Duration::from_secs(7)).await;
+        let done = other.query(oid.clone(), "COMMIT".into(), None, true).await.unwrap();
+        assert!(done[0].error.is_none());
+    });
+    r.unwrap();
+    assert!(t0.elapsed() >= Duration::from_secs(6), "{:?}", t0.elapsed());
+    assert_eq!(one(&m, "SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = 'slow' AND table_name = 't' AND column_name = 'extra'").await, "1");
+}
+
+/// MySQL 的会话开着 NO_BACKSLASH_ESCAPES（引号里的反斜杠不是转义）：拆语句、把关、生成的字面量都照服务器的读法来。
+/// 原来一律按「反斜杠是转义」：只读连接上 `SELECT 'C:\' AS p; DROP TABLE t` 被当成一条只读的 SELECT 放过去；
+/// 单元格 / CSV 里的一个值（`\'; DROP TABLE … -- `）能从引号里跑出来当成语句执行
+#[tokio::test]
+#[ignore]
+async fn mysql_sessions_with_no_backslash_escapes_are_read_and_written_the_servers_way() {
+    let srv = mysqld();
+    let root = spec(ConnectionKind::Mysql, srv.port, "root", None, None);
+    let (m, id) = session(&root, false, false).await;
+    let nbe = |m: &DbManager| m.get("c").unwrap().driver.no_backslash();
+    let victim = "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = 'nb' AND table_name = 'victim'";
+    sql_ok(&m, r"CREATE DATABASE nb; CREATE TABLE nb.t (id INT PRIMARY KEY, v VARCHAR(200), w VARCHAR(20) DEFAULT 'a\\b' COMMENT 'plain'); INSERT INTO nb.t (id, v) VALUES (1, 'one'); CREATE TABLE nb.victim (id INT)").await;
+    assert!(!nbe(&m));
+    // 用户在查询页里把它打开：驱动照服务器每条应答里带的状态跟上
+    sql_ok(&m, "SET SESSION sql_mode = CONCAT(@@sql_mode, ',NO_BACKSLASH_ESCAPES')").await;
+    assert!(nbe(&m), "SET 之后应该跟上");
+    assert_eq!(one(&m, r"SELECT LENGTH('a\b')").await, "3");
+    assert!(nbe(&m), "查询之后还是开着");
+    // 界面上「复制为 INSERT」在这种会话里用的写法（引号写两遍、反斜杠不进引号）：两种读法下读出来都是同一个值
+    let any_mode = r"SELECT CONCAT('C:', _utf8mb4 0x5C, 'temp', _utf8mb4 0x5C, 'it''s', _utf8mb4 0x5C), _utf8mb4 0x5C5C, 'plain ''q'''";
+    let any_want = vec![serde_json::json!(r"C:\temp\it's\"), serde_json::json!(r"\\"), serde_json::json!("plain 'q'")];
+    assert_eq!(rows_of(&m, any_mode).await[0], any_want, "开着 NO_BACKSLASH_ESCAPES 的会话里");
+    assert!(m.session_state("c").await.unwrap().no_backslash_escapes);
+
+    // 行内编辑：值里有反斜杠、引号、分号。存进去的要一个字不差，也不能从引号里跑出来变成语句
+    let tricky = r"C:\temp\'; DROP TABLE nb.victim; -- \";
+    let edits = vec![
+        RowEdit::Update { key: vec![cv("id", serde_json::json!(1))], set: vec![cv("v", tricky.into())] },
+        RowEdit::Insert { values: vec![cv("id", serde_json::json!(2)), cv("v", tricky.into())] },
+    ];
+    let shown = m.edit_preview(id.clone(), "nb".into(), "t".into(), edits.clone()).await.unwrap();
+    assert!(shown[0].contains(r"'C:\temp\''; DROP TABLE nb.victim; -- \'"), "{shown:?}");
+    m.edit_apply(id.clone(), "nb".into(), "t".into(), edits, false).await.unwrap();
+    assert_eq!(rows_of(&m, "SELECT v FROM nb.t ORDER BY id").await, vec![vec![serde_json::json!(tricky)], vec![serde_json::json!(tricky)]]);
+    assert_eq!(one(&m, victim).await, "1", "值里的 DROP 不应该被执行");
+    // 筛选：拿同一个值找得到这两行
+    let page = m.table_rows(id.clone(), "nb".into(), "t".into(), None, vec![Filter { column: "v".into(), op: "=".into(), value: Some(tricky.into()) }], 10, 0, false).await.unwrap();
+    assert_eq!(page.set.rows.len(), 2, "{}", page.sql);
+
+    // 导出为 SQL：文件里的字符串照默认的规矩写（和服务器给的建表语句一致），开头有一句把导入的会话调成这种读法
+    let dir = tempfile::tempdir().unwrap();
+    let exported = dir.path().join("t.sql");
+    let never = AtomicBool::new(false);
+    m.export_table(id.clone(), "nb".into(), "t".into(), None, vec![], exported.to_str().unwrap().into(), export_opts(Format::Sql), &never, &|_| {}).await.unwrap();
+    let text = std::fs::read_to_string(&exported).unwrap();
+    assert!(text.contains("SET @QIMEN_OLD_SQL_MODE = @@SQL_MODE, SQL_MODE = TRIM(") && text.trim_end().ends_with("SET SQL_MODE = @QIMEN_OLD_SQL_MODE;"), "{text}");
+    assert!(text.contains(r"DEFAULT 'a\\b'") && text.contains(r"\\temp\\\'; DROP"), "{text}");
+
+    // 整库转储本来就自己在文件开头换 sql_mode、照默认的规矩写：在这种会话里转储出来的文件也一样（后面导回去核对）
+    let dumped = dir.path().join("nb-in-this-mode.sql");
+    dump_to(&m, "nb", &dumped, DumpOptions::default()).await;
+
+    // 表设计器：手写的默认值照这个会话的读法查；原定义里有反斜杠的列不改（服务器给的原定义在这种会话里读出来不是原来的值）
+    let set_default = |col: &str, v: &str| vec![DesignOp::AlterColumn { name: col.into(), type_name: None, nullable: None, default: Some(DefaultChange::Set { value: v.into() }), comment: None }];
+    m.design_apply(id.clone(), "nb".into(), "t".into(), set_default("v", r"'D:\'"), false).await.unwrap();
+    assert_eq!(one(&m, "SELECT COLUMN_DEFAULT FROM information_schema.columns WHERE table_schema = 'nb' AND table_name = 't' AND column_name = 'v'").await, r"D:\");
+    let e = m.design_preview(id.clone(), "nb".into(), "t".into(), set_default("v", r"'a\'; DROP TABLE nb.victim; -- '")).await.unwrap_err();
+    assert!(e.to_string().contains("分号"), "{e}");
+    let wider = vec![DesignOp::AlterColumn { name: "w".into(), type_name: Some("varchar(40)".into()), nullable: None, default: None, comment: None }];
+    let e = m.design_preview(id.clone(), "nb".into(), "t".into(), wider.clone()).await.unwrap_err();
+    assert!(e.to_string().contains("列 w") && e.to_string().contains("没有改"), "{e}");
+    assert_eq!(one(&m, "SELECT COLUMN_DEFAULT FROM information_schema.columns WHERE table_schema = 'nb' AND table_name = 't' AND column_name = 'w'").await, r"a\b");
+    m.design_apply(id.clone(), "nb".into(), "t".into(), set_default("v", "NULL"), false).await.unwrap();
+
+    // 拆语句、把关：'C:\' 在这里是一个完整的字符串，后面的 DROP 是另一条语句
+    let sets = m.query("c".into(), r"SELECT 'C:\' AS p; SELECT 2".into(), None, true).await.unwrap();
+    assert_eq!((sets.len(), cell_str(&sets[0].rows[0][0]).as_str()), (2, r"C:\"));
+    sql_ok(&m, "SET GLOBAL sql_mode = CONCAT(@@GLOBAL.sql_mode, ',NO_BACKSLASH_ESCAPES')").await;
+    // 新连上来的只读会话：一连上就知道是这个模式
+    let (ro, _) = session(&root, false, true).await;
+    assert!(nbe(&ro), "连上时就该知道");
+    let e = ro.query("c".into(), r"SELECT 'C:\' AS p; DROP TABLE nb.victim".into(), None, true).await.unwrap_err();
+    assert!(e.to_string().contains("只读"), "{e}");
+    assert_eq!(one(&m, victim).await, "1", "只读连接上 DROP 不应该被执行");
+
+    // 改 sql_mode 的语句会改变它后面的语句怎么读：牵涉到这一项时要单独执行
+    let e = m.query("c".into(), "SET SESSION sql_mode = ''; SELECT 1".into(), None, true).await.unwrap_err();
+    assert!(e.to_string().contains("单独执行"), "{e}");
+    assert!(nbe(&m), "被拒绝的那一批一条都没有执行");
+    sql_ok(&m, "SET SESSION sql_mode = ''").await;
+    assert!(!nbe(&m), "关掉之后也跟得上");
+    assert_eq!(rows_of(&m, any_mode).await[0], any_want, "普通的会话里");
+    let e = m.query("c".into(), "SET SESSION sql_mode = 'NO_BACKSLASH_ESCAPES'; SELECT 1".into(), None, true).await.unwrap_err();
+    assert!(e.to_string().contains("单独执行"), "{e}");
+    // 上面那道检查认不出来的改法（值放在变量里）：执行到那一句，服务器说读法变了——后面的是照旧读法拆的，不再发。
+    // 不然这一批里 'a\' 后面的 DROP 在我们眼里还在字符串里，服务器执行的却是另一条语句
+    sql_ok(&m, "SET @nbe_mode = CONCAT(@@sql_mode, ',NO_BACKSLASH_ESCAPES')").await;
+    let sets = m.query("c".into(), r"SET SESSION sql_mode = @nbe_mode; SELECT 'a\'; DROP TABLE nb.victim; -- '".into(), None, true).await.unwrap();
+    assert_eq!(sets.len(), 2, "{sets:?}");
+    assert!(sets[0].error.is_none() && sets[1].error.as_deref().is_some_and(|e| e.contains("没有执行") && e.contains("NO_BACKSLASH_ESCAPES")), "{sets:?}");
+    assert!(nbe(&m), "那一句 SET 是执行了的");
+    assert_eq!(one(&m, victim).await, "1", "读法变了之后，照旧读法拆的语句不应该再发");
+    // 改 sql_mode 的是最后一句：后面没有要发的，照常
+    sql_ok(&m, "SELECT 1; SET SESSION sql_mode = ''").await;
+    assert!(!nbe(&m));
+    // 没牵涉到它的照常（把 mysqldump 文件的开头贴进来执行）
+    sql_ok(&m, "SET @OLD_SQL_MODE = @@SQL_MODE, SQL_MODE = 'NO_AUTO_VALUE_ON_ZERO'; SELECT 1; SET SQL_MODE = @OLD_SQL_MODE").await;
+    // 普通的会话里还是原来的写法，同一个值照样一个字不差
+    let back = vec![RowEdit::Update { key: vec![cv("id", serde_json::json!(2))], set: vec![cv("v", format!("{tricky} again").into())] }];
+    assert!(m.edit_preview(id.clone(), "nb".into(), "t".into(), back.clone()).await.unwrap()[0].contains(r"\\temp\\\'; DROP"));
+    m.edit_apply(id.clone(), "nb".into(), "t".into(), back, false).await.unwrap();
+    assert_eq!(one(&m, "SELECT v FROM nb.t WHERE id = 2").await, format!("{tricky} again"));
+
+    // 普通的会话里，原定义里有反斜杠的列照常改得了，默认值还是原来的
+    m.design_apply(id.clone(), "nb".into(), "t".into(), wider, false).await.unwrap();
+    assert_eq!(one(&m, "SELECT CONCAT(COLUMN_TYPE, ' ', COLUMN_DEFAULT) FROM information_schema.columns WHERE table_schema = 'nb' AND table_name = 't' AND column_name = 'w'").await, r"varchar(40) a\b");
+
+    // 前面在那种会话里导出的文件：在全局开着这个模式的服务器上导得回去（另开的那条连接一连上就是这个模式），
+    // 值一个字不差、值里的 DROP 没有被执行、带反斜杠的默认值也是原来的
+    sql_ok(&m, "CREATE DATABASE nb3").await;
+    run_clean(&m, &exported, Some("nb3")).await;
+    assert_eq!(rows_of(&m, "SELECT v FROM nb3.t ORDER BY id").await, vec![vec![serde_json::json!(tricky)], vec![serde_json::json!(tricky)]]);
+    assert_eq!(one(&m, "SELECT COLUMN_DEFAULT FROM information_schema.columns WHERE table_schema = 'nb3' AND table_name = 't' AND column_name = 'w'").await, r"a\b");
+    assert_eq!(one(&m, victim).await, "1", "导入的文件里，值里的 DROP 不应该被执行");
+    sql_ok(&m, "CREATE DATABASE nb4").await;
+    run_clean(&m, &dumped, Some("nb4")).await;
+    assert_eq!(rows_of(&m, "SELECT v FROM nb4.t ORDER BY id").await, vec![vec![serde_json::json!(tricky)], vec![serde_json::json!(tricky)]]);
+    assert_eq!(one(&m, "SELECT COLUMN_DEFAULT FROM information_schema.columns WHERE table_schema = 'nb4' AND table_name = 't' AND column_name = 'w'").await, r"a\b");
+
+    // 运行 SQL 文件：另开的那条连接一连上是这个模式（全局开着）；文件中途改 sql_mode，后面的语句跟着换读法
+    let hand = dir.path().join("hand.sql");
+    std::fs::write(&hand, "INSERT INTO t (id, v) VALUES (10, 'C:\\');\nSET @old = @@sql_mode, sql_mode = '';\nINSERT INTO t (id, v) VALUES (11, 'it\\'s; fine');\nSET sql_mode = @old;\nINSERT INTO t (id, v) VALUES (12, 'D:\\');\n").unwrap();
+    let s = run_clean(&m, &hand, Some("nb")).await;
+    assert_eq!(s.statements, 5, "{s:?}");
+    let got = rows_of(&m, "SELECT v FROM nb.t WHERE id >= 10 ORDER BY id").await;
+    assert_eq!(got, vec![vec![serde_json::json!(r"C:\")], vec![serde_json::json!("it's; fine")], vec![serde_json::json!(r"D:\")]]);
+    // 转储出来的文件开头自己把 sql_mode 换掉，里面是照「反斜杠是转义」写的：在这种服务器上也导得回去
+    sql_ok(&m, "CREATE DATABASE nb2").await;
+    let f = dir.path().join("nb.sql");
+    dump_to(&m, "nb", &f, DumpOptions::default()).await;
+    run_clean(&m, &f, Some("nb2")).await;
+    assert_eq!(rows_of(&m, "SELECT id, v FROM nb.t ORDER BY id").await, rows_of(&m, "SELECT id, v FROM nb2.t ORDER BY id").await);
+}
+
+/// MySQL 的查询页没有选库时：连接在哪个库里（别的页面切过去的），不带库名的语句原来就悄悄落在哪个库里
+#[tokio::test]
+#[ignore]
+async fn mysql_a_query_tab_without_a_database_never_runs_in_some_other_one() {
+    let srv = mysqld();
+    let (m, _) = session(&spec(ConnectionKind::Mysql, srv.port, "root", None, None), false, false).await;
+    let none = |sql: &'static str| query_in_db(&m, Some(""), sql);
+    sql_ok(&m, "CREATE DATABASE ua; CREATE DATABASE ub; CREATE TABLE ua.orders (id INT); INSERT INTO ua.orders VALUES (1), (2)").await;
+    // 连接还不在任何库里：没选库的查询页照常能用
+    assert_eq!(m.session_state("c").await.unwrap().database, None);
+    assert_eq!(last_cell(&none("SELECT COUNT(*) FROM ua.orders").await), "2");
+    let r = none("SELECT * FROM orders").await;
+    assert!(r[0].error.as_deref().is_some_and(|e| e.contains("1046")), "{r:?}");
+    // 别的页面（看 ua 里的表）把连接切到了 ua
+    assert_eq!(last_cell(&query_in_db(&m, Some("ua"), "SELECT COUNT(*) FROM orders").await), "2");
+    assert_eq!(m.session_state("c").await.unwrap().database.as_deref(), Some("ua"));
+    // 这时候没选库的查询页里执行不带库名的语句：原来悄悄落在 ua 里（这条 DELETE 就把 ua.orders 清空了）
+    let r = none("DELETE FROM orders").await;
+    let why = r[0].error.clone().unwrap_or_default();
+    assert!(why.contains("这个查询页没有选库") && why.contains("「ua」") && why.contains("没有执行"), "{r:?}");
+    assert_eq!(last_cell(&query_in_db(&m, Some("ua"), "SELECT COUNT(*) FROM orders").await), "2", "不应该删掉");
+    // 一批里前面的拒绝了，后面的也不执行
+    let r = none("SELECT 1; CREATE TABLE stray (id INT)").await;
+    assert!(r.len() == 1 && r[0].error.is_some(), "{r:?}");
+    assert_eq!(last_cell(&query_in_db(&m, Some("ua"), "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = 'ua' AND table_name = 'stray'").await), "0");
+    // 自己先 USE 的那一批照常：USE 之后的语句就在那个库里
+    let r = none("USE ub; CREATE TABLE made (id INT); SELECT DATABASE()").await;
+    assert_eq!(last_cell(&r), "ub");
+    assert_eq!(last_cell(&query_in_db(&m, Some("ub"), "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = 'ub' AND table_name = 'made'").await), "1");
+    // 没选库的页里 USE 过，不改会话记着的「当前库」（那是给老的调用方式用的）；老的调用方式照旧
+    assert_eq!(m.get("c").unwrap().current_schema(), None, "没选库的页里 USE 过，会话记着的「当前库」不跟着变");
+    assert_eq!(last_cell(&query_in_db(&m, None, "SELECT 40 + 2").await), "42");
+    // 选了库的查询页不受影响
+    assert_eq!(last_cell(&query_in_db(&m, Some("ua"), "SELECT DATABASE()").await), "ua");
+}
+
+/// ClickHouse：Decimal 一位不差；查询跑到一半出的错就是错，不是「成功了、数据少一截」
+#[tokio::test]
+#[ignore]
+async fn clickhouse_decimals_keep_every_digit_and_midquery_errors_are_errors() {
+    let srv = clickhouse();
+    let (m, id) = session(&spec(ConnectionKind::ClickHouse, srv.port, "default", None, None), false, false).await;
+    // Decimal：原来按 JSON 数字取，超过十几位有效数字的经过浮点数就不是原来的数了
+    // （末尾的 0 是 ClickHouse 自己不输出的，它的命令行里也是 0.1）
+    let r = rows_of(&m, "SELECT toDecimal128('12345678901234567890.123456789012345678', 18) AS d, toDecimal64('0.10', 2) AS e, toDecimal32('-7.5', 1) AS f").await;
+    assert_eq!(r[0], vec![json!("12345678901234567890.123456789012345678"), json!("0.1"), json!("-7.5")]);
+    // 存进去、读出来、导出：都是原样
+    sql_ok(&m, "CREATE DATABASE dx; CREATE TABLE dx.money (id UInt32, amount Decimal(38, 10)) ENGINE = MergeTree ORDER BY id").await;
+    let big = "1234567890123456789012345678.0123456789";
+    m.edit_apply(id.clone(), "dx".into(), "money".into(), vec![RowEdit::Insert { values: vec![cv("id", json!(1)), cv("amount", json!(big))] }], false).await.unwrap();
+    assert_eq!(one(&m, "SELECT amount FROM dx.money").await, big);
+    let dir = tempfile::tempdir().unwrap();
+    let never = AtomicBool::new(false);
+    let f = dir.path().join("money.csv");
+    m.export_table(id.clone(), "dx".into(), "money".into(), None, vec![], f.to_str().unwrap().into(), export_opts(Format::Csv), &never, &|_| {}).await.unwrap();
+    assert!(std::fs::read_to_string(&f).unwrap().contains(big));
+
+    // 还没开始输出就出错：服务器回的是出错的状态，正文就是那句话
+    let e = sql_err(&m, "SELECT sum(throwIf(number = 1000, 'boom-early')) FROM numbers(100000)").await;
+    assert!(e.contains("boom-early"), "{e}");
+    // 输出了几十 MB 之后才出错（响应头早就发出去了）。本机这一版是把报错夹在数据后面、再把连接掐断；
+    // 第二种写法（写成一行 JSON，24.x～25.x 的默认）用查询自己的 SETTINGS 逼出来
+    let s = m.get("c").unwrap();
+    let super::Driver::ClickHouse(d) = &s.driver else { panic!("应该是 ClickHouse") };
+    // 连上时探过：这一版的服务器两个输出设置都认（都带上了），报错不会被写成一行 JSON
+    assert_eq!(d.output_settings(), (true, true, false));
+    // （出错得够晚：服务器要等输出了一阵子才把响应头发出来，在那之前出的错还是按「出错的状态」回的）
+    let late = "SELECT number, throwIf(number = 4000000, 'boom-late') AS t FROM numbers(10000000)";
+    for (sql, what) in [(late.to_string(), "默认的写法"), (format!("{late} SETTINGS http_write_exception_in_output_format = 1"), "写成一行 JSON")] {
+        let mut seen = 0u64;
+        let e = d
+            .stream(&sql, None, 1000, &mut |cols, rows| {
+                assert_eq!(cols.len(), 2);
+                assert!(rows.iter().all(|r| r.len() == 2), "报错不能混在数据里交出来");
+                seen += rows.len() as u64;
+                Ok(())
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(&e, AppError::Sql(msg) if msg.contains("boom-late")), "{what}：{e:?}");
+        assert!(seen > 0 && seen <= 4_000_000, "{what}：{seen}");
+    }
+    // 整表导出读到一半出错：是错，不留半截文件；之后这条连接照常能用
+    sql_ok(&m, "CREATE VIEW dx.boomv AS SELECT number, throwIf(number = 4000000, 'boom-view') AS t FROM numbers(10000000)").await;
+    let out = dir.path().join("boom.csv");
+    let e = m.export_table(id.clone(), "dx".into(), "boomv".into(), None, vec![], out.to_str().unwrap().into(), export_opts(Format::Csv), &never, &|_| {}).await.unwrap_err();
+    assert!(e.to_string().contains("boom-view"), "{e}");
+    assert!(!out.exists() && !dir.path().join("boom.csv.qimen-part").exists());
+    assert_eq!(one(&m, "SELECT 40 + 2").await, "42");
+}
+
+/// 导出的 CSV 里除表头外的各行
+fn csv_lines(path: &std::path::Path) -> Vec<String> {
+    std::fs::read_to_string(path).unwrap().lines().skip(1).map(str::to_string).collect()
+}
+
+/// 整表导出：没有能拿来翻页的键、或者指定了排序时，是一条 SELECT 从头读到尾。
+/// 原来是 LIMIT / OFFSET 一页一页读——各页是各查各的：没有 ORDER BY 时服务器不保证两次扫描的顺序一样，
+/// 有 ORDER BY 时同值的行在各页之间的先后也不定，页与页之间会重复、会漏行
+#[tokio::test]
+#[ignore]
+async fn mysql_exporting_without_a_usable_key_reads_the_table_in_one_pass() {
+    let srv = mysqld();
+    let (m, id) = session(&spec(ConnectionKind::Mysql, srv.port, "root", None, None), false, false).await;
+    let setup = "CREATE DATABASE ex; CREATE TABLE ex.nokey (grp INT, v VARCHAR(20)); CREATE TABLE ex.keyed (id INT PRIMARY KEY, grp INT); CREATE TABLE ex.blank (a INT, b VARCHAR(8)); \
+        SET SESSION cte_max_recursion_depth = 20000; \
+        INSERT INTO ex.nokey WITH RECURSIVE s(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM s WHERE i < 12344) SELECT i % 7, CONCAT('v', i) FROM s; \
+        INSERT INTO ex.keyed SELECT ROW_NUMBER() OVER (), grp FROM ex.nokey";
+    sql_ok(&m, setup).await;
+    // 服务器把收到的每条语句都记下来：好看清导出到底是怎么读的
+    sql_ok(&m, "SET GLOBAL log_output = 'TABLE'").await;
+    sql_ok(&m, "SET GLOBAL general_log = 'ON'").await;
+    let dir = tempfile::tempdir().unwrap();
+    let never = AtomicBool::new(false);
+    let file = |n: &str| dir.path().join(n);
+    let sent = |table: &'static str| {
+        let m = &m;
+        async move { rows_of(m, &format!("SELECT CONVERT(argument USING utf8mb4) FROM mysql.general_log WHERE argument LIKE 'SELECT * FROM `ex`.`{table}`%' ORDER BY event_time")).await.into_iter().map(|r| cell_str(&r[0])).collect::<Vec<_>>() }
+    };
+
+    // 没有键的表：一条语句、没有 LIMIT；一行不多一行不少
+    let f = file("nokey.csv");
+    let hold = AtomicU64::new(0);
+    let out = m
+        .export_table_with(id.clone(), "ex".into(), "nokey".into(), None, vec![], f.to_str().unwrap().into(), export_opts(Format::Csv), &never, &|_| {}, &|| {
+            hold.fetch_add(1, Ordering::Relaxed);
+        })
+        .await
+        .unwrap();
+    assert_eq!(out.rows, 12_345);
+    assert_eq!(sent("nokey").await, ["SELECT * FROM `ex`.`nokey`"]);
+    assert_eq!(hold.load(Ordering::Relaxed), 1, "占着连接读的，要告诉界面一声");
+    let mut got = csv_lines(&f);
+    got.sort();
+    let mut want: Vec<String> = (0..12_345).map(|i| format!("{},v{i}", i % 7)).collect();
+    want.sort();
+    assert!(got == want, "导出的行应该和表里的一模一样");
+
+    // 指定了排序（那一列只有 7 种值）、带筛选：还是一条语句，带着 ORDER BY、没有 LIMIT；文件里是排好序的
+    sql_ok(&m, "TRUNCATE TABLE mysql.general_log").await;
+    let f = file("sorted.csv");
+    let filters = vec![Filter { column: "grp".into(), op: "<".into(), value: Some("5".into()) }];
+    let out = m.export_table(id.clone(), "ex".into(), "keyed".into(), Some(Sort { column: "grp".into(), desc: true }), filters, f.to_str().unwrap().into(), export_opts(Format::Csv), &never, &|_| {}).await.unwrap();
+    assert_eq!(sent("keyed").await, ["SELECT * FROM `ex`.`keyed` WHERE (`grp` < 5) ORDER BY `grp` DESC"]);
+    let grps: Vec<i64> = csv_lines(&f).iter().map(|l| l.split(',').nth(1).unwrap().parse().unwrap()).collect();
+    assert_eq!(out.rows as usize, grps.len());
+    assert_eq!(grps.len(), (0..12_345).filter(|i| i % 7 < 5).count());
+    assert!(grps.windows(2).all(|w| w[0] >= w[1]), "应该是按 grp 从大到小");
+    let mut ids: Vec<String> = csv_lines(&f).iter().map(|l| l.split(',').next().unwrap().to_string()).collect();
+    ids.sort();
+    ids.dedup();
+    assert_eq!(ids.len(), grps.len(), "不应该有重复的行");
+
+    // 有单列主键、没指定排序：照旧按键一页一页读（页与页之间别的语句还能用这条连接），不占着连接
+    sql_ok(&m, "TRUNCATE TABLE mysql.general_log").await;
+    let hold = AtomicU64::new(0);
+    let f = file("keyed.csv");
+    let out = m
+        .export_table_with(id.clone(), "ex".into(), "keyed".into(), None, vec![], f.to_str().unwrap().into(), export_opts(Format::Csv), &never, &|_| {}, &|| {
+            hold.fetch_add(1, Ordering::Relaxed);
+        })
+        .await
+        .unwrap();
+    let pages = sent("keyed").await;
+    assert_eq!((out.rows, pages.len(), hold.load(Ordering::Relaxed)), (12_345, 3, 0), "{pages:?}");
+    assert!(pages.iter().all(|p| p.contains("ORDER BY `id` ASC LIMIT 5000")), "{pages:?}");
+    sql_ok(&m, "SET GLOBAL general_log = 'OFF'").await;
+
+    // 一行都没有的表：文件里只有表头
+    let f = file("blank.csv");
+    let out = m.export_table(id.clone(), "ex".into(), "blank".into(), None, vec![], f.to_str().unwrap().into(), export_opts(Format::Csv), &never, &|_| {}).await.unwrap();
+    assert_eq!((out.rows, std::fs::read_to_string(&f).unwrap().trim()), (0, "a,b"));
+
+    // 读到一半取消：不留半截文件，服务器上那条查询被结束掉，之后这条连接照常能用
+    let stop = AtomicBool::new(false);
+    let reached = AtomicU64::new(0);
+    let f = file("cancel.csv");
+    let e = m
+        .export_table(id.clone(), "ex".into(), "nokey".into(), None, vec![], f.to_str().unwrap().into(), export_opts(Format::Csv), &stop, &|n| {
+            reached.fetch_max(n, Ordering::Relaxed);
+            if n >= 5000 {
+                stop.store(true, Ordering::Relaxed);
+            }
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(e, AppError::Cancelled), "{e}");
+    assert_eq!(reached.load(Ordering::Relaxed), 5000, "取消之后不应该接着往下读、往下写");
+    assert!(!f.exists() && !file("cancel.csv.qimen-part").exists());
+    assert_eq!(one(&m, "SELECT COUNT(*) FROM ex.nokey").await, "12345");
+}
+
+/// PostgreSQL / ClickHouse：没有键的表同样是一条 SELECT 读完；PostgreSQL 上用户自己的事务还开着时不这么读
+#[tokio::test]
+#[ignore]
+async fn postgres_and_clickhouse_export_tables_without_a_key_in_one_pass() {
+    let dir = tempfile::tempdir().unwrap();
+    let never = AtomicBool::new(false);
+    let want = |n: usize| {
+        let mut v: Vec<String> = (0..n).map(|i| format!("{},v{i}", i % 7)).collect();
+        v.sort();
+        v
+    };
+    // ---- PostgreSQL ----
+    let pg = postgres();
+    let (m, id) = session(&spec(ConnectionKind::Postgres, pg.port, "postgres", None, Some("postgres")), false, false).await;
+    sql_ok(&m, "CREATE SCHEMA ex; CREATE TABLE ex.nokey (grp INT, v TEXT); INSERT INTO ex.nokey SELECT i % 7, 'v' || i FROM generate_series(0, 12344) i").await;
+    let f = dir.path().join("pg.csv");
+    let hold = AtomicU64::new(0);
+    let export = |path: std::path::PathBuf| {
+        let (m, id, never, hold) = (&m, id.clone(), &never, &hold);
+        async move {
+            m.export_table_with(id, "ex".into(), "nokey".into(), None, vec![], path.to_str().unwrap().into(), export_opts(Format::Csv), never, &|_| {}, &|| {
+                hold.fetch_add(1, Ordering::Relaxed);
+            })
+            .await
+        }
+    };
+    assert_eq!(export(f.clone()).await.unwrap().rows, 12_345);
+    assert_eq!(hold.load(Ordering::Relaxed), 1);
+    let mut got = csv_lines(&f);
+    got.sort();
+    assert!(got == want(12_345), "PostgreSQL：导出的行应该和表里的一模一样");
+    // 用户在查询页里开的事务还没结束：照老办法一页一页读（流式读中途取消要请服务器中断查询，那会把用户的事务作废）；
+    // 导出不碰这个事务——之后照常提交得了
+    sql_ok(&m, "BEGIN").await;
+    sql_ok(&m, "UPDATE ex.nokey SET v = 'changed' WHERE v = 'v3'").await;
+    let f2 = dir.path().join("pg-in-tx.csv");
+    assert_eq!(export(f2.clone()).await.unwrap().rows, 12_345);
+    assert_eq!(hold.load(Ordering::Relaxed), 1, "事务里不是占着连接读的");
+    assert!(csv_lines(&f2).iter().any(|l| l == "3,changed"), "事务里改的，这条连接自己看得到");
+    sql_ok(&m, "COMMIT").await;
+    assert_eq!(one(&m, "SELECT count(*) FROM ex.nokey WHERE v = 'changed'").await, "1");
+    drop(m);
+
+    // ---- ClickHouse（它的表全都没有唯一键）----
+    let ch = clickhouse();
+    let (m, id) = session(&spec(ConnectionKind::ClickHouse, ch.port, "default", None, None), false, false).await;
+    sql_ok(&m, "CREATE DATABASE ex; CREATE TABLE ex.nokey (grp UInt8, v String) ENGINE = MergeTree ORDER BY tuple(); INSERT INTO ex.nokey SELECT number % 7, concat('v', toString(number)) FROM numbers(12345)").await;
+    let f = dir.path().join("ch.csv");
+    let out = m.export_table(id.clone(), "ex".into(), "nokey".into(), None, vec![], f.to_str().unwrap().into(), export_opts(Format::Csv), &never, &|_| {}).await.unwrap();
+    assert_eq!(out.rows, 12_345);
+    let mut got = csv_lines(&f);
+    got.sort();
+    assert!(got == want(12_345), "ClickHouse：导出的行应该和表里的一模一样");
+    // 带排序和筛选
+    let f = dir.path().join("ch-sorted.csv");
+    let filters = vec![Filter { column: "grp".into(), op: "=".into(), value: Some("3".into()) }];
+    let out = m.export_table(id.clone(), "ex".into(), "nokey".into(), Some(Sort { column: "v".into(), desc: false }), filters, f.to_str().unwrap().into(), export_opts(Format::Csv), &never, &|_| {}).await.unwrap();
+    let lines = csv_lines(&f);
+    assert_eq!((out.rows as usize, lines.len()), ((0..12_345).filter(|i| i % 7 == 3).count(), (0..12_345).filter(|i| i % 7 == 3).count()));
+    assert!(lines.windows(2).all(|w| w[0] <= w[1]) && lines.iter().all(|l| l.starts_with("3,")));
+}
+
+/// PostgreSQL 的转储文件开头不再是 `DROP … CASCADE`：导回原库时，文件范围之外依赖这些表的东西
+/// （别的模式里的视图、别的表指过来的外键）原来会被悄悄一起删掉
+#[tokio::test]
+#[ignore]
+async fn postgres_dump_file_never_drops_things_outside_its_scope() {
+    let srv = postgres();
+    let (m, _) = session(&spec(ConnectionKind::Postgres, srv.port, "postgres", None, Some("postgres")), false, false).await;
+    sql_ok(
+        &m,
+        "CREATE SCHEMA src; CREATE SCHEMA other; \
+         CREATE TABLE src.parent (id INT PRIMARY KEY, name TEXT); \
+         CREATE TABLE src.child (id INT PRIMARY KEY, pid INT REFERENCES src.parent (id)); \
+         ALTER TABLE src.parent ADD COLUMN fav INT REFERENCES src.child (id); \
+         CREATE SEQUENCE src.counter; \
+         CREATE VIEW src.v AS SELECT id, name FROM src.parent; \
+         CREATE MATERIALIZED VIEW src.mv AS SELECT count(*) AS n FROM src.v; \
+         INSERT INTO src.parent (id, name) VALUES (1, 'a'), (2, 'b'); INSERT INTO src.child VALUES (10, 1), (11, 2); UPDATE src.parent SET fav = 10 WHERE id = 1; \
+         CREATE VIEW other.ov AS SELECT name FROM src.parent; \
+         CREATE TABLE other.ref (pid INT REFERENCES src.parent (id)); INSERT INTO other.ref VALUES (2)",
+    )
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let f = dir.path().join("src.sql");
+    dump_to(&m, "src", &f, DumpOptions::default()).await;
+    let text = std::fs::read_to_string(&f).unwrap();
+    assert!(!text.lines().any(|l| l.starts_with("DROP ") && l.contains("CASCADE")), "DROP 不应该再带 CASCADE");
+    assert!(text.contains("START TRANSACTION;\nDROP MATERIALIZED VIEW IF EXISTS \"src\".\"mv\";\nDROP VIEW IF EXISTS \"src\".\"v\";\nDROP TABLE IF EXISTS \"src\".\"child\", \"src\".\"parent\";\nDROP SEQUENCE IF EXISTS \"src\".\"counter\";\nCOMMIT;"), "{}", &text[..text.len().min(2500)]);
+
+    let outside = "SELECT (SELECT count(*) FROM pg_views WHERE schemaname = 'other' AND viewname = 'ov') + (SELECT count(*) FROM pg_constraint WHERE conrelid = 'other.ref'::regclass AND contype = 'f')";
+    // （物化视图是在表里还没有数据的时候建的：n 现在是 0，导回去之后会刷新成 2）
+    let inside = "SELECT (SELECT count(*) FROM src.parent) + (SELECT count(*) FROM src.child) + (SELECT n FROM src.mv) + (SELECT count(*) FROM src.v)";
+    // 导回原库：范围之外还有东西依赖着——在删表那一步停下，说清是谁；删到一半的也撤回去，库里什么都没变
+    let s = run_file(&m, &f, Some("src"), false).await;
+    assert!(s.stopped && s.failed == 1 && s.rolled_back, "{s:#?}");
+    assert!(s.errors[0].statement.starts_with("DROP TABLE") && s.errors[0].message.contains("other"), "{:#?}", s.errors);
+    assert_eq!(one(&m, outside).await, "2", "范围之外的视图和外键都应该还在");
+    assert_eq!(one(&m, inside).await, "6", "删到一半的应该撤回去了");
+    assert_eq!(one(&m, "SELECT name FROM other.ov ORDER BY 1 LIMIT 1").await, "a");
+
+    // 把范围之外的那两样拿掉之后：导得回去。两张表互相有外键（谁先删都不行）也不碍事
+    sql_ok(&m, "DROP VIEW other.ov; ALTER TABLE other.ref DROP CONSTRAINT ref_pid_fkey; UPDATE src.parent SET name = 'changed' WHERE id = 1").await;
+    run_clean(&m, &f, Some("src")).await;
+    assert_eq!(one(&m, inside).await, "8");
+    assert_eq!(one(&m, "SELECT name FROM src.parent WHERE id = 1").await, "a", "应该换回了文件里的内容");
+    assert_eq!(one(&m, "SELECT count(*) FROM pg_constraint WHERE contype = 'f' AND connamespace = 'src'::regnamespace").await, "2");
+}
+
+/// PostgreSQL 的转储是在同一个快照里做的：转储期间别人改的数据，要么都在文件里，要么都不在
+#[tokio::test]
+#[ignore]
+async fn postgres_dump_reads_everything_from_one_snapshot() {
+    let srv = postgres();
+    let sp = spec(ConnectionKind::Postgres, srv.port, "postgres", None, Some("postgres"));
+    let (m, _) = session(&sp, false, false).await;
+    let (other, _) = session(&sp, false, false).await;
+    sql_ok(&m, "CREATE SCHEMA snap; CREATE TABLE snap.a_big (id INT, pad TEXT); CREATE TABLE snap.z_late (id INT, v TEXT); INSERT INTO snap.a_big SELECT i, repeat('x', 40) FROM generate_series(1, 600000) i; INSERT INTO snap.z_late VALUES (1, 'early')").await;
+    let dir = tempfile::tempdir().unwrap();
+    let f = dir.path().join("snap.sql");
+    // 转储读到第一张（大）表的时候，另一条连接往最后才读的那张表里加一行
+    let at = std::sync::Mutex::new(String::new());
+    let never = AtomicBool::new(false);
+    let progress = |p: JobProgress| {
+        if let Some(l) = p.label {
+            *at.lock().unwrap() = l;
+        }
+    };
+    let dump = m.dump("c".into(), "snap".into(), f.to_str().unwrap().into(), DumpOptions::default(), &never, &progress);
+    let write = async {
+        for _ in 0..2000 {
+            if at.lock().unwrap().contains("a_big") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        sql_ok(&other, "INSERT INTO snap.z_late VALUES (2, 'written-during-dump')").await;
+        at.lock().unwrap().clone()
+    };
+    let (out, during) = tokio::join!(dump, write);
+    out.unwrap();
+    assert!(during.contains("a_big"), "那一行应该是在转储读第一张表的时候写进去的（这时候是「{during}」）：把第一张表弄大一点");
+    assert_eq!(one(&m, "SELECT count(*) FROM snap.z_late").await, "2");
+    let text = std::fs::read_to_string(&f).unwrap();
+    assert!(text.contains("'early'"), "转储开始之前就有的行在文件里");
+    // 原来每条查询各看各的：这一行是在读第一张表之后才写的，轮到读 z_late 时已经看得到了——文件里前后两张表不是同一个时刻的
+    assert!(!text.contains("written-during-dump"), "转储开始之后才写的行不应该在文件里");
+    // 转储完这条连接不在事务里，照常能用、能写
+    sql_ok(&m, "INSERT INTO snap.z_late VALUES (3, 'after')").await;
+    assert_eq!(m.get("c").unwrap().driver.open_tx().await, Some(false));
 }

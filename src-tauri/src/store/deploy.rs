@@ -21,6 +21,10 @@ pub struct DeployNode {
     /// 节点之间互相访问用的地址；不填就用连接的主机地址（经公网 IP 连、集群内走内网 IP 时要填）
     #[serde(default)]
     pub address: Option<String>,
+    /// 外面的人 / 系统连这台服务器上的服务用的地址（连接信息里给出的、要对外通告的）。
+    /// 不填就是连接的主机地址；云主机的公网 IP 不在网卡上，经内网 / VPN 连它时要填
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_address: Option<String>,
     #[serde(default)]
     pub roles: Vec<String>,
     #[serde(default)]
@@ -261,6 +265,8 @@ impl Store {
         let tx = self.db.unchecked_transaction()?;
         tx.execute("UPDATE deploy_projects SET name = ?2 WHERE id = ?1", params![id, name])?;
         tx.execute("UPDATE deployments SET project = ?2 WHERE project = ?1", params![old, name])?;
+        // 绑定在这个项目上的部署服务器跟着改
+        tx.execute("UPDATE connections SET deploy_project = ?2 WHERE deploy_project = ?1", params![old, name])?;
         tx.commit()?;
         Ok(())
     }
@@ -285,6 +291,16 @@ impl Store {
         )?;
         if inside > 0 {
             return Err(AppError::Invalid(format!("项目「{old}」里还有 {inside} 个部署（包括子项目里的），先把它们移走或删掉，再删项目")));
+        }
+        // 绑定在这棵子树里的部署服务器也不许留在没有项目的状态
+        let servers: i64 = self.db.query_row(
+            "WITH RECURSIVE sub(id, name) AS (SELECT id, name FROM deploy_projects WHERE id = ?1 UNION ALL SELECT p.id, p.name FROM deploy_projects p JOIN sub ON p.parent_id = sub.id)
+             SELECT COUNT(*) FROM connections WHERE deploy_project IN (SELECT name FROM sub)",
+            [id],
+            |r| r.get(0),
+        )?;
+        if servers > 0 {
+            return Err(AppError::Invalid(format!("项目「{old}」里还有 {servers} 台部署服务器（包括子项目里的），先把它们删掉，再删项目")));
         }
         let tx = self.db.transaction()?;
         // 空项目：子项目挂到上级（没有上级就到顶层）
@@ -372,7 +388,7 @@ mod tests {
             project: "默认".into(),
             pack_id: "clickhouse".into(),
             params: [("BASE_DIR".to_string(), "/opt/ch".to_string())].into(),
-            nodes: vec![DeployNode { conn_id: "c1".into(), address: Some("10.0.0.11".into()), roles: vec!["ch".into(), "keeper".into()], fields: [("shard".to_string(), "1".to_string())].into() }],
+            nodes: vec![DeployNode { conn_id: "c1".into(), address: Some("10.0.0.11".into()), public_address: None, roles: vec!["ch".into(), "keeper".into()], fields: [("shard".to_string(), "1".to_string())].into() }],
             prod: true,
             layout: "cluster".into(),
         }

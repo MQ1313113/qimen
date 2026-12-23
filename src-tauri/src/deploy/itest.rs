@@ -382,6 +382,24 @@ async fn an_upload_step_sends_the_chosen_file_and_scripts_only_see_its_name() {
     assert_eq!(got.iter().filter(|l| *l == "tar=[]").count(), 2, "{got:?}");
     assert!(!work.path().join("images").exists());
 
+    // 「服务器上的文件」：不从本机传，直接在服务器上复制过去；文件名取路径的最后一段
+    let on_server = local.path().join("ip-cert").join("fullchain.pem");
+    std::fs::create_dir_all(on_server.parent().unwrap()).unwrap();
+    std::fs::write(&on_server, b"cert-bytes").unwrap();
+    let (run, events) = go(&format!("server:{}", on_server.to_str().unwrap()));
+    run.run_command("install").await.unwrap();
+    let got = lines(&events);
+    assert_eq!(std::fs::read(work.path().join("images/fullchain.pem")).unwrap(), b"cert-bytes");
+    assert_eq!(mode_of(&work.path().join("images/fullchain.pem")), 0o600);
+    assert_eq!(got.iter().filter(|l| *l == "tar=[fullchain.pem]").count(), 2, "{got:?}");
+    assert!(got.iter().any(|l| l.contains("已把这台服务器上的")), "{got:?}");
+    assert!(!work.path().join("images/.fullchain.pem.qimen-part").exists());
+    // 服务器上没有这个文件：这一步失败、说清楚，后面的不做
+    let (run, events) = go(&format!("server:{}", local.path().join("ip-cert/none.pem").to_str().unwrap()));
+    let e = run.run_command("install").await.unwrap_err().to_string();
+    assert!(e.contains("这台服务器上没有"), "{e}");
+    assert!(!lines(&events).iter().any(|l| l.starts_with("tar=")));
+
     // 本机文件没了：这一步失败，后面的不做
     let (run, events) = go(local.path().join("gone.tar").to_str().unwrap());
     let e = run.run_command("install").await.unwrap_err().to_string();
@@ -670,7 +688,7 @@ struct Bench {
 
 fn node(host: &str, roles: &[&str], shard: Option<&str>) -> Node {
     let fields: BTreeMap<String, String> = shard.map(|s| ("shard".to_string(), s.to_string())).into_iter().collect();
-    Node { id: format!("id-{host}"), name: host.to_string(), host: host.to_string(), ssh_port: 22, sudo: false, roles: roles.iter().map(|r| r.to_string()).collect(), fields, params: vec![] }
+    Node { id: format!("id-{host}"), name: host.to_string(), host: host.to_string(), ssh_host: host.to_string(), user: "root".into(), ssh_port: 22, sudo: false, roles: roles.iter().map(|r| r.to_string()).collect(), fields, params: vec![] }
 }
 
 fn three_nodes() -> Vec<Node> {
@@ -997,7 +1015,7 @@ async fn builtin_packs_reconfigure_through_the_engine() {
             ("QIMEN_LAYOUT".to_string(), layout_id.to_string()),
         ]);
         // 用户挑的那一台服务器，按预设展开成节点（和正式执行走的是同一个函数）
-        let server = Node { id: "n1".into(), name: "node-1".into(), host: "10.0.0.11".into(), ssh_port: 22, sudo: false, roles: vec![], fields: BTreeMap::new(), params: vec![] };
+        let server = Node { id: "n1".into(), name: "node-1".into(), host: "10.0.0.11".into(), ssh_host: "10.0.0.11".into(), user: "root".into(), ssh_port: 22, sudo: false, roles: vec![], fields: BTreeMap::new(), params: vec![] };
         let nodes = super::preset_nodes(layout, &server, &params).unwrap();
         assert_eq!(nodes.len(), layout.nodes.len());
         // 预设的节点过得了包自己的节点清单检查
@@ -1380,6 +1398,7 @@ fn ssh_conn(state: &AppState, name: &str, port: u16) -> String {
         driver_mode: DriverMode::Native,
         tunnel_id: None,
         options: serde_json::json!({ "auth": "key", "privateKeyPath": key_path() }),
+        deploy_project: None,
     };
     state.store().unwrap().create_connection(&input).unwrap().id
 }
@@ -1426,6 +1445,7 @@ impl Stack {
                 conn_id: c.clone(),
                 // 三条连接其实是同一台机器，用「集群内地址」把它们区分开
                 address: Some(format!("n{}", i + 1)),
+                public_address: None,
                 roles: if i == 1 { vec!["data".into(), "proxy".into()] } else { vec!["data".into()] },
                 fields: [("shard".to_string(), if i == 2 { "2" } else { "1" }.to_string())].into(),
             })
@@ -1545,11 +1565,11 @@ async fn a_saved_deployment_installs_end_to_end() {
     s.events.lock().unwrap().clear();
     match ask(false).await {
         // 写明是哪几台（只写「3 台」的话，点「继续」之前没法核对）
-        Err(AppError::NeedsConfirm(m)) => assert!(m.starts_with("测试集群（3 台服务器：node-1、node-2、node-3）") && m.contains("确认执行「滚动重启」"), "{m}"),
+        Err(AppError::NeedsConfirm(m)) => assert!(m.starts_with("测试集群（3 台服务器：node-1（") && m.contains("@127.0.0.1:") && m.contains("、node-3（") && m.contains("确认执行「滚动重启」"), "{m}"),
         other => panic!("应该要求确认：{other:?}"),
     }
     match ask(true).await {
-        Err(AppError::NeedsConfirm(m)) => assert!(m.starts_with("【生产环境】测试集群（3 台服务器：node-1、node-2、node-3）"), "{m}"),
+        Err(AppError::NeedsConfirm(m)) => assert!(m.starts_with("【生产环境】测试集群（3 台服务器：node-1（"), "{m}"),
         other => panic!("应该要求确认：{other:?}"),
     }
     assert!(s.events().is_empty(), "没确认就不该连接任何节点");
@@ -1635,7 +1655,8 @@ async fn single_node_layout_fills_in_the_node_and_pins_params() {
     let prepared = super::prepare(&s.state, &s.mgr, &many.id, Some("install"), &none).unwrap();
     assert!(prepared.params.contains(&("REPLICAS".to_string(), "5".to_string())) && prepared.params.contains(&("QIMEN_LAYOUT".to_string(), "cluster".to_string())));
     // 每个节点都带着「Qimen 用什么方式登录它」（服务器准备包的「禁止密码登录」靠它把关）
-    assert!(prepared.nodes.iter().all(|n| n.params == [("QIMEN_NODE_AUTH".to_string(), "key".to_string())]), "{:?}", prepared.nodes.iter().map(|n| &n.params).collect::<Vec<_>>());
+    // 外网地址没填 = 连接的主机地址（内网地址填的是 n1…，服务之间用它）
+    assert!(prepared.nodes.iter().all(|n| n.params == [("QIMEN_NODE_AUTH".to_string(), "key".to_string()), ("QIMEN_PUBLIC_HOST".to_string(), "127.0.0.1".to_string())]), "{:?}", prepared.nodes.iter().map(|n| &n.params).collect::<Vec<_>>());
 }
 
 #[tokio::test]
@@ -1646,6 +1667,8 @@ async fn local_cluster_layout_runs_several_nodes_on_one_server() {
     let mut input = s.input("单机集群");
     input.layout = "local".into();
     input.nodes.truncate(1);
+    // 外网地址：对外通告（Kafka 给外面的客户端用的监听）用它，节点之间仍用内部地址
+    input.nodes[0].public_address = Some("203.0.113.7".into());
     input.params.insert("REPLICAS".into(), "2".into());
     let d = super::save(&s.state, &s.mgr, None, input, &none).unwrap();
     // 存下来的只是「哪台服务器」；角色记的是几个预设节点的并集，字段不存
@@ -1659,9 +1682,10 @@ async fn local_cluster_layout_runs_several_nodes_on_one_server() {
         (format!("{conn}#2"), "node-1 #2".to_string(), "172.30.9.12".to_string(), "data".to_string()),
         (format!("{conn}#3"), "node-1 #3".to_string(), "172.30.9.13".to_string(), "data".to_string()),
     ]);
-    // 每个节点还知道自己所在的服务器的地址（部署里填的「集群内地址」）
-    assert_eq!(prepared.nodes[0].params, [("TAG".to_string(), "first-2".to_string()), ("QIMEN_SERVER_HOST".to_string(), "n1".to_string()), ("QIMEN_NODE_AUTH".to_string(), "key".to_string())]);
-    assert_eq!(prepared.nodes[1].params, [("QIMEN_SERVER_HOST".to_string(), "n1".to_string()), ("QIMEN_NODE_AUTH".to_string(), "key".to_string())]);
+    // 每个节点还知道自己所在的服务器对外的地址（部署里填的「外网地址」）
+    let p = |v: &[(&str, &str)]| v.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<Vec<_>>();
+    assert_eq!(prepared.nodes[0].params, p(&[("TAG", "first-2"), ("QIMEN_SERVER_HOST", "203.0.113.7"), ("QIMEN_NODE_AUTH", "key"), ("QIMEN_PUBLIC_HOST", "203.0.113.7")]));
+    assert_eq!(prepared.nodes[1].params, p(&[("QIMEN_SERVER_HOST", "203.0.113.7"), ("QIMEN_NODE_AUTH", "key"), ("QIMEN_PUBLIC_HOST", "203.0.113.7")]));
     assert_eq!(prepared.hops.len(), 1);
 
     s.run(s.request(&d.id, "run-1", "install", false)).await.unwrap();
@@ -1690,7 +1714,7 @@ async fn local_cluster_layout_runs_several_nodes_on_one_server() {
     // 单节点的部署不带后缀和序号（脚本里的容器名和以前一样）
     let mut one = s.input("对照：单节点");
     one.layout = "single".into();
-    one.nodes = vec![DeployNode { conn_id: s.conns[1].clone(), address: Some("solo".into()), roles: vec![], fields: Map::new() }];
+    one.nodes = vec![DeployNode { conn_id: s.conns[1].clone(), address: Some("solo".into()), public_address: None, roles: vec![], fields: Map::new() }];
     let one = super::save(&s.state, &s.mgr, None, one, &none).unwrap();
     let prepared = super::prepare(&s.state, &s.mgr, &one.id, Some("install"), &none).unwrap();
     assert_eq!(prepared.nodes.iter().map(|n| n.id.clone()).collect::<Vec<_>>(), [s.conns[1].clone()]);
@@ -1779,6 +1803,7 @@ fn checking_a_deployment_never_touches_the_keychain() {
             driver_mode: DriverMode::Native,
             tunnel_id: None,
             options: serde_json::json!({ "auth": "password" }),
+            deploy_project: None,
         };
         state.store().unwrap().create_connection(&input).unwrap().id
     };
@@ -1792,11 +1817,11 @@ fn checking_a_deployment_never_touches_the_keychain() {
         for c in &conns {
             state.store().unwrap().set_secret(&vault, c, crate::model::SecretField::Password, "login-pw").unwrap();
         }
-        let server = DeploymentInput { name: "工作站".into(), project: "默认".into(), pack_id: "server".into(), params: Map::new(), nodes: vec![DeployNode { conn_id: conns[0].clone(), address: None, roles: vec![], fields: Map::new() }], prod: false, layout: "single".into() };
+        let server = DeploymentInput { name: "工作站".into(), project: "默认".into(), pack_id: "server".into(), params: Map::new(), nodes: vec![DeployNode { conn_id: conns[0].clone(), address: None, public_address: None, roles: vec![], fields: Map::new() }], prod: false, layout: "single".into() };
         let nodes = conns
             .iter()
             .enumerate()
-            .map(|(i, c)| DeployNode { conn_id: c.clone(), address: Some(format!("n{}", i + 1)), roles: if i == 1 { vec!["data".into(), "proxy".into()] } else { vec!["data".into()] }, fields: [("shard".to_string(), "1".to_string())].into() })
+            .map(|(i, c)| DeployNode { conn_id: c.clone(), address: Some(format!("n{}", i + 1)), public_address: None, roles: if i == 1 { vec!["data".into(), "proxy".into()] } else { vec!["data".into()] }, fields: [("shard".to_string(), "1".to_string())].into() })
             .collect();
         let cluster = DeploymentInput { name: "带密码的集群".into(), project: "默认".into(), pack_id: "itest".into(), params: [("WORK".to_string(), "/tmp/x".to_string())].into(), nodes, prod: false, layout: "cluster".into() };
         let a = super::save(&state, &mgr, None, server, &none).unwrap();
@@ -1818,7 +1843,7 @@ fn checking_a_deployment_never_touches_the_keychain() {
     super::save(&state, &mgr, Some(&cluster_id), input, &none).unwrap();
     assert!(matches!(super::check(&state, &mgr, &cluster_id), Err(AppError::Invalid(_))));
     // 保存没有密码的部署：也不碰
-    let again = DeploymentInput { name: "工作站".into(), project: "默认".into(), pack_id: "server".into(), params: [("TZ_NAME".to_string(), "Asia/Tokyo".to_string())].into(), nodes: vec![DeployNode { conn_id: conns[0].clone(), address: None, roles: vec![], fields: Map::new() }], prod: false, layout: "single".into() };
+    let again = DeploymentInput { name: "工作站".into(), project: "默认".into(), pack_id: "server".into(), params: [("TZ_NAME".to_string(), "Asia/Tokyo".to_string())].into(), nodes: vec![DeployNode { conn_id: conns[0].clone(), address: None, public_address: None, roles: vec![], fields: Map::new() }], prod: false, layout: "single".into() };
     super::save(&state, &mgr, Some(&server_id), again, &none).unwrap();
     // 对照：真要执行时才需要钥匙串（连接保存的登录密码要解出来）——这时候弹授权框是应该的
     let e = super::prepare(&state, &mgr, &server_id, Some("check"), &none).err().map(|e| e.to_string()).unwrap_or_default();
@@ -1889,6 +1914,19 @@ optionsFrom = "opts"
     let mut prepared = super::prepare(&s.state, &s.mgr, &d.id, None, &Map::new()).unwrap();
     prepared.nodes.iter_mut().for_each(|n| n.sudo = false);
     assert!(super::param_options_on(&s.mgr, s.ssh_env.kh.clone(), s.asker.clone(), prepared, "pick", "NOPE", "x").await.is_err());
+}
+
+#[tokio::test]
+#[ignore = "需要 /usr/sbin/sshd"]
+async fn reading_a_servers_network_cards_connects_runs_the_probe_and_disconnects() {
+    let s = stack();
+    // macOS 上没有 `ip`：探测照常跑完（命令不存在不算失败），只是一块网卡都没有
+    let got = super::node_network(&s.state, s.ssh_env.kh.clone(), s.asker.clone(), &s.conns[0], "deploy-net-1").await.unwrap();
+    if std::process::Command::new("ip").arg("-V").output().is_err() {
+        assert_eq!(got, super::netinfo::NodeNetwork::default());
+    }
+    // 不存在的连接：说清楚，不 panic
+    assert!(super::node_network(&s.state, s.ssh_env.kh.clone(), s.asker.clone(), "nope", "deploy-net-2").await.is_err());
 }
 
 // ---------------- sudo 要密码 ----------------
@@ -2274,6 +2312,71 @@ async fn conflicting_deployments_need_a_confirmation_before_install() {
     assert!(super::conflicts(&s.state, &s.mgr, "nope").is_err());
 }
 
+/// 部署服务器绑定项目：别的项目的服务器存不进来、执行前也拦下；项目改名服务器跟着走；项目里还有服务器不许删；
+/// 连接设置里标着生产环境的服务器，部署没标生产也按生产对待（确认框）。不连任何服务器
+#[tokio::test]
+async fn deploy_servers_belong_to_one_project() {
+    let state = AppState::new(Store::open_in_memory().unwrap(), Box::new(MemorySource::default()));
+    let dirs = tempfile::tempdir().unwrap();
+    let mgr = DeployManager::new(Path::new(env!("CARGO_MANIFEST_DIR")).join("packs"), dirs.path().join("none"));
+    let server = |name: &str, project: Option<&str>, env: ConnEnv| {
+        let input = ConnectionInput { group_id: None, kind: ConnectionKind::Ssh, name: name.into(), host: "10.0.0.11".into(), port: Some(2222), username: "ops".into(), env, driver_mode: DriverMode::Native, tunnel_id: None, options: serde_json::json!({ "auth": "password" }), deploy_project: project.map(String::from) };
+        state.store().unwrap().create_connection(&input)
+    };
+    // 绑定项目的服务器：项目没有时自动建；只能是 SSH；不放进分组
+    let a1 = server("a-1", Some("甲项目"), ConnEnv::Local).unwrap();
+    assert!(state.store().unwrap().list_deploy_projects().unwrap().iter().any(|p| p.name == "甲项目"));
+    let b1 = server("b-1", Some("乙项目"), ConnEnv::Prod).unwrap();
+    let mut bad = ConnectionInput { group_id: None, kind: ConnectionKind::Mysql, name: "x".into(), host: "h".into(), port: None, username: String::new(), env: ConnEnv::Local, driver_mode: DriverMode::Native, tunnel_id: None, options: serde_json::json!({}), deploy_project: Some("甲项目".into()) };
+    assert!(state.store().unwrap().create_connection(&bad).unwrap_err().to_string().contains("只能是 SSH"));
+    bad.kind = ConnectionKind::Ssh;
+    bad.group_id = Some("g".into());
+    assert!(state.store().unwrap().create_connection(&bad).unwrap_err().to_string().contains("不放进连接分组"));
+
+    let none = Map::new();
+    let input = |project: &str, conn: &str| DeploymentInput {
+        name: "主机准备".into(),
+        project: project.into(),
+        pack_id: "server".into(),
+        params: Map::new(),
+        nodes: vec![DeployNode { conn_id: conn.into(), address: None, public_address: None, roles: vec![], fields: Map::new() }],
+        prod: false,
+        layout: "single".into(),
+    };
+    // 别的项目的服务器：存不进来
+    let e = super::save(&state, &mgr, None, input("甲项目", &b1.id), &none).unwrap_err().to_string();
+    assert!(e.contains("「b-1」是项目「乙项目」的服务器"), "{e}");
+    let d = super::save(&state, &mgr, None, input("甲项目", &a1.id), &none).unwrap();
+    // 老的普通连接（没绑定项目）照样能用，不让老部署一下子都存不了
+    let legacy = server("老连接", None, ConnEnv::Local).unwrap();
+    super::save(&state, &mgr, None, input("甲项目", &legacy.id), &none).unwrap();
+
+    // 部署挪到别的项目，服务器没跟着走：执行前拦下
+    state.store().unwrap().save_deployment(Some(&d.id), &input("乙项目", &a1.id)).unwrap();
+    let e = super::check(&state, &mgr, &d.id).unwrap_err().to_string();
+    assert!(e.contains("「a-1」是项目「甲项目」的服务器"), "{e}");
+    state.store().unwrap().save_deployment(Some(&d.id), &input("甲项目", &a1.id)).unwrap();
+    super::check(&state, &mgr, &d.id).unwrap();
+
+    // 项目改名：服务器和部署一起跟着改
+    let proj = |name: &str| state.store().unwrap().list_deploy_projects().unwrap().into_iter().find(|p| p.name == name).unwrap();
+    // （先取出 id 再拿锁：参数里再去拿同一把锁会自己等自己）
+    let jia = proj("甲项目").id;
+    state.store().unwrap().rename_deploy_project(&jia, "甲二").unwrap();
+    assert_eq!(state.store().unwrap().get_connection(&a1.id).unwrap().deploy_project.as_deref(), Some("甲二"));
+    super::check(&state, &mgr, &d.id).unwrap();
+    // 项目里还有服务器：不许删（部署删了也不行）
+    let yi = proj("乙项目").id;
+    let e = state.store().unwrap().delete_deploy_project(&yi).unwrap_err().to_string();
+    assert!(e.contains("1 台部署服务器"), "{e}");
+
+    // 标着生产环境的服务器：部署没标生产，「安装」这类命令也要先确认，确认框里写明账号和地址
+    let p = super::save(&state, &mgr, None, input("乙项目", &b1.id), &none).unwrap();
+    let prepared = super::prepare(&state, &mgr, &p.id, None, &none).unwrap();
+    assert_eq!(prepared.prod_servers, ["b-1"]);
+    assert_eq!(super::servers_text(&prepared.nodes), "1 台服务器：b-1（ops@10.0.0.11:2222）");
+}
+
 /// 用真的内置包：同一台服务器上装两套，默认参数下哪些会撞、哪些不会。不连任何服务器
 #[test]
 fn builtin_packs_report_conflicts_on_a_shared_server() {
@@ -2281,7 +2384,7 @@ fn builtin_packs_report_conflicts_on_a_shared_server() {
     let dirs = tempfile::tempdir().unwrap();
     let mgr = DeployManager::new(Path::new(env!("CARGO_MANIFEST_DIR")).join("packs"), dirs.path().join("none"));
     let conn = |name: &str| {
-        let input = ConnectionInput { group_id: None, kind: ConnectionKind::Ssh, name: name.into(), host: "10.0.0.11".into(), port: Some(22), username: "root".into(), env: ConnEnv::Local, driver_mode: DriverMode::Native, tunnel_id: None, options: serde_json::json!({ "auth": "password" }) };
+        let input = ConnectionInput { group_id: None, kind: ConnectionKind::Ssh, name: name.into(), host: "10.0.0.11".into(), port: Some(22), username: "root".into(), env: ConnEnv::Local, driver_mode: DriverMode::Native, tunnel_id: None, options: serde_json::json!({ "auth": "password" }), deploy_project: None };
         state.store().unwrap().create_connection(&input).unwrap().id
     };
     let (box1, box2) = (conn("box-1"), conn("box-2"));
@@ -2292,7 +2395,7 @@ fn builtin_packs_report_conflicts_on_a_shared_server() {
             project: "默认".into(),
             pack_id: pack.into(),
             params: params.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
-            nodes: vec![DeployNode { conn_id: server.into(), address: None, roles: vec![], fields: Map::new() }],
+            nodes: vec![DeployNode { conn_id: server.into(), address: None, public_address: None, roles: vec![], fields: Map::new() }],
             prod: false,
             layout: layout.into(),
         };
@@ -2320,7 +2423,7 @@ fn builtin_packs_report_conflicts_on_a_shared_server() {
     let emqx = make("emqx", "emqx", "local", &box1, &[]);
     assert_eq!(clash(&emqx), ["服务器 box-1 上：这里的「HAProxy 状态页端口」（端口 8405），和部署「ch」的「HAProxy 状态页端口」（端口 8405）撞了"]);
     // 错开就好
-    let moved = DeploymentInput { name: "emqx".into(), project: "默认".into(), pack_id: "emqx".into(), params: [("LB_STATS_PORT".to_string(), "8406".to_string())].into(), nodes: vec![DeployNode { conn_id: box1.clone(), address: None, roles: vec![], fields: Map::new() }], prod: false, layout: "local".into() };
+    let moved = DeploymentInput { name: "emqx".into(), project: "默认".into(), pack_id: "emqx".into(), params: [("LB_STATS_PORT".to_string(), "8406".to_string())].into(), nodes: vec![DeployNode { conn_id: box1.clone(), address: None, public_address: None, roles: vec![], fields: Map::new() }], prod: false, layout: "local".into() };
     super::save(&state, &mgr, Some(&emqx), moved, &none).unwrap();
     assert_eq!(clash(&emqx), Vec::<String>::new());
 

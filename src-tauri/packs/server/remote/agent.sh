@@ -8,7 +8,6 @@
 #   tools            安装常用工具（nano、htop……）
 #   docker           安装 Docker（已有就不动）
 #   jdk / maven / python  安装 JDK（OpenJDK）/ Maven / Python，都是可以免费商用的
-#   nginx            安装 Nginx；参数里选了配置文件就放进 conf.d（先 nginx -t，不通过就改回去）
 #   fw-open          防火墙在运行时放行端口；没在运行就什么都不做
 #   fw-enable        打开防火墙（先放行 SSH 端口和参数里的端口，再打开）
 #   ssh-port-add     让 SSH 多听一个新端口（旧端口不关）
@@ -17,6 +16,8 @@
 #   ip-pin / ip-wait 固定 IP 的两个零件（清单里不直接用，离线测试用）：只固定现在的地址不确认 / 等新设置生效并核对
 #   ip-static        把网卡改成固定 IP（5 分钟内没「确认」就自动改回去）
 #   ip-confirm       确认新地址可用（取消自动改回）
+#   ipcert           给这台服务器的 IP 签自签名证书（按网卡勾选写进证书的地址）
+#   ipcert-choices   列出各网卡的地址（只读，给界面的勾选框用）
 #   hostname         改主机名
 #   timezone         改时区
 #   timesync         装 chrony 对时
@@ -36,7 +37,6 @@
 #   fw-list          列出防火墙规则（只读）
 #   fw-close         把端口从防火墙里移除
 #   sshd             写 SSH 常用选项（drop-in 文件）
-#   nginx-site       按参数生成一个 Nginx 站点
 #   swap             设置 / 关闭 swap
 #   sysctl-extra     写自定义内核参数
 #   limits           写资源上限（limits）
@@ -440,12 +440,12 @@ ensure_docker_running() {
 
 # ---------------------------------------------------------------- 检查（只看不改）
 do_check() {
-  local t pkg have miss ports kind iface ncon="" nauto=""
+  local t pkg have miss ports kind iface ncon="" nauto="" nics nic cidr
   note "== 系统 =="
   note "系统：${OS_SHOWN}"
   note "内核：$(uname -sr 2>/dev/null || echo 查不出来)　架构：$(uname -m 2>/dev/null || echo 查不出来)"
   if [ -z "$OS_FAMILY" ]; then
-    note "!! 不认识这个系统：软件源、安装工具、Docker、Nginx 这几项做不了"
+    note "!! 不认识这个系统：软件源、安装工具、Docker 这几项做不了"
   else
     note "软件包管理：$(pkg_mgr)"
   fi
@@ -520,7 +520,7 @@ do_check() {
   note "== Nginx =="
   if command -v nginx >/dev/null 2>&1; then
     note "$(nginx -v 2>&1 | head -n 1)"
-    if systemctl is-active -q nginx 2>/dev/null; then note "在运行"; else note "没在运行"; fi
+    if systemctl is-active -q nginx 2>/dev/null; then note "在运行（系统里装的；要用「Nginx 网站 / 反向代理」部署包时，它占着的 80 / 443 要先让出来）"; else note "没在运行"; fi
   else
     note "没装"
   fi
@@ -599,6 +599,18 @@ do_check() {
     fi
   else
     note "!! 找不到默认路由所在的网卡"
+  fi
+  nics=$(ipcert_nics)
+  if [ "$(printf '%s\n' "$nics" | grep -c .)" -gt 1 ]; then
+    note "这台服务器有好几块网卡（地址）："
+    while read -r nic cidr; do
+      if ipcert_private "${cidr%%/*}"; then note "  ${nic}　${cidr}（内网）"; else note "  ${nic}　${cidr}（公网）"; fi
+    done <<EOF_NICS
+$nics
+EOF_NICS
+  fi
+  if [ -s "$R/etc/qimen/ip-cert/server.crt" ] && command -v openssl >/dev/null 2>&1; then
+    note "IP 证书：$(openssl x509 -in "$R/etc/qimen/ip-cert/server.crt" -noout -enddate 2>/dev/null | sed 's/notAfter=/到期 /')（/etc/qimen/ip-cert）"
   fi
   if [ -e "$STATE/ip-pending" ]; then
     if systemctl is-active -q qimen-ip-rollback.timer 2>/dev/null; then
@@ -1001,63 +1013,6 @@ do_docker() {
       note "已把 ${u} 加进 docker 组（重新登录后生效）"
     fi
   fi
-}
-
-# ---------------------------------------------------------------- Nginx
-do_nginx() {
-  need_family
-  local conf=${NGINX_CONF:-} src dst bak="" had_old=0 out
-  if command -v nginx >/dev/null 2>&1; then
-    note "Nginx 已经装了：$(nginx -v 2>&1 | head -n 1)"
-  else
-    pkg_refresh || die "$(pkg_why)"
-    if ! pkg_install nginx >/dev/null 2>&1; then
-      # CentOS 7 的 nginx 在 EPEL 里
-      if [ "$OS_FAMILY" = rhel ] && pkg_install epel-release >/dev/null 2>&1 && pkg_install nginx >/dev/null 2>&1; then :; else die "Nginx 没装上（软件源里没有，或者下载失败）"; fi
-    fi
-    note "已安装 $(nginx -v 2>&1 | head -n 1)"
-  fi
-  systemctl enable nginx >/dev/null 2>&1 || true
-
-  if [ -n "$conf" ]; then
-    case "$conf" in *.conf) ;; *) die "Nginx 配置文件的名字要以 .conf 结尾（现在是「${conf}」），否则 Nginx 不会加载它" ;; esac
-    src=$STATE/upload/$conf
-    dst=$R/etc/nginx/conf.d/$conf
-    [ -f "$src" ] || die "找不到传上来的配置文件 ${src}"
-    [ -d "$R/etc/nginx/conf.d" ] || die "这台服务器的 Nginx 没有 /etc/nginx/conf.d 目录，不知道配置该放哪"
-    if [ -f "$dst" ] && cmp -s "$src" "$dst"; then
-      note "配置 ${conf} 和服务器上的一样，没有动"
-    else
-      if [ -f "$dst" ]; then
-        had_old=1
-        # 备份放在 conf.d 外面：放里面的话下次可能被当成配置加载
-        state_dir
-        bak=$STATE/nginx-backup/$conf.$(stamp)
-        mkdir -p "$STATE/nginx-backup"
-        cp -p "$dst" "$bak"
-      fi
-      cp "$src" "$dst"
-      chmod 644 "$dst"
-      if out=$(nginx -t 2>&1); then
-        note "已放好 /etc/nginx/conf.d/${conf}，Nginx 检查通过"
-        if [ -n "$bak" ]; then note "原来那份备份在 ${bak}"; fi
-      else
-        if [ "$had_old" = 1 ]; then cat "$bak" >"$dst"; else rm -f "$dst"; fi
-        printf '%s\n' "$out" >&2
-        die "这份配置 Nginx 检查不通过（上面是 nginx -t 的原话），已经改回去，Nginx 没有受影响"
-      fi
-    fi
-  fi
-
-  if systemctl is-active -q nginx 2>/dev/null; then
-    out=$(nginx -t 2>&1) || { printf '%s\n' "$out" >&2; die "Nginx 现有的配置检查不通过，没有重新加载"; }
-    systemctl reload nginx || die "Nginx 重新加载失败"
-    note "Nginx 已重新加载配置"
-  else
-    systemctl start nginx || die "Nginx 启动不了（80 端口被占了？看 journalctl -u nginx）"
-    note "Nginx 已启动"
-  fi
-  if [ "$(fw_kind)" != none ]; then note "提示：这台服务器开着防火墙，要让外面访问还得放行端口（「防火墙放行端口」）"; fi
 }
 
 # ---------------------------------------------------------------- 防火墙
@@ -1642,6 +1597,198 @@ do_ip_confirm() {
   if systemctl is-active -q qimen-ip-rollback.timer 2>/dev/null; then die "取消不了「自动改回去」的定时器（qimen-ip-rollback.timer），到点它还是会改回去"; fi
   rm -f "$STATE/ip-pending" "$STATE/ip-rollback.sh" "$STATE/netplan-prev.yaml" "$STATE/ip-applied" "$STATE/ip-apply.sh" "$STATE/ip-rolled-back" "$STATE/ip-dhcp-result" "$STATE/ip-dhcp.sh"
   note "已确认：网卡 ${iface} 固定用 ${cur}，不会再自动改回去（重启后也是这个地址）"
+}
+
+# ---------------------------------------------------------------- 给 IP 签自签名证书
+# 证书放在 /etc/qimen/ip-cert/：ca.crt（要发给客户端去信任的那张）、server.crt / server.key、fullchain.pem（= server.crt + ca.crt）。
+# 各服务包的证书栏点「用服务器上签好的 IP 证书」，部署时就直接从这里复制（不用先拷回电脑再传上来）。
+# CA：用户自己选了 CA（证书 + 私钥）就用它签，几台服务器的证书才能互相信任；没选就用这台上次生成的，第一次生成一个。
+# 只用 openssl 的老写法（-extfile / -config），CentOS 7 的 1.0.2 也能用。
+IPCERT_DIR=$R/etc/qimen/ip-cert
+IPCERT_UP=$R/var/lib/qimen/server/upload/ipcert
+
+# 这台服务器上的 IPv4（每行「网卡 地址/前缀」）：Docker / 虚拟网桥这类不列
+ipcert_nics() {
+  local out
+  out=$(ip -4 -o addr show scope global 2>/dev/null) || return 0
+  printf '%s\n' "$out" | awk '{ print $2, $4 }' | awk '$1 !~ /^(docker[0-9]*|br-|veth|virbr|cni|flannel|cali|kube-|vxlan|tun|tap|qimen-)/ && $2 != ""'
+}
+# 是不是内网地址（10 / 172.16–31 / 192.168 / 100.64–127 运营商级 NAT）
+ipcert_private() {
+  local a b
+  IFS=. read -r a b _ <<EOF_IP
+$1
+EOF_IP
+  case "$a" in
+    10) return 0 ;;
+    172) [ "${b:-0}" -ge 16 ] && [ "${b:-0}" -le 31 ] ;;
+    192) [ "${b:-0}" = 168 ] ;;
+    100) [ "${b:-0}" -ge 64 ] && [ "${b:-0}" -le 127 ] ;;
+    *) return 1 ;;
+  esac
+}
+ipcert_is_ipv4() {
+  local x n
+  case "$1" in *[!0-9.]* | "" | .* | *. | *..*) return 1 ;; esac
+  n=0
+  for x in $(printf '%s' "$1" | tr . ' '); do
+    n=$((n + 1))
+    [ "${#x}" -le 3 ] && [ "$x" -le 255 ] || return 1
+  done
+  [ "$n" = 4 ]
+}
+ipcert_is_ipv6() { case "$1" in *:*:*) case "$1" in *[!0-9A-Fa-f:.]*) return 1 ;; esac; return 0 ;; esac; return 1; }
+ipcert_is_name() {
+  case "$1" in "" | .* | *. | *..* | -* | *[!A-Za-z0-9.*-]*) return 1 ;; esac
+  # 全是数字和点的不是域名（是写错的 IP，比如 1.2.3）
+  case "$1" in *[A-Za-z]*) ;; *) return 1 ;; esac
+  case "$1" in \*.*) case "${1#\*.}" in *\**) return 1 ;; esac ;; *\**) return 1 ;; esac
+  return 0
+}
+
+# 给界面的勾选框用（只读）：每行「地址<TAB>说明」，说明里写是哪块网卡、内网还是公网
+do_ipcert_choices() {
+  local nic cidr ip kind def
+  def=$(net_iface 2>/dev/null) || def=""
+  while read -r nic cidr; do
+    [ -n "$nic" ] || continue
+    ip=${cidr%%/*}
+    if ipcert_private "$ip"; then kind=内网; else kind=公网; fi
+    if [ "$nic" = "$def" ]; then kind="${kind}，默认路由走这块"; fi
+    printf '%s\t网卡 %s　%s（%s）\n' "$ip" "$nic" "$cidr" "$kind"
+  done <<EOF_NICS
+$(ipcert_nics)
+EOF_NICS
+  printf '127.0.0.1\t本机回环 127.0.0.1（只在这台服务器上自己连自己时用）\n'
+}
+
+do_ipcert() {
+  local ips=${IPCERT_IPS:-} extra=${IPCERT_EXTRA:-} days=${IPCERT_DAYS:-825} new_ca=${IPCERT_NEW_CA:-false}
+  local ca_cert=${IPCERT_CA_CERT:-} ca_key=${IPCERT_CA_KEY:-}
+  local x all=() names=() san="" first="" n=0 tmp ca_mode own_ip found
+  command -v openssl >/dev/null 2>&1 || die "这台服务器上没有 openssl：先装上（apt-get install openssl / yum install openssl）再点。没有动"
+  case "$days" in *[!0-9]* | "") die "有效天数要是整数" ;; esac
+  { [ "$days" -ge 1 ] && [ "$days" -le 3650 ]; } || die "有效天数要在 1～3650 之间"
+  if [ -n "$ca_cert" ] && [ -z "$ca_key" ]; then die "选了 CA 证书却没有选 CA 私钥：两样要一起选。没有动"; fi
+  if [ -z "$ca_cert" ] && [ -n "$ca_key" ]; then die "选了 CA 私钥却没有选 CA 证书：两样要一起选。没有动"; fi
+
+  # 要写进证书的地址：勾的那几个（一个都没勾 = 这台上所有网卡的地址）+ 另外填的（公网 IP、域名）
+  if [ -z "$(echo $ips)" ]; then
+    ips=$(ipcert_nics | awk '{ sub(/\/.*/, "", $2); print $2 }' | tr '\n' ' ')
+    [ -n "$(echo $ips)" ] || die "这台服务器上找不到网卡地址，也没有勾选。可以在「另外加上」里填。没有动"
+    note "没有勾选网卡：用这台服务器上所有网卡的地址"
+  fi
+  for x in $ips $(printf '%s' "$extra" | tr ',;，' '   '); do
+    case " ${all[*]:-} " in *" $x "*) continue ;; esac
+    if ipcert_is_ipv4 "$x" || ipcert_is_ipv6 "$x"; then
+      all+=("$x"); san="${san:+$san,}IP:$x"
+    elif ipcert_is_name "$x"; then
+      all+=("$x"); names+=("$x"); san="${san:+$san,}DNS:$x"
+    else
+      die "「${x}」既不是 IP 地址也不是域名。没有动"
+    fi
+    [ -n "$first" ] || first=$x
+    n=$((n + 1))
+  done
+  [ "$n" -le 100 ] || die "一张证书里最多放 100 个地址 / 域名"
+  # 勾的地址不在这台服务器的网卡上：可能是公网 IP（NAT 映射进来的），提醒一句，照签
+  own_ip=" $(ipcert_nics | awk '{ sub(/\/.*/, "", $2); printf "%s ", $2 }')127.0.0.1 "
+  for x in "${all[@]}"; do
+    if ipcert_is_ipv4 "$x"; then
+      case "$own_ip" in *" $x "*) ;; *) note "提示：${x} 不在这台服务器的网卡上（公网 IP 经路由器 / 云平台映射进来的就是这样），照样写进证书" ;; esac
+    fi
+  done
+  [ "$days" -le 825 ] || note "提示：有效期超过 825 天，苹果设备（iPhone / Mac 的浏览器）会不认这张证书"
+
+  tmp=$(mktemp -d "${TMPDIR:-/tmp}/qimen-ipcert.XXXXXX")
+  chmod 700 "$tmp"
+  # shellcheck disable=SC2064
+  trap "rm -rf '$tmp'" EXIT
+  cat >"$tmp/openssl.cnf" <<EOF_CNF
+[ req ]
+distinguished_name = dn
+prompt = no
+[ dn ]
+CN = placeholder
+[ v3_ca ]
+basicConstraints = critical,CA:TRUE
+keyUsage = critical,keyCertSign,cRLSign
+subjectKeyIdentifier = hash
+[ srv ]
+basicConstraints = CA:FALSE
+keyUsage = critical,digitalSignature,keyEncipherment
+extendedKeyUsage = serverAuth,clientAuth
+subjectAltName = $san
+EOF_CNF
+
+  # ---- CA ----
+  if [ -n "$ca_cert" ]; then
+    ca_mode=user
+    [ -s "$IPCERT_UP/ca-cert/$ca_cert" ] || die "找不到传上来的 CA 证书（上传那一步没有成功？）"
+    [ -s "$IPCERT_UP/ca-key/$ca_key" ] || die "找不到传上来的 CA 私钥（上传那一步没有成功？）"
+    cp "$IPCERT_UP/ca-cert/$ca_cert" "$tmp/ca.crt"
+    cp "$IPCERT_UP/ca-key/$ca_key" "$tmp/ca.key"
+    # 用户的 CA 私钥用完就删，不留在服务器上（以后再签要重新选）
+    rm -f "$IPCERT_UP/ca-key/$ca_key"
+    if grep -q -- '-----BEGIN ENCRYPTED PRIVATE KEY-----' "$tmp/ca.key" || grep -q '^Proc-Type:.*ENCRYPTED' "$tmp/ca.key"; then die "CA 私钥带着口令：先去掉口令（openssl pkey -in 原私钥 -out 新私钥）再选。没有动"; fi
+    openssl x509 -in "$tmp/ca.crt" -noout >/dev/null 2>&1 || die "CA 证书读不出来（要 PEM 格式）。没有动"
+    [ "$(openssl x509 -in "$tmp/ca.crt" -noout -pubkey 2>/dev/null)" = "$(openssl pkey -in "$tmp/ca.key" -pubout 2>/dev/null)" ] || die "CA 证书和 CA 私钥不是一对。没有动"
+    openssl x509 -in "$tmp/ca.crt" -noout -text 2>/dev/null | grep -q 'CA:TRUE' || die "选的「CA 证书」不是 CA（里面没有 CA:TRUE），不能拿来签别的证书。没有动"
+    openssl x509 -in "$tmp/ca.crt" -noout -checkend 0 >/dev/null 2>&1 || die "CA 证书已经过期。没有动"
+  elif [ -s "$IPCERT_DIR/ca.key" ] && [ -s "$IPCERT_DIR/ca.crt" ] && [ "$new_ca" != true ] && openssl x509 -in "$IPCERT_DIR/ca.crt" -noout -checkend $((days * 86400)) >/dev/null 2>&1; then
+    ca_mode=keep
+    cp "$IPCERT_DIR/ca.crt" "$tmp/ca.crt"
+    cp "$IPCERT_DIR/ca.key" "$tmp/ca.key"
+  else
+    ca_mode=new
+    if [ -s "$IPCERT_DIR/ca.crt" ] && [ "$new_ca" != true ]; then note "原来的 CA 撑不到新证书到期：重新生成一个 CA（客户端要重新信任新的 ca.crt）"; fi
+    openssl req -x509 -new -newkey rsa:2048 -nodes -sha256 -days 3650 -keyout "$tmp/ca.key" -out "$tmp/ca.crt" \
+      -subj "/CN=Qimen IP CA $(hostname 2>/dev/null || echo server)" -config "$tmp/openssl.cnf" -extensions v3_ca >/dev/null 2>"$tmp/err" \
+      || die "生成 CA 失败：$(tail -n 3 "$tmp/err" | tr '\n' ' ')"
+  fi
+  chmod 600 "$tmp/ca.key"
+
+  # ---- 服务器证书 ----
+  openssl req -new -newkey rsa:2048 -nodes -sha256 -keyout "$tmp/server.key" -out "$tmp/server.csr" -subj "/CN=$first" -config "$tmp/openssl.cnf" >/dev/null 2>"$tmp/err" \
+    || die "生成私钥失败：$(tail -n 3 "$tmp/err" | tr '\n' ' ')"
+  openssl x509 -req -sha256 -in "$tmp/server.csr" -CA "$tmp/ca.crt" -CAkey "$tmp/ca.key" -set_serial "0x$(openssl rand -hex 16)" -days "$days" \
+    -extfile "$tmp/openssl.cnf" -extensions srv -out "$tmp/server.crt" >/dev/null 2>"$tmp/err" \
+    || die "签证书失败：$(tail -n 3 "$tmp/err" | tr '\n' ' ')"
+  openssl verify -CAfile "$tmp/ca.crt" "$tmp/server.crt" >/dev/null 2>&1 || die "签出来的证书用 CA 验不过（不该出现）。没有动"
+  cat "$tmp/server.crt" "$tmp/ca.crt" >"$tmp/fullchain.pem"
+
+  # ---- 换上去：原来的留一份在 prev 里 ----
+  mkdir -p "$IPCERT_DIR"
+  chmod 755 "$IPCERT_DIR"
+  if [ -s "$IPCERT_DIR/server.crt" ]; then
+    rm -rf "$IPCERT_DIR/prev"
+    mkdir -m 700 "$IPCERT_DIR/prev"
+    for x in ca.crt ca.key server.crt server.key fullchain.pem; do
+      if [ -e "$IPCERT_DIR/$x" ]; then cp -p "$IPCERT_DIR/$x" "$IPCERT_DIR/prev/"; fi
+    done
+  fi
+  install -m 644 "$tmp/ca.crt" "$IPCERT_DIR/ca.crt"
+  install -m 644 "$tmp/server.crt" "$IPCERT_DIR/server.crt"
+  install -m 644 "$tmp/fullchain.pem" "$IPCERT_DIR/fullchain.pem"
+  install -m 600 "$tmp/server.key" "$IPCERT_DIR/server.key"
+  if [ "$ca_mode" = user ]; then
+    rm -f "$IPCERT_DIR/ca.key"
+  else
+    install -m 600 "$tmp/ca.key" "$IPCERT_DIR/ca.key"
+  fi
+
+  note "签好了：$(openssl x509 -in "$IPCERT_DIR/server.crt" -noout -enddate | sed 's/notAfter=/到期 /')"
+  note "适用于：$(printf '%s' "$san" | sed 's/,/、/g; s/IP://g; s/DNS://g')"
+  case "$ca_mode" in
+    user) note "CA：用你选的那个 CA 签的（它的私钥没有留在服务器上）" ;;
+    keep) note "CA：沿用这台服务器上原来的 CA（已经信任过它的客户端不用再动）" ;;
+    new) note "CA：新生成的（有效 10 年）。客户端要信任下面这张 ca.crt，否则会报证书不受信任" ;;
+  esac
+  note "文件在 ${IPCERT_DIR#$R}/：ca.crt、server.crt、server.key、fullchain.pem（= 证书 + CA）"
+  note "用法：部署服务时在证书那一栏点「用服务器上签好的 IP 证书」。已经在用它的服务要点一次「更新配置」才会换上新证书"
+  note ""
+  note "== ca.crt（复制下面整段发给要连接的客户端去信任）=="
+  cat "$IPCERT_DIR/ca.crt"
 }
 
 # ---------------------------------------------------------------- 主机名
@@ -2371,166 +2518,6 @@ EOF_EXTRA
   fi
 }
 
-# ---------------------------------------------------------------- Nginx：按参数生成站点
-nginx_pkg_install() {
-  pkg_refresh || die "$(pkg_why)"
-  if ! pkg_install nginx >/dev/null 2>&1; then
-    if [ "$OS_FAMILY" = rhel ] && pkg_install epel-release >/dev/null 2>&1 && pkg_install nginx >/dev/null 2>&1; then :; else die "Nginx 没装上（软件源里没有，或者下载失败）"; fi
-  fi
-}
-nginx_test_restart() {
-  local out
-  out=$(nginx -t 2>&1) || { printf '%s\n' "$out" >&2; return 1; }
-  if systemctl is-active -q nginx 2>/dev/null; then
-    systemctl reload nginx || return 1
-    note "Nginx 已重新加载配置"
-  else
-    systemctl start nginx || return 1
-    note "Nginx 已启动"
-  fi
-}
-# HTTP/2 怎么写：1.25.1 起是单独一行 http2 on;，更早的写在 listen 后面；版本认不出来（不是原版 Nginx）就不开
-nginx_http2_style() {
-  local v a b c
-  v=$(nginx -v 2>&1 | sed -n 's#.*nginx/\([0-9][0-9.]*\).*#\1#p' | head -n 1) || v=""
-  a=""; b=""; c=""
-  IFS=. read -r a b c <<EOF_VER
-$v
-EOF_VER
-  c=${c%%.*}
-  if ! is_uint "$a" || ! is_uint "$b"; then echo none; return 0; fi
-  is_uint "$c" || c=0
-  if [ "$a" -gt 1 ] || { [ "$a" -eq 1 ] && [ "$b" -gt 25 ]; } || { [ "$a" -eq 1 ] && [ "$b" -eq 25 ] && [ "$c" -ge 1 ]; }; then echo new; else echo old; fi
-}
-# 换证书前留的那份：放回去 / 用不着了
-nginx_certs_restore() {
-  local x
-  for x in crt key; do
-    if [ -f "$1/$2.$x.qimen-prev" ]; then mv -f "$1/$2.$x.qimen-prev" "$1/$2.$x"; else rm -f "$1/$2.$x"; fi
-  done
-}
-nginx_certs_commit() { rm -f "$1/$2.crt.qimen-prev" "$1/$2.key.qimen-prev"; }
-do_nginx_site() {
-  need_family
-  local name=${SITE_NAME:-} domain=${SITE_DOMAIN:-} type=${SITE_TYPE:-static} port=${SITE_PORT:-80} root=${SITE_ROOT:-/usr/share/nginx/html} backend=${SITE_BACKEND:-}
-  local tls=${SITE_TLS:-false} hsport=${SITE_HTTPS_PORT:-443} cert=${SITE_TLS_CERT:-} key=${SITE_TLS_KEY:-}
-  local d=$R/etc/nginx/conf.d f tmp bk="" cdir=$R/etc/nginx/qimen-certs h2=none cert_changed=0 conf_changed=0 x
-  [ -n "$name" ] || die "站点名字不能为空"
-  case "$name" in *[!A-Za-z0-9_-]*) die "站点名字只能用字母、数字、横线和下划线" ;; esac
-  [ -n "$domain" ] || domain=_
-  case "$domain" in *[!A-Za-z0-9._*-]*) die "域名写法不对：${domain}" ;; esac
-  case "$type" in static | proxy) ;; *) die "站点类型只能是 static（静态文件）或 proxy（反向代理）" ;; esac
-  is_port "$port" || die "监听端口要填 1～65535 的数字"
-  if [ "$type" = proxy ]; then
-    [ -n "$backend" ] || die "反向代理要填后端地址（如 127.0.0.1:8080）"
-    case "$backend" in *[!A-Za-z0-9.:_-]*) die "后端地址写法不对：${backend}" ;; esac
-  else
-    case "$root" in /*) ;; *) die "网站目录要是绝对路径" ;; esac
-  fi
-  if is_yes "$tls"; then
-    [ -n "$cert" ] && [ -n "$key" ] || die "开了 HTTPS 就要选证书和私钥"
-    [ "$cert" != "$key" ] || die "证书和私钥的文件名不能一样（传上去会互相覆盖），把其中一个改个名再选"
-    [ -s "$STATE/upload/$cert" ] && [ -s "$STATE/upload/$key" ] || die "找不到传上来的证书或私钥（$STATE/upload）"
-    is_port "$hsport" || die "HTTPS 端口要填 1～65535 的数字"
-  fi
-  if ! command -v nginx >/dev/null 2>&1; then
-    note "Nginx 还没装，先装上"
-    nginx_pkg_install
-  fi
-  systemctl enable nginx >/dev/null 2>&1 || true
-  [ -d "$d" ] || die "这台服务器的 Nginx 没有 /etc/nginx/conf.d 目录"
-  if is_yes "$tls"; then
-    h2=$(nginx_http2_style)
-    mkdir -p "$cdir"
-    if ! cmp -s "$STATE/upload/$cert" "$cdir/$name.crt" || ! cmp -s "$STATE/upload/$key" "$cdir/$name.key"; then
-      cert_changed=1
-      ( umask 077
-        for x in crt key; do
-          if [ -f "$cdir/$name.$x" ]; then cat "$cdir/$name.$x" >"$cdir/$name.$x.qimen-prev"; fi
-        done
-        cat "$STATE/upload/$cert" >"$cdir/$name.crt"
-        cat "$STATE/upload/$key" >"$cdir/$name.key" ) || die "放证书失败"
-      chmod 644 "$cdir/$name.crt"
-      chmod 600 "$cdir/$name.key"
-    fi
-  fi
-  f=$d/$name.conf
-  tmp=$f.qimen-new
-  {
-    if is_yes "$tls"; then
-      echo "# 由 Qimen 的「Nginx 站点」生成"
-      echo "server {"
-      echo "    listen $port;"
-      echo "    server_name $domain;"
-      if [ "$hsport" = 443 ]; then echo "    return 301 https://\$host\$request_uri;"; else echo "    return 301 https://\$host:$hsport\$request_uri;"; fi
-      echo "}"
-      echo
-    fi
-    echo "# 由 Qimen 的「Nginx 站点」生成"
-    echo "server {"
-    if is_yes "$tls"; then
-      case "$h2" in
-        new) echo "    listen $hsport ssl;"; echo "    http2 on;" ;;
-        old) echo "    listen $hsport ssl http2;" ;;
-        *) echo "    listen $hsport ssl;" ;;
-      esac
-    else
-      echo "    listen $port;"
-    fi
-    echo "    server_name $domain;"
-    if is_yes "$tls"; then
-      echo "    ssl_certificate /etc/nginx/qimen-certs/$name.crt;"
-      echo "    ssl_certificate_key /etc/nginx/qimen-certs/$name.key;"
-      echo "    ssl_protocols TLSv1.2 TLSv1.3;"
-    fi
-    if [ "$type" = proxy ]; then
-      echo "    location / {"
-      echo "        proxy_pass http://$backend;"
-      echo "        proxy_set_header Host \$host;"
-      echo "        proxy_set_header X-Real-IP \$remote_addr;"
-      echo "        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;"
-      echo "        proxy_set_header X-Forwarded-Proto \$scheme;"
-      echo "    }"
-    else
-      echo "    root $root;"
-      echo "    index index.html index.htm;"
-      echo "    location / { try_files \$uri \$uri/ =404; }"
-    fi
-    echo "}"
-  } >"$tmp" || die "写站点配置失败"
-  if [ -f "$f" ] && cmp -s "$tmp" "$f"; then
-    rm -f "$tmp"
-  else
-    conf_changed=1
-    state_dir
-    if [ -f "$f" ]; then bk=$STATE/nginx-site-backup/$(stamp)/$name.conf; mkdir -p "$(dirname "$bk")"; cp -p "$f" "$bk"; fi
-    cat "$tmp" >"$f"
-    rm -f "$tmp"
-  fi
-  if [ "$conf_changed" = 0 ] && [ "$cert_changed" = 0 ]; then
-    note "站点配置和证书都没有变化（${f}）"
-  else
-    # 只换了证书也要让 Nginx 重新加载：它用的是启动时读进内存的那份
-    if ! nginx_test_restart; then
-      if [ "$conf_changed" = 1 ]; then
-        if [ -n "$bk" ]; then cat "$bk" >"$f"; else rm -f "$f"; fi
-      fi
-      if [ "$cert_changed" = 1 ]; then nginx_certs_restore "$cdir" "$name"; fi
-      nginx_test_restart >/dev/null 2>&1 || true
-      die "这份站点配置（或证书）Nginx 检查不通过，已经改回去了"
-    fi
-    nginx_certs_commit "$cdir" "$name"
-    if [ "$conf_changed" = 1 ]; then
-      if [ "$type" = proxy ]; then note "站点 ${name} 已生效：反向代理到 ${backend}"; else note "站点 ${name} 已生效：网站目录 ${root}"; fi
-    else
-      note "站点 ${name} 的配置没有变化"
-    fi
-    if is_yes "$tls"; then note "HTTPS 端口 ${hsport}"; fi
-    if [ "$cert_changed" = 1 ]; then note "证书已换上，Nginx 已重新加载"; fi
-  fi
-  if [ "$(fw_kind)" != none ]; then note "提示：防火墙开着，要让外面访问还得放行端口"; fi
-}
-
 # ---------------------------------------------------------------- 系统：swap / sysctl / limits / hosts
 # 建 swap 文件：fallocate 快（瞬间完成），dd 慢但到处都认
 swap_create() {
@@ -2853,7 +2840,7 @@ do_offline_repo() {
   cat "$FSTAB.qimen-new" >"$FSTAB"
   rm -f "$FSTAB.qimen-new"
   note "离线软件源已配好：${real} 挂在 ${ISO_MOUNT}（只读，开机自动挂上），可用的仓库：${repos}"
-  note "从现在起，这台服务器上「安装常用工具」「安装 Nginx」「对时」这些只从它这里装，不再去连网上的软件源"
+  note "从现在起，这台服务器上「安装常用工具」「对时」这些只从它这里装，不再去连网上的软件源"
   note "签名：${signed}"
   if [ "$noverify" != 1 ]; then note "以后装软件时要是报 GPG / 签名（signature）的错：光盘和系统不是同一家的，或者光盘被改过。确认来源可靠的话，重新点「配置离线软件源」并勾上「不校验签名」"; fi
   note "以后这台服务器能上网了、想改回用网上的源：点「撤掉离线软件源」"
@@ -3524,7 +3511,6 @@ case "$ACTION" in
   tools) do_tools ;;
   epel) do_epel ;;
   docker) do_docker ;;
-  nginx) do_nginx ;;
   jdk) do_jdk ;;
   maven) do_maven ;;
   python) do_python ;;
@@ -3541,6 +3527,8 @@ case "$ACTION" in
   ip-static) do_ip_static auto ;;
   ip-wait) do_ip_wait ;;
   ip-confirm) do_ip_confirm ;;
+  ipcert) do_ipcert ;;
+  ipcert-choices) do_ipcert_choices ;;
   hostname) do_hostname ;;
   timezone) do_timezone ;;
   timesync) do_timesync ;;
@@ -3560,7 +3548,6 @@ case "$ACTION" in
   fw-list) do_fw_list ;;
   fw-close) do_fw_close ;;
   sshd) do_sshd ;;
-  nginx-site) do_nginx_site ;;
   swap) do_swap ;;
   sysctl-extra) do_sysctl_extra ;;
   limits) do_limits ;;

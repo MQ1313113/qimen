@@ -9,7 +9,7 @@ import { useEffect, useImperativeHandle, useRef, forwardRef } from "react";
 
 import type { ConnectionKind } from "../../lib/ipc";
 import { formatShortcut } from "../../lib/shortcuts";
-import { statementAt } from "./statements";
+import { missingTerminator, statementAt } from "./statements";
 
 /** 编辑器自带的查找 / 替换面板里的文字 */
 const PHRASES: Record<string, string> = {
@@ -33,6 +33,11 @@ const PHRASES: Record<string, string> = {
 export interface SqlEditorHandle {
   getValue: () => string;
   setValue: (v: string) => void;
+  /**
+   * 把一段 SQL 放进编辑器（从历史 / 收藏里取回来的）：编辑器是空的就直接放进去；里面已经有东西的，接在最后面并选中它
+   * （按「执行」跑的就是它），原来的内容一个字都不动。原来是整个换掉——写了一半的 SQL 就没了
+   */
+  insert: (v: string) => void;
   /** 选中文本；没有选中则返回光标所在的语句 */
   getRunnable: () => string;
   focus: () => void;
@@ -67,8 +72,10 @@ export const SqlEditor = forwardRef<
     onRun: (sql: string) => void;
     onChange?: (v: string) => void;
     placeholder?: string;
+    /** MySQL 的会话开着 NO_BACKSLASH_ESCAPES：找「光标所在的那条语句」时引号里的反斜杠不算转义 */
+    noBackslash?: boolean;
   }
->(function SqlEditor({ kind, initial = "", schema, onRun, onChange, placeholder }, ref) {
+>(function SqlEditor({ kind, initial = "", schema, onRun, onChange, placeholder, noBackslash = false }, ref) {
   const host = useRef<HTMLDivElement>(null);
   const view = useRef<EditorView | null>(null);
   const langCompartment = useRef(new Compartment());
@@ -76,6 +83,9 @@ export const SqlEditor = forwardRef<
   const changeRef = useRef(onChange);
   runRef.current = onRun;
   changeRef.current = onChange;
+  // 会话里这一项中途会变（用户自己 SET sql_mode）：编辑器不重建，用的时候看最新的
+  const nbeRef = useRef(noBackslash);
+  nbeRef.current = noBackslash;
 
   const buildSql = (hint?: SqlSchemaHint): Extension => {
     const cfg: SQLConfig = { dialect: dialectFor(kind), upperCaseKeywords: true };
@@ -91,7 +101,7 @@ export const SqlEditor = forwardRef<
     const run = (v: EditorView, all: boolean) => {
       const sel = v.state.selection.main;
       const text = v.state.doc.toString();
-      const target = all ? text : sel.empty ? statementAt(text, sel.head, kind) : v.state.sliceDoc(sel.from, sel.to);
+      const target = all ? text : sel.empty ? statementAt(text, sel.head, kind, nbeRef.current) : v.state.sliceDoc(sel.from, sel.to);
       if (target.trim()) runRef.current(target);
       return true;
     };
@@ -161,12 +171,29 @@ export const SqlEditor = forwardRef<
       if (!v) return;
       v.dispatch({ changes: { from: 0, to: v.state.doc.length, insert: text } });
     },
+    insert: (text) => {
+      const v = view.current;
+      if (!v) return;
+      const doc = v.state.doc.toString();
+      if (!doc.trim()) {
+        v.dispatch({ changes: { from: 0, to: doc.length, insert: text }, selection: { anchor: text.length } });
+        return;
+      }
+      // 前面那条语句后面没有结束符的话先补上，不然接上去的会和它连成一条。
+      // 最后一行带着注释时结束符另起一行写（接在行尾会落进注释里）
+      const keep = doc.trimEnd().length;
+      const end = missingTerminator(doc, kind, nbeRef.current);
+      const lastLine = doc.slice(0, keep).split("\n").pop() ?? "";
+      const sep = (end ? (/--|#|\/\*/.test(lastLine) ? `\n${end}` : end) : "") + "\n\n";
+      const from = keep + sep.length;
+      v.dispatch({ changes: { from: keep, to: doc.length, insert: sep + text }, selection: { anchor: from, head: from + text.length }, scrollIntoView: true });
+    },
     getRunnable: () => {
       const v = view.current;
       if (!v) return "";
       const sel = v.state.selection.main;
       const text = v.state.doc.toString();
-      return sel.empty ? statementAt(text, sel.head, kind) : v.state.sliceDoc(sel.from, sel.to);
+      return sel.empty ? statementAt(text, sel.head, kind, nbeRef.current) : v.state.sliceDoc(sel.from, sel.to);
     },
     focus: () => view.current?.focus(),
   }));

@@ -81,6 +81,24 @@ hex = "0.4"
 toml = "1"
 # 生成部署用的随机密码（tauri 等已经带着它）
 getrandom = "0.3"
+# 烧录：CMSIS-DAP 探针走 HID（免驱）；ESP 模组走串口 + 乐鑫官方 espflash 库。
+# serialport 不开默认的 libudev：Linux 上不需要装 libudev-dev，靠 /sys 枚举串口。
+hidapi = { version = "2.6", default-features = false }
+serialport = { version = "4.10", default-features = false }
+md-5 = "0.11"
+# 串口日志：每行的本地时间戳
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+
+espflash = { version = "4.7", default-features = false, features = ["serialport"] }
+tauri-plugin-updater = "~2"
+
+[target.'cfg(unix)'.dependencies]
+# 串口日志：查磁盘剩余空间（statvfs）
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+# 串口日志：查磁盘剩余空间（GetDiskFreeSpaceExW）；防睡眠那处用的是手写 extern
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
 
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration
@@ -93,3 +111,5 @@ strip = true
 
 [dev-dependencies]
 tempfile = "3.27.0"
+# 测试里让时间快进（rz/sz 的各种等待时限）；只影响测试的构建
+tokio = { version = "1.54.1", features = ["test-util"] }

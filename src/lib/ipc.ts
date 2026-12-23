@@ -42,11 +42,13 @@ export interface Connection {
   createdAt: number;
   updatedAt: number;
   savedSecrets: SecretField[];
+  /** 部署服务器绑定的项目名（在部署页面里配置，只在那个项目的部署里能选到，不出现在连接树里）；null = 普通连接 */
+  deployProject: string | null;
 }
 
 export type ConnectionInput = Pick<
   Connection,
-  "groupId" | "kind" | "name" | "host" | "port" | "username" | "env" | "driverMode" | "tunnelId" | "options"
+  "groupId" | "kind" | "name" | "host" | "port" | "username" | "env" | "driverMode" | "tunnelId" | "options" | "deployProject"
 >;
 
 export interface Tree {
@@ -145,7 +147,7 @@ export type SessionEvent =
   | { type: "progress"; message: string }
   | { type: "connected"; route: string; banner: string | null }
   | { type: "forwards"; items: ForwardStatus[] }
-  | { type: "closed"; reason: CloseReason; message: string };
+  | { type: "closed"; reason: CloseReason; message: string; /** 连接 / 登录没成时错误是哪一类（和命令报错的 code 同一套） */ code?: string };
 
 export interface KiPrompt {
   text: string;
@@ -238,10 +240,26 @@ export interface SftpListing {
 export type TransferDirection = "upload" | "download";
 export type OnExists = "overwrite" | "skip" | "rename" | "resume";
 
+/** 传文件夹时没传成的一项（名字是相对传的那个文件夹的路径） */
+export interface TransferFailure {
+  name: string;
+  message: string;
+}
+
 export type TransferEvent =
   | { type: "start"; totalBytes: number; totalFiles: number }
   | { type: "progress"; transferred: number; totalBytes: number; current: string; filesDone: number }
-  | { type: "done"; transferred: number; filesDone: number; filesSkipped: number }
+  | {
+      type: "done";
+      transferred: number;
+      filesDone: number;
+      filesSkipped: number;
+      /** 传文件夹时没传成的有几个（别的照传了）；failed 里是其中前若干个和各自的原因 */
+      filesFailed?: number;
+      failed?: TransferFailure[];
+      /** 没有照原样传的地方（没跟进去的链接、跳过的特殊文件） */
+      notes?: string[];
+    }
   | { type: "error"; message: string; transferred: number }
   | { type: "cancelled"; transferred: number };
 
@@ -353,8 +371,13 @@ export interface BackupSummary {
   snippets: number;
   /** 连接的凭据 + 部署保存的密码，合计 */
   secrets: number;
+  /** 带没带烧录的设置和记录（v3 起） */
+  flash?: boolean;
   createdAt: number;
 }
+
+/** 导出范围：一个分组（recursive = 连同子分组）或一个部署项目（连同子项目） */
+export type BackupScope = { kind: "group"; id: string; recursive: boolean } | { kind: "project"; id: string };
 
 export interface RestoreResult {
   groupsCreated: number;
@@ -369,14 +392,65 @@ export interface RestoreResult {
   snippetsRestored: number;
   skipped: number;
   secretsRestored: number;
+  /** 新建的部署项目（分组 / 项目导出的文件里带的） */
+  deployProjectsCreated?: number;
+  /** 备份里的烧录设置和记录，前端自己放回 localStorage */
+  flash?: unknown;
 }
 
+/** 备份怎么加密：口令（换电脑也能恢复）、本机钥匙串（不用口令，只能在这台电脑上恢复）、不加密（谁拿到文件都能看） */
+export type BackupLockMode = "password" | "keychain" | "plain";
+
 export const backupApi = {
-  export: (path: string, password: string) => invoke<BackupSummary>("backup_export", { path, password }),
+  /** scope 不给 = 全部；给了只导出一个分组（可带子分组）或一个部署项目。mode 不给时按 password 有没有填 */
+  export: (path: string, password: string, flash: Record<string, string> | null = null, scope: BackupScope | null = null, mode?: BackupLockMode) =>
+    invoke<BackupSummary>("backup_export", { path, password, flash, scope, mode }),
   inspect: (path: string, password: string) => invoke<BackupSummary>("backup_inspect", { path, password }),
   restore: (path: string, password: string, conflict: "skip" | "overwrite") =>
     invoke<RestoreResult>("backup_restore", { path, password, conflict }),
+  autoStatus: () => invoke<AutoBackupStatus>("backup_auto_status"),
+  /** password 有值才换口令；null = 口令不变 */
+  autoSave: (settings: AutoBackupSettings, password: string | null) => invoke<AutoBackupStatus>("backup_auto_save", { settings, password }),
+  /** force = false：没开 / 没到时间直接返回 */
+  autoRun: (flash: Record<string, string> | null, force: boolean) => invoke<AutoBackupOutcome>("backup_auto_run", { flash, force }),
 };
+
+export interface AutoBackupSettings {
+  enabled: boolean;
+  /** 老字段：mode === "password" */
+  usePassword: boolean;
+  /** 怎么加密：password / keychain（不设口令，只能在这台电脑上恢复）/ plain（不加密） */
+  mode: BackupLockMode;
+  /** 空 = 默认文件夹（文稿/Qimen备份） */
+  dir: string;
+  intervalHours: number;
+  keep: number;
+}
+
+export interface AutoBackupFile {
+  name: string;
+  path: string;
+  size: number;
+  modifiedAt: number;
+}
+
+export interface AutoBackupStatus extends AutoBackupSettings {
+  defaultDir: string;
+  hasPassword: boolean;
+  lastCheckedAt: number | null;
+  lastAt: number | null;
+  lastFile: string | null;
+  lastError: string | null;
+  lastNote: string | null;
+  files: AutoBackupFile[];
+}
+
+export interface AutoBackupOutcome {
+  kind: "disabled" | "notDue" | "written" | "unchanged" | "empty";
+  file: string | null;
+  summary: BackupSummary | null;
+  message: string;
+}
 
 // ---------------- Redis（M2） ----------------
 
@@ -546,6 +620,15 @@ export interface DbServerInfo {
   viaTunnel: boolean;
   protected: boolean;
   readOnly: boolean;
+  /** MySQL 的会话开着 NO_BACKSLASH_ESCAPES（引号里的反斜杠不是转义）：拆语句时要照这个规矩 */
+  noBackslashEscapes?: boolean;
+}
+
+/** 会话此刻的状态（只有 MySQL 有的问） */
+export interface DbSessionState {
+  /** 连接现在在哪个库里（MySQL 没有「不在任何库里」的切法：别的页面用过哪个库，它就还在哪个库里） */
+  database: string | null;
+  noBackslashEscapes: boolean;
 }
 
 export interface DbSchema {
@@ -790,6 +873,8 @@ export interface DbCsvPreview {
   headers: string[];
   rows: string[][];
   totalRows: number;
+  /** 文件里有按这个编码解不出来的字节（预览里是 �）：不让导入，换一个编码 */
+  garbled?: boolean;
 }
 
 export interface DbImportOptions {
@@ -812,6 +897,8 @@ export const dbApi = {
   /** schema：这个查询页选的库 / 模式，语句就在它里面执行；不给 = 会话的当前库 */
   query: (connId: string, sql: string, limit: number | null = null, confirmed = false, schema: string | null = null) =>
     invoke<DbResultSet[]>("db_query", { connId, sql, schema, limit, confirmed }),
+  /** 连接此刻在哪个库里、反斜杠是不是转义（MySQL；别的库一律是 null / false） */
+  sessionState: (connId: string) => invoke<DbSessionState>("db_session_state", { connId }),
   /** 保活 / 探测：最轻的一次请求。失败且 isConnectionLost = 连接已经断了 */
   ping: (connId: string) => invoke<void>("db_ping", { connId }),
   tableRows: (
@@ -1060,8 +1147,10 @@ export interface DeployPackEntry {
 
 export interface DeployNode {
   connId: string;
-  /** 节点之间互相访问用的地址；不填用连接的主机地址 */
+  /** 内网地址：节点之间（服务之间）互相访问用的地址；不填用连接的主机地址 */
   address: string | null;
+  /** 外网地址：外面的人 / 系统连这台服务器上的服务用的（连接信息里给出的、对外通告的）；不填用连接的主机地址 */
+  publicAddress?: string | null;
   roles: string[];
   fields: Record<string, string>;
 }
@@ -1143,6 +1232,22 @@ export interface DeployRunLog {
   capped: boolean;
 }
 
+/** 一台服务器上的一块网卡地址（选服务器时读出来，给内网地址填默认值） */
+export interface DeployNic {
+  name: string;
+  address: string;
+  cidr: string;
+  /** 私有网段（10 / 172.16–31 / 192.168 / 100.64） */
+  private: boolean;
+  /** 默认路由走这块网卡 */
+  default: boolean;
+}
+export interface DeployNodeNetwork {
+  /** 内网地址的建议值：默认路由那块网卡上的私有地址，其次任何私有地址；没有 = null */
+  lan: string | null;
+  nics: DeployNic[];
+}
+
 export const deployApi = {
   packs: () => invoke<DeployPackEntry[]>("deploy_packs"),
   list: () => invoke<Deployment[]>("deploy_list"),
@@ -1170,7 +1275,327 @@ export const deployApi = {
   cancel: (runId: string) => invoke<boolean>("deploy_cancel", { runId }),
   /** 某条命令的某个参数有哪些值可选：到每台服务器上去问、合成一份（有的服务器上没有的带 missing）。连接过程的提问用 `sessionId` 这个会话 */
   paramOptions: (id: string, command: string, key: string, sessionId: string) => invoke<DeployParamOption[]>("deploy_param_options", { id, command, key, sessionId }),
+  /** 到一台服务器上读网卡（只读，不用 sudo）。连接过程的提问用 `sessionId` 这个会话 */
+  nodeNetwork: (connId: string, sessionId: string) => invoke<DeployNodeNetwork>("deploy_node_network", { connId, sessionId }),
   /** 这个部署以前的执行记录，从新到旧（正在执行的那一次不算）。记录在本机文件里，重启后还在 */
   runs: (id: string) => invoke<DeployRunSummary[]>("deploy_runs", { id }),
   runLog: (id: string, runId: string) => invoke<DeployRunLog>("deploy_run_log", { id, runId }),
+};
+
+// ---- 烧录（src-tauri/src/flash/）：MCU 经 CMSIS-DAP 探针，WIFI 模组（乐鑫 ESP）经串口 ----
+
+export interface FlashChip {
+  id: string;
+  name: string;
+  vendor: string;
+  ramBase: number;
+  ramSize: number;
+  flmName: string | null;
+  hasFlm: boolean;
+  note: string;
+}
+export interface FlashFlmSummary {
+  file: string;
+  name: string;
+  devAdr: number;
+  szDev: number;
+  szPage: number;
+  sectorSizes: number[];
+  imageSize: number;
+  sectorCount: number;
+}
+export interface FlashProbe {
+  path: string;
+  label: string;
+  vid: number;
+  pid: number;
+  serial: string;
+}
+export interface McuConnected {
+  probe: string;
+  core: string;
+  cpuid: number;
+  firmware: string;
+  packetSize: number;
+  dpidr: number;
+}
+export interface FirmwareInfo {
+  name: string;
+  kind: "hex" | "bin";
+  segments: { address: number; size: number }[];
+  total: number;
+  lo: number;
+  hi: number;
+  crc: number;
+}
+export type FlashEvent =
+  | { type: "log"; text: string; level: "info" | "ok" | "error" }
+  | { type: "progress"; stage: string; done: number; total: number }
+  | { type: "phase"; phase: "sync" | "download" | "verify" | "erase" | "finish" };
+export interface McuRequest {
+  op: "program" | "erase" | "reset";
+  chipId: string;
+  flmPath: string | null;
+  ramBase: number;
+  ramSize: number;
+  firmwarePath: string | null;
+  binAddress: number | null;
+  chipErase: boolean;
+  verify: boolean;
+  runAfter: boolean;
+}
+export interface SerialPortEntry {
+  path: string;
+  label: string;
+  vid: number | null;
+  pid: number | null;
+}
+export interface EspFileProbe {
+  size: number;
+  merged: boolean;
+  partitionTable: boolean;
+  guess: number | null;
+  md5: string;
+}
+export interface EspInfo {
+  chipName: string;
+  chip: string;
+  mac: string;
+  features: string;
+  crystal: string;
+  flashSize: string;
+}
+export interface EspFileRef {
+  name: string;
+  path: string;
+  address: number;
+}
+export interface EspRequest {
+  op: "write" | "erase" | "info";
+  port: string;
+  /** flashMode / flashFreq 为 null = DoNotChgBin（按固件里的设置） */
+  options: { baud: number; flashMode: number | null; flashFreq: number | null; eraseAll: boolean };
+  files: EspFileRef[];
+}
+
+export const flashApi = {
+  chips: () => invoke<FlashChip[]>("flash_chips"),
+  /** 不给 flmPath = 芯片内置的算法 */
+  flmInfo: (chipId: string, flmPath: string | null) => invoke<FlashFlmSummary>("flash_flm_info", { chipId, flmPath }),
+  probes: () => invoke<FlashProbe[]>("flash_probes"),
+  connect: (path: string, clockHz: number) => invoke<McuConnected>("flash_mcu_connect", { path, clockHz }),
+  disconnect: () => invoke<void>("flash_mcu_disconnect"),
+  firmwareInfo: (path: string, binAddress: number | null) => invoke<FirmwareInfo>("flash_firmware_info", { path, binAddress }),
+  /** 跑完才返回；被停止时以 cancelled 拒绝 */
+  mcuRun: (request: McuRequest, events: Channel<FlashEvent>) => invoke<{ seconds: number; crc: number | null }>("flash_mcu_run", { request, events }),
+  cancel: (which: "mcu" | "esp") => invoke<void>("flash_cancel", { which }),
+  serialPorts: () => invoke<SerialPortEntry[]>("flash_serial_ports"),
+  probeEspFile: (path: string, chipName: string) => invoke<EspFileProbe>("flash_esp_probe_file", { path, chipName }),
+  espRun: (request: EspRequest, events: Channel<FlashEvent>) => invoke<{ seconds: number; info: EspInfo }>("flash_esp_run", { request, events }),
+  /** 合成一个从 0x0 开始的 bin，返回字节数 */
+  espCombine: (files: EspFileRef[], outPath: string) => invoke<number>("flash_esp_combine", { files, outPath }),
+  /** 写文本文件（UTF-8 带 BOM），导出 CSV 用 */
+  saveText: (path: string, text: string) => invoke<void>("flash_save_text", { path, text }),
+};
+
+// ---- 串口日志（src-tauri/src/uartlog/）：从串口收设备日志，实时落盘、按大小 / 时间分割、关键字记事件 ----
+
+/** 设置（字段名和后端的 UartOptions 一样，也是 localStorage `qimen.uartlog` 里存的样子） */
+export interface UartOptions {
+  port: string;
+  baud: number;
+  dataBits: number;
+  parity: "N" | "E" | "O";
+  stopBits: "1" | "2";
+  dtr: boolean;
+  rts: boolean;
+  /** 留空 = 文稿 / Qimen串口日志 */
+  logDir: string;
+  /** 0 = 不按大小分割 */
+  splitMb: number;
+  /** 0 = 不按时间分割 */
+  splitHours: number;
+  /** 0 = 全部保留 */
+  keepFiles: number;
+  timestamp: boolean;
+  hex: boolean;
+  saveRaw: boolean;
+  encoding: "gbk" | "utf8";
+  /** 多个用 | 分隔，不分大小写 */
+  keywords: string;
+  logTx: boolean;
+  beep: boolean;
+}
+export interface UartStatus {
+  running: boolean;
+  connected: boolean;
+  waitReason: string;
+  rx: number;
+  tx: number;
+  hits: number;
+  disconnects: number;
+  seconds: number;
+  file: string;
+  size: number;
+  parts: number;
+  totalWrite: number;
+  eventsFile: string;
+  hasEvents: boolean;
+  logDir: string;
+  diskFree: number | null;
+  port: string;
+  frame: string;
+  files: string[];
+}
+/** level：hit（关键字命中）/ alert（断开、警告）/ error / ok / info */
+export interface UartNotice {
+  level: string;
+  text: string;
+  beep: boolean;
+}
+export interface UartSnapshot {
+  status: UartStatus;
+  display: string;
+  events: UartNotice[];
+}
+/** 事件 `uartlog://push` 的内容：data = 屏幕上新加的文字，notice = 一条事件 */
+export type UartPush = { type: "data"; text: string } | ({ type: "notice" } & UartNotice);
+export const UARTLOG_PUSH = "uartlog://push";
+
+export const uartlogApi = {
+  start: (options: UartOptions) => invoke<UartStatus>("uartlog_start", { options }),
+  /** 停止并等收尾（写完「停止记录」、刷盘） */
+  stop: () => invoke<UartStatus>("uartlog_stop"),
+  status: () => invoke<UartStatus>("uartlog_status"),
+  /** 打开页面时恢复：屏幕上的文字、事件、状态（采集在后台一直在跑） */
+  snapshot: () => invoke<UartSnapshot>("uartlog_snapshot"),
+  /** eol：crlf / cr / lf / none；HEX 模式不加结尾符 */
+  send: (text: string, hex: boolean, eol: string, escape: boolean) => invoke<void>("uartlog_send", { text, hex, eol, escape }),
+  mark: (text: string) => invoke<void>("uartlog_mark", { text }),
+  newFile: () => invoke<void>("uartlog_new_file"),
+};
+
+// ---- 压测（src-tauri/src/stress/）：照 DeskBoxSim 重做的 MQTT 并发测试和整机模拟 ----
+
+export type StressPattern = "empty" | "supine" | "side";
+/** A 板面板（字段和后端 frames::Sensor 一样） */
+export interface StressSensor {
+  rate: number;
+  strokeRisk: number;
+  onbedRatio: number;
+  stateInBed: number;
+  bodyMovement: number;
+  sosFlag: number;
+  currentThreshold: number;
+  leaveSensitivity: number;
+  sittingSensitivity: number;
+  mergedAlarm: number;
+  alarmCounter: number;
+  runtime: number;
+  bodyMovementFlag: number;
+  breathTh: number;
+  awakeState: number;
+  onbedRatioMinute: number;
+  onbedState: number;
+  rateMinute: number;
+  bedType: number;
+  version: [number, number, number];
+  pattern: StressPattern;
+}
+export interface StressBroker {
+  host: string;
+  port: number;
+  username: string;
+  password: string;
+}
+export interface StressLoadConfig extends StressBroker {
+  count: number;
+  startMac: string;
+  reportIntervalMs: number;
+  connectIntervalMs: number;
+  deviceInfo: boolean;
+  heartbeat: boolean;
+  replyQuery: boolean;
+  durationSecs: number;
+  sensor: StressSensor;
+}
+export interface StressDeviceConfig extends StressBroker {
+  mac: string;
+  reportIntervalMs: number;
+  minuteIntervalMs: number;
+  autoRealtime: boolean;
+  autoMinute: boolean;
+  sensor: StressSensor;
+}
+export interface StressStats {
+  running: boolean;
+  clients: number;
+  online: number;
+  connecting: number;
+  waiting: number;
+  connectedTotal: number;
+  failed: number;
+  sent: number;
+  received: number;
+  sentBytes: number;
+  recvBytes: number;
+  elapsedMs: number;
+}
+export interface StressLastFrame {
+  kind: "realtime" | "minute" | "alarm";
+  at: string;
+  bytes: number;
+  rate: number;
+  stateInBed: number;
+  bodyMovement: number;
+  mergedAlarm: number;
+}
+export interface StressDeviceStatus {
+  running: boolean;
+  phase: "connecting" | "online" | "waiting" | "stopped";
+  mac: string;
+  broker: string;
+  subscribe: string;
+  error: string | null;
+  connectedAt: string | null;
+  frames: number;
+  last: StressLastFrame | null;
+  params: { id: number; value: number; name: string }[];
+}
+export type StressEvent =
+  | { type: "log"; at: string; text: string; level: "info" | "ok" | "error" }
+  | ({ type: "stats" } & StressStats)
+  | ({ type: "device" } & StressDeviceStatus);
+
+export const stressApi = {
+  /** 跑完（被停止 / 到时长）才返回最后的统计 */
+  loadStart: (config: StressLoadConfig, events: Channel<StressEvent>) => invoke<StressStats>("stress_load_start", { config, events }),
+  loadStop: () => invoke<void>("stress_load_stop"),
+  loadStatus: () => invoke<StressStats | null>("stress_load_status"),
+  /** 停止之后才返回 */
+  deviceStart: (config: StressDeviceConfig, events: Channel<StressEvent>) => invoke<void>("stress_device_start", { config, events }),
+  deviceStop: () => invoke<void>("stress_device_stop"),
+  deviceStatus: () => invoke<StressDeviceStatus | null>("stress_device_status"),
+  deviceSensor: (sensor: StressSensor) => invoke<void>("stress_device_sensor", { sensor }),
+  /** 模拟云端：往设备订阅的 Topic 发一条 */
+  devicePublish: (text: string) => invoke<void>("stress_device_publish", { text }),
+};
+
+// ---------- 版本号与自动更新（src-tauri/src/updater.rs） ----------
+
+export interface UpdateInfo {
+  version: string;
+  notes: string | null;
+  /** 发布时间（Unix 秒） */
+  date: number | null;
+}
+export type UpdateEvent = { kind: "progress"; downloaded: number; total: number | null } | { kind: "installing" };
+
+export const updateApi = {
+  version: () => invoke<string>("app_version"),
+  /** 没有新版本返回 null */
+  check: () => invoke<UpdateInfo | null>("update_check"),
+  /** 下载、校验签名、安装刚才检查到的那个版本；装完要重启才生效 */
+  install: (events: Channel<UpdateEvent>) => invoke<void>("update_install", { events }),
+  restart: () => invoke<void>("app_restart"),
 };

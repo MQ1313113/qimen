@@ -15,7 +15,7 @@ import { Button, Checkbox, Modal } from "../../components/ui";
 import { errorMessage, sshApi, type ForwardStatus, type OpenTarget, type SessionEvent } from "../../lib/ipc";
 import { formatShortcut, isMac } from "../../lib/shortcuts";
 import { useConnections } from "../../stores/connections";
-import { usePrompts } from "../../stores/prompts";
+import { usePrompts, wasAsked } from "../../stores/prompts";
 import { getSettings, useSettings } from "../../stores/settings";
 import { useTabs } from "../../stores/tabs";
 import { useTransfers } from "../../stores/transfers";
@@ -29,6 +29,26 @@ import { resolveTheme } from "./terminalSettings";
 
 /** 自动重连的退避：2s、4s、8s … 最长 30s */
 const RECONNECT_DELAYS = [2, 4, 8, 15, 30];
+/** 自动重连最多连着试这么多次（间隔越来越长，后面每 30 秒一次：五分钟上下，够等一次服务器重启） */
+const RECONNECT_MAX = 12;
+/** 自动重连的那一次没连上，是这几类原因才接着试：网络那一层的（连不上、超时、读写出错）。认证不过、指纹被拒、用户取消了的不试 */
+const RETRY_CODES = new Set(["ssh", "timeout", "io"]);
+
+/**
+ * 会话没了：把它留在终端上的状态收拾掉。终端自己不知道对面的程序已经不在了——
+ * vim / top / less 开着的时候断线，终端还停在它们的全屏画面（备用屏幕）里：断线的提示、重连之后的 shell 都画在那上面，
+ * 没有回滚；鼠标上报还开着的话，点一下、滚一下都会往新的 shell 里打一串字符。
+ */
+function resetModes(term: Terminal) {
+  term.write(
+    // 回到普通屏幕（用 47 不用 1049：后者会顺带「恢复光标位置」，不在备用屏幕里时光标会跳走）
+    (term.buffer.active.type === "alternate" ? "\x1b[?47l" : "") +
+      // 关掉鼠标上报
+      "\x1b[?9l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1016l" +
+      // 软复位：整段粘贴、方向键 / 小键盘的应用模式、焦点上报、插入模式、滚动区域、字符集、颜色；光标重新显示
+      "\x1b[!p",
+  );
+}
 
 const ANSI = {
   dim: (s: string) => `\x1b[2m${s}\x1b[0m`,
@@ -268,7 +288,9 @@ export function TerminalView({
   );
 
   /** connect 在下面定义；倒计时结束时通过 ref 调用，避免两者互相依赖 */
-  const connectRef = useRef<() => void>(() => {});
+  const connectRef = useRef<(auto?: boolean) => void>(() => {});
+  /** 正在进行的这一次连接是不是自动重连发起的（倒计时到点，或者倒计时中点了「立即重连」） */
+  const autoAttempt = useRef(false);
 
   const scheduleReconnect = useCallback(
     (seconds: number) => {
@@ -279,7 +301,7 @@ export function TerminalView({
         left -= 1;
         if (left <= 0) {
           cancelCountdown();
-          connectRef.current();
+          connectRef.current(true);
         } else {
           setCountdown(left);
         }
@@ -288,11 +310,12 @@ export function TerminalView({
     [cancelCountdown],
   );
 
-  /** 建立（或重新建立）SSH 会话 */
-  const connect = useCallback(async () => {
+  /** 建立（或重新建立）SSH 会话。auto = 这一次是自动重连发起的 */
+  const connect = useCallback(async (auto = false) => {
     const term = termRef.current;
     if (!term) return;
     cancelCountdown();
+    autoAttempt.current = auto;
     const sessionId = `${tabId}:${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
     if (sessionRef.current) usePrompts.getState().dropSession(sessionRef.current);
     sessionRef.current = sessionId;
@@ -317,17 +340,27 @@ export function TerminalView({
         unlisten();
         setForwards([]);
         useTransfers.getState().cancelSession(sessionId);
+        // 这个会话问到一半的（密码、指纹、rz / sz 存到哪）不留着：会话已经没了，填了也没有人收
+        usePrompts.getState().dropSession(sessionId);
         if (ev.reason === "closed") return;
+        resetModes(term);
         const color = ev.reason === "exited" ? ANSI.yellow : ANSI.red;
         updatePhase("closed");
-        // 只有网络断开才自动重连：用户 exit、登录失败都不重连
-        if (ev.reason === "disconnected" && autoReconnectRef.current) {
+        // 只有网络的问题才自动重连：用户 exit、登录失败都不重连。
+        // 自动重连的那一次也没连上（网络还没好、服务器还在重启）：接着试，间隔越来越长。
+        // 原来只试一次——第一次没连上就停了，那一串越来越长的间隔从来没用上
+        const network =
+          ev.reason === "disconnected" ||
+          (ev.reason === "failed" && autoAttempt.current && RETRY_CODES.has(ev.code ?? "") && !wasAsked(sessionId));
+        if (network && autoReconnectRef.current && reconnectAttempt.current < RECONNECT_MAX) {
           const delay = RECONNECT_DELAYS[Math.min(reconnectAttempt.current, RECONNECT_DELAYS.length - 1)];
           reconnectAttempt.current += 1;
-          term.write(`\r\n${color(ev.message)}  ${ANSI.dim(`· ${delay} 秒后自动重连（按任意键取消）`)}\r\n`);
+          const nth = reconnectAttempt.current > 1 ? `第 ${reconnectAttempt.current} 次，` : "";
+          term.write(`\r\n${color(ev.message)}  ${ANSI.dim(`· ${delay} 秒后自动重连（${nth}按任意键取消）`)}\r\n`);
           scheduleReconnect(delay);
         } else {
-          term.write(`\r\n${color(ev.message)}  ${ANSI.dim("· 按回车重新连接")}\r\n`);
+          const gaveUp = network && autoReconnectRef.current;
+          term.write(`\r\n${color(ev.message)}  ${ANSI.dim(gaveUp ? `· 自动重连了 ${RECONNECT_MAX} 次都没连上，不再自动试了 · 按回车重新连接` : "· 按回车重新连接")}\r\n`);
           // 快速连接是拿密码去登录的：登不上多半是这台服务器只认私钥。原来只有一句「认证失败」，不知道下一步怎么办
           if (ev.reason === "failed" && targetRef.current.type === "adhoc" && ev.message.startsWith("认证失败"))
             term.write(ANSI.dim("快速连接是用密码登录的。这台服务器要用私钥的话：点上面的「保存为连接」，在连接设置里把认证方式改成「私钥」") + "\r\n");
@@ -480,6 +513,7 @@ export function TerminalView({
       // 测试用：模拟服务器发来的输出（比如程序打开 / 关掉「整段粘贴」）
       (el as HTMLDivElement & { feed?: (data: string) => Promise<void> }).feed = (data) => new Promise((done) => term.write(data, done));
       (el as HTMLDivElement & { readOptions?: () => unknown }).readOptions = () => ({ ...term.options });
+      (el as HTMLDivElement & { readModes?: () => unknown }).readModes = () => ({ ...term.modes, alt: term.buffer.active.type === "alternate" });
       (el as HTMLDivElement & { readText?: () => string }).readText = () => {
         const b = term.buffer.active;
         const lines: string[] = [];
@@ -747,7 +781,7 @@ export function TerminalView({
             <button
               className="flex items-center gap-1 rounded px-1.5 py-0.5 hover:bg-hover"
               onClick={() => {
-                void connect();
+                void connect(countdown !== null);
                 refocus();
               }}
             >

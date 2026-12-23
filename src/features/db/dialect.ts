@@ -26,8 +26,30 @@ export function selectSample(kind: ConnectionKind, schema: string, table: string
   return kind === "sql_server" ? `SELECT TOP ${n} * FROM ${t};` : `SELECT * FROM ${t} LIMIT ${n};`;
 }
 
-/** 字符串字面量：MySQL / ClickHouse 认反斜杠转义，其余按标准写法（单引号写两遍） */
-export function quoteString(kind: ConnectionKind | undefined, s: string): string {
+/**
+ * MySQL 的字符串字面量，会话开没开 NO_BACKSLASH_ESCAPES 读出来都是同一个值：引号写两遍（两种读法都认）；
+ * 反斜杠不写进引号里，单独写成 `_utf8mb4 0x5C` 再拼起来。
+ *
+ * 复制出来的 SQL 不知道会贴到哪里去执行。照「反斜杠是转义」写的（`'C:\\temp'`、`'it\'s'`）贴进开着这个模式的会话，
+ * 反斜杠成了两个，`\'` 还会让字符串提前结束——值里后面的字就成了语句；反过来照那种会话的规矩写的（`'C:\temp'`），
+ * 贴进普通的会话 `\t` 成了制表符。所以开着这个模式的会话里复制出来的是两边都读得对的这种写法
+ */
+function mysqlAnyMode(s: string): string {
+  const q = (t: string) => "'" + t.replace(/'/g, "''") + "'";
+  if (!s.includes("\\")) return q(s);
+  const parts: string[] = [];
+  for (const piece of s.split(/(\\+)/)) {
+    if (piece) parts.push(piece[0] === "\\" ? "_utf8mb4 0x" + "5C".repeat(piece.length) : q(piece));
+  }
+  return parts.length === 1 ? parts[0] : `CONCAT(${parts.join(", ")})`;
+}
+
+/**
+ * 字符串字面量：MySQL / ClickHouse 认反斜杠转义，其余按标准写法（单引号写两遍）。
+ * noBackslash：MySQL 的会话开着 NO_BACKSLASH_ESCAPES（见 mysqlAnyMode）
+ */
+export function quoteString(kind: ConnectionKind | undefined, s: string, noBackslash = false): string {
+  if (noBackslash && (!kind || kind === "mysql")) return mysqlAnyMode(s);
   if (!kind || kind === "mysql" || kind === "click_house") return "'" + s.replace(/\\/g, "\\\\").replace(/'/g, "\\'") + "'";
   const q = "'" + s.replace(/'/g, "''") + "'";
   // SQL Server：不带 N 的话 varchar 列里的中文会变成问号

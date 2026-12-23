@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 离线测试「服务器准备」包的节点脚本 remote/agent.sh：软件源、常用工具、Nginx、防火墙、SSH 端口、改密码、固定 IP。
+# 离线测试「服务器准备」包的节点脚本 remote/agent.sh：软件源、常用工具、防火墙、SSH 端口、改密码、固定 IP。
 # 系统命令（sshd、systemctl、firewall-cmd、ufw、nmcli、netplan、apt-get、yum……）全是假的，/etc 挪到临时目录里。
 # 不连任何主机。证明不了真实系统上这些命令的行为（那要真机）。
 #
@@ -234,6 +234,10 @@ case "$*" in
   "-4 route show default") echo "default via $gw dev $iface proto dhcp metric 100" ;;
   "-4 route show default dev "*) [ "$6" = "$iface" ] && echo "default via $gw proto dhcp metric 100" ;;
   "-4 -o addr show dev "*) [ "$6" = "$iface" ] && [ "$addr" != - ] && echo "2: $iface    inet $addr brd 10.0.0.255 scope global $([ "$how" = dynamic ] && echo dynamic) $iface" ;;
+  # 所有网卡：$FAKE/nics 里每行「网卡 地址/前缀」；没有这个文件就只有上面那一块
+  "-4 -o addr show scope global")
+    if [ -f "$FAKE/nics" ]; then n=2; while read -r i a; do echo "$n: $i    inet $a brd 0.0.0.0 scope global $i"; n=$((n + 1)); done <"$FAKE/nics"
+    elif [ "$addr" != - ]; then echo "2: $iface    inet $addr brd 10.0.0.255 scope global $iface"; fi ;;
 esac
 exit 0
 EOF2
@@ -414,7 +418,7 @@ check "安装 Docker 的函数和 Redis 包里的一字不差" /bin/bash -c '
   want=$(awk "/^install_docker\\(\\) \\{/{on=1} /^if ! command -v docker/{on=0} on" "$1/../redis/remote/prepare.sh")
   got=$(awk "/^install_docker\\(\\) \\{/{on=1} /^# ======== 原样部分结束/{on=0} on" "$2")
   [ -n "$want" ] && [ "$want" = "$got" ]' _ "$ROOT/src-tauri/packs/server" "$AGENT"
-for a in check repo tools docker nginx fw-open fw-enable ssh-port-add ssh-port-drop passwd ip-static ip-confirm jdk maven python hostname timezone timesync ssh-key ssh-password-off root-login disk-list disk-mount disk-umount disk-choices disk-mounted offline-repo offline-repo-off offline-pkgs custom repo-file fw-list fw-close sshd nginx-site swap sysctl-extra limits hosts-extra; do
+for a in check repo tools docker fw-open fw-enable ssh-port-add ssh-port-drop passwd ip-static ip-confirm jdk maven python hostname timezone timesync ssh-key ssh-password-off root-login disk-list disk-mount disk-umount disk-choices disk-mounted offline-repo offline-repo-off offline-pkgs custom repo-file fw-list fw-close sshd swap sysctl-extra limits hosts-extra; do
   grep -q "^args = \\[\"$a\"\\]\$" "$PACK/pack.toml" && grep -q "^  $a) " "$AGENT" || bad "动作 ${a} 在清单和脚本里对不上"
 done
 ok "清单里的每个动作脚本都认"
@@ -488,51 +492,6 @@ echo "== Docker =="
 fresh ubuntu; echo docker >>"$FAKE/active"
 expect "已经装了：不重装，报版本" 0 "Docker 已经装了" docker
 check "没有去装" hasnt "$CALLS" "apt-get install"
-
-echo "== Nginx =="
-fresh ubuntu; echo nginx >"$FAKE/repo"; rm "$BIN/nginx.off" 2>/dev/null; mv "$BIN/nginx" "$BIN/nginx.off"
-# 没装时 command -v nginx 要找不到：装的时候把假 nginx 放回来
-# 这个替身保留到脚本结束（后面的用例还会用到 apt-get），所以行为和上面那个通用的保持一致
-mk apt-get <<'EOF2'
-#!/bin/bash
-echo "apt-get $*" >>"$CALLS"
-case " $* " in *" install "*" nginx "*) [ -e "$(dirname "$0")/nginx.off" ] && mv "$(dirname "$0")/nginx.off" "$(dirname "$0")/nginx" ;; esac
-args=""; skip=0; for a in "$@"; do if [ "$skip" = 1 ]; then skip=0; continue; fi; case "$a" in -o) skip=1 ;; -*) ;; *) args="$args $a" ;; esac; done
-set -- $args
-case "$1" in
-  update | makecache) [ -z "${FAKE_REFRESH_FAIL:-}" ] || exit 1; exit 0 ;;
-  clean) exit 0 ;;
-  install)
-    shift
-    for p in "$@"; do
-      case "$p" in *.rpm | *.deb) [ -z "${FAKE_LOCAL_FAIL:-}" ] || { echo "Error: nothing provides libfoo needed by $(basename "$p")" >&2; exit 1; }; basename "$p" >>"$FAKE/pkgs"; continue ;; esac
-      if grep -qxF -- "$p" "$FAKE/repo" 2>/dev/null || { grep -qxF epel-release "$FAKE/pkgs" 2>/dev/null && grep -qxF -- "$p" "$FAKE/repo-epel" 2>/dev/null; }; then
-        echo "$p" >>"$FAKE/pkgs"
-        # 和真的一样：装上 epel-release 就有了 EPEL 的源文件
-        if [ "$p" = epel-release ]; then mkdir -p "$QIMEN_TEST_ROOT/etc/yum.repos.d"; : >"$QIMEN_TEST_ROOT/etc/yum.repos.d/epel.repo"; fi
-      else exit 1; fi
-    done
-    exit 0 ;;
-esac
-exit 0
-EOF2
-expect "没装：安装并启动" 0 "Nginx 已启动" nginx
-check "设了开机启动" has "$CALLS" "systemctl enable nginx"
-export NGINX_CONF=site.conf; echo "server { listen 80; }" >"$ST/upload/site.conf"
-expect "放配置：检查通过后重新加载" 0 "Nginx 检查通过" nginx
-check "配置到位、重新加载了" /bin/bash -c 'cmp -s "$1/etc/nginx/conf.d/site.conf" "$2/upload/site.conf" && grep -q "systemctl reload nginx" "$3"' _ "$R" "$ST" "$CALLS"
-expect "一样的配置再放一次：不动" 0 "没有动" nginx
-echo "server { BROKEN }" >"$ST/upload/site.conf"; : >"$CALLS"
-expect "新配置检查不通过：改回去并报错" 1 "已经改回去" nginx
-check "服务器上还是原来那份；没有重新加载" /bin/bash -c 'grep -q "listen 80" "$1/etc/nginx/conf.d/site.conf" && ! grep -q "reload nginx" "$2"' _ "$R" "$CALLS"
-check "报了 nginx 的原话" /bin/bash -c 'printf "%s" "$1" | grep -q "unknown directive"' _ "$OUT"
-export NGINX_CONF=other.conf; echo "BROKEN" >"$ST/upload/other.conf"
-expect "全新的配置不通过：删掉" 1 "已经改回去" nginx
-check "没有留下坏文件" test ! -e "$R/etc/nginx/conf.d/other.conf"
-export NGINX_CONF=site.txt; echo x >"$ST/upload/site.txt"
-expect "名字不以 .conf 结尾：拒绝" 1 ".conf 结尾" nginx
-export NGINX_CONF=missing.conf
-expect "文件没传上来：报错" 1 "找不到传上来的配置文件" nginx
 
 echo "== 防火墙 =="
 fresh rocky; export FIREWALL_PORTS="80 443/tcp 53/udp 8000-8010"
@@ -1153,26 +1112,6 @@ unset SSH_PERMIT_ROOT_LOGIN SSH_MAX_AUTH_TRIES SSH_CLIENT_ALIVE_INTERVAL SSH_EXT
 expect "全部清空：删掉 drop-in、恢复默认" 0 "恢复默认" sshd
 check "文件删了" test ! -f "$D"
 
-echo "== Nginx 站点 =="
-fresh ubuntu
-export SITE_NAME=web SITE_DOMAIN=www.example.com SITE_TYPE=static SITE_ROOT=/srv/web SITE_PORT=80
-F="$R/etc/nginx/conf.d/web.conf"
-expect "生成静态站点" 0 "站点 web 已生效" nginx-site
-check "server_name / root / try_files" /bin/bash -c 'grep -q "server_name www.example.com;" "$1" && grep -q "root /srv/web;" "$1" && grep -q "try_files" "$1"' _ "$F"
-fresh ubuntu
-printf -- '-----BEGIN CERTIFICATE-----\nx\n-----END CERTIFICATE-----\n' >"$ST/upload/web.crt"
-printf -- '-----BEGIN PRIVATE KEY-----\nx\n-----END PRIVATE KEY-----\n' >"$ST/upload/web.key"
-SITE_NAME=web SITE_TYPE=proxy SITE_BACKEND=127.0.0.1:8080 SITE_TLS=true SITE_TLS_CERT=web.crt SITE_TLS_KEY=web.key expect "HTTPS 站点：跳转、证书、反代" 0 "HTTPS 端口 443" nginx-site
-check "配置内容对" /bin/bash -c 'grep -q "return 301 https://\$host\$request_uri;" "$1" && grep -q "ssl_certificate /etc/nginx/qimen-certs/web.crt;" "$1" && grep -q "proxy_pass http://127.0.0.1:8080;" "$1"' _ "$F"
-check "证书和私钥复制到 qimen-certs（证书 644、私钥 600）" /bin/bash -c '[ "$(stat -f %Lp "$1" 2>/dev/null || stat -c %a "$1")" = 644 ] && [ "$(stat -f %Lp "$2" 2>/dev/null || stat -c %a "$2")" = 600 ]' _ "$R/etc/nginx/qimen-certs/web.crt" "$R/etc/nginx/qimen-certs/web.key"
-SITE_NAME=p SITE_TYPE=proxy SITE_BACKEND= expect "反向代理没填后端：拒绝" 1 "要填后端地址" nginx-site
-SITE_NAME="../etc" expect "站点名字不合法：拒绝" 1 "只能用字母" nginx-site
-SITE_NAME=web SITE_TLS=true SITE_TLS_CERT=same.pem SITE_TLS_KEY=same.pem expect "证书和私钥同名：拒绝" 1 "文件名不能一样" nginx-site
-fresh ubuntu; echo "BROKEN" >"$R/etc/nginx/conf.d/broken.conf"
-SITE_NAME=web expect "Nginx 检查不过：改回去" 1 "已经改回去了" nginx-site
-check "站点文件没留下" test ! -f "$R/etc/nginx/conf.d/web.conf"
-unset SITE_NAME SITE_DOMAIN SITE_TYPE SITE_ROOT SITE_BACKEND SITE_PORT SITE_TLS SITE_TLS_CERT SITE_TLS_KEY
-
 echo "== swap =="
 fresh ubuntu
 export SWAP_SIZE=64M
@@ -1342,39 +1281,6 @@ check "daemon.json 合法、有镜像加速、没有 live-restore" /bin/bash -c 
 fresh ubuntu
 REGISTRY_MIRROR=https://m.example expect "不是 Swarm：照旧带 live-restore" 0 "已写入" docker
 check "有 live-restore" has "$R/etc/docker/daemon.json" '"live-restore": true'
-
-# 6. HTTPS 站点的 HTTP/2 写法跟着 Nginx 版本走
-site_tls() { printf -- '-----BEGIN CERTIFICATE-----\n%s\n-----END CERTIFICATE-----\n' "${1:-x}" >"$ST/upload/web.crt"; printf -- '-----BEGIN PRIVATE KEY-----\n%s\n-----END PRIVATE KEY-----\n' "${1:-x}" >"$ST/upload/web.key"; }
-fresh ubuntu; site_tls; export SITE_NAME=web SITE_TLS=true SITE_TLS_CERT=web.crt SITE_TLS_KEY=web.key
-F="$R/etc/nginx/conf.d/web.conf"
-expect "Nginx 1.24：HTTP/2 写在 listen 后面" 0 "站点 web 已生效" nginx-site
-check "没有 1.25 才认的 http2 on" /bin/bash -c 'grep -q "listen 443 ssl http2;" "$1" && ! grep -q "http2 on" "$1"' _ "$F"
-fresh ubuntu; site_tls; export SITE_NAME=web SITE_TLS=true SITE_TLS_CERT=web.crt SITE_TLS_KEY=web.key
-FAKE_NGINX_VER=1.26.2 expect "Nginx 1.26：单独一行 http2 on" 0 "站点 web 已生效" nginx-site
-check "listen 后面不带 http2" /bin/bash -c 'grep -q "listen 443 ssl;" "$1" && grep -q "http2 on;" "$1"' _ "$F"
-fresh ubuntu; site_tls; export SITE_NAME=web SITE_TLS=true SITE_TLS_CERT=web.crt SITE_TLS_KEY=web.key
-FAKE_NGINX_VER=1.25.0 expect "Nginx 1.25.0：还是老写法" 0 "站点 web 已生效" nginx-site
-check "1.25.0 用老写法" has "$F" "listen 443 ssl http2;"
-fresh ubuntu; site_tls; export SITE_NAME=web SITE_TLS=true SITE_TLS_CERT=web.crt SITE_TLS_KEY=web.key
-FAKE_NGINX_VER="" expect "版本认不出来：不开 HTTP/2" 0 "站点 web 已生效" nginx-site
-check "两种写法都没有" /bin/bash -c 'grep -q "listen 443 ssl;" "$1" && ! grep -q http2 "$1"' _ "$F"
-
-# 5. 只换证书也要让 Nginx 重新加载；不通过时证书放回去
-fresh ubuntu; site_tls old; export SITE_NAME=web SITE_TLS=true SITE_TLS_CERT=web.crt SITE_TLS_KEY=web.key
-C="$R/etc/nginx/qimen-certs"
-expect "先建好 HTTPS 站点" 0 "证书已换上" nginx-site
-echo nginx >>"$FAKE/active"; : >"$CALLS"
-expect "什么都没变：不动" 0 "都没有变化" nginx-site
-check "没有重新加载" hasnt "$CALLS" "systemctl reload nginx"
-site_tls new; : >"$CALLS"
-expect "只换了证书：重新加载" 0 "证书已换上，Nginx 已重新加载" nginx-site
-check "先检查、再重新加载" before "nginx -t" "systemctl reload nginx"
-check "新证书和私钥到位，没有留下临时的那份" /bin/bash -c 'cmp -s "$1/web.crt" "$2/upload/web.crt" && cmp -s "$1/web.key" "$2/upload/web.key" && [ ! -e "$1/web.crt.qimen-prev" ] && [ ! -e "$1/web.key.qimen-prev" ]' _ "$C" "$ST"
-cp "$C/web.crt" "$TMP/crt.good"; cp "$C/web.key" "$TMP/key.good"
-site_tls broken; echo BROKEN >"$R/etc/nginx/conf.d/other.conf"
-expect "换证书后 Nginx 检查不过：放回原来的" 1 "已经改回去了" nginx-site
-check "证书和私钥还是原来那对" /bin/bash -c 'cmp -s "$1/web.crt" "$2" && cmp -s "$1/web.key" "$3" && [ ! -e "$1/web.crt.qimen-prev" ]' _ "$C" "$TMP/crt.good" "$TMP/key.good"
-unset SITE_NAME SITE_TLS SITE_TLS_CERT SITE_TLS_KEY
 
 # 7. 老内核的 XFS 不认 fallocate 出来的 swap 文件
 fresh ubuntu; export SWAP_SIZE=64M
@@ -2034,6 +1940,66 @@ check "还在" test -s "$R/etc/pip.conf"
 expect "检查环境里列出 Java / Maven / Python" 0 "== 开发环境 ==" check
 check "也列出各自的状态" /bin/bash -c 'printf "%s" "$1" | grep -q "Java：" && printf "%s" "$1" | grep -q "Maven：" && printf "%s" "$1" | grep -q "Python："' _ "$OUT"
 unset PYTHON_VERSION PYTHON_LINK PIP_INDEX_URL MAVEN_URL MAVEN_MIRROR_URL MAVEN_MIRROR_OF MAVEN_LOCAL_REPO JDK_VERSION JDK_PKG MAVEN_PKG
+
+echo "== 给 IP 签证书 =="
+if ! command -v openssl >/dev/null 2>&1; then
+  echo "  （这台电脑没有 openssl，跳过）"
+else
+ipc_fresh() {
+  fresh rocky
+  unset IPCERT_IPS IPCERT_EXTRA IPCERT_DAYS IPCERT_CA_CERT IPCERT_CA_KEY IPCERT_NEW_CA
+  printf 'eth0 10.0.0.50/24\neth1 192.168.10.5/24\neth2 203.0.113.9/28\ndocker0 172.17.0.1/16\nbr-1a2b 172.18.0.1/16\n' >"$FAKE/nics"
+}
+IPD="$R/etc/qimen/ip-cert"
+san_of() { openssl x509 -in "$1" -noout -text 2>/dev/null | awk 'hit { print; exit } /Subject Alternative Name/ { hit = 1 }'; }
+ipc_fresh; IPD="$R/etc/qimen/ip-cert"
+expect "列出每块网卡的地址（给勾选框）" 0 "10.0.0.50	网卡 eth0　10.0.0.50/24（内网，默认路由走这块）" ipcert-choices
+check "第二、三块也列出来，公网标出来" /bin/bash -c 'printf "%s" "$1" | grep -q "^192.168.10.5	网卡 eth1　192.168.10.5/24（内网）" && printf "%s" "$1" | grep -q "^203.0.113.9	网卡 eth2　203.0.113.9/28（公网）"' _ "$OUT"
+check "Docker / 网桥的不列" /bin/bash -c '! printf "%s" "$1" | grep -q "172.1[78]"' _ "$OUT"
+check "带本机回环" /bin/bash -c 'printf "%s" "$1" | grep -q "^127.0.0.1	"' _ "$OUT"
+expect "检查环境：几块网卡都列出来" 0 "这台服务器有好几块网卡" check
+check "内网 / 公网都标了" /bin/bash -c 'printf "%s" "$1" | grep -q "eth1　192.168.10.5/24（内网）" && printf "%s" "$1" | grep -q "eth2　203.0.113.9/28（公网）"' _ "$OUT"
+
+IPCERT_IPS="10.0.0.50 192.168.10.5" expect "勾两块网卡的地址：签好" 0 "签好了" ipcert
+check "四个文件都在，私钥 600" /bin/bash -c 'for f in ca.crt server.crt server.key fullchain.pem ca.key; do [ -s "$1/$f" ] || exit 1; done; [ "$(stat -f %Lp "$1/server.key" 2>/dev/null || stat -c %a "$1/server.key")" = 600 ]' _ "$IPD"
+check "证书里正好是勾的两个地址" /bin/bash -c 's=$(openssl x509 -in "$1/server.crt" -noout -text | awk "hit { print; exit } /Subject Alternative Name/ { hit = 1 }"); printf "%s" "$s" | grep -q "IP Address:10.0.0.50" && printf "%s" "$s" | grep -q "IP Address:192.168.10.5" && ! printf "%s" "$s" | grep -q "203.0.113.9"' _ "$IPD"
+check "CA 验得过、私钥和证书配对" /bin/bash -c 'openssl verify -CAfile "$1/ca.crt" "$1/server.crt" >/dev/null && [ "$(openssl x509 -in "$1/server.crt" -noout -pubkey)" = "$(openssl pkey -in "$1/server.key" -pubout)" ]' _ "$IPD"
+check "fullchain = 证书 + CA" /bin/bash -c '[ "$(cat "$1/server.crt" "$1/ca.crt")" = "$(cat "$1/fullchain.pem")" ]' _ "$IPD"
+check "是服务器证书（不是 CA）、能当 TLS 服务端" /bin/bash -c 't=$(openssl x509 -in "$1/server.crt" -noout -text); printf "%s" "$t" | grep -q "CA:FALSE" && printf "%s" "$t" | grep -q "TLS Web Server Authentication"' _ "$IPD"
+check "输出里带 ca.crt 全文" /bin/bash -c 'printf "%s" "$1" | grep -q "BEGIN CERTIFICATE"' _ "$OUT"
+cp "$IPD/ca.crt" "$TMP/ca1.crt"
+IPCERT_EXTRA="8.8.4.4, app.example.com *.svc.example.com" IPCERT_IPS="" expect "一个都不勾 = 所有网卡；另外加公网 IP 和域名" 0 "没有勾选网卡：用这台服务器上所有网卡的地址" ipcert
+check "网卡地址都在、Docker 的不在、另加的在" /bin/bash -c 's=$(openssl x509 -in "$1/server.crt" -noout -text | awk "hit { print; exit } /Subject Alternative Name/ { hit = 1 }"); for x in "IP Address:10.0.0.50" "IP Address:192.168.10.5" "IP Address:203.0.113.9" "IP Address:8.8.4.4" "DNS:app.example.com" "DNS:*.svc.example.com"; do printf "%s" "$s" | grep -qF "$x" || exit 1; done; ! printf "%s" "$s" | grep -q "172.17"' _ "$IPD"
+check "不在网卡上的 IP 提醒一句（照签）" /bin/bash -c 'printf "%s" "$1" | grep -q "8.8.4.4 不在这台服务器的网卡上"' _ "$OUT"
+check "再签沿用原来的 CA（客户端不用重新信任）" cmp -s "$IPD/ca.crt" "$TMP/ca1.crt"
+check "原来的留了一份在 prev" test -s "$IPD/prev/server.crt"
+check "说的是沿用" /bin/bash -c 'printf "%s" "$1" | grep -q "沿用这台服务器上原来的 CA"' _ "$OUT"
+IPCERT_NEW_CA=true IPCERT_IPS=10.0.0.50 expect "勾「重新生成 CA」：换一个" 0 "新生成的" ipcert
+check "CA 换了" /bin/bash -c '! cmp -s "$1" "$2"' _ "$IPD/ca.crt" "$TMP/ca1.crt"
+cp -R "$IPD" "$TMP/ipd.before"
+IPCERT_IPS="10.0.0.50 1.2.3" expect "写错的地址：拒绝，什么都不动" 1 "既不是 IP 地址也不是域名" ipcert
+check "原来的文件没动" diff -rq "$IPD" "$TMP/ipd.before"
+IPCERT_IPS='10.0.0.50 a;rm' expect "带怪字符：拒绝" 1 "既不是 IP 地址也不是域名" ipcert
+IPCERT_DAYS=5000 IPCERT_IPS=10.0.0.50 expect "有效天数超范围：拒绝" 1 "1～3650" ipcert
+IPCERT_DAYS=1000 IPCERT_IPS=10.0.0.50 expect "超过 825 天：提醒苹果设备不认" 0 "苹果设备" ipcert
+rm -rf "$TMP/ipd.before"
+
+# 用自己的 CA 签
+mkdir -p "$TMP/myca" "$R/var/lib/qimen/server/upload/ipcert/ca-cert" "$R/var/lib/qimen/server/upload/ipcert/ca-key"
+printf '[v3]\nbasicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign\n[req]\ndistinguished_name=d\n[d]\n' >"$TMP/myca/cnf"
+openssl req -x509 -new -newkey rsa:2048 -nodes -days 30 -subj "/CN=My CA" -keyout "$TMP/myca/ca.key" -out "$TMP/myca/ca.crt" -config "$TMP/myca/cnf" -extensions v3 >/dev/null 2>&1
+cp "$TMP/myca/ca.crt" "$R/var/lib/qimen/server/upload/ipcert/ca-cert/ca.crt"
+cp "$TMP/myca/ca.key" "$R/var/lib/qimen/server/upload/ipcert/ca-key/ca.key"
+IPCERT_CA_CERT=ca.crt IPCERT_CA_KEY=ca.key IPCERT_IPS=192.168.10.5 expect "用自己的 CA 签" 0 "用你选的那个 CA 签的" ipcert
+check "用那个 CA 验得过" /bin/bash -c 'openssl verify -CAfile "$1" "$2" >/dev/null' _ "$TMP/myca/ca.crt" "$IPD/server.crt"
+check "CA 私钥用完就删、也不留在证书目录" /bin/bash -c '[ ! -e "$1/var/lib/qimen/server/upload/ipcert/ca-key/ca.key" ] && [ ! -e "$2/ca.key" ]' _ "$R" "$IPD"
+IPCERT_CA_CERT=ca.crt IPCERT_IPS=10.0.0.50 expect "只选了 CA 证书：拒绝" 1 "两样要一起选" ipcert
+openssl req -x509 -new -newkey rsa:2048 -nodes -days 30 -subj "/CN=leaf" -keyout "$TMP/myca/leaf.key" -out "$TMP/myca/leaf.crt" >/dev/null 2>&1
+cp "$TMP/myca/ca.crt" "$R/var/lib/qimen/server/upload/ipcert/ca-cert/ca.crt"
+cp "$TMP/myca/leaf.key" "$R/var/lib/qimen/server/upload/ipcert/ca-key/other.key"
+IPCERT_CA_CERT=ca.crt IPCERT_CA_KEY=other.key IPCERT_IPS=10.0.0.50 expect "CA 证书和私钥不是一对：拒绝" 1 "不是一对" ipcert
+unset IPCERT_IPS IPCERT_EXTRA IPCERT_DAYS IPCERT_CA_CERT IPCERT_CA_KEY IPCERT_NEW_CA
+fi
 
 echo
 if [ "$failn" -eq 0 ]; then

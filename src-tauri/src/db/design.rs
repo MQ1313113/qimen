@@ -150,47 +150,91 @@ fn scan_top_level(s: &str, mut f: impl FnMut(usize, char) -> bool) -> Result<(),
 }
 
 /// 用户手写的类型 / 默认值片段：不能为空、引号括号要配对、不能夹带分号或注释（否则就不止是一条语句了）
-fn check_fragment(what: &str, s: &str) -> AppResult<String> {
+fn check_fragment(flavor: Flavor, nbe: bool, what: &str, s: &str) -> AppResult<String> {
     let t = s.trim();
     if t.is_empty() {
         return Err(AppError::Invalid(format!("{what}不能为空")));
     }
-    let mut bad: Option<&'static str> = None;
-    let mut prev = '\0';
-    // 括号里面的分号 / 注释同样不允许：逐字符再查一遍引号外的内容
-    let mut quote: Option<char> = None;
-    let mut it = t.chars().peekable();
-    while let Some(c) = it.next() {
-        if let Some(q) = quote {
-            if c == '\\' && q != '`' {
-                it.next();
-            } else if c == q {
-                if it.peek() == Some(&q) {
-                    it.next();
-                } else {
-                    quote = None;
-                }
-            }
-            prev = '\0';
-            continue;
-        }
-        match c {
-            '\'' | '"' | '`' => quote = Some(c),
-            ';' => bad = Some("不能包含分号"),
-            '-' if prev == '-' => bad = Some("不能包含注释（--）"),
-            '*' if prev == '/' => bad = Some("不能包含注释（/*）"),
-            '#' => bad = Some("不能包含注释（#）"),
-            _ => {}
-        }
-        prev = c;
-    }
-    if bad.is_none() {
-        bad = scan_top_level(t, |_, _| true).err();
-    }
-    match bad {
+    match fragment_problem(flavor, nbe, t) {
         Some(why) => Err(AppError::Invalid(format!("{what}「{t}」{why}"))),
         None => Ok(t.to_string()),
     }
+}
+
+/// 片段有什么不对。引号、注释按这个库自己的规矩认——原来不管哪种库都按 MySQL 的来（反斜杠是转义、`#` 是注释）：
+/// PostgreSQL / SQLite / SQL Server 里 `'C:\'` 是一个完整的字符串，却被说成「引号不配对」，默认值里带反斜杠的填不进去；
+/// PostgreSQL 的 `#>>` 运算符被说成「不能包含注释」
+///
+/// `nbe`：MySQL 的会话开着 NO_BACKSLASH_ESCAPES——这时服务器也不把反斜杠当转义，照它的读法查
+/// （不然 `'a\'; DROP TABLE t; -- '` 在我们眼里是一个字符串，服务器执行的却是两条语句）
+fn fragment_problem(flavor: Flavor, nbe: bool, t: &str) -> Option<&'static str> {
+    // '…' 和 "…" 里反斜杠是转义
+    let backslash = (flavor == Flavor::Mysql && !nbe) || flavor == Flavor::ClickHouse;
+    let backtick = matches!(flavor, Flavor::Mysql | Flavor::ClickHouse | Flavor::Sqlite);
+    let bracket = matches!(flavor, Flavor::Sqlite | Flavor::Mssql);
+    let hash_comment = matches!(flavor, Flavor::Mysql | Flavor::ClickHouse);
+    let dollar_quote = matches!(flavor, Flavor::Pg | Flavor::ClickHouse);
+    let c: Vec<char> = t.chars().collect();
+    let ident = |x: char| x.is_alphanumeric() || x == '_';
+    let mut depth = 0i32;
+    let mut i = 0;
+    while i < c.len() {
+        let close = match c[i] {
+            '\'' | '"' => Some(c[i]),
+            '`' if backtick => Some('`'),
+            '[' if bracket => Some(']'),
+            _ => None,
+        };
+        if let Some(close) = close {
+            let escapes = match c[i] {
+                // PostgreSQL 的 E'…'：只有这种写法里反斜杠才是转义
+                '\'' => backslash || (flavor == Flavor::Pg && i >= 1 && matches!(c[i - 1], 'E' | 'e') && (i < 2 || !ident(c[i - 2]))),
+                '"' => backslash,
+                _ => false,
+            };
+            i += 1;
+            loop {
+                match c.get(i) {
+                    None => return Some("引号不配对"),
+                    Some('\\') if escapes => i += 2,
+                    Some(&x) if x == close => {
+                        // 写两遍 = 引号本身
+                        if c.get(i + 1) == Some(&close) {
+                            i += 2;
+                        } else {
+                            i += 1;
+                            break;
+                        }
+                    }
+                    Some(_) => i += 1,
+                }
+            }
+            continue;
+        }
+        match c[i] {
+            ';' => return Some("不能包含分号"),
+            '-' if c.get(i + 1) == Some(&'-') => return Some("不能包含注释（--）"),
+            '/' if c.get(i + 1) == Some(&'*') => return Some("不能包含注释（/*）"),
+            '#' if hash_comment => return Some("不能包含注释（#）"),
+            // 美元引号（$$…$$、$tag$…$tag$）里面什么都可以有，这里不去认它的结尾：不让用
+            '$' if dollar_quote && (i == 0 || !ident(c[i - 1])) => {
+                let tag = c[i + 1..].iter().take_while(|x| ident(**x)).count();
+                if c.get(i + 1 + tag) == Some(&'$') {
+                    return Some("不能用美元引号（$$…$$），请用单引号");
+                }
+            }
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth < 0 {
+                    return Some("括号不配对");
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    (depth != 0).then_some("括号不配对")
 }
 
 fn check_name(what: &str, s: &str) -> AppResult<String> {
@@ -204,9 +248,9 @@ fn check_name(what: &str, s: &str) -> AppResult<String> {
     Ok(t.to_string())
 }
 
-fn opt_fragment(what: &str, s: &Option<String>) -> AppResult<Option<String>> {
+fn opt_fragment(flavor: Flavor, nbe: bool, what: &str, s: &Option<String>) -> AppResult<Option<String>> {
     match s.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
-        Some(t) => Ok(Some(check_fragment(what, t)?)),
+        Some(t) => Ok(Some(check_fragment(flavor, nbe, what, t)?)),
         None => Ok(None),
     }
 }
@@ -320,6 +364,18 @@ fn mysql_type_end(def: &str) -> usize {
         .unwrap_or(def.len())
 }
 
+/// MySQL 的会话开着 NO_BACKSLASH_ESCAPES 时，服务器给的列定义（SHOW CREATE TABLE）仍然是照「反斜杠是转义」写的
+/// （在真的 MySQL 上看过：默认值 `a\b` 两种模式下给的都是 `'a\\b'`）。里面有反斜杠的话，原样发回去
+/// 读出来就不是原来的值了（默认值、注释、ENUM 的取值里的一个反斜杠变成两个）：这样的列不改，说清怎么办
+fn mysql_def_as_given(d: &dyn Dialect, name: &str, def: &str) -> AppResult<()> {
+    if d.no_backslash() && def.contains('\\') {
+        return Err(AppError::Invalid(format!(
+            "列 {name} 原来的定义里有反斜杠（默认值、注释或 ENUM 的取值），而这个会话开着 NO_BACKSLASH_ESCAPES：服务器给出的原定义在这种会话里读出来不是原来的值，所以没有改。请先在查询页里执行 SET SESSION sql_mode = REPLACE(@@sql_mode, 'NO_BACKSLASH_ESCAPES', '')，改完表结构再把它放回去"
+        )));
+    }
+    Ok(())
+}
+
 /// 只替换改动的片段，其余原样保留
 pub fn mysql_rewrite(def: &str, d: &dyn Dialect, new_type: Option<&str>, nullable: Option<bool>, comment: Option<&str>) -> AppResult<String> {
     if find_kw(def, "GENERATED", 0).is_some() || find_kw(def, "VIRTUAL", 0).is_some() || find_kw(def, "STORED", 0).is_some() {
@@ -378,8 +434,8 @@ pub fn mysql_rewrite(def: &str, d: &dyn Dialect, new_type: Option<&str>, nullabl
 
 /// 新增列 / 建表时一列的定义（不含列名）
 fn column_clause(flavor: Flavor, d: &dyn Dialect, c: &ColumnDef, in_create: bool) -> AppResult<String> {
-    let ty = check_fragment("类型", &c.type_name)?;
-    let default = opt_fragment("默认值", &c.default)?;
+    let ty = check_fragment(flavor, d.no_backslash(), "类型", &c.type_name)?;
+    let default = opt_fragment(flavor, d.no_backslash(), "默认值", &c.default)?;
     let comment = c.comment.as_deref().map(str::trim).filter(|t| !t.is_empty());
     let mut s = ty;
     match flavor {
@@ -496,6 +552,7 @@ pub fn plan_alter(flavor: Flavor, d: &dyn Dialect, schema: &str, table: &str, co
                     Flavor::Mysql => {
                         // CHANGE 在所有版本都能用（RENAME COLUMN 要 8.0 / MariaDB 10.5），但必须带完整定义：用原文
                         let def = defs.get(name).cloned().ok_or_else(|| AppError::Internal(format!("没有从建表语句里找到列 {name} 的定义")))?;
+                        mysql_def_as_given(d, name, &def)?;
                         format!("ALTER TABLE {t} CHANGE COLUMN {q} {q2} {def}")
                     }
                     Flavor::Mssql => format!("EXEC sp_rename {}, {}, N'COLUMN'", d.quote_str(&format!("{t}.{q}")), d.quote_str(&to)),
@@ -510,11 +567,11 @@ pub fn plan_alter(flavor: Flavor, d: &dyn Dialect, schema: &str, table: &str, co
                 let i = pos(&live, name)?;
                 let q = d.quote_ident(name);
                 let ty = match type_name {
-                    Some(x) => Some(check_fragment("类型", x)?),
+                    Some(x) => Some(check_fragment(flavor, d.no_backslash(), "类型", x)?),
                     None => None,
                 };
                 let default = match default {
-                    Some(DefaultChange::Set { value }) => Some(Some(check_fragment("默认值", value)?)),
+                    Some(DefaultChange::Set { value }) => Some(Some(check_fragment(flavor, d.no_backslash(), "默认值", value)?)),
                     Some(DefaultChange::Drop) => Some(None),
                     None => None,
                 };
@@ -525,6 +582,7 @@ pub fn plan_alter(flavor: Flavor, d: &dyn Dialect, schema: &str, table: &str, co
                     Flavor::Mysql => {
                         if ty.is_some() || nullable.is_some() || comment.is_some() {
                             let old = defs.get(name).cloned().ok_or_else(|| AppError::Internal(format!("没有从建表语句里找到列 {name} 的定义")))?;
+                            mysql_def_as_given(d, name, &old)?;
                             let new = mysql_rewrite(&old, d, ty.as_deref(), *nullable, comment.as_deref().map(str::trim))?;
                             out.push(format!("ALTER TABLE {t} MODIFY COLUMN {q} {new}"));
                             defs.insert(name.clone(), new);
@@ -654,8 +712,8 @@ pub fn plan_create(flavor: Flavor, d: &dyn Dialect, schema: &str, def: &TableDef
     for (c, n) in def.columns.iter().zip(&names) {
         let mut clause = column_clause(flavor, d, c, true)?;
         if sqlite_inline_pk && c.primary {
-            clause = format!("{} PRIMARY KEY AUTOINCREMENT", check_fragment("类型", &c.type_name)?);
-            if let Some(dv) = opt_fragment("默认值", &c.default)? {
+            clause = format!("{} PRIMARY KEY AUTOINCREMENT", check_fragment(flavor, d.no_backslash(), "类型", &c.type_name)?);
+            if let Some(dv) = opt_fragment(flavor, d.no_backslash(), "默认值", &c.default)? {
                 clause.push_str(&format!(" DEFAULT {dv}"));
             }
         }
@@ -726,7 +784,8 @@ async fn run_ddl(s: &Session, schema: &str, statements: &[String]) -> AppResult<
         edit::run(s, begin, schema).await.map_err(|e| AppError::Sql(format!("无法开始事务，没有做任何修改：{e}")))?;
     }
     for (i, sql) in statements.iter().enumerate() {
-        if let Err(e) = edit::run(s, sql, schema).await {
+        // 改表结构的语句可以跑很久（大表要重建），不用改数据的那个 60 秒
+        if let Err(e) = edit::run_within(s, sql, schema, edit::DDL_TIMEOUT).await {
             let head = match tx {
                 Some((_, _, rollback)) => match tokio::time::timeout(Duration::from_secs(15), s.driver.execute(rollback, Some(schema), 1)).await {
                     Ok(Ok(_)) => format!("第 {} 条语句没有成功，全部修改已回滚，表结构没有变化。", i + 1),
@@ -854,13 +913,104 @@ mod tests {
         assert!(mysql_rewrite(&d["gen"], &D, Some("bigint"), None, None).is_err());
     }
 
+    /// MySQL 的会话开着 NO_BACKSLASH_ESCAPES：原定义里有反斜杠的列不改（原样发回去读出来不是原来的值），别的列照常
+    #[test]
+    fn mysql_columns_whose_definition_has_a_backslash_are_left_alone_under_no_backslash_escapes() {
+        use super::super::NoBackslashDialect;
+        const N: NoBackslashDialect = NoBackslashDialect { numeric_prefixes: &["int"] };
+        let ddl = "CREATE TABLE `t` (\n  `id` int NOT NULL,\n  `path` varchar(64) DEFAULT 'a\\\\b' COMMENT 'plain',\n  `note` varchar(64) DEFAULT 'x''y' COMMENT 'no slash',\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB";
+        let cols = [col("id", "int", false), col("path", "varchar(64)", true), col("note", "varchar(64)", true)];
+        let alter = |name: &str| vec![DesignOp::AlterColumn { name: name.into(), type_name: Some("varchar(128)".into()), nullable: None, default: None, comment: None }];
+        let rename = |name: &str| vec![DesignOp::RenameColumn { name: name.into(), to: "renamed".into() }];
+        for ops in [alter("path"), rename("path")] {
+            let e = plan_alter(Flavor::Mysql, &N, "s", "t", &cols, Some(ddl), &ops).unwrap_err().to_string();
+            assert!(e.contains("列 path") && e.contains("NO_BACKSLASH_ESCAPES") && e.contains("没有改"), "{e}");
+            // 普通的会话里照常：原样发回去，服务器读出来就是原来的值
+            let v = plan_alter(Flavor::Mysql, &D, "s", "t", &cols, Some(ddl), &ops).unwrap();
+            assert!(v[0].contains(r"DEFAULT 'a\\b'"), "{v:?}");
+        }
+        // 没有反斜杠的列：两种会话里都改得了；注释照这个会话的写法写（引号写两遍，反斜杠就是反斜杠）
+        assert_eq!(plan_alter(Flavor::Mysql, &N, "s", "t", &cols, Some(ddl), &alter("note")).unwrap(), ["ALTER TABLE `s`.`t` MODIFY COLUMN `note` varchar(128) DEFAULT 'x''y' COMMENT 'no slash'"]);
+        let ops = vec![DesignOp::AlterColumn { name: "note".into(), type_name: None, nullable: None, default: None, comment: Some(r"C:\dir's".into()) }];
+        assert_eq!(plan_alter(Flavor::Mysql, &N, "s", "t", &cols, Some(ddl), &ops).unwrap(), [r"ALTER TABLE `s`.`t` MODIFY COLUMN `note` varchar(64) DEFAULT 'x''y' COMMENT 'C:\dir''s'"]);
+        // 删列不用带原定义：照常
+        assert!(plan_alter(Flavor::Mysql, &N, "s", "t", &cols, Some(ddl), &[DesignOp::DropColumn { name: "path".into() }]).is_ok());
+        // 手写的默认值照这个会话的读法查
+        let set = |v: &str| vec![DesignOp::AlterColumn { name: "note".into(), type_name: None, nullable: None, default: Some(DefaultChange::Set { value: v.into() }), comment: None }];
+        assert_eq!(plan_alter(Flavor::Mysql, &N, "s", "t", &cols, Some(ddl), &set(r"'C:\'")).unwrap(), [r"ALTER TABLE `s`.`t` ALTER COLUMN `note` SET DEFAULT 'C:\'"]);
+        assert!(plan_alter(Flavor::Mysql, &D, "s", "t", &cols, Some(ddl), &set(r"'C:\'")).unwrap_err().to_string().contains("引号不配对"));
+        assert!(plan_alter(Flavor::Mysql, &N, "s", "t", &cols, Some(ddl), &set(r"'a\'; DROP TABLE t; -- '")).unwrap_err().to_string().contains("分号"));
+    }
+
     #[test]
     fn fragments_cannot_smuggle_statements() {
         for ok in ["varchar(64)", "numeric(10, 2)", "'a;b'", "'it''s -- fine'", "CURRENT_TIMESTAMP", "Nullable(String)", "enum('a','b')", "(now() + 1)", "\"x\""] {
-            assert!(check_fragment("类型", ok).is_ok(), "{ok}");
+            assert!(check_fragment(Flavor::Mysql, false, "类型", ok).is_ok(), "{ok}");
         }
         for bad in ["", "  ", "int; DROP TABLE t", "int -- x", "int /* x */", "int # x", "varchar(64", "'abc", "int)", "(1;2)"] {
-            assert!(check_fragment("类型", bad).is_err(), "{bad}");
+            assert!(check_fragment(Flavor::Mysql, false, "类型", bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn fragments_are_read_by_each_databases_own_quoting_rules() {
+        use Flavor::*;
+        let ok = |f: Flavor, s: &str| assert!(check_fragment(f, false, "默认值", s).is_ok(), "{f:?} 应该收下 {s}：{:?}", check_fragment(f, false, "默认值", s));
+        let why = |f: Flavor, s: &str| check_fragment(f, false, "默认值", s).expect_err(&format!("{f:?} 不该收下 {s}")).to_string();
+        // MySQL 的会话开着 NO_BACKSLASH_ESCAPES：服务器不把反斜杠当转义，照它的读法查
+        let nbe = |s: &str| check_fragment(Mysql, true, "默认值", s).map_err(|e| e.to_string());
+        assert!(nbe(r"'C:\'").is_ok());
+        assert!(nbe(r"'a\'; DROP TABLE t; -- '").unwrap_err().contains("分号"));
+        assert!(nbe(r"'it\'s'").unwrap_err().contains("引号不配对"));
+        // ClickHouse 没有这个模式
+        assert!(check_fragment(ClickHouse, true, "默认值", r"'C:\'").is_err());
+        // 反斜杠：只有 MySQL / ClickHouse 里是转义。别的库里 'C:\' 是一个完整的字符串（原来被说成引号不配对）
+        for f in [Pg, Sqlite, Mssql] {
+            ok(f, r"'C:\'");
+            ok(f, r"'a\'");
+            ok(f, r"'C:\temp\'");
+            // 字符串在反斜杠后面那个引号就结束了，后面的是另一条语句
+            assert!(why(f, r"'C:\' ; DROP TABLE t --'").contains("分号"), "{f:?}");
+        }
+        for f in [Mysql, ClickHouse] {
+            assert!(why(f, r"'C:\'").contains("引号不配对"), "{f:?}");
+            ok(f, r"'C:\\'");
+            ok(f, r"'it\'s'");
+            ok(f, r"'a\'; b'");
+        }
+        // PostgreSQL 的 E'…' 里反斜杠才是转义；普通标识符结尾的 e 不算
+        ok(Pg, r"E'it\'s'");
+        assert!(why(Pg, r"E'\'").contains("引号不配对"));
+        ok(Pg, r"e'a\\'");
+        assert!(why(Pg, r"type'a\'b'").contains("引号不配对"));
+        // `#` 只在 MySQL / ClickHouse 里是注释：PostgreSQL 的 JSON 运算符、SQL Server 的临时表名里都有它
+        ok(Pg, "('{}'::jsonb #>> '{a}')");
+        ok(Mssql, "#tmp");
+        assert!(why(Mysql, "1 # x").contains("注释"));
+        // 方括号是 SQL Server / SQLite 的标识符引号：里面的分号不算
+        ok(Mssql, "[dbo].[f;g]()");
+        ok(Sqlite, "[a b]");
+        assert!(why(Mssql, "[dbo").contains("引号不配对"));
+        ok(Pg, "ARRAY[1,2]");
+        ok(Pg, "'{}'::int[]");
+        // 反引号在 PostgreSQL / SQL Server 里不是引号
+        assert!(why(Pg, "`a;b`").contains("分号"));
+        ok(Mysql, "`a;b`");
+        // 美元引号：里面什么都可以有，认不过来，不让用；`$1`、名字里的 `$` 不算
+        assert!(why(Pg, "$$it's; fine$$").contains("美元引号"));
+        assert!(why(Pg, "$q$x$q$").contains("美元引号"));
+        assert!(why(ClickHouse, "$$x$$").contains("美元引号"));
+        ok(Pg, "nextval('s$1')");
+        ok(Pg, "a$b$c");
+        ok(Mssql, "$$x$$");
+        // 各库都一样的
+        for f in [Mysql, ClickHouse, Pg, Sqlite, Mssql] {
+            ok(f, "'a;b -- c /* d */'");
+            ok(f, "'it''s'");
+            ok(f, "(now())");
+            for bad in ["1; DROP TABLE t", "1 -- x", "1 /* x */", "(1", "1)", "'abc", "\"abc"] {
+                why(f, bad);
+            }
         }
     }
 

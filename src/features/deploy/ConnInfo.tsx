@@ -7,7 +7,7 @@ import { Button } from "../../components/ui";
 import { deployApi, deployParamValue, errorMessage, type Connection, type DeployEndpoint, type DeployPack, type DeployPackEntry, type Deployment } from "../../lib/ipc";
 
 export interface ConnAddr {
-  /** 外网 = Qimen 连这台服务器用的地址；内网 = 部署里填的「集群内地址」；两个一样时只有一条「地址」 */
+  /** 外网 = 部署里填的外网地址（没填就是 Qimen 连这台服务器用的地址）；内网 = 部署里填的内网地址；两个一样时只有一条「地址」 */
   kind: "地址" | "外网" | "内网" | "VIP";
   server: string;
   host: string;
@@ -79,7 +79,8 @@ export function connRowsOf(d: Deployment, pack: DeployPack, connections: Connect
       if (e.on.length > 0 && !n.roles.some((r) => e.on.includes(r))) continue;
       const conn = connections.find((c) => c.id === n.connId);
       const server = conn?.name ?? "（连接已删除）";
-      const outer = conn?.host ?? "";
+      // 外网 = 外面连服务用的（部署里填的外网地址，没填就是连接的主机地址）；内网 = 服务之间用的
+      const outer = n.publicAddress?.trim() || conn?.host || "";
       const inner = n.address?.trim() ?? "";
       if (inner && outer && inner !== outer) {
         addrs.push({ kind: "外网", server, host: outer, url: urlOf(e, outer, port, path) });

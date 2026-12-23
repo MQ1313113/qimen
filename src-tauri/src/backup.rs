@@ -1,6 +1,9 @@
 //! 配置备份：把全部分组、连接、已保存的凭据，以及部署（含它们保存的密码）、查询收藏、命令片段
 //! 导出成一个加密文件（`.qimen-backup`），换电脑后导入。
 //!
+//! 格式 v3（2026-12-21）起带烧录工作区的设置和记录，还可以只导出一个分组 / 一个项目（`export_scoped`，同一份格式：
+//! 里面的东西是全部配置的一个子集；部署的项目跟着部署一起带，恢复时先建项目）。
+//! 格式 v3（2026-12-21）起带烧录工作区的设置和记录（`flash`，内容由前端定，后端原样存取）。
 //! 格式 v2（2026-12-06）起带部署、查询收藏和命令片段。v1 的备份照常能恢复（里面没有这些）；v2 的备份交给只认 v1 的旧版本时，
 //! 旧版本会提示「请先升级」，不会悄悄把部署丢掉。
 //!
@@ -24,11 +27,11 @@ use zeroize::Zeroizing;
 use crate::error::{AppError, AppResult};
 use crate::model::{Connection, ConnectionInput, Group, SecretField};
 use crate::secret::Vault;
-use crate::store::deploy::DeployNode;
+use crate::store::deploy::{DeployNode, DeployProject};
 use crate::store::{DeploymentInput, Store};
 
 const FORMAT: &str = "qimen-backup";
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 const MIN_PASSWORD: usize = 6;
 // Argon2id 参数：19MB / 2 轮，与 OWASP 当前建议一致；普通电脑约 50–100ms
 const M_COST: u32 = 19 * 1024;
@@ -71,6 +74,39 @@ struct Payload {
     /// v2 起：命令片段（全局的，按名字认）
     #[serde(default)]
     snippets: Vec<SavedSnippet>,
+    /// v3 起：烧录工作区的设置和记录（前端的 localStorage，原样存）。没有 = 备份时没带
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    flash: Option<serde_json::Value>,
+    /// 部署的项目（分组 / 项目的导出里带；全量备份不写——部署恢复时按名字自动建）
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    deploy_projects: Vec<SavedProject>,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct SavedProject {
+    id: String,
+    name: String,
+    #[serde(default)]
+    parent_id: Option<String>,
+    #[serde(default)]
+    sort: i64,
+}
+
+/// 导出多少：全部，或者一个分组（可以带子分组）、一个部署项目（连同子项目）
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Scope {
+    #[default]
+    All,
+    Group {
+        id: String,
+        #[serde(default)]
+        recursive: bool,
+    },
+    Project {
+        id: String,
+    },
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -132,12 +168,14 @@ pub struct BackupSummary {
     pub snippets: usize,
     /// 连接的凭据 + 部署保存的密码，合计
     pub secrets: usize,
+    /// 带没带烧录的设置
+    pub flash: bool,
     pub created_at: i64,
 }
 
 impl BackupSummary {
     fn of(p: &Payload, created_at: i64) -> Self {
-        BackupSummary { groups: p.groups.len(), connections: p.connections.len(), deployments: p.deployments.len(), favorites: p.favorites.len(), snippets: p.snippets.len(), secrets: p.secret_count(), created_at }
+        BackupSummary { groups: p.groups.len(), connections: p.connections.len(), deployments: p.deployments.len(), favorites: p.favorites.len(), snippets: p.snippets.len(), secrets: p.secret_count(), flash: p.flash.is_some(), created_at }
     }
 }
 
@@ -148,6 +186,50 @@ pub enum Conflict {
     Skip,
     /// 同 ID 的用备份覆盖
     Overwrite,
+}
+
+/// 备份文件用什么加密：口令（换电脑也能恢复）、本机钥匙串里的主密钥（不用记口令，只能在这台电脑上恢复），
+/// 或者不加密（2026-12-23 用户要求：不记口令、换电脑也能恢复；代价是文件里的密码谁拿到都能看）
+#[derive(Clone, Copy)]
+pub enum Lock<'a> {
+    Password(&'a str),
+    Keychain,
+    Plain,
+}
+
+impl<'a> Lock<'a> {
+    /// 界面上的选择：`password` / `keychain` / `plain`；没给时按口令有没有填
+    pub fn pick(mode: Option<&str>, password: &'a str) -> AppResult<Self> {
+        match mode {
+            Some("plain") => Ok(Lock::Plain),
+            Some("keychain") => Ok(Lock::Keychain),
+            Some("password") => Ok(Lock::Password(password)),
+            None if password.is_empty() => Ok(Lock::Keychain),
+            None => Ok(Lock::Password(password)),
+            Some(m) => Err(AppError::Invalid(format!("不认识的加密方式：{m}"))),
+        }
+    }
+}
+
+const KEYCHAIN_ALGO: &str = "keychain";
+/// 不加密：`ciphertext` 里放的是内容的 base64，没有 nonce
+const PLAIN_ALGO: &str = "none";
+
+/// 这份备份是不是「没设口令、用本机钥匙串加密」的（恢复时不用问口令，但要读钥匙串）
+pub fn uses_keychain(text: &str) -> bool {
+    parse_envelope(text).is_ok_and(|e| e.kdf.algo == KEYCHAIN_ALGO)
+}
+
+fn file_key(kdf: &Kdf, password: &str, vault: Option<&Vault>) -> AppResult<Zeroizing<[u8; 32]>> {
+    if kdf.algo == KEYCHAIN_ALGO {
+        let salt = B64.decode(&kdf.salt).map_err(|_| AppError::Invalid("备份文件已损坏（salt）".into()))?;
+        let v = vault.ok_or_else(|| AppError::Internal("没有主密钥".into()))?;
+        return Ok(v.backup_key(&salt));
+    }
+    if password.is_empty() {
+        return Err(AppError::Invalid("这份备份设了口令，请输入口令".into()));
+    }
+    derive_key(password, kdf)
 }
 
 fn derive_key(password: &str, kdf: &Kdf) -> AppResult<Zeroizing<[u8; 32]>> {
@@ -168,43 +250,201 @@ fn aad(env: &Envelope) -> Vec<u8> {
     format!("{}|{}|{}|{}", env.format, env.version, env.created_at, env.kdf.salt).into_bytes()
 }
 
-/// 导出全部配置为加密 JSON 文本
-pub fn export(store: &Store, vault: &Vault, password: &str) -> AppResult<(String, BackupSummary)> {
-    if password.chars().count() < MIN_PASSWORD {
+/// 导出全部配置为加密 JSON 文本。`flash` 是前端交来的烧录设置（原样放进去）
+#[cfg(test)]
+pub fn export(store: &Store, vault: &Vault, password: &str, flash: Option<serde_json::Value>) -> AppResult<(String, BackupSummary)> {
+    export_scoped(store, vault, Lock::pick(None, password)?, flash, Scope::All)
+}
+
+/// 选中的连接，再加上它们经过的跳板机（一层层往上找），以及这些连接所在分组的上级分组（恢复时落回原来的位置）。
+/// `groups_in` 是本来就选中的分组（空的也要带）
+fn with_needed(all_groups: &[Group], all_conns: &[Connection], mut picked: HashSet<String>, groups_in: &HashSet<String>) -> (Vec<Group>, Vec<Connection>) {
+    loop {
+        let before = picked.len();
+        for c in all_conns {
+            if picked.contains(&c.id)
+                && let Some(t) = &c.tunnel_id
+            {
+                picked.insert(t.clone());
+            }
+        }
+        if picked.len() == before {
+            break;
+        }
+    }
+    let connections: Vec<Connection> = all_conns.iter().filter(|c| picked.contains(&c.id)).cloned().collect();
+    let mut gids: HashSet<String> = groups_in.clone();
+    for c in &connections {
+        let mut g = c.group_id.clone();
+        let mut hops = 0;
+        while let Some(id) = g {
+            if !gids.insert(id.clone()) || hops > 64 {
+                break;
+            }
+            hops += 1;
+            g = all_groups.iter().find(|x| x.id == id).and_then(|x| x.parent_id.clone());
+        }
+    }
+    // 选中分组的上级也带上（名字 / 位置），子分组已经在 groups_in 里
+    for id in groups_in.clone() {
+        let mut g = all_groups.iter().find(|x| x.id == id).and_then(|x| x.parent_id.clone());
+        while let Some(pid) = g {
+            if !gids.insert(pid.clone()) {
+                break;
+            }
+            g = all_groups.iter().find(|x| x.id == pid).and_then(|x| x.parent_id.clone());
+        }
+    }
+    (all_groups.iter().filter(|g| gids.contains(&g.id)).cloned().collect(), connections)
+}
+
+/// 这些部署所在的项目，连同上级项目
+fn projects_of(all: &[DeployProject], deployments: &[crate::store::deploy::Deployment]) -> Vec<DeployProject> {
+    let mut ids: HashSet<String> = HashSet::new();
+    for d in deployments {
+        let mut cur = all.iter().find(|p| p.name == d.project);
+        while let Some(p) = cur {
+            if !ids.insert(p.id.clone()) {
+                break;
+            }
+            cur = p.parent_id.as_ref().and_then(|pid| all.iter().find(|x| &x.id == pid));
+        }
+    }
+    all.iter().filter(|p| ids.contains(&p.id)).cloned().collect()
+}
+
+fn project_subtree(projects: &[DeployProject], root: &str) -> AppResult<Vec<DeployProject>> {
+    if !projects.iter().any(|p| p.id == root) {
+        return Err(AppError::NotFound("项目（可能已被删除）".into()));
+    }
+    let mut out: Vec<DeployProject> = projects.iter().filter(|p| p.id == root).cloned().collect();
+    let mut frontier = vec![root.to_string()];
+    while let Some(pid) = frontier.pop() {
+        for p in projects.iter().filter(|p| p.parent_id.as_deref() == Some(pid.as_str())) {
+            if !out.iter().any(|x| x.id == p.id) {
+                out.push(p.clone());
+                frontier.push(p.id.clone());
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// 导出全部，或者只导出一部分（分组 / 项目）。分组的：里面（连同子分组）的连接、它们的密码和查询收藏，
+/// 以及用到了这些连接的部署（连同密码和所在的项目）；项目的：项目树和里面的部署。命令片段、烧录设置只有全量备份才带。
+pub fn export_scoped(store: &Store, vault: &Vault, lock: Lock, flash: Option<serde_json::Value>, scope: Scope) -> AppResult<(String, BackupSummary)> {
+    export_inner(store, vault, lock, flash, scope).map(|(t, s, _)| (t, s))
+}
+
+/// 和 `export_scoped` 一样，另外给一个「内容指纹」：同样的内容（和同一个口令）算出来一样，
+/// 自动备份拿它判断「和上一份比有没有变」。指纹混进了口令，不知道口令的人拿它猜不出内容
+pub fn export_with_digest(store: &Store, vault: &Vault, lock: Lock, flash: Option<serde_json::Value>) -> AppResult<(String, BackupSummary, String)> {
+    export_inner(store, vault, lock, flash, Scope::All)
+}
+
+fn export_inner(store: &Store, vault: &Vault, lock: Lock, flash: Option<serde_json::Value>, scope: Scope) -> AppResult<(String, BackupSummary, String)> {
+    if let Lock::Password(password) = lock
+        && password.chars().count() < MIN_PASSWORD
+    {
         return Err(AppError::Invalid(format!("备份口令至少 {MIN_PASSWORD} 个字符")));
     }
     let tree = store.list_tree()?;
+    let all_projects = store.list_deploy_projects()?;
+    let all_deployments = store.list_deployments()?;
+    let all_conns = tree.connections;
+    let (groups, connections, projects, deployments, with_snippets, flash) = match &scope {
+        Scope::All => (tree.groups, all_conns, Vec::new(), all_deployments, true, flash.filter(|v| !v.is_null())),
+        Scope::Group { id, recursive } => {
+            if !tree.groups.iter().any(|g| &g.id == id) {
+                return Err(AppError::NotFound("分组（可能已被删除）".into()));
+            }
+            let mut ids: HashSet<String> = HashSet::from([id.clone()]);
+            if *recursive {
+                loop {
+                    let before = ids.len();
+                    for g in &tree.groups {
+                        if let Some(p) = &g.parent_id
+                            && ids.contains(p)
+                        {
+                            ids.insert(g.id.clone());
+                        }
+                    }
+                    if ids.len() == before {
+                        break;
+                    }
+                }
+            }
+            let picked: HashSet<String> = all_conns.iter().filter(|c| c.group_id.as_ref().is_some_and(|g| ids.contains(g))).map(|c| c.id.clone()).collect();
+            let deployments: Vec<_> = all_deployments.into_iter().filter(|d| d.nodes.iter().any(|n| picked.contains(&n.conn_id))).collect();
+            let projects = projects_of(&all_projects, &deployments);
+            let (groups, connections) = with_needed(&tree.groups, &all_conns, picked, &ids);
+            (groups, connections, projects, deployments, false, None)
+        }
+        Scope::Project { id } => {
+            let sub = project_subtree(&all_projects, id)?;
+            let names: HashSet<&str> = sub.iter().map(|p| p.name.as_str()).collect();
+            let deployments: Vec<_> = all_deployments.into_iter().filter(|d| names.contains(d.project.as_str())).collect();
+            // 部署要连的服务器（连接）也带上，换台电脑导进去才用得了；绑定在这个项目上的部署服务器一起带上
+            let mut nodes: HashSet<String> = deployments.iter().flat_map(|d| d.nodes.iter().map(|n| n.conn_id.clone())).collect();
+            for c in &all_conns {
+                if c.deploy_project.as_deref().is_some_and(|p| names.contains(p)) {
+                    nodes.insert(c.id.clone());
+                }
+            }
+            let (groups, connections) = with_needed(&tree.groups, &all_conns, nodes, &HashSet::new());
+            (groups, connections, sub, deployments, false, None)
+        }
+    };
     let mut secrets: HashMap<String, HashMap<String, String>> = HashMap::new();
-    for c in &tree.connections {
+    for c in &connections {
         for f in &c.saved_secrets {
             if let Some(v) = store.get_secret(vault, &c.id, *f)? {
                 secrets.entry(c.id.clone()).or_default().insert(f.as_str().to_string(), v.to_string());
             }
         }
     }
-    let mut deployments = Vec::new();
-    for d in store.list_deployments()? {
+    let mut saved_deployments = Vec::new();
+    for d in deployments {
         let mut saved = BTreeMap::new();
         for k in &d.secret_keys {
             if let Some(v) = store.get_deploy_secret(vault, &d.id, k)? {
                 saved.insert(k.clone(), v.to_string());
             }
         }
-        deployments.push(SavedDeployment { id: d.id, name: d.name, project: d.project, pack_id: d.pack_id, params: d.params, nodes: d.nodes, prod: d.prod, layout: d.layout, created_at: d.created_at, updated_at: d.updated_at, secrets: saved });
+        saved_deployments.push(SavedDeployment { id: d.id, name: d.name, project: d.project, pack_id: d.pack_id, params: d.params, nodes: d.nodes, prod: d.prod, layout: d.layout, created_at: d.created_at, updated_at: d.updated_at, secrets: saved });
     }
     let mut favorites = Vec::new();
-    for c in &tree.connections {
+    for c in &connections {
         for f in store.list_query_favorites(&c.id)? {
             favorites.push(SavedFavorite { conn_id: c.id.clone(), name: f.name, sql: f.sql });
         }
     }
-    let snippets = store.list_snippets()?.into_iter().map(|s| SavedSnippet { name: s.name, content: s.content }).collect();
-    let payload = Payload { groups: tree.groups, connections: tree.connections, secrets, deployments, favorites, snippets };
+    let snippets = if with_snippets { store.list_snippets()?.into_iter().map(|s| SavedSnippet { name: s.name, content: s.content }).collect() } else { Vec::new() };
+    let deploy_projects: Vec<SavedProject> = projects.into_iter().map(|p| SavedProject { id: p.id, name: p.name, parent_id: p.parent_id, sort: p.sort }).collect();
+    let payload = Payload { groups, connections, secrets, deployments: saved_deployments, favorites, snippets, flash, deploy_projects };
     let summary = BackupSummary::of(&payload, now_ms());
+    // 指纹按键排好序的写法算（HashMap 直接序列化的顺序每次不一样）
+    let digest = {
+        use sha2::Digest;
+        let canon = Zeroizing::new(serde_json::to_vec(&serde_json::to_value(&payload).map_err(|e| AppError::Internal(format!("序列化备份失败：{e}")))?).map_err(|e| AppError::Internal(format!("序列化备份失败：{e}")))?);
+        let mut h = sha2::Sha256::new();
+        match lock {
+            Lock::Password(p) => h.update(p.as_bytes()),
+            Lock::Keychain => h.update(b"\x01keychain"),
+            Lock::Plain => h.update(b"\x02plain"),
+        }
+        h.update([0u8]);
+        h.update(&*canon);
+        hex::encode(h.finalize())
+    };
     let payload = Zeroizing::new(serde_json::to_vec(&payload).map_err(|e| AppError::Internal(format!("序列化备份失败：{e}")))?);
 
     let salt = random_salt();
-    let kdf = Kdf { algo: "argon2id".into(), salt: B64.encode(salt), m_cost: M_COST, t_cost: T_COST, p_cost: P_COST };
+    let kdf = match lock {
+        Lock::Password(_) => Kdf { algo: "argon2id".into(), salt: B64.encode(salt), m_cost: M_COST, t_cost: T_COST, p_cost: P_COST },
+        Lock::Keychain => Kdf { algo: KEYCHAIN_ALGO.into(), salt: B64.encode(salt), m_cost: 0, t_cost: 0, p_cost: 0 },
+        Lock::Plain => Kdf { algo: PLAIN_ALGO.into(), salt: String::new(), m_cost: 0, t_cost: 0, p_cost: 0 },
+    };
     let mut env = Envelope {
         format: FORMAT.into(),
         version: VERSION,
@@ -213,7 +453,15 @@ pub fn export(store: &Store, vault: &Vault, password: &str) -> AppResult<(String
         nonce: String::new(),
         ciphertext: String::new(),
     };
-    let key = derive_key(password, &env.kdf)?;
+    let key = match lock {
+        Lock::Password(p) => derive_key(p, &env.kdf)?,
+        Lock::Keychain => file_key(&env.kdf, "", Some(vault))?,
+        Lock::Plain => {
+            env.ciphertext = B64.encode(&*payload);
+            let text = serde_json::to_string_pretty(&env).map_err(|e| AppError::Internal(format!("序列化备份失败：{e}")))?;
+            return Ok((text, summary, digest));
+        }
+    };
     let cipher = Aes256Gcm::new_from_slice(key.as_ref()).map_err(|e| AppError::Internal(e.to_string()))?;
     let nonce = Nonce::generate();
     let ct = cipher
@@ -222,7 +470,7 @@ pub fn export(store: &Store, vault: &Vault, password: &str) -> AppResult<(String
     env.nonce = B64.encode(nonce);
     env.ciphertext = B64.encode(ct);
     let text = serde_json::to_string_pretty(&env).map_err(|e| AppError::Internal(format!("序列化备份失败：{e}")))?;
-    Ok((text, summary))
+    Ok((text, summary, digest))
 }
 
 fn parse_envelope(text: &str) -> AppResult<Envelope> {
@@ -236,9 +484,20 @@ fn parse_envelope(text: &str) -> AppResult<Envelope> {
     Ok(env)
 }
 
+#[cfg(test)]
 fn decrypt(text: &str, password: &str) -> AppResult<(Envelope, Payload)> {
+    decrypt_with(text, password, None)
+}
+
+fn decrypt_with(text: &str, password: &str, vault: Option<&Vault>) -> AppResult<(Envelope, Payload)> {
     let env = parse_envelope(text)?;
-    let key = derive_key(password, &env.kdf)?;
+    if env.kdf.algo == PLAIN_ALGO {
+        // 没加密：不用口令、不碰钥匙串，哪台电脑都能读（填了口令也不管）
+        let plain = Zeroizing::new(B64.decode(&env.ciphertext).map_err(|_| AppError::Invalid("备份文件已损坏（内容）".into()))?);
+        let payload: Payload = serde_json::from_slice(&plain).map_err(|_| AppError::Invalid("备份文件已损坏，内容无法解析".into()))?;
+        return Ok((env, payload));
+    }
+    let key = file_key(&env.kdf, password, vault)?;
     let cipher = Aes256Gcm::new_from_slice(key.as_ref()).map_err(|e| AppError::Internal(e.to_string()))?;
     let nonce_bytes = B64.decode(&env.nonce).map_err(|_| AppError::Invalid("备份文件已损坏（nonce）".into()))?;
     let nonce =
@@ -247,15 +506,27 @@ fn decrypt(text: &str, password: &str) -> AppResult<(Envelope, Payload)> {
     let plain = Zeroizing::new(
         cipher
             .decrypt(&nonce, AeadPayload { msg: &ct, aad: &aad(&env) })
-            .map_err(|_| AppError::AuthFailed("口令错误，或备份文件已被改动".into()))?,
+            .map_err(|_| {
+                if env.kdf.algo == KEYCHAIN_ALGO {
+                    AppError::AuthFailed("这份备份没有设口令，是用做备份那台电脑钥匙串里的 Qimen 主密钥加密的，只能在那台电脑上恢复（主密钥被删掉或换了电脑就打不开）；也可能文件被改动过".into())
+                } else {
+                    AppError::AuthFailed("口令错误，或备份文件已被改动".into())
+                }
+            })?,
     );
     let payload: Payload = serde_json::from_slice(&plain).map_err(|_| AppError::Invalid("备份内容无法解析".into()))?;
     Ok((env, payload))
 }
 
 /// 只校验口令并返回摘要（导入前预览）
+#[cfg(test)]
 pub fn inspect(text: &str, password: &str) -> AppResult<BackupSummary> {
-    let (env, p) = decrypt(text, password)?;
+    inspect_with(text, password, None)
+}
+
+/// `vault`：只有没设口令的备份（`uses_keychain`）才需要
+pub fn inspect_with(text: &str, password: &str, vault: Option<&Vault>) -> AppResult<BackupSummary> {
+    let (env, p) = decrypt_with(text, password, vault)?;
     Ok(BackupSummary::of(&p, env.created_at))
 }
 
@@ -274,6 +545,10 @@ pub struct RestoreResult {
     pub snippets_restored: usize,
     pub skipped: usize,
     pub secrets_restored: usize,
+    /// 新建的部署项目（分组 / 项目导出里带的）
+    pub deploy_projects_created: usize,
+    /// 备份里的烧录设置，交回前端自己放（它们在 localStorage 里，后端碰不到）
+    pub flash: Option<serde_json::Value>,
 }
 
 /// 导入备份。分组 / 连接 / 部署按原 ID 合并：不存在的新建（保留原 ID，跳板关系和部署的节点清单因此不变），
@@ -287,7 +562,7 @@ pub fn restore(
     conflict: Conflict,
     running: &dyn Fn(&str) -> bool,
 ) -> AppResult<RestoreResult> {
-    let (_, payload) = decrypt(text, password)?;
+    let (_, payload) = decrypt_with(text, password, Some(vault))?;
     let have_deploy: HashSet<String> = store.list_deployments()?.into_iter().map(|d| d.id).collect();
     if conflict == Conflict::Overwrite {
         let busy: Vec<&str> = payload.deployments.iter().filter(|d| have_deploy.contains(&d.id) && running(&d.id)).map(|d| d.name.as_str()).collect();
@@ -309,6 +584,8 @@ pub fn restore(
         snippets_restored: 0,
         skipped: 0,
         secrets_restored: 0,
+        deploy_projects_created: 0,
+        flash: payload.flash.clone(),
     };
 
     // 分组：父在前（按深度排序），保证外键成立
@@ -326,17 +603,23 @@ pub fn restore(
         d
     };
     groups.sort_by_key(|g| depth(g, &payload.groups));
+    // 上级分组本机没有、备份里也没有（只导出了一个子分组）：放到最外层
+    let mut present: HashSet<String> = have_group.iter().cloned().collect();
     for g in &groups {
+        let parent = g.parent_id.clone().filter(|p| present.contains(p));
         if have_group.contains(&g.id) {
             if conflict == Conflict::Overwrite {
                 store.rename_group(&g.id, &g.name)?;
-                let _ = store.move_group(&g.id, g.parent_id.as_deref());
+                if g.parent_id.is_none() || parent.is_some() {
+                    let _ = store.move_group(&g.id, parent.as_deref());
+                }
             } else {
                 r.skipped += 1;
             }
             continue;
         }
-        store.insert_group_with_id(g)?;
+        store.insert_group_with_id(&Group { parent_id: parent, ..g.clone() })?;
+        present.insert(g.id.clone());
         r.groups_created += 1;
     }
 
@@ -354,6 +637,7 @@ pub fn restore(
             driver_mode: c.driver_mode,
             tunnel_id: None,
             options: c.options.clone(),
+            deploy_project: c.deploy_project.clone(),
         };
         if have_conn.contains(&c.id) {
             if conflict == Conflict::Overwrite {
@@ -385,6 +669,50 @@ pub fn restore(
         if store.update_connection(&id, &input).is_err() {
             input.tunnel_id = None;
             let _ = store.update_connection(&id, &input);
+        }
+    }
+
+    // 部署的项目（带有项目条目的备份里）：父在上、子在下，先找还有没有同名的
+    if !payload.deploy_projects.is_empty() {
+        // 备份里的项目 ID → 本机上对应的项目 ID（新建的会是另一个 ID）
+        let mut known: HashMap<String, String> = store.list_deploy_projects()?.into_iter().map(|p| (p.id.clone(), p.id)).collect();
+        let listed: HashSet<String> = payload.deploy_projects.iter().map(|p| p.id.clone()).collect();
+        // 上级项目不在文件里（只导出了一个子项目）：放到最外层
+        let mut todo: Vec<SavedProject> = payload.deploy_projects.iter().cloned().map(|mut p| {
+            if p.parent_id.as_ref().is_some_and(|x| !listed.contains(x)) {
+                p.parent_id = None;
+            }
+            p
+        }).collect();
+        for _ in 0..=todo.len() {
+            let mut progressed = false;
+            let mut rest = Vec::new();
+            for p in todo {
+                if known.contains_key(&p.id) {
+                    progressed = true;
+                    continue;
+                }
+                if let Some(parent) = &p.parent_id
+                    && !known.contains_key(parent)
+                {
+                    rest.push(p);
+                    continue;
+                }
+                let parent_id = p.parent_id.as_ref().and_then(|pid| known.get(pid)).cloned();
+                let existing = store.list_deploy_projects()?.into_iter().find(|x| x.name == p.name.trim());
+                if let Some(x) = existing {
+                    known.insert(p.id.clone(), x.id);
+                } else {
+                    let created = store.create_deploy_project(&p.name, parent_id.as_deref())?;
+                    known.insert(p.id.clone(), created.id);
+                    r.deploy_projects_created += 1;
+                }
+                progressed = true;
+            }
+            todo = rest;
+            if !progressed {
+                break;
+            }
         }
     }
 
@@ -473,7 +801,63 @@ mod tests {
             driver_mode: DriverMode::Native,
             tunnel_id: tunnel.map(String::from),
             options: serde_json::json!({ "auth": "password", "forwards": [{ "bindHost": "127.0.0.1", "bindPort": 1, "remoteHost": "r", "remotePort": 2 }] }),
+            deploy_project: None,
         }
+    }
+
+    #[test]
+    fn backups_without_a_password_open_only_with_the_same_master_key() {
+        let src = Store::open_in_memory().unwrap();
+        let ks = MemorySource::default();
+        let vault = Vault::unlock(&ks).unwrap();
+        let c = src.create_connection(&conn("a", None, None)).unwrap();
+        src.set_secret(&vault, &c.id, SecretField::Password, "pw-a").unwrap();
+        let (text, _, _) = export_with_digest(&src, &vault, Lock::Keychain, None).unwrap();
+        assert!(uses_keychain(&text));
+        assert!(!text.contains("pw-a"));
+        // 同一把主密钥：不用口令就能打开、恢复出密码
+        let same = Vault::unlock(&ks).unwrap();
+        assert_eq!(inspect_with(&text, "", Some(&same)).unwrap().connections, 1);
+        let dst = Store::open_in_memory().unwrap();
+        restore(&dst, &same, &text, "", Conflict::Skip, &|_| false).unwrap();
+        assert_eq!(dst.get_secret(&same, &c.id, SecretField::Password).unwrap().unwrap().as_str(), "pw-a");
+        // 另一台电脑（另一把主密钥）：打不开，说清楚为什么
+        let other = Vault::unlock(&MemorySource::default()).unwrap();
+        let e = inspect_with(&text, "", Some(&other)).unwrap_err().to_string();
+        assert!(e.contains("那台电脑"), "{e}");
+        // 设了口令的备份：口令留空要说「请输入口令」
+        let (pw_text, _) = export_scoped(&src, &vault, Lock::Password("secret-1"), None, Scope::All).unwrap();
+        assert!(!uses_keychain(&pw_text));
+        assert!(inspect_with(&pw_text, "", Some(&same)).unwrap_err().to_string().contains("请输入口令"));
+    }
+
+    #[test]
+    fn plain_backups_open_anywhere_without_a_password() {
+        let src = Store::open_in_memory().unwrap();
+        let vault = Vault::unlock(&MemorySource::default()).unwrap();
+        let c = src.create_connection(&conn("a", None, None)).unwrap();
+        src.set_secret(&vault, &c.id, SecretField::Password, "pw-a").unwrap();
+        let (text, _, digest) = export_with_digest(&src, &vault, Lock::Plain, None).unwrap();
+        assert!(!uses_keychain(&text));
+        assert!(text.contains("\"algo\": \"none\""), "{text}");
+        // 指纹和别的两种不一样（换加密方式要写一份新的）
+        let (_, _, d2) = export_with_digest(&src, &vault, Lock::Keychain, None).unwrap();
+        assert_ne!(digest, d2);
+        // 不用钥匙串、不用口令就能打开；填了口令也不管
+        assert_eq!(inspect(&text, "").unwrap().connections, 1);
+        assert_eq!(inspect(&text, "whatever-1").unwrap().connections, 1);
+        // 另一台电脑（另一把主密钥）也能恢复出密码
+        let other = Vault::unlock(&MemorySource::default()).unwrap();
+        let dst = Store::open_in_memory().unwrap();
+        restore(&dst, &other, &text, "", Conflict::Skip, &|_| false).unwrap();
+        assert_eq!(dst.get_secret(&other, &c.id, SecretField::Password).unwrap().unwrap().as_str(), "pw-a");
+        // 选择的写法
+        assert!(matches!(Lock::pick(Some("plain"), "x").unwrap(), Lock::Plain));
+        assert!(matches!(Lock::pick(None, "").unwrap(), Lock::Keychain));
+        assert!(matches!(Lock::pick(None, "abcdef").unwrap(), Lock::Password(_)));
+        assert!(Lock::pick(Some("rot13"), "").is_err());
+        // 选了「用口令」却没填：报口令太短，不悄悄变成别的
+        assert!(export_scoped(&src, &vault, Lock::pick(Some("password"), "").unwrap(), None, Scope::All).is_err());
     }
 
     #[test]
@@ -487,7 +871,7 @@ mod tests {
         src.set_secret(&vault, &jump.id, SecretField::Password, "jump-pw").unwrap();
         src.set_secret(&vault, &db.id, SecretField::PrivateKey, "-----KEY-----").unwrap();
 
-        let (text, summary) = export(&src, &vault, "backup-pass-1").unwrap();
+        let (text, summary) = export(&src, &vault, "backup-pass-1", None).unwrap();
         assert_eq!((summary.groups, summary.connections, summary.secrets), (2, 2, 2));
         assert!(!text.contains("jump-pw") && !text.contains("KEY-----"), "明文不得出现在备份文件里");
         assert!(text.contains("\"format\": \"qimen-backup\""));
@@ -496,7 +880,7 @@ mod tests {
         assert!(matches!(inspect(&text, "wrong").unwrap_err(), AppError::AuthFailed(_)));
         assert!(matches!(inspect("{\"hello\":1}", "x").unwrap_err(), AppError::Invalid(_)));
         // 篡改密文
-        let tampered = text.replacen("\"version\": 2", "\"version\": 1", 1);
+        let tampered = text.replacen("\"version\": 3", "\"version\": 1", 1);
         assert_ne!(tampered, text);
         assert!(inspect(&tampered, "backup-pass-1").is_err());
 
@@ -534,7 +918,7 @@ mod tests {
             project: "默认".into(),
             pack_id: "clickhouse".into(),
             params: [("BASE_DIR".to_string(), "/opt/ch".to_string()), ("IMAGE_TAR".to_string(), "/Users/me/images.tar".to_string())].into(),
-            nodes: vec![DeployNode { conn_id: conn.into(), address: Some("10.0.0.11".into()), roles: vec!["ch".into(), "keeper".into()], fields: [("shard".to_string(), "1".to_string())].into() }],
+            nodes: vec![DeployNode { conn_id: conn.into(), address: Some("10.0.0.11".into()), public_address: None, roles: vec!["ch".into(), "keeper".into()], fields: [("shard".to_string(), "1".to_string())].into() }],
             prod: true,
             layout: "single".into(),
         }
@@ -554,9 +938,9 @@ mod tests {
         src.set_deploy_secret(&vault, &d.id, "APP_PASSWORD", "app-pass-9").unwrap();
         let d = src.get_deployment(&d.id).unwrap();
 
-        let (text, summary) = export(&src, &vault, "backup-pass-1").unwrap();
+        let (text, summary) = export(&src, &vault, "backup-pass-1", None).unwrap();
         assert_eq!((summary.connections, summary.deployments, summary.secrets), (1, 1, 2));
-        assert!(text.contains("\"version\": 2"));
+        assert!(text.contains("\"version\": 3"));
         for plain in ["Sup3r-Secret!", "app-pass-9", "订单集群", "images.tar"] {
             assert!(!text.contains(plain), "备份文件里不该有明文：{plain}");
         }
@@ -623,7 +1007,7 @@ mod tests {
         src.save_snippet(None, "看负载", "uptime").unwrap();
         src.save_snippet(None, "看日志", "tail -f /var/log/secret-app.log\ngrep ERROR").unwrap();
 
-        let (text, summary) = export(&src, &vault, "backup-pass-1").unwrap();
+        let (text, summary) = export(&src, &vault, "backup-pass-1", None).unwrap();
         assert_eq!((summary.favorites, summary.snippets), (3, 2));
         assert!(!text.contains("secret-report") && !text.contains("secret-app"), "收藏的 SQL 和片段内容也在密文里");
         let seen = inspect(&text, "backup-pass-1").unwrap();
@@ -671,7 +1055,7 @@ mod tests {
         let node = src.create_connection(&conn("node-1", None, None)).unwrap();
         let d = src.save_deployment(None, &deployment("订单集群", &node.id)).unwrap();
         src.set_deploy_secret(&vault, &d.id, "DEFAULT_PASSWORD", "from-backup").unwrap();
-        let (text, _) = export(&src, &vault, "backup-pass-1").unwrap();
+        let (text, _) = export(&src, &vault, "backup-pass-1", None).unwrap();
 
         // 另一台电脑上已经有一个同名、但不是同一个（ID 不同）的部署，还有一个占着「（来自备份）」这个名字的
         let dst = Store::open_in_memory().unwrap();
@@ -705,7 +1089,7 @@ mod tests {
         let src = Store::open_in_memory().unwrap();
         let vault = Vault::unlock(&MemorySource::default()).unwrap();
         src.create_connection(&conn("node-1", None, None)).unwrap();
-        let (text, _) = export(&src, &vault, "backup-pass-1").unwrap();
+        let (text, _) = export(&src, &vault, "backup-pass-1", None).unwrap();
 
         // 手工做一份 v1 的备份：内容里没有 deployments，信封写 version 1（AAD 跟着版本号走，所以要重新加密）
         let (mut env, payload) = decrypt(&text, "backup-pass-1").unwrap();
@@ -735,9 +1119,105 @@ mod tests {
     }
 
     #[test]
+    fn flash_settings_travel_as_is() {
+        let src = Store::open_in_memory().unwrap();
+        let vault = Vault::unlock(&MemorySource::default()).unwrap();
+        let flash = serde_json::json!({ "qimen.flash.mcu": "{\"chipId\":\"hc32f460\"}", "qimen.flash.records": "[]" });
+        let (text, summary) = export(&src, &vault, "backup-pass-1", Some(flash.clone())).unwrap();
+        assert!(summary.flash);
+        assert!(inspect(&text, "backup-pass-1").unwrap().flash);
+        let dst = Store::open_in_memory().unwrap();
+        let r = restore(&dst, &vault, &text, "backup-pass-1", Conflict::Skip, &|_| false).unwrap();
+        assert_eq!(r.flash, Some(flash));
+        // 没带的：摘要里说没有，恢复时也不交回去（前端就不去动本机的烧录设置）
+        let (text, summary) = export(&src, &vault, "backup-pass-1", None).unwrap();
+        assert!(!summary.flash && !text.is_empty());
+        assert_eq!(restore(&dst, &vault, &text, "backup-pass-1", Conflict::Skip, &|_| false).unwrap().flash, None);
+    }
+
+    #[test]
+    fn a_group_or_a_project_can_be_exported_on_its_own() {
+        let src = Store::open_in_memory().unwrap();
+        let vault = Vault::unlock(&MemorySource::default()).unwrap();
+        let top = src.create_group("客户A", None).unwrap();
+        let prod = src.create_group("生产", Some(&top.id)).unwrap();
+        let db = src.create_group("数据库", Some(&prod.id)).unwrap();
+        let other = src.create_group("别的", None).unwrap();
+        let jump = src.create_connection(&conn("jump", Some(&other.id), None)).unwrap();
+        let web = src.create_connection(&conn("web", Some(&prod.id), Some(&jump.id))).unwrap();
+        src.create_connection(&conn("mysql", Some(&db.id), None)).unwrap();
+        let stray = src.create_connection(&conn("stray", Some(&other.id), None)).unwrap();
+        src.set_secret(&vault, &web.id, SecretField::Password, "web-pw").unwrap();
+        src.set_secret(&vault, &stray.id, SecretField::Password, "stray-pw").unwrap();
+        src.save_snippet(None, "s", "ls").unwrap();
+        let parent = src.create_deploy_project("客户A项目", None).unwrap();
+        let child = src.create_deploy_project("一期", Some(&parent.id)).unwrap();
+        src.create_deploy_project("不相干", None).unwrap();
+        let mut d = deployment("订单集群", &web.id);
+        d.project = child.name.clone();
+        let d = src.save_deployment(None, &d).unwrap();
+        src.set_deploy_secret(&vault, &d.id, "DEFAULT_PASSWORD", "d-pw").unwrap();
+        let mut lone = deployment("别处的", &stray.id);
+        lone.project = "不相干".into();
+        src.save_deployment(None, &lone).unwrap();
+
+        let names = |text: &str| {
+            let (_, p) = decrypt(text, "backup-pass-1").unwrap();
+            let mut c: Vec<String> = p.connections.iter().map(|c| c.name.clone()).collect();
+            c.sort();
+            let mut g: Vec<String> = p.groups.iter().map(|g| g.name.clone()).collect();
+            g.sort();
+            let dep: Vec<String> = p.deployments.iter().map(|d| d.name.clone()).collect();
+            let mut pr: Vec<String> = p.deploy_projects.iter().map(|p| p.name.clone()).collect();
+            pr.sort();
+            (c, g, dep, pr, p.snippets.len())
+        };
+
+        // 分组「生产」只到它自己：web + 它的跳板 jump；带上级「客户A」和跳板所在的「别的」；用到 web 的部署和它的项目链
+        let (text, sum) = export_scoped(&src, &vault, Lock::Password("backup-pass-1"), None, Scope::Group { id: prod.id.clone(), recursive: false }).unwrap();
+        assert_eq!(names(&text), (vec!["jump".into(), "web".into()], vec!["别的".into(), "客户A".into(), "生产".into()], vec!["订单集群".into()], vec!["一期".into(), "客户A项目".into()], 0));
+        assert_eq!((sum.secrets, sum.flash), (2, false));
+        // 带子分组：mysql 也在，「数据库」分组也在
+        let (text, _) = export_scoped(&src, &vault, Lock::Password("backup-pass-1"), None, Scope::Group { id: prod.id.clone(), recursive: true }).unwrap();
+        assert!(names(&text).0.contains(&"mysql".to_string()) && names(&text).1.contains(&"数据库".to_string()));
+        assert!(!text.contains("stray-pw"));
+
+        // 导进一台空的电脑：分组、跳板、部署、项目层级、密码都在
+        let dst = Store::open_in_memory().unwrap();
+        let vault2 = Vault::unlock(&MemorySource::default()).unwrap();
+        let r = restore(&dst, &vault2, &text, "backup-pass-1", Conflict::Skip, &|_| false).unwrap();
+        assert_eq!((r.connections_created, r.deployments_created, r.deploy_projects_created), (3, 1, 2));
+        let tree = dst.list_tree().unwrap();
+        assert_eq!(tree.connections.iter().find(|c| c.name == "web").unwrap().tunnel_id.as_deref(), Some(jump.id.as_str()));
+        assert_eq!(tree.connections.iter().find(|c| c.name == "mysql").unwrap().group_id.as_deref(), Some(db.id.as_str()));
+        let ps = dst.list_deploy_projects().unwrap();
+        let p1 = ps.iter().find(|p| p.name == "一期").unwrap();
+        assert_eq!(p1.parent_id.as_deref(), ps.iter().find(|p| p.name == "客户A项目").map(|p| p.id.as_str()));
+        assert_eq!(dst.get_deployment(&d.id).unwrap().project, "一期");
+        assert_eq!(secret(&dst, &vault2, &d.id, "DEFAULT_PASSWORD").as_deref(), Some("d-pw"));
+
+        // 项目「客户A项目」：连同子项目「一期」和里面的部署，部署要的服务器连接（含跳板）也带上；不相干的不带
+        let (text, sum) = export_scoped(&src, &vault, Lock::Password("backup-pass-1"), None, Scope::Project { id: parent.id.clone() }).unwrap();
+        let (c, _, dep, pr, sn) = names(&text);
+        assert_eq!((c, dep, pr, sn), (vec!["jump".into(), "web".into()], vec!["订单集群".into()], vec!["一期".into(), "客户A项目".into()], 0));
+        assert_eq!(sum.deployments, 1);
+        // 只导出子项目：恢复到另一台时放到最外层
+        let (text, _) = export_scoped(&src, &vault, Lock::Password("backup-pass-1"), None, Scope::Project { id: child.id.clone() }).unwrap();
+        let dst = Store::open_in_memory().unwrap();
+        restore(&dst, &vault2, &text, "backup-pass-1", Conflict::Skip, &|_| false).unwrap();
+        assert_eq!(dst.list_deploy_projects().unwrap().iter().find(|p| p.name == "一期").unwrap().parent_id, None);
+        // 只导出子分组「数据库」：上级也带着（恢复回原来的层级）
+        let (text, _) = export_scoped(&src, &vault, Lock::Password("backup-pass-1"), None, Scope::Group { id: db.id.clone(), recursive: true }).unwrap();
+        assert_eq!(names(&text).1, vec!["客户A".to_string(), "数据库".into(), "生产".into()]);
+        // 不存在的分组 / 项目
+        assert!(matches!(export_scoped(&src, &vault, Lock::Password("backup-pass-1"), None, Scope::Group { id: "nope".into(), recursive: true }).unwrap_err(), AppError::NotFound(_)));
+        assert!(matches!(export_scoped(&src, &vault, Lock::Password("backup-pass-1"), None, Scope::Project { id: "nope".into() }).unwrap_err(), AppError::NotFound(_)));
+    }
+
+    #[test]
     fn rejects_short_password() {
         let s = Store::open_in_memory().unwrap();
         let v = Vault::unlock(&MemorySource::default()).unwrap();
-        assert!(matches!(export(&s, &v, "12345").unwrap_err(), AppError::Invalid(_)));
+        assert!(matches!(export(&s, &v, "12345", None).unwrap_err(), AppError::Invalid(_)));
     }
 }

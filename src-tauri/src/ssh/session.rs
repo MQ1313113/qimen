@@ -12,7 +12,7 @@ use tokio::sync::{Notify, mpsc};
 
 use super::client::Link;
 use super::prompt::Asker;
-use super::zmodem::{self, Detected, Detector, Mode, Note};
+use super::zmodem::{self, Detected, Detector, Mode, Note, Stop};
 
 /// 合并输出的时间窗口和大小上限：既不逐包发送（IPC 开销大），也不让用户感觉有延迟
 const FLUSH_INTERVAL: Duration = Duration::from_millis(16);
@@ -39,6 +39,10 @@ pub enum SessionEvent {
     Closed {
         reason: CloseReason,
         message: String,
+        /// 连接 / 登录阶段没成时，错误是哪一类（和命令报错里的 code 是同一套）。
+        /// 界面的自动重连靠它分清「网络不通，过会儿再试」和「认证不过 / 用户取消，别再试了」
+        #[serde(skip_serializing_if = "Option::is_none")]
+        code: Option<&'static str>,
     },
 }
 
@@ -152,33 +156,146 @@ struct ShellWire<'a> {
     reader: &'a mut russh::ChannelReadHalf,
     writer: &'a russh::ChannelWriteHalf<russh::client::Msg>,
     output: &'a IpcChannel<InvokeResponseBody>,
+    /// 会话的输入（键盘、改窗口大小、关标签）。传输期间主循环停在传输上，由这里接着读——
+    /// 原来没人读：按 Ctrl+C 停不下来；关了标签，传输还在后台一直传到完；
+    /// 传输中敲的键攒在队列里，传完之后一股脑当成命令发给 shell
+    input: &'a mut mpsc::Receiver<Input>,
     /// 连接是否在传输中断开
     eof: bool,
+    /// 用户要求停下
+    stop: Option<Stop>,
+    /// 输入通道已经关了（发送端都没了）：不能再去读它——每次都立刻返回，会空转
+    input_gone: bool,
+    /// 发的时候顺带收下来的对方的输出（见 `send`）：下一次 `recv` 先把它交出去
+    stash: Vec<u8>,
+    /// 我们是发文件的一方（对方是 rz）
+    sending: bool,
+    /// 发的途中看着对方有没有中止
+    cancel: zmodem::CancelWatch,
+}
+
+/// 发的时候收下来的东西最多攒这么多（发文件时对方只回几个字节的应答；这是给收文件时兜底的）
+const STASH_MAX: usize = 4 * 1024 * 1024;
+
+impl ShellWire<'_> {
+    /// 传输期间到的一条输入
+    async fn take(&mut self, msg: Option<Input>) {
+        match msg {
+            // 键盘输入不发给服务器：对方正在收发文件，混进去的字节会被当成协议数据。只认「停下」：
+            // Ctrl+C，以及 ZMODEM 自己约定的 Ctrl+X
+            Some(Input::Data(d)) => {
+                if self.stop.is_none() && d.iter().any(|b| matches!(b, 0x03 | 0x18)) {
+                    self.stop = Some(Stop::Cancel);
+                }
+            }
+            Some(Input::Resize { cols, rows }) => {
+                let _ = self.writer.window_change(cols, rows, 0, 0).await;
+            }
+            Some(Input::Close) => self.stop = Some(Stop::Close),
+            None => {
+                self.stop = Some(Stop::Close);
+                self.input_gone = true;
+            }
+        }
+    }
 }
 
 impl zmodem::Wire for ShellWire<'_> {
     async fn send(&mut self, bytes: &[u8]) -> crate::error::AppResult<()> {
-        self.writer
-            .data_bytes(bytes.to_vec())
-            .await
-            .map_err(|_| crate::error::AppError::Ssh("发送失败，连接已断开".into()))
+        use crate::error::AppError;
+        let lost = || AppError::Ssh("发送失败，连接已断开".into());
+        if self.eof {
+            return Err(lost());
+        }
+        let writer = self.writer;
+        let write = writer.data_bytes(bytes.to_vec());
+        // 已经在收尾了（发中止序列）：对方不读的话最多等 3 秒，不能卡在这里
+        if self.stop.is_some() {
+            return match tokio::time::timeout(Duration::from_secs(3), write).await {
+                Ok(r) => r.map_err(|_| lost()),
+                Err(_) => Err(AppError::Timeout("对方没有在读".into())),
+            };
+        }
+        tokio::pin!(write);
+        loop {
+            tokio::select! {
+                biased;
+                r = &mut write => return r.map_err(|_| lost()),
+                // 对方不读了（窗口用完）时会一直等在这里：这期间也要能停下
+                msg = self.input.recv(), if !self.input_gone => {
+                    self.take(msg).await;
+                    if self.stop.is_some() {
+                        return Err(AppError::Cancelled);
+                    }
+                }
+                // 一边发一边收。只发不收会把整条 SSH 连接卡死：对方的输出在这条通道的队列里（russh 只留 100 条）
+                // 排满之后，russh 的收发循环就停在「等我们来取」上，我们这边发出去的也就没有人处理了——
+                // 两头互相等，终端、文件面板、端口转发全都不动。
+                // rz 收文件时终端是带流控的（IXOFF）：数据来得快，终端就不停地往回发 XOFF / XON，
+                // 每个都是单独的一条——所以发大文件时这个队列是真的会满的
+                msg = self.reader.wait(), if self.stash.len() < STASH_MAX => match msg {
+                    Some(ChannelMsg::Data { data }) | Some(ChannelMsg::ExtendedData { data, .. }) => {
+                        self.stash.extend_from_slice(&data);
+                        // 对方中途不收了（rz 被结束、磁盘满了…）：马上停。接着发的话，
+                        // 发过去的文件内容都会落到 shell 手里、被当成输入
+                        if self.sending && self.cancel.saw_cancel(&data) {
+                            return Err(AppError::Ssh(zmodem::PEER_CANCELLED.into()));
+                        }
+                    }
+                    Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => {
+                        self.eof = true;
+                        return Err(AppError::Ssh("传输中连接断开".into()));
+                    }
+                    Some(_) => {}
+                },
+            }
+        }
     }
 
     async fn recv(&mut self, timeout: Duration) -> Option<Vec<u8>> {
+        // 发的时候已经收下来的
+        if !self.stash.is_empty() {
+            return Some(std::mem::take(&mut self.stash));
+        }
+        if self.eof {
+            return None;
+        }
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
-            match tokio::time::timeout_at(deadline, self.reader.wait()).await {
-                Err(_) => return Some(Vec::new()),
-                Ok(Some(ChannelMsg::Data { data })) | Ok(Some(ChannelMsg::ExtendedData { data, .. })) => {
-                    return Some(data.to_vec());
+            tokio::select! {
+                biased;
+                msg = self.input.recv(), if !self.input_gone => {
+                    let before = self.stop;
+                    self.take(msg).await;
+                    // 用户要停下（或者从「停这次传输」变成「关标签」）：马上回去，不接着等数据
+                    if self.stop != before {
+                        return Some(Vec::new());
+                    }
                 }
-                Ok(Some(ChannelMsg::Eof)) | Ok(Some(ChannelMsg::Close)) | Ok(None) => {
-                    self.eof = true;
-                    return None;
-                }
-                Ok(Some(_)) => {}
+                r = tokio::time::timeout_at(deadline, self.reader.wait()) => match r {
+                    Err(_) => return Some(Vec::new()),
+                    Ok(Some(ChannelMsg::Data { data })) | Ok(Some(ChannelMsg::ExtendedData { data, .. })) => {
+                        return Some(data.to_vec());
+                    }
+                    Ok(Some(ChannelMsg::Eof)) | Ok(Some(ChannelMsg::Close)) | Ok(None) => {
+                        self.eof = true;
+                        return None;
+                    }
+                    Ok(Some(_)) => {}
+                },
             }
         }
+    }
+
+    async fn stopped(&mut self) -> Option<Stop> {
+        while !self.input_gone {
+            match self.input.try_recv() {
+                Ok(m) => self.take(Some(m)).await,
+                Err(mpsc::error::TryRecvError::Empty) => break,
+                Err(mpsc::error::TryRecvError::Disconnected) => self.take(None).await,
+            }
+        }
+        self.stop
     }
 
     fn note(&mut self, n: Note) {
@@ -231,7 +348,7 @@ pub async fn run_shell(
         output.send(InvokeResponseBody::Raw(data)).is_ok()
     };
 
-    let reason = loop {
+    let reason = 'session: loop {
         tokio::select! {
             biased;
             msg = input.recv() => match msg {
@@ -258,27 +375,55 @@ pub async fn run_shell(
             _ = flow.wait_capacity(), if flow.inflight.load(Ordering::Acquire) >= HIGH_WATER => {},
             msg = reader.wait(), if flow.inflight.load(Ordering::Acquire) < HIGH_WATER => match msg {
                 Some(ChannelMsg::Data { data }) | Some(ChannelMsg::ExtendedData { data, .. }) => {
-                    match detector.feed(&data) {
-                        Ok(text) => codec_in.decode(&text, &mut pending),
-                        Err(Detected { mode, before, rest }) => {
-                            // 进入 rz/sz 传输：先把标记前的输出和进度提示刷给终端
-                            codec_in.decode(&before, &mut pending);
-                            pending.extend_from_slice(b"\r\n");
-                            flush(&mut pending);
-                            let mut wire = ShellWire { reader: &mut reader, writer: &writer, output: &output, eof: false };
-                            let outcome = match mode {
-                                Mode::Receive => zmodem::receive(&mut wire, &rest, opts.asker.as_ref(), &opts.session_tag, &opts.download_dir).await,
-                                Mode::Send => zmodem::send(&mut wire, &rest, opts.asker.as_ref(), &opts.session_tag).await,
-                            };
-                            let eof = wire.eof;
-                            let color = if outcome.ok { "\x1b[32m" } else { "\x1b[31m" };
-                            pending.extend_from_slice(format!("\r\x1b[2K{color}{}\x1b[0m\r\n", outcome.message).as_bytes());
-                            tracing::info!(session = %opts.session_tag, ?mode, ok = outcome.ok, files = outcome.files, bytes = outcome.bytes, "ZMODEM：{}", outcome.message);
-                            if eof {
-                                flush(&mut pending);
-                                break (CloseReason::Disconnected, "连接已断开".to_string());
+                    // 传输中止之后对方发来的、已经属于 shell 的那一截，回到这里照普通输出处理（里面可能又是一次 rz / sz 的开头）
+                    let mut again: Option<Vec<u8>> = None;
+                    loop {
+                        match detector.feed(again.as_deref().unwrap_or(&data)) {
+                            Ok(text) => {
+                                codec_in.decode(&text, &mut pending);
+                                break;
                             }
-                            detector = Detector::default();
+                            Err(Detected { mode, before, rest }) => {
+                                // 进入 rz/sz 传输：先把标记前的输出和进度提示刷给终端
+                                codec_in.decode(&before, &mut pending);
+                                pending.extend_from_slice(b"\r\n");
+                                flush(&mut pending);
+                                let mut wire = ShellWire {
+                                    reader: &mut reader,
+                                    writer: &writer,
+                                    output: &output,
+                                    input: &mut input,
+                                    eof: false,
+                                    stop: None,
+                                    input_gone: false,
+                                    stash: Vec::new(),
+                                    sending: mode == Mode::Send,
+                                    cancel: zmodem::CancelWatch::default(),
+                                };
+                                let outcome = match mode {
+                                    Mode::Receive => zmodem::receive(&mut wire, &rest, opts.asker.as_ref(), &opts.session_tag, &opts.download_dir).await,
+                                    Mode::Send => zmodem::send(&mut wire, &rest, opts.asker.as_ref(), &opts.session_tag).await,
+                                };
+                                let (eof, stop) = (wire.eof, wire.stop);
+                                let color = if outcome.ok { "\x1b[32m" } else { "\x1b[31m" };
+                                pending.extend_from_slice(format!("\r\x1b[2K{color}{}\x1b[0m\r\n", outcome.message).as_bytes());
+                                tracing::info!(session = %opts.session_tag, ?mode, ok = outcome.ok, files = outcome.files, bytes = outcome.bytes, "ZMODEM：{}", outcome.message);
+                                if eof {
+                                    flush(&mut pending);
+                                    break 'session (CloseReason::Disconnected, "连接已断开".to_string());
+                                }
+                                // 传输中关了标签：传输已经停了，会话也跟着关
+                                if stop == Some(Stop::Close) {
+                                    flush(&mut pending);
+                                    let _ = writer.close().await;
+                                    break 'session (CloseReason::Closed, "已关闭".to_string());
+                                }
+                                detector = Detector::default();
+                                if outcome.leftover.is_empty() {
+                                    break;
+                                }
+                                again = Some(outcome.leftover);
+                            }
                         }
                     }
                     if pending.len() >= FLUSH_BYTES && !flush(&mut pending) {

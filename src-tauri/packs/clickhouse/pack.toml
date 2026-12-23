@@ -250,6 +250,7 @@ key = "TLS_CERT"
 label = "TLS 证书"
 group = "TLS 加密接入"
 type = "file"
+serverFile = "/etc/qimen/ip-cert/fullchain.pem"
 hint = "你自己的证书（PEM 格式，常叫 fullchain.pem 或 xxx.pem / xxx.crt）。选了它就打开加密：HTTPS 走 8443、Native 安全端口走 9440，原来不加密的端口照常能用。公共机构签的证书要用带中间证书的那份。不选 = 不开 TLS"
 
 [[param]]
@@ -257,6 +258,7 @@ key = "TLS_KEY"
 label = "证书的私钥"
 group = "TLS 加密接入"
 type = "file"
+serverFile = "/etc/qimen/ip-cert/server.key"
 hint = "和证书配对的私钥（PEM 格式，常叫 privkey.pem 或 xxx.key），不能带口令。和证书要一起选"
 
 [[param]]
@@ -264,6 +266,7 @@ key = "TLS_CA"
 label = "CA 证书"
 group = "TLS 加密接入"
 type = "file"
+serverFile = "/etc/qimen/ip-cert/ca.crt"
 hint = "一般不用选。不选时用证书文件本身（里面带着中间证书）"
 
 [[param]]

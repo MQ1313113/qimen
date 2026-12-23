@@ -1,9 +1,11 @@
+mod autobackup;
 mod backup;
 mod commands;
 mod conntest;
 mod db;
 mod deploy;
 mod error;
+mod flash;
 mod importer;
 mod jdbc_bridge;
 mod logging;
@@ -12,7 +14,10 @@ mod redis;
 mod secret;
 mod ssh;
 mod store;
+mod stress;
 mod tunnel;
+mod uartlog;
+mod updater;
 
 use tauri::Manager;
 
@@ -36,6 +41,7 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             let paths = app.path();
             logging::init(&paths.app_log_dir()?);
@@ -53,10 +59,44 @@ pub fn run() {
             if let Err(e) = deploy::install_builtin(&builtin_packs) {
                 tracing::error!(error = %e, "内置部署包没能释放到数据目录，部署功能里将看不到它们");
             }
+            app.manage(flash::FlashManager::new());
+            app.manage(uartlog::UartManager::new());
+            app.manage(stress::StressManager::new());
+            app.manage(updater::UpdaterState::new());
+            let backup_dir = paths.document_dir().map(|d| d.join("Qimen备份")).unwrap_or_else(|_| data_dir.join("..").join("Qimen备份"));
+            app.manage(autobackup::AutoBackup::new(data_dir.join("auto-backup.json"), data_dir.clone(), backup_dir));
             app.manage(deploy::DeployManager::new(builtin_packs, data_dir.join("packs")).with_history(data_dir.join("deploy-runs")));
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            flash::flash_chips,
+            flash::flash_flm_info,
+            flash::flash_probes,
+            flash::flash_mcu_connect,
+            flash::flash_mcu_disconnect,
+            flash::flash_firmware_info,
+            flash::flash_mcu_run,
+            flash::flash_cancel,
+            flash::flash_serial_ports,
+            flash::flash_esp_probe_file,
+            flash::flash_esp_run,
+            flash::flash_esp_combine,
+            flash::flash_save_text,
+            uartlog::uartlog_start,
+            uartlog::uartlog_stop,
+            uartlog::uartlog_status,
+            uartlog::uartlog_snapshot,
+            uartlog::uartlog_send,
+            uartlog::uartlog_mark,
+            uartlog::uartlog_new_file,
+            stress::stress_load_start,
+            stress::stress_load_stop,
+            stress::stress_load_status,
+            stress::stress_device_start,
+            stress::stress_device_stop,
+            stress::stress_device_status,
+            stress::stress_device_publish,
+            stress::stress_device_sensor,
             commands::list_tree,
             commands::create_group,
             commands::rename_group,
@@ -72,10 +112,17 @@ pub fn run() {
             commands::snippet_save,
             commands::snippet_delete,
             commands::app_paths,
+            updater::app_version,
+            updater::update_check,
+            updater::update_install,
+            updater::app_restart,
             commands::import_scan,
             commands::import_apply,
             commands::backup_export,
             commands::backup_inspect,
+            commands::backup_auto_status,
+            commands::backup_auto_save,
+            commands::backup_auto_run,
             commands::backup_restore,
             ssh::manager::ssh_open,
             ssh::manager::ssh_write,
@@ -129,6 +176,7 @@ pub fn run() {
             db::db_connect,
             db::db_close,
             db::db_ping,
+            db::db_session_state,
             db::db_schemas,
             db::db_tables,
             db::db_columns,
@@ -178,6 +226,7 @@ pub fn run() {
             deploy::deploy_run,
             deploy::deploy_cancel,
             deploy::deploy_param_options,
+            deploy::deploy_node_network,
             deploy::deploy_runs,
             deploy::deploy_run_log,
         ])

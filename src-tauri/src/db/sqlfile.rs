@@ -88,6 +88,15 @@ impl Rules {
         }
     }
 
+    /// MySQL 的会话开着 NO_BACKSLASH_ESCAPES 时：引号里的反斜杠不是转义（只该对 MySQL 的规矩用）
+    pub fn no_backslash(mut self, on: bool) -> Self {
+        if on {
+            self.backslash = false;
+            self.dq_backslash = false;
+        }
+        self
+    }
+
     /// 查询页里拆语句用的规矩：和文件的一样，只是 SQL Server 的分号也拆
     /// （文件里一批是一批；查询页里历来是一条语句一个结果，`GO` 另外也认）
     pub fn for_query(f: Flavor) -> Self {
@@ -283,6 +292,13 @@ fn is_word_start(c: char) -> bool {
 impl<R: Read> Splitter<R> {
     pub fn new(reader: R, encoding: &'static Encoding, rules: Rules) -> Self {
         Self { src: Source::new(reader, encoding), rules, delimiter: vec![';'], line: 1, in_copy: false, track: false, extra: Extra::default() }
+    }
+
+    /// MySQL：从下一条语句起，引号里的反斜杠是不是转义。文件执行到一半会变
+    /// （mysqldump 的文件开头就把 sql_mode 整个换掉；存储过程前后各换一次），所以每读一条之前照会话现在的样子设一次
+    pub fn set_no_backslash(&mut self, on: bool) {
+        self.rules.backslash = !on;
+        self.rules.dq_backslash = !on;
     }
 
     /// 每读出一条语句，顺带算出它的另外几种写法（见 [`Extra`]）
@@ -964,6 +980,10 @@ impl DbManager {
             if cancel.load(Ordering::Relaxed) {
                 sum.cancelled = true;
                 break;
+            }
+            // 服务器这会儿怎么读反斜杠，下一条就怎么拆（前一条可能刚改过 sql_mode）
+            if flavor == Flavor::Mysql {
+                sp.set_no_backslash(drv.no_backslash());
             }
             let item = match sp.next_item() {
                 Ok(Some(i)) => i,

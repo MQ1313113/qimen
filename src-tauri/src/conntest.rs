@@ -150,6 +150,7 @@ pub async fn connection_test(
         created_at: 0,
         updated_at: 0,
         saved_secrets: Vec::new(),
+        deploy_project: None,
     };
     let ctx = ConnectCtx {
         session_id: format!("conn-test-{test_id}"),

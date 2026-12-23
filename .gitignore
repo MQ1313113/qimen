@@ -31,3 +31,8 @@ e2e/shots/
 # Rust
 src-tauri/target/
 src-tauri/gen/schemas/
+
+# 更新包签名私钥、本地环境变量：绝不提交
+*.key
+.env
+.env.*

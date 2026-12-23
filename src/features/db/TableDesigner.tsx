@@ -1,7 +1,7 @@
 // 表设计器：改已有的表（加列 / 删列 / 改名 / 改类型 / 可空 / 默认值 / 注释 / 索引），或新建表。
 // 这里只收集「改了什么」，SQL 由后端按各库的语法生成；执行前一定先看到 SQL。
 import { ArrowLeft, Copy, KeyRound, Plus, ShieldAlert, Trash2, Undo2 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { Button, Modal } from "../../components/ui";
 import { dbApi, errorMessage, type ConnectionKind, type DbColumnDef, type DbColumnInfo, type DbDesignOp, type DbIndex, type DbTableDef } from "../../lib/ipc";
@@ -81,6 +81,7 @@ export function TableDesigner({
   protectedConn,
   onClose,
   onDone,
+  onChanged,
 }: {
   connId: string;
   kind: ConnectionKind;
@@ -90,6 +91,8 @@ export function TableDesigner({
   protectedConn: boolean;
   onClose: () => void;
   onDone: (table: string) => void;
+  /** 执行没全做成，但表的结构已经变了（有的库改表结构不能回滚）：外面的表数据页、对象树要跟着刷新 */
+  onChanged?: () => void;
 }) {
   const caps = capsOf(kind);
   const creating = table === null;
@@ -99,7 +102,10 @@ export function TableDesigner({
   const [idx, setIdx] = useState<IdxRow[]>([]);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [review, setReview] = useState<{ statements: string[]; busy?: boolean; error?: string } | null>(null);
+  // drift：执行失败之后发现表的结构已经和打开设计器时不一样了（前面的语句有的已经生效）
+  const [review, setReview] = useState<{ statements: string[]; busy?: boolean; error?: string; drift?: boolean } | null>(null);
+  /** 打开设计器时表的样子（列 + 索引），失败之后拿它比一比结构变了没有 */
+  const baseline = useRef<string | null>(null);
   const [previewing, setPreviewing] = useState(false);
 
   useEffect(() => {
@@ -108,6 +114,7 @@ export function TableDesigner({
     Promise.all([dbApi.columns(connId, schema, table), dbApi.indexes(connId, schema, table)])
       .then(([c, i]) => {
         if (!alive) return;
+        baseline.current = JSON.stringify([c, i]);
         setCols(c.map((o) => ({ ...newCol(), orig: o, name: o.name, typeName: o.typeName, nullable: o.nullable, comment: o.comment ?? "", primary: o.key === "PRI" || o.key === "PK" })));
         setIdx(i.map((o) => ({ key: rowKey(), orig: o, name: o.name, columns: o.columns.join(", "), unique: o.unique, deleted: false })));
       })
@@ -213,7 +220,36 @@ export function TableDesigner({
       else await dbApi.designApply(connId, schema, table, req as DbDesignOp[], true);
       onDone(creating ? (req as DbTableDef).name : table);
     } catch (e) {
-      setReview((r) => (r ? { ...r, busy: false, error: errorMessage(e) } : r));
+      const message = errorMessage(e);
+      // MySQL、ClickHouse 改表结构不能回滚：失败之前的那几条已经生效了。看一眼表现在的样子——
+      // 变了的话，手里这份修改清单是照原来的结构算的，再执行会把做过的再做一遍（报一堆「列已存在」）
+      let drift = false;
+      if (table !== null) {
+        try {
+          const now = JSON.stringify(await Promise.all([dbApi.columns(connId, schema, table), dbApi.indexes(connId, schema, table)]));
+          drift = baseline.current !== null && now !== baseline.current;
+        } catch {
+          // 读不出来：当成没变
+        }
+      }
+      if (drift) onChanged?.();
+      setReview((r) => (r ? { ...r, busy: false, error: message, drift } : r));
+    }
+  };
+
+  /** 照表现在的样子重新开始（没做成的那部分要重新改一遍） */
+  const reload = async () => {
+    if (table === null) return;
+    setReview(null);
+    setCols(null);
+    setLoadError(null);
+    try {
+      const [c, i] = await Promise.all([dbApi.columns(connId, schema, table), dbApi.indexes(connId, schema, table)]);
+      baseline.current = JSON.stringify([c, i]);
+      setCols(c.map((o) => ({ ...newCol(), orig: o, name: o.name, typeName: o.typeName, nullable: o.nullable, comment: o.comment ?? "", primary: o.key === "PRI" || o.key === "PK" })));
+      setIdx(i.map((o) => ({ key: rowKey(), orig: o, name: o.name, columns: o.columns.join(", "), unique: o.unique, deleted: false })));
+    } catch (e) {
+      setLoadError(errorMessage(e));
     }
   };
 
@@ -230,14 +266,25 @@ export function TableDesigner({
         width={760}
         footer={
           <>
-            <Button disabled={review.busy} onClick={() => setReview(null)}>
-              <ArrowLeft size={13} /> 返回修改
-            </Button>
+            {review.busy ? (
+              // 执行中：大表上改结构可能要很久，不想等了可以请数据库停下这条语句
+              <Button key="stop" onClick={() => void dbApi.cancel(connId).catch(() => {})} title="请数据库中断正在执行的这条语句">
+                停止
+              </Button>
+            ) : review.drift ? (
+              <Button key="reload" variant="primary" onClick={() => void reload()}>
+                重新读取表结构
+              </Button>
+            ) : (
+              <Button key="back" onClick={() => setReview(null)}>
+                <ArrowLeft size={13} /> 返回修改
+              </Button>
+            )}
             <Button onClick={() => copyText(review.statements.join(";\n") + ";")}>
               <Copy size={13} /> 复制 SQL
             </Button>
             {/* 带 key：和上一步的「预览 SQL…」不是同一个按钮。不带的话 React 原地复用，键盘焦点留在上面，多按一下回车就执行了 */}
-            <Button key="apply" variant={protectedConn ? "danger" : "primary"} disabled={review.busy} onClick={() => void apply()}>
+            <Button key="apply" variant={protectedConn ? "danger" : "primary"} disabled={review.busy || review.drift} onClick={() => void apply()}>
               {review.busy ? "执行中…" : `执行 ${review.statements.length} 条语句`}
             </Button>
           </>
@@ -257,6 +304,11 @@ export function TableDesigner({
           {review.error && (
             <div className="selectable mt-2 rounded bg-red-500/10 px-2 py-1 font-mono whitespace-pre-wrap text-danger" data-design-error>
               {review.error}
+            </div>
+          )}
+          {review.drift && (
+            <div className="mt-2 rounded bg-amber-400/20 px-2 py-1 text-amber-900" data-design-drift>
+              表的结构已经和打开设计器的时候不一样了：上面的语句有的已经生效。这份修改清单是照原来的结构算的，不能再执行了。点「重新读取表结构」，照现在的样子把没做成的那部分重新改一遍。
             </div>
           )}
         </div>

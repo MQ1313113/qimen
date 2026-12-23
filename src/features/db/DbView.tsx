@@ -39,6 +39,7 @@ import {
   type Connection,
   type ConnectionKind,
   type DbCell,
+  type DbColumn,
   type DbEditInfo,
   type DbFilter,
   type DbFilterOp,
@@ -53,6 +54,7 @@ import {
 } from "../../lib/ipc";
 import { setCloseGuard } from "../../stores/tabs";
 import { PromptHost } from "../ssh/PromptDialogs";
+import { ActivityContext, useActivity, type Activity, type ActivityHub } from "./activity";
 import { DataGrid, cellText, copyText, type GridEditing } from "./DataGrid";
 import { canPickSchema, qualified, selectSample, databaseOfUse } from "./dialect";
 import { statementsIn } from "./statements";
@@ -104,24 +106,36 @@ type InnerTab =
   /** 一个库下所有表 / 视图的清单 */
   | { id: string; type: "objects"; schema: string; title: string };
 
-/** 开着的对话框（新建 / 删除库、表上的操作、转储、运行 SQL 文件） */
+/** 开着的对话框（新建 / 删除库、表上的操作） */
 type DbDialog =
   | { type: "createDb" }
   | { type: "dropDb"; name: string }
-  | { type: "tableOp"; schema: string; table: string; kind: "table" | "view"; op: TableOpKind }
-  /** only 有值 = 只转储这几张表 */
-  | { type: "dump"; schema: string; only?: string[] }
-  | { type: "runFile"; schema: string | null };
+  | { type: "tableOp"; schema: string; table: string; kind: "table" | "view"; op: TableOpKind };
+
+/**
+ * 转储、运行 SQL 文件的对话框。和上面的分开放：它们的任务可以「放到后台」接着跑，这时候还能再开别的对话框——
+ * 混在一起的话，一开别的，后台那个的对话框就被换掉了（任务没人管了）
+ */
+type JobDialog =
+  | { key: string; type: "dump"; schema: string; /** 有值 = 只转储这几张表 */ only?: string[] }
+  | { key: string; type: "runFile"; schema: string | null };
 
 let seq = 0;
 const nid = () => `db-${Date.now().toString(36)}-${++seq}`;
 
+/** 连接设置里会影响「怎么连、连上之后能做什么」的那几项（名字、分组、排序不算） */
+const settingsOf = (c: Connection) => JSON.stringify([c.kind, c.host, c.port, c.username, c.tunnelId, c.env, c.options]);
+
 export function DbView({ conn, active, tabId }: { conn: Connection; active: boolean; tabId?: string }) {
   const [status, setStatus] = useState<"connecting" | "ready" | "error">("connecting");
   const [info, setInfo] = useState<DbServerInfo | null>(null);
+  /** MySQL 的会话开着 NO_BACKSLASH_ESCAPES（连上时问到的；用户在查询页里改了 sql_mode 之后再问一次） */
+  const [nbe, setNbe] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [schemas, setSchemas] = useState<DbSchema[]>([]);
   const [tables, setTables] = useState<Record<string, DbTable[] | "loading">>({});
+  /** 表列表读不出来的库：原因。对象列表页、树里靠它说明并给「重试」（原来一直停在「读取中…」） */
+  const [tableErrors, setTableErrors] = useState<Record<string, string>>({});
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const [showSystem, setShowSystem] = useState(false);
   const [search, setSearch] = useState("");
@@ -135,12 +149,37 @@ export function DbView({ conn, active, tabId }: { conn: Connection; active: bool
   const [columnCache, setColumnCache] = useState<Record<string, string[]>>({});
   /** 有未提交修改的表标签（关闭前要问一句） */
   const [dirtyTabs, setDirtyTabs] = useState<Set<string>>(new Set());
+  /** 里面的 SQL 还没执行过、也没收藏的查询标签（关闭前要问一句：关掉就找不回来了） */
+  const [draftTabs, setDraftTabs] = useState<Set<string>>(new Set());
   const [closeAsk, setCloseAsk] = useState<string | null>(null);
   /** 打开着的表设计器；table 为空 = 新建表 */
   const [designer, setDesigner] = useState<{ schema: string; table: string | null } | null>(null);
   /** 表结构改过的次数：变了就让结构页和数据页重新读 */
   const [structVersion, setStructVersion] = useState(0);
   const [dialog, setDialog] = useState<DbDialog | null>(null);
+  const [jobDialogs, setJobDialogs] = useState<JobDialog[]>([]);
+  // 这条连接上正在进行的事（见 activity.ts）
+  const [acts, setActs] = useState<Record<string, Activity>>({});
+  const actSeq = useRef(0);
+  const setAct = useCallback((key: string, a: Omit<Activity, "seq"> | null) => {
+    const seq = ++actSeq.current;
+    setActs((m) => {
+      if (a === null) {
+        if (!(key in m)) return m;
+        const n = { ...m };
+        delete n[key];
+        return n;
+      }
+      return { ...m, [key]: { ...a, seq: m[key]?.seq ?? seq } };
+    });
+  }, []);
+  const hubOf = (scope: string): ActivityHub => ({ scope, all: acts, set: setAct });
+  /** 关掉这个范围（小标签的 id；不给 = 整个连接）就会中断的任务叫什么 */
+  const jobsIn = (scope?: string) =>
+    Object.values(acts)
+      .filter((a) => a.job && (scope === undefined || a.scope === scope))
+      .sort((x, y) => x.seq - y.seq)
+      .map((a) => a.label);
   /** 连接这一层的错误：连不上 / 重新连接失败的原因 */
   const [connError, setConnError] = useState<string | null>(null);
   /** 连上之后又断了：开着的标签都留着，等用户点「重新连接」 */
@@ -148,6 +187,14 @@ export function DbView({ conn, active, tabId }: { conn: Connection; active: bool
   const [reconnecting, setReconnecting] = useState(false);
   const querySeq = useRef(0);
   const guard = useRef(0);
+  // 连上的那一刻连接是怎么设置的。之后在连接设置里改了（去掉只读、换了地址…），这里还是按原来的连着——
+  // 原来一点提示都没有：明明去掉了「只读」，这边还是不让改
+  const [connectedAs, setConnectedAs] = useState<string | null>(null);
+  const settingsNow = settingsOf(conn);
+  const settingsRef = useRef(settingsNow);
+  useEffect(() => {
+    settingsRef.current = settingsNow;
+  });
 
   const markLost = useCallback((e?: unknown) => {
     setLost(true);
@@ -172,6 +219,13 @@ export function DbView({ conn, active, tabId }: { conn: Connection; active: bool
   const loadTables = useCallback(
     async (schema: string, quiet = false) => {
       setTables((t) => ({ ...t, [schema]: "loading" }));
+      const forget = (m: Record<string, string>) => {
+        if (!(schema in m)) return m;
+        const n = { ...m };
+        delete n[schema];
+        return n;
+      };
+      setTableErrors(forget);
       try {
         const list = await dbApi.tables(conn.id, schema);
         setTables((t) => ({ ...t, [schema]: list }));
@@ -181,6 +235,7 @@ export function DbView({ conn, active, tabId }: { conn: Connection; active: bool
           delete n[schema];
           return n;
         });
+        setTableErrors((m) => ({ ...m, [schema]: errorMessage(e) }));
         if (isConnectionLost(e)) markLost(e);
         else if (!quiet) setError(errorMessage(e));
       }
@@ -195,6 +250,8 @@ export function DbView({ conn, active, tabId }: { conn: Connection; active: bool
         const i = await dbApi.connect(conn.id);
         if (guard.current !== gen) return false;
         setInfo(i);
+        setNbe(!!i.noBackslashEscapes);
+        setConnectedAs(settingsRef.current);
         setStatus("ready");
         setLost(false);
         setConnError(null);
@@ -294,18 +351,22 @@ export function DbView({ conn, active, tabId }: { conn: Connection; active: bool
     if (schema && !tables[schema]) void loadTables(schema, true);
   };
 
+  const without = (id: string) => (d: Set<string>) => {
+    if (!d.has(id)) return d;
+    const n = new Set(d);
+    n.delete(id);
+    return n;
+  };
+  /** 关掉会丢东西的标签：表里没提交的修改、查询页里没执行过也没收藏的 SQL */
+  const unsaved = (id: string) => dirtyTabs.has(id) || draftTabs.has(id) || jobsIn(id).length > 0;
   const closeTab = (id: string, force = false) => {
-    if (!force && dirtyTabs.has(id)) {
+    if (!force && unsaved(id)) {
       setActiveTab(id);
       setCloseAsk(id);
       return;
     }
-    setDirtyTabs((d) => {
-      if (!d.has(id)) return d;
-      const n = new Set(d);
-      n.delete(id);
-      return n;
-    });
+    setDirtyTabs(without(id));
+    setDraftTabs(without(id));
     setTabs((ts) => {
       const idx = ts.findIndex((t) => t.id === id);
       const next = ts.filter((t) => t.id !== id);
@@ -318,11 +379,13 @@ export function DbView({ conn, active, tabId }: { conn: Connection; active: bool
   const closeTabsWhere = (pred: (t: InnerTab) => boolean) => {
     const doomed = tabs.filter(pred).map((t) => t.id);
     if (doomed.length === 0) return;
-    setDirtyTabs((d) => {
+    const drop = (d: Set<string>) => {
       const n = new Set(d);
       for (const id of doomed) n.delete(id);
       return n;
-    });
+    };
+    setDirtyTabs(drop);
+    setDraftTabs(drop);
     setTabs((ts) => ts.filter((t) => !doomed.includes(t.id)));
     if (activeTab && doomed.includes(activeTab)) setActiveTab(tabs.find((t) => !doomed.includes(t.id))?.id ?? null);
   };
@@ -356,11 +419,25 @@ export function DbView({ conn, active, tabId }: { conn: Connection; active: bool
 
   // 有没提交的表格修改时，关整个连接标签（点叉、⌘W、右键关闭）之前要问一句
   const dirtyCount = dirtyTabs.size;
+  const draftCount = draftTabs.size;
+  const jobText = jobsIn().join("」「");
   useEffect(() => {
     if (!tabId) return;
-    setCloseGuard(tabId, dirtyCount > 0 ? () => `「${conn.name}」里有 ${dirtyCount} 张表的修改还没提交，关闭后这些修改会丢失（数据库里的数据不受影响）。确定关闭吗？` : null);
+    const lose = [dirtyCount > 0 ? `${dirtyCount} 张表的修改还没提交` : "", draftCount > 0 ? `${draftCount} 个查询页的 SQL 还没执行过也没收藏` : ""].filter(Boolean);
+    const text = jobText
+      ? lose.length > 0
+        ? `「${conn.name}」里「${jobText}」还在进行，另外有 ${lose.join("、")}。关闭会中断正在进行的任务，没提交的修改、没存的 SQL 也会丢失。确定关闭吗？`
+        : `「${conn.name}」里「${jobText}」还在进行，关闭会中断它。确定关闭吗？`
+      : dirtyCount > 0 && draftCount > 0
+        ? `「${conn.name}」里有 ${dirtyCount} 张表的修改还没提交、${draftCount} 个查询页的 SQL 还没执行过也没收藏，关闭后这些都会丢失（数据库里的数据不受影响）。确定关闭吗？`
+        : dirtyCount > 0
+          ? `「${conn.name}」里有 ${dirtyCount} 张表的修改还没提交，关闭后这些修改会丢失（数据库里的数据不受影响）。确定关闭吗？`
+          : draftCount > 0
+            ? `「${conn.name}」里有 ${draftCount} 个查询页的 SQL 还没执行过、也没收藏，关闭后就找不回来了。确定关闭吗？`
+            : null;
+    setCloseGuard(tabId, text ? () => text : null);
     return () => setCloseGuard(tabId, null);
-  }, [tabId, dirtyCount, conn.name]);
+  }, [tabId, dirtyCount, draftCount, jobText, conn.name]);
 
   // ⌘W：先关里面当前的小标签（走它自己的「放弃未提交的修改？」），里面没有了才轮到整个连接标签
   const closeInner = useRef<() => boolean>(() => false);
@@ -386,8 +463,10 @@ export function DbView({ conn, active, tabId }: { conn: Connection; active: bool
   const canManageNs = conn.kind !== "sqlite" && !info?.readOnly;
   const openDump = (schema: string, only?: string[]) => {
     if (!tables[schema]) void loadTables(schema);
-    setDialog({ type: "dump", schema, only });
+    setJobDialogs((l) => [...l, { key: nid(), type: "dump", schema, only }]);
   };
+  const openRunFile = (schema: string | null) => setJobDialogs((l) => [...l, { key: nid(), type: "runFile", schema }]);
+  const closeJobDialog = (key: string) => setJobDialogs((l) => l.filter((x) => x.key !== key));
 
   /** 新开的查询页、运行 SQL 文件默认用哪个库：正在看的那个 > 连接的当前库 > 只有一个库时就是它 */
   const defaultSchema = (): string | null => {
@@ -415,8 +494,8 @@ export function DbView({ conn, active, tabId }: { conn: Connection; active: bool
   /** 一次关几个标签。有未提交修改的先留着（切过去问一句），其余的直接关；keep = 关完之后停在哪个标签上 */
   const closeTabs = (ids: string[], keep?: string) => {
     if (ids.length === 0) return;
-    const hold = ids.filter((id) => dirtyTabs.has(id));
-    const gone = ids.filter((id) => !dirtyTabs.has(id));
+    const hold = ids.filter(unsaved);
+    const gone = ids.filter((id) => !unsaved(id));
     if (gone.length > 0) {
       const alive = (t: InnerTab) => !gone.includes(t.id);
       const idx = tabs.findIndex((t) => t.id === activeTab);
@@ -542,7 +621,7 @@ export function DbView({ conn, active, tabId }: { conn: Connection; active: bool
                 <FileDown size={12} /> 转储 SQL 文件…
               </MenuItem>
               {!info?.readOnly && (
-                <MenuItem onSelect={() => setDialog({ type: "runFile", schema: s.name })}>
+                <MenuItem onSelect={() => openRunFile(s.name)}>
                   <FileUp size={12} /> 运行 SQL 文件…
                 </MenuItem>
               )}
@@ -653,7 +732,7 @@ export function DbView({ conn, active, tabId }: { conn: Connection; active: bool
         {info?.readOnly && <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[11px] text-amber-700">只读</span>}
         <span className="flex-1" />
         {!info?.readOnly && (
-          <Button disabled={status !== "ready"} onClick={() => setDialog({ type: "runFile", schema: defaultSchema() })}>
+          <Button disabled={status !== "ready"} onClick={() => openRunFile(defaultSchema())}>
             <FileUp size={13} /> 运行 SQL 文件
           </Button>
         )}
@@ -680,6 +759,14 @@ export function DbView({ conn, active, tabId }: { conn: Connection; active: bool
           <span className="selectable min-w-0 flex-1">
             和服务器的连接断开了{connError ? `：${connError.replace(/[。.]\s*$/, "")}` : ""}。开着的标签和写了一半的 SQL 都还在，重新连上接着用。
           </span>
+          <Button variant="primary" disabled={reconnecting} onClick={() => void reconnect()}>
+            {reconnecting ? "正在连接…" : "重新连接"}
+          </Button>
+        </div>
+      )}
+      {status === "ready" && !lost && connectedAs !== null && connectedAs !== settingsNow && (
+        <div className="flex items-center gap-2 border-b border-line bg-accent/10 px-3 py-1.5 text-[12px]" data-db-stale>
+          <span className="min-w-0 flex-1">这个连接的设置改过了，这里还是按改之前的设置连着的（只读、生产环境、地址、账号都还是原来的）。重新连接之后才按新的来，开着的标签都留着。</span>
           <Button variant="primary" disabled={reconnecting} onClick={() => void reconnect()}>
             {reconnecting ? "正在连接…" : "重新连接"}
           </Button>
@@ -752,7 +839,15 @@ export function DbView({ conn, active, tabId }: { conn: Connection; active: bool
 
         {/* 右侧：内部标签 */}
         <div className="flex min-w-0 flex-1 flex-col">
-          <div className="flex h-[30px] shrink-0 items-end overflow-x-auto border-b border-line bg-panel" role="tablist" aria-label="数据库标签">
+          {/* 不显示滚动条（一共 30 像素高，滚动条会盖住标签的下半截），滚轮直接左右滚——和外面的标签栏一个做法 */}
+          <div
+            className="flex h-[30px] shrink-0 items-end overflow-x-auto border-b border-line bg-panel [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+            role="tablist"
+            aria-label="数据库标签"
+            onWheel={(e) => {
+              if (e.deltaY !== 0 && e.deltaX === 0) e.currentTarget.scrollLeft += e.deltaY;
+            }}
+          >
             {tabs.map((t, ti) => (
               <ContextMenu.Root key={t.id}>
                 <ContextMenu.Trigger asChild>
@@ -769,6 +864,7 @@ export function DbView({ conn, active, tabId }: { conn: Connection; active: bool
                 {t.type === "table" ? <Table2 size={12} className="shrink-0 text-muted" /> : t.type === "objects" ? <LayoutList size={12} className="shrink-0 text-muted" /> : <FileCode2 size={12} className="shrink-0 text-muted" />}
                 <span className="min-w-0 truncate">{t.title}</span>
                 {dirtyTabs.has(t.id) && <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-amber-500" title="有未提交的修改" />}
+                {draftTabs.has(t.id) && <span className="h-1.5 w-1.5 shrink-0 rounded-full border border-muted" title="里面的 SQL 还没执行过、也没收藏（关掉就找不回来了）" data-tab-draft />}
                 <button
                   className={`absolute top-1/2 right-1 -translate-y-1/2 rounded p-0.5 hover:bg-hover ${t.id === activeTab ? "" : "hidden group-hover:block"}`}
                   onMouseDown={(e) => e.stopPropagation()}
@@ -795,6 +891,7 @@ export function DbView({ conn, active, tabId }: { conn: Connection; active: bool
               // 当前的小标签不写 visible（让它跟着外层走）：写死的话，整个连接标签藏到后面时它照样显示，
               // 表头（粘在顶上、带 z-index）会透到别的连接的界面上来
               <div key={t.id} className="absolute inset-0 flex flex-col" style={{ visibility: t.id === activeTab ? undefined : "hidden" }}>
+                <ActivityContext.Provider value={hubOf(t.id)}>
                 {t.type === "table" ? (
                   <TableTab
                     connId={conn.id}
@@ -803,7 +900,9 @@ export function DbView({ conn, active, tabId }: { conn: Connection; active: bool
                     tab={t}
                     protectedConn={!!info?.protected}
                     readOnly={!!info?.readOnly}
+                    noBackslash={nbe}
                     structVersion={structVersion}
+                    estRows={Array.isArray(tables[t.schema]) ? ((tables[t.schema] as DbTable[]).find((x) => x.name === t.table)?.rows ?? null) : null}
                     onDesign={() => setDesigner({ schema: t.schema, table: t.table })}
                     onDirty={(dirty) =>
                       setDirtyTabs((d) => {
@@ -821,13 +920,14 @@ export function DbView({ conn, active, tabId }: { conn: Connection; active: bool
                   <ObjectList
                     schema={t.schema}
                     tables={tables[t.schema]}
+                    error={tableErrors[t.schema]}
                     readOnly={!!info?.readOnly}
                     onOpen={(tb, view) => openTable(t.schema, tb.name, view, tb.kind)}
                     onDesign={(tb) => setDesigner({ schema: t.schema, table: tb.name })}
                     onCreate={() => setDesigner({ schema: t.schema, table: null })}
                     onRefresh={() => loadTables(t.schema)}
                     onDump={(only) => openDump(t.schema, only ? [only] : undefined)}
-                    onRunFile={() => setDialog({ type: "runFile", schema: t.schema })}
+                    onRunFile={() => openRunFile(t.schema)}
                     onTableOp={(tb, op) => setDialog({ type: "tableOp", schema: t.schema, table: tb.name, kind: tb.kind, op })}
                   />
                 ) : (
@@ -837,14 +937,27 @@ export function DbView({ conn, active, tabId }: { conn: Connection; active: bool
                     schemas={schemas}
                     hint={schemaHint(t.schema)}
                     visible={t.id === activeTab && active}
+                    noBackslash={nbe}
+                    onNoBackslash={setNbe}
                     onError={setError}
                     onLost={markLost}
                     onSchema={(sc) => {
                       setTabs((ts) => ts.map((x) => (x.id === t.id && x.type === "query" ? { ...x, schema: sc } : x)));
                       if (sc && !tables[sc]) void loadTables(sc, true);
                     }}
+                    onDraft={(draft) =>
+                      setDraftTabs((d) => {
+                        if (d.has(t.id) === draft) return d;
+                        const n = new Set(d);
+                        if (draft) n.add(t.id);
+                        else n.delete(t.id);
+                        return n;
+                      })
+                    }
+                    title={t.title}
                   />
                 )}
+                </ActivityContext.Provider>
               </div>
             ))}
             {!current && status === "ready" && (
@@ -873,6 +986,10 @@ export function DbView({ conn, active, tabId }: { conn: Connection; active: bool
           table={designer.table}
           protectedConn={!!info?.protected}
           onClose={() => setDesigner(null)}
+          onChanged={() => {
+            setStructVersion((v) => v + 1);
+            void loadTables(designer.schema);
+          }}
           onDone={(name) => {
             const { schema, table } = designer;
             setDesigner(null);
@@ -938,25 +1055,58 @@ export function DbView({ conn, active, tabId }: { conn: Connection; active: bool
           }}
         />
       )}
-      {dialog?.type === "dump" && (
-        <DumpDialog
-          connId={conn.id}
-          kind={conn.kind}
-          schema={dialog.schema}
-          only={dialog.only}
-          tables={Array.isArray(tables[dialog.schema]) ? (tables[dialog.schema] as DbTable[]) : undefined}
-          onClose={() => setDialog(null)}
-        />
-      )}
-      {dialog?.type === "runFile" && (
-        <RunSqlFileDialog connId={conn.id} kind={conn.kind} schema={dialog.schema} schemas={schemas} protectedConn={!!info?.protected} onClose={() => setDialog(null)} onDone={() => void refreshAll()} />
-      )}
-      {closeAsk && (
+      <ActivityContext.Provider value={hubOf("conn")}>
+        {jobDialogs.map((d) =>
+          d.type === "dump" ? (
+            <DumpDialog
+              key={d.key}
+              connId={conn.id}
+              kind={conn.kind}
+              schema={d.schema}
+              only={d.only}
+              tables={Array.isArray(tables[d.schema]) ? (tables[d.schema] as DbTable[]) : undefined}
+              onClose={() => closeJobDialog(d.key)}
+            />
+          ) : (
+            <RunSqlFileDialog
+              key={d.key}
+              connId={conn.id}
+              kind={conn.kind}
+              schema={d.schema}
+              schemas={schemas}
+              protectedConn={!!info?.protected}
+              onClose={() => closeJobDialog(d.key)}
+              onDone={() => void refreshAll()}
+            />
+          ),
+        )}
+      </ActivityContext.Provider>
+      {closeAsk && dirtyTabs.has(closeAsk) && (
         <ConfirmDialog
           open
           title="放弃未提交的修改？"
           message="这张表里还有没提交的修改，关闭标签后这些修改会丢失（数据库里的数据不受影响）。"
           confirmText="放弃并关闭"
+          onClose={() => setCloseAsk(null)}
+          onConfirm={async () => closeTab(closeAsk, true)}
+        />
+      )}
+      {closeAsk && !dirtyTabs.has(closeAsk) && jobsIn(closeAsk).length > 0 && (
+        <ConfirmDialog
+          open
+          title="中断正在进行的任务？"
+          message={`这个标签里的「${jobsIn(closeAsk).join("」「")}」还在进行，关闭标签会中断它。`}
+          confirmText="中断并关闭"
+          onClose={() => setCloseAsk(null)}
+          onConfirm={async () => closeTab(closeAsk, true)}
+        />
+      )}
+      {closeAsk && !dirtyTabs.has(closeAsk) && jobsIn(closeAsk).length === 0 && (
+        <ConfirmDialog
+          open
+          title="关闭这个查询页？"
+          message="里面的 SQL 还没执行过、也没收藏，关闭后就找不回来了（执行过的在「查询历史」里还找得到）。"
+          confirmText="关闭"
           onClose={() => setCloseAsk(null)}
           onConfirm={async () => closeTab(closeAsk, true)}
         />
@@ -998,6 +1148,9 @@ const OPS: { value: DbFilterOp; label: string; needsValue: boolean }[] = [
 ];
 
 const PAGE_SIZES = [100, 500, 1000, 5000];
+const COUNT_KEY = "qimen.db.withCount";
+/** 估计的行数超过这个数的表，打开时先不数总数 */
+const BIG_TABLE_ROWS = 1_000_000;
 
 function TableTab({
   connId,
@@ -1006,7 +1159,9 @@ function TableTab({
   tab,
   protectedConn,
   readOnly,
+  noBackslash,
   structVersion,
+  estRows,
   onDesign,
   onDirty,
   onView,
@@ -1014,12 +1169,16 @@ function TableTab({
 }: {
   connId: string;
   kind: ConnectionKind;
+  /** MySQL 的会话开着 NO_BACKSLASH_ESCAPES（复制为 INSERT 时的写法跟着变） */
+  noBackslash: boolean;
   /** 读数据时发现连接断了 */
   onLost: (e?: unknown) => void;
   tab: Extract<InnerTab, { type: "table" }>;
   protectedConn: boolean;
   readOnly: boolean;
   structVersion: number;
+  /** 这张表大约有多少行（数据库自己的估计；不知道就不给） */
+  estRows?: number | null;
   onDesign: () => void;
   onDirty: (dirty: boolean) => void;
   onView: (v: "data" | "structure") => void;
@@ -1030,11 +1189,22 @@ function TableTab({
   const [draftFilters, setDraftFilters] = useState<DbFilter[]>([]);
   const [pageSize, setPageSize] = useState(500);
   const [page, setPage] = useState(0);
-  const [withCount, setWithCount] = useState(true);
+  // 「统计总数」= 每读一页另外数一遍这张表有多少行。大表上这一遍很慢（InnoDB、PostgreSQL 要把表扫一遍），
+  // 原来每张表一打开都数，几千万行的表要等它数完才看得到数据。
+  // 现在：用户自己勾过 / 去掉过的照他的来（记着，对所有表都一样）；没动过的，估计超过 100 万行的表先不数
+  const [countPref, setCountPref] = useState<"on" | "off" | null>(() => {
+    const v = localStorage.getItem(COUNT_KEY);
+    return v === "on" || v === "off" ? v : null;
+  });
+  // ClickHouse 数总数用不着扫表
+  const big = kind !== "click_house" && estRows != null && estRows > BIG_TABLE_ROWS;
+  const withCount = countPref ? countPref === "on" : !big;
   const [tick, setTick] = useState(0);
   // 请求参数的指纹：结果带着自己的指纹回来，指纹不一致就是「加载中」（不在 effect 里同步 setState）
   const reqKey = JSON.stringify([sort, filters, pageSize, page, withCount, tick, structVersion]);
-  const [res, setRes] = useState<{ key: string; page?: DbTablePage; error?: string } | null>(null);
+  // cols：最近一次读成功时的列。读取失败（比如筛选条件写错了）的时候筛选栏里还要靠它列出列名——
+  // 原来一失败列的下拉框就空了，条件改不回来
+  const [res, setRes] = useState<{ key: string; page?: DbTablePage; error?: string; cols?: DbColumn[] } | null>(null);
   // 父组件每次渲染都会传新的回调；放进 ref 里，避免成为请求 effect 的依赖
   const onColumnsRef = useRef(onColumns);
   const onLostRef = useRef(onLost);
@@ -1084,7 +1254,7 @@ function TableTab({
       .catch((e) => {
         if (!alive) return;
         if (isConnectionLost(e)) onLostRef.current(e);
-        setRes({ key: reqKey, error: errorMessage(e) });
+        setRes((old) => ({ key: reqKey, error: errorMessage(e), cols: old?.page?.set.columns ?? old?.cols }));
       });
     return () => {
       alive = false;
@@ -1093,7 +1263,12 @@ function TableTab({
   }, [connId, tab.schema, tab.table, reqKey, tab.view]);
 
   const load = () => setTick((t) => t + 1);
-  const loading = tab.view === "data" && res?.key !== reqKey;
+  // 这条连接上占着的事（别的查询在执行、在转储、在导入）：读数据要等它
+  const waitingOn = useActivity(false, "");
+  // 手里的数据是不是「这一次要的」。有没提交的修改时是不去重新读的（见上面），这时候不算在读——
+  // 原来照样算：外面一刷新（重新连接、改了表结构…），这里就一直转圈，点「放弃修改」之后也不会去读，刷新按钮还是灰的
+  const stale = res?.key !== reqKey;
+  const loading = tab.view === "data" && stale && !dirty;
   const set = res?.page?.set ?? null;
   const total = res?.key === reqKey ? (res?.page?.total ?? null) : null;
   const sql = res?.page?.sql ?? "";
@@ -1112,6 +1287,8 @@ function TableTab({
   const discard = () => {
     setPendingState(null);
     onDirty(false);
+    // 改着的时候跳过了一次读取：现在补上
+    if (stale) load();
   };
   // 显示用的行：已有的行套上改动，后面接新增的行
   const rows: DbCell[][] = pending
@@ -1282,6 +1459,11 @@ function TableTab({
             >
               筛选{filters.length ? `（${filters.length}）` : ""}
             </button>
+            {loading && waitingOn && (
+              <span className="text-[11px] text-amber-700" data-waiting-on title="一条连接同时只执行一条语句">
+                在等「{waitingOn}」做完…
+              </span>
+            )}
             <button className="rounded p-1 text-muted hover:bg-hover disabled:opacity-50" title={dirty ? "先提交或放弃修改" : "刷新"} aria-label="刷新数据" onClick={load} disabled={loading || dirty}>
               <RefreshCw size={13} className={loading ? "animate-spin" : ""} />
             </button>
@@ -1303,7 +1485,7 @@ function TableTab({
                       <Select
                         value={f.column}
                         onChange={(v) => setDraftFilters((d) => d.map((x, j) => (j === i ? { ...x, column: v } : x)))}
-                        options={(set?.columns ?? []).map((c) => ({ value: c.name, label: c.name }))}
+                        options={(set?.columns ?? res?.cols ?? []).map((c) => ({ value: c.name, label: c.name }))}
                       />
                     </span>
                     <span className="w-36">
@@ -1380,6 +1562,7 @@ function TableTab({
                 }
                 edit={grid}
                 dialect={kind}
+                noBackslash={noBackslash}
                 insertTable={qualified(kind, tab.schema, tab.table)}
                 // 右键一个格子直接按它的值筛选（有未提交的修改时不让：筛选会重新读数据）
                 onFilter={
@@ -1418,6 +1601,9 @@ function TableTab({
             <span data-range>
               {baseRows.length ? `第 ${from}–${to} 行` : "0 行"}
               {total != null ? `，共 ${total.toLocaleString()} 行` : ""}
+              {total == null && !withCount && estRows != null && filters.length === 0 && (
+                <span data-rows-estimate title="数据库自己估的数，不准。要准数勾右边的「统计总数」（大表上要等一会儿）">，大约 {estRows.toLocaleString()} 行（估计）</span>
+              )}
             </span>
             {lastPage !== null && lastPage > 0 && (
               <span data-page>
@@ -1426,7 +1612,17 @@ function TableTab({
             )}
             <span className="flex-1" />
             <label className="flex items-center gap-1">
-              <input type="checkbox" checked={withCount} disabled={dirty} onChange={(e) => setWithCount(e.target.checked)} /> 统计总数
+              <input
+                type="checkbox"
+                checked={withCount}
+                disabled={dirty}
+                onChange={(e) => {
+                  const v = e.target.checked ? "on" : "off";
+                  localStorage.setItem(COUNT_KEY, v);
+                  setCountPref(v);
+                }}
+              />{" "}
+              统计总数
             </label>
             <span className="w-24">
               <Select
@@ -1507,8 +1703,15 @@ function QueryTab({
   onError,
   onLost,
   onSchema,
+  onDraft,
+  title,
+  noBackslash,
+  onNoBackslash,
 }: {
   conn: Connection;
+  /** MySQL 的会话开着 NO_BACKSLASH_ESCAPES：拆语句时引号里的反斜杠不算转义 */
+  noBackslash: boolean;
+  onNoBackslash: (on: boolean) => void;
   /** 这个查询页里的语句在哪个库 / 模式里执行 */
   schema: string | null;
   schemas: DbSchema[];
@@ -1517,6 +1720,10 @@ function QueryTab({
   onError: (e: string | null) => void;
   onLost: (e?: unknown) => void;
   onSchema: (s: string | null) => void;
+  /** 编辑器里有没有「关掉就找不回来」的 SQL（没执行过、也没收藏） */
+  onDraft: (draft: boolean) => void;
+  /** 这个查询页叫什么（查询 2） */
+  title: string;
 }) {
   // SQL Server 的默认模式跟着账号走、SQLite 只有 main：没得选
   const pick = canPickSchema(conn.kind);
@@ -1527,16 +1734,55 @@ function QueryTab({
   const [running, setRunning] = useState(false);
   /** 同上，比 state 早一步生效：按钮灰了之后再按 ⌘Enter，看的是它 */
   const runningRef = useRef(false);
+  // 一条连接同时只执行一条语句：这条连接上还有别的事没做完时，这里是在排队，说清在等谁（原来只有一个「执行中…」）
+  const waitingOn = useActivity(running, title, { blocks: true });
   const [limit, setLimit] = useState(500);
   const [confirm, setConfirm] = useState<{ sql: string; reason: string } | null>(null);
+  /** MySQL：这一页没选库，而连接现在在某个库里——问一句要不要在那个库里执行 */
+  const [whereAsk, setWhereAsk] = useState<{ sql: string; confirmed: boolean; database: string } | null>(null);
+  const nbeRef = useRef(noBackslash);
+  useEffect(() => {
+    nbeRef.current = noBackslash;
+  }, [noBackslash]);
   const [history, setHistory] = useState<DbHistoryItem[]>([]);
+  /** 要清空历史：先问一句（一共几条） */
+  const [clearAsk, setClearAsk] = useState<number | null>(null);
   const [resultH, setResultH] = useState(() => Number(localStorage.getItem("qimen.db.resultH")) || 260);
+
+  // 编辑器里的 SQL 关掉标签就没了。哪些算「找得回来」：执行过的（在查询历史里）、从历史 / 收藏里取来的、收藏了的。
+  // 别的（写了还没执行、也没收藏）在关标签之前要问一句
+  const executed = useRef(new Set<string>());
+  const saved = useRef("");
+  const draftTimer = useRef<number | undefined>(undefined);
+  const onDraftRef = useRef(onDraft);
+  useEffect(() => {
+    onDraftRef.current = onDraft;
+  });
+  useEffect(() => () => window.clearTimeout(draftTimer.current), []);
+  const checkDraft = (text: string) => {
+    const t = text.trim();
+    let draft = false;
+    // 很长的内容不逐条去认，直接算
+    if (t && t !== saved.current.trim()) draft = t.length > 200_000 || statementsIn(text, conn.kind, nbeRef.current).some((s) => !executed.current.has(s.text));
+    onDraftRef.current(draft);
+  };
+  const remember = (sql: string) => {
+    for (const s of statementsIn(sql, conn.kind, nbeRef.current)) executed.current.add(s.text);
+  };
+  /** 从历史 / 收藏里取回来的：接在编辑器里已有内容的后面，不把写了一半的换掉 */
+  const loadSql = (sql: string) => {
+    remember(sql);
+    if (!(editor.current?.getValue() ?? "").trim()) saved.current = sql;
+    editor.current?.insert(sql);
+    editor.current?.focus();
+  };
 
   useEffect(() => {
     if (visible) setTimeout(() => editor.current?.focus(), 0);
   }, [visible]);
 
-  const run = async (sql: string, confirmed = false) => {
+  /** inDb：这一次就在这个库里执行（没选库时问过用户之后） */
+  const run = async (sql: string, confirmed = false, inDb: string | null = null) => {
     if (!sql.trim()) return;
     // 上一条还在执行：不再发。「执行」按钮这时候是灰的，可 ⌘Enter 原来照样发得出去——
     // 以为没按上再按一次，同一条 UPDATE 就排着队执行了两遍
@@ -1545,7 +1791,22 @@ function QueryTab({
     setRunning(true);
     onError(null);
     try {
-      const r = await dbApi.query(conn.id, sql, limit, confirmed, pick ? schema : null);
+      let target = pick ? (inDb ?? schema) : null;
+      if (conn.kind === "mysql" && !target) {
+        // MySQL 没有「不在任何库里」的切法：这条连接上别的页面用过哪个库，它就还在哪个库里。
+        // 原来没选库的查询页里，不带库名的语句就悄悄落在那个库里。先看一眼连接在哪：在某个库里就问清楚
+        const st = await dbApi.sessionState(conn.id).catch(() => null);
+        if (st) onNoBackslash(st.noBackslashEscapes);
+        if (st?.database) {
+          setWhereAsk({ sql, confirmed, database: st.database });
+          return;
+        }
+        // 空字符串 = 明说「没选库」：后端执行前会再看一次，连接在某个库里就不执行（这中间被别的页面切走也拦得住）
+        target = "";
+      }
+      const r = await dbApi.query(conn.id, sql, limit, confirmed, target);
+      // 发出去了：这几条在查询历史里找得回来
+      remember(sql);
       setSets(r);
       setActiveSet(Math.max(0, r.length - 1));
       // 这一批里 USE 过别的库：这个查询页跟着换过去（和在命令行里 USE 之后一样）
@@ -1556,6 +1817,13 @@ function QueryTab({
       }
       if (next !== schema) onSchema(next);
       if (r.some((x) => x.lost)) onLost();
+      // 改过 sql_mode：反斜杠是不是转义可能变了，编辑器找「光标所在的那条语句」要跟着换规矩
+      if (conn.kind === "mysql" && (/sql_mode/i.test(sql) || r.some((x) => x.error?.includes("NO_BACKSLASH_ESCAPES")))) {
+        void dbApi
+          .sessionState(conn.id)
+          .then((st) => onNoBackslash(st.noBackslashEscapes))
+          .catch(() => {});
+      }
     } catch (e) {
       const err = e as AppError;
       if (err?.code === "needs_confirm") {
@@ -1568,12 +1836,13 @@ function QueryTab({
     } finally {
       runningRef.current = false;
       setRunning(false);
+      checkDraft(editor.current?.getValue() ?? "");
     }
   };
 
   const explain = () => {
     // 选中了好几条语句时每一条都加上 EXPLAIN。原来只在最前面加一个：第一条是看计划，后面几条被真的执行了
-    const list = statementsIn(editor.current?.getRunnable() ?? "", conn.kind);
+    const list = statementsIn(editor.current?.getRunnable() ?? "", conn.kind, nbeRef.current);
     if (list.length === 0) return;
     if (list.some((x) => !x.plain)) {
       onError("选中的内容里有存储过程 / 触发器这类正文里带分号的语句，解释不了（没有执行）。把光标放在一条普通的语句上再点「解释」");
@@ -1673,7 +1942,16 @@ function QueryTab({
             </select>
           </label>
         )}
-        <Favorites connId={conn.id} getSql={() => editor.current?.getValue() ?? ""} onLoad={(sql) => editor.current?.setValue(sql)} />
+        <Favorites
+          connId={conn.id}
+          getSql={() => editor.current?.getValue() ?? ""}
+          onLoad={loadSql}
+          onCloseFocus={() => editor.current?.focus()}
+          onSaved={(sql) => {
+            saved.current = sql;
+            checkDraft(editor.current?.getValue() ?? "");
+          }}
+        />
         <DropdownMenu.Root onOpenChange={(o) => o && loadHistory()}>
           <DropdownMenu.Trigger asChild>
             <button className="rounded p-1 text-muted hover:bg-hover" title="查询历史" aria-label="查询历史">
@@ -1681,13 +1959,21 @@ function QueryTab({
             </button>
           </DropdownMenu.Trigger>
           <DropdownMenu.Portal>
-            <DropdownMenu.Content align="end" className="max-h-[360px] w-[460px] overflow-auto rounded-md border border-line bg-bg p-1 text-[12px] shadow-lg">
+            <DropdownMenu.Content
+              align="end"
+              className="max-h-[360px] w-[460px] overflow-auto rounded-md border border-line bg-bg p-1 text-[12px] shadow-lg"
+              // 菜单关掉之后键盘回到编辑器（默认是回到那个小按钮上）：取回来一条，接着按执行就行
+              onCloseAutoFocus={(e) => {
+                e.preventDefault();
+                editor.current?.focus();
+              }}
+            >
               {history.length === 0 && <div className="px-2 py-1 text-muted">没有历史</div>}
               {history.map((h) => (
                 <DropdownMenu.Item
                   key={h.id}
                   className="cursor-default rounded px-2 py-1 outline-none data-[highlighted]:bg-accent data-[highlighted]:text-white"
-                  onSelect={() => editor.current?.setValue(h.sql)}
+                  onSelect={() => loadSql(h.sql)}
                 >
                   <div className="truncate font-mono">{h.sql}</div>
                   <div className="text-[10px] opacity-70">
@@ -1700,7 +1986,7 @@ function QueryTab({
                   <DropdownMenu.Separator className="my-1 h-px bg-line" />
                   <DropdownMenu.Item
                     className="cursor-default rounded px-2 py-1 text-danger outline-none data-[highlighted]:bg-accent data-[highlighted]:text-white"
-                    onSelect={() => dbApi.historyClear(conn.id).then(() => setHistory([]))}
+                    onSelect={() => setClearAsk(history.length)}
                   >
                     清空历史
                   </DropdownMenu.Item>
@@ -1712,7 +1998,19 @@ function QueryTab({
       </div>
 
       <div className="min-h-0 flex-1">
-        <SqlEditor ref={editor} kind={conn.kind} schema={hint} onRun={(s) => run(s)} />
+        <SqlEditor
+          ref={editor}
+          kind={conn.kind}
+          schema={hint}
+          noBackslash={noBackslash}
+          onRun={(s) => run(s)}
+          onChange={(text) => {
+            // 平常的长短当场就算（刚打完字马上关标签也拦得住）；很长的停下来再算，不用每敲一个字都把整段拆一遍
+            window.clearTimeout(draftTimer.current);
+            if (text.length < 20_000) checkDraft(text);
+            else draftTimer.current = window.setTimeout(() => checkDraft(text), 250);
+          }}
+        />
       </div>
 
       <div role="separator" aria-orientation="horizontal" aria-label="调整结果区高度" className="h-1 shrink-0 cursor-row-resize border-t border-line hover:bg-accent/40" onMouseDown={startResize} />
@@ -1736,6 +2034,7 @@ function QueryTab({
           {running && (
             <span className="flex items-center gap-1 text-muted">
               <Loader2 size={11} className="animate-spin" /> 执行中…
+              {waitingOn && <span data-waiting-on>在等这条连接上的「{waitingOn}」做完（一条连接同时只执行一条语句）</span>}
             </span>
           )}
           {cur && !running && (
@@ -1766,6 +2065,40 @@ function QueryTab({
         </div>
       </div>
 
+      {clearAsk !== null && (
+        <ConfirmDialog
+          open
+          title="清空查询历史"
+          message={`这个连接的查询历史（最近 ${clearAsk} 条）都会清掉，清掉就找不回来了。收藏的查询不受影响。`}
+          confirmText="清空"
+          onClose={() => setClearAsk(null)}
+          onConfirm={async () => {
+            await dbApi.historyClear(conn.id);
+            setHistory([]);
+          }}
+        />
+      )}
+      {whereAsk && (
+        <ConfirmDialog
+          open
+          title="这个查询页没有选库"
+          message={
+            <div data-query-where={whereAsk.database}>
+              这条连接现在在库「{whereAsk.database}」里（别的页面用过它），语句里不带库名的表会落在「{whereAsk.database}」里。
+              <div className="mt-1 text-muted">要在别的库里执行：点「取消」，在工具条上选好库再执行。</div>
+            </div>
+          }
+          confirmText={`在 ${whereAsk.database} 里执行`}
+          onClose={() => setWhereAsk(null)}
+          onConfirm={async () => {
+            const w = whereAsk;
+            setWhereAsk(null);
+            // 这一页以后就在这个库里（工具条上看得到）
+            onSchema(w.database);
+            await run(w.sql, w.confirmed, w.database);
+          }}
+        />
+      )}
       {confirm && (
         <ConfirmDialog
           open
