@@ -3,7 +3,7 @@ import * as ContextMenu from "@radix-ui/react-context-menu";
 import { AlertTriangle, ArrowLeftRight, Cable, Check, ChevronDown, ChevronRight, ChevronUp, CircleSlash, Copy, FolderOpen, FolderPlus, History, KeyRound, ListChecks, Loader2, Minus, Network, Pencil, Plus, RefreshCw, Rocket, Server, Trash2, X } from "lucide-react";
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 
-import { Button, Checkbox, ConfirmDialog, Field, FormError, Modal, PromptDialog, Select, TextInput } from "../../components/ui";
+import { Button, Checkbox, ConfirmDialog, Empty, Field, FormError, Hint, Modal, PromptDialog, Select, TextInput } from "../../components/ui";
 import { deployApi, deployParamValue, errorMessage, type DeployCommand, type DeployPack, type DeployPackEntry, type DeployParam, type DeployParamOption, type DeployPlan, type DeployProject, type DeployRunStatus, type DeployRunSummary, type Deployment } from "../../lib/ipc";
 import { useConnections } from "../../stores/connections";
 import { useDeploy, type DeployRun, type FollowUpReminder, type PlanItem, type PlanRun, type RunNode, type RunStep } from "../../stores/deploy";
@@ -289,13 +289,13 @@ export function DeployWorkspace({ sidebarWidth, switcher }: { sidebarWidth: numb
         {listError && (
           <div className="flex shrink-0 items-start gap-1 border-b border-line bg-red-500/10 px-2 py-1 text-[11px] text-danger" role="alert" data-deploy-list-error>
             <span className="selectable min-w-0 flex-1">{listError}</span>
-            <button className="shrink-0 rounded p-0.5 hover:bg-danger/10" title="知道了" aria-label="知道了" onClick={() => setListError(null)}>
+            <button className="shrink-0 rounded p-1 hover:bg-danger/10" title="知道了" aria-label="知道了" onClick={() => setListError(null)}>
               <X size={11} />
             </button>
           </div>
         )}
         <div className="min-h-0 flex-1 overflow-auto p-1" role="listbox" aria-label="部署列表">
-          {loaded && deployments.length === 0 && <div className="px-2 py-6 text-center text-muted">还没有部署。点上面的「新建部署」开始</div>}
+          {loaded && deployments.length === 0 && <Empty className="py-6" title="还没有部署。点上面的「新建部署」开始" />}
           {renderProject(null, 0)}
           {tree.orphans.map((name) => (
             <div key={name} className="mb-1" data-project-group={name}>
@@ -621,7 +621,7 @@ function DeploymentDetail({ deployment: d, entry, onEdit }: { deployment: Deploy
             <span className="selectable min-w-0 flex-1 whitespace-pre-wrap">
               「{refusal.label}」没有执行：{refusal.message}
             </span>
-            <button className="shrink-0 rounded p-0.5 hover:bg-danger/10" title="知道了" aria-label="知道了" onClick={() => setRefusal(null)}>
+            <button className="shrink-0 rounded p-1 hover:bg-danger/10" title="知道了" aria-label="知道了" onClick={() => setRefusal(null)}>
               <X size={12} />
             </button>
           </div>
@@ -939,7 +939,7 @@ function HistoryDialog({ deployment: d, running, onClose }: { deployment: Deploy
           </div>
         )}
         {running && <div className="mb-2 text-muted">正在执行命令，等它结束才能切换到以前的记录。</div>}
-        {list && list.length === 0 && <div className="py-6 text-center text-muted">还没有执行记录</div>}
+        {list && list.length === 0 && <Empty className="py-6" title="还没有执行记录" />}
         <div className="max-h-[50vh] overflow-auto">
           {list?.map((r) => (
             <button key={r.runId} className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left hover:bg-hover disabled:opacity-50" disabled={running} data-run-record={r.status} onClick={() => void open(r.runId)}>
@@ -1145,7 +1145,7 @@ function PlanStrip({ plan, deployId }: { plan: PlanRun; deployId: string }) {
           {summary}
         </span>
         {!plan.running && (
-          <button className="ml-auto rounded p-0.5 text-muted hover:bg-hover" title="收起这次的结果" aria-label="收起这次的结果" onClick={() => dismiss(deployId)}>
+          <button className="ml-auto rounded p-1 text-muted hover:bg-hover" title="收起这次的结果" aria-label="收起这次的结果" onClick={() => dismiss(deployId)}>
             <X size={12} />
           </button>
         )}
@@ -1421,7 +1421,7 @@ function CommandDialog({ deployment: d, pack, command, onClose, onRun }: { deplo
           });
         }}
       >
-        {command.hint && <div className="mb-3 text-muted">{command.hint}</div>}
+        {command.hint && <Hint text={command.hint} className="mb-3 [&_span]:text-[12px]" />}
         {error && <FormError>{error}</FormError>}
         {command.params.map((p) => (
           <Field key={p.key} label={p.label} group={p.type === "multi"} hint={p.type === "bool" ? undefined : (p.hint ?? undefined)}>

@@ -163,7 +163,7 @@ test("不加密：导出和自动备份都能选，界面上警告；恢复时�
   await expect(box.getByText(/就要填一个口令/)).toBeVisible();
 });
 
-test("定时自动备份：后台到点自己做，没做成时底栏提醒", async ({ page }) => {
+test("定时自动备份：后台到点自己做，没做成时右下角提示", async ({ page }) => {
   await page.clock.install();
   await page.goto("/");
   await newConn(page, "bk-1");
@@ -182,10 +182,10 @@ test("定时自动备份：后台到点自己做，没做成时底栏提醒", as
   await expect(box.locator("[data-auto-backup-file]")).toHaveCount(1);
   await settings.getByRole("button", { name: "完成" }).click();
 
-  // 下一次检查失败：底栏提醒，设置页里写着原因
+  // 下一次检查失败：右下角一条红色提示（原来只在底栏一行小字），设置页里也写着原因
   await setMock(page, { autoFail: "写不进备份文件夹 /x：Permission denied", autoClockSkew: 25 * 3600_000 });
   await page.clock.fastForward(10 * 60_000 + 1000);
-  await expect(page.locator("footer")).toContainText("自动备份没做成：写不进备份文件夹");
+  await expect(page.locator('[data-toast="error"]')).toContainText("自动备份没做成：写不进备份文件夹");
   await page.getByRole("button", { name: "设置" }).click();
   await expect(box.locator("[data-auto-backup-error]")).toContainText("Permission denied");
 });

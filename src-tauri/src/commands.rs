@@ -1,5 +1,6 @@
 //! 前端可调用的 Tauri 命令。全部为 async，在后台线程执行，不阻塞 UI 主线程。
 
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use tauri::State;
@@ -7,18 +8,38 @@ use tauri::State;
 use crate::error::{AppError, AppResult};
 use crate::model::{Connection, ConnectionInput, Group, SecretField, Tree};
 use crate::secret::{KeySource, Vault};
-use crate::store::Store;
+use crate::store::{DeletedConnection, Store};
 
 pub struct AppState {
     store: Mutex<Store>,
     key_source: Box<dyn KeySource>,
     /// 首次需要加解密时才读取主密钥（macOS 此时才弹钥匙串授权）。
     vault: Mutex<Option<Arc<Vault>>>,
+    /// 刚删掉的连接（「撤销删除」用；只在内存里，最多留最近 5 条，Qimen 退出就没了）
+    deleted_conns: Mutex<VecDeque<DeletedConnection>>,
 }
 
 impl AppState {
     pub fn new(store: Store, key_source: Box<dyn KeySource>) -> Self {
-        Self { store: Mutex::new(store), key_source, vault: Mutex::new(None) }
+        Self { store: Mutex::new(store), key_source, vault: Mutex::new(None), deleted_conns: Mutex::new(VecDeque::new()) }
+    }
+
+    fn remember_deleted_conn(&self, snap: DeletedConnection) {
+        if let Ok(mut q) = self.deleted_conns.lock() {
+            q.push_back(snap);
+            while q.len() > 5 {
+                q.pop_front();
+            }
+        }
+    }
+
+    fn take_deleted_conn(&self, id: &str) -> AppResult<DeletedConnection> {
+        let mut q = self.deleted_conns.lock().map_err(|_| AppError::Internal("撤销记录锁已损坏".into()))?;
+        let pos = q.iter().position(|s| s.conn.id == id);
+        match pos {
+            Some(i) => q.remove(i).ok_or_else(|| AppError::NotFound("撤销记录已经没有了".into())),
+            None => Err(AppError::NotFound("撤销的信息已经过期了（Qimen 重启过，或者又删了别的连接）".into())),
+        }
     }
 
     /// 自动备份要自己决定什么时候锁（没到时间就不锁）
@@ -90,7 +111,21 @@ pub async fn move_connection(state: State<'_, AppState>, id: String, group_id: O
 
 #[tauri::command]
 pub async fn delete_connection(state: State<'_, AppState>, id: String) -> AppResult<()> {
-    state.store()?.delete_connection(&id)
+    let snap = {
+        let s = state.store()?;
+        let snap = s.snapshot_connection(&id)?;
+        s.delete_connection(&id)?;
+        snap
+    };
+    state.remember_deleted_conn(snap);
+    Ok(())
+}
+
+/// 撤销删除连接：把刚删掉的连接（连同密码和收藏）原样放回去
+#[tauri::command]
+pub async fn undo_delete_connection(state: State<'_, AppState>, id: String) -> AppResult<()> {
+    let snap = state.take_deleted_conn(&id)?;
+    state.store()?.restore_connection(&snap)
 }
 
 /// 保存或清除敏感字段（value 为 null 表示清除）。明文只进不出。

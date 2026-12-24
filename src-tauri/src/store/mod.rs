@@ -19,6 +19,18 @@ pub struct Store {
     db: Db,
 }
 
+/// 删除连接时留下的快照（只在内存里，给「撤销删除」用）
+#[derive(Clone)]
+pub struct DeletedConnection {
+    pub conn: Connection,
+    /// 加密的凭据原样：字段名、nonce、密文
+    pub secrets: Vec<(String, Vec<u8>, Vec<u8>)>,
+    /// 收藏的查询：名称、SQL、创建和更新时间
+    pub favorites: Vec<(String, String, i64, i64)>,
+    /// 删之前拿它当隧道的连接
+    pub tunnel_dependents: Vec<String>,
+}
+
 fn now_ms() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
 }
@@ -305,6 +317,85 @@ impl Store {
         if n == 0 {
             return Err(AppError::NotFound(format!("连接 {id}")));
         }
+        Ok(())
+    }
+
+    /// 删除之前把这条连接整个记下来（「撤销删除」用）：连接行、加密的凭据（原样，不解密）、收藏的查询、
+    /// 以及拿它当隧道的连接（删除时 tunnel_id 被置成 NULL，恢复时放回去）。只在内存里留着
+    pub fn snapshot_connection(&self, id: &str) -> AppResult<DeletedConnection> {
+        let conn = self.get_connection(id)?;
+        let mut st = self.db.prepare("SELECT field, nonce, ciphertext FROM secrets WHERE conn_id = ?1 ORDER BY field")?;
+        let secrets = st
+            .query_map([id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?, r.get::<_, Vec<u8>>(2)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut st = self.db.prepare("SELECT name, sql, created_at, updated_at FROM query_favorites WHERE conn_id = ?1 ORDER BY id")?;
+        let favorites = st
+            .query_map([id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut st = self.db.prepare("SELECT id FROM connections WHERE tunnel_id = ?1")?;
+        let tunnel_dependents = st.query_map([id], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
+        Ok(DeletedConnection { conn, secrets, favorites, tunnel_dependents })
+    }
+
+    /// 把快照里的连接放回去（原 ID、原来的排序和时间、原来的密码密文、原来的收藏）。
+    /// 同 ID 的连接已经在了就拒绝（不覆盖）；分组 / 隧道 / 被它挑的跳板机已经不在了就放宽成不设
+    pub fn restore_connection(&self, snap: &DeletedConnection) -> AppResult<()> {
+        let c = &snap.conn;
+        let tx = self.db.unchecked_transaction()?;
+        let exists: Option<i64> = tx.query_row("SELECT 1 FROM connections WHERE id = ?1", [&c.id], |r| r.get(0)).optional()?;
+        if exists.is_some() {
+            return Err(AppError::Invalid("已经有一条同样 ID 的连接了，没有重复恢复".into()));
+        }
+        let group_ok: Option<String> = match &c.group_id {
+            Some(g) => {
+                let ok: Option<i64> = tx.query_row("SELECT 1 FROM groups WHERE id = ?1", [g], |r| r.get(0)).optional()?;
+                ok.map(|_| g.clone())
+            }
+            None => None,
+        };
+        let tunnel_ok: Option<String> = match &c.tunnel_id {
+            Some(t) => {
+                let ok: Option<i64> = tx.query_row("SELECT 1 FROM connections WHERE id = ?1", [t], |r| r.get(0)).optional()?;
+                ok.map(|_| t.clone())
+            }
+            None => None,
+        };
+        tx.execute(
+            &format!("INSERT INTO connections ({CONN_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)"),
+            params![
+                c.id,
+                group_ok,
+                c.kind.as_str(),
+                c.name,
+                c.host,
+                c.port,
+                c.username,
+                c.env.as_str(),
+                c.driver_mode.as_str(),
+                tunnel_ok,
+                c.options.to_string(),
+                c.sort,
+                c.created_at,
+                c.updated_at,
+                c.deploy_project.as_deref(),
+            ],
+        )?;
+        for (field, nonce, ciphertext) in &snap.secrets {
+            tx.execute(
+                "INSERT INTO secrets (conn_id, field, nonce, ciphertext) VALUES (?1, ?2, ?3, ?4)",
+                params![c.id, field, nonce, ciphertext],
+            )?;
+        }
+        for (name, sql, created_at, updated_at) in &snap.favorites {
+            tx.execute(
+                "INSERT OR IGNORE INTO query_favorites (conn_id, name, sql, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![c.id, name, sql, created_at, updated_at],
+            )?;
+        }
+        for dep in &snap.tunnel_dependents {
+            tx.execute("UPDATE connections SET tunnel_id = ?1 WHERE id = ?2 AND tunnel_id IS NULL", params![c.id, dep])?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -743,6 +834,62 @@ mod tests {
         s.set_secret(&v, &c.id, SecretField::PrivateKey, "-----BEGIN-----").unwrap();
         s.delete_connection(&c.id).unwrap();
         assert!(!s.has_any_secret().unwrap());
+    }
+
+    #[test]
+    fn deleting_a_connection_can_be_undone() {
+        let mut s = Store::open_in_memory().unwrap();
+        let v = Vault::unlock(&MemorySource::default()).unwrap();
+        let g = s.create_group("生产", None).unwrap();
+        let mut i = input(ConnectionKind::Ssh, "jump");
+        i.group_id = Some(g.id.clone());
+        let jump = s.create_connection(&i).unwrap();
+        s.set_secret(&v, &jump.id, SecretField::Password, "hunter2").unwrap();
+        s.save_query_favorite(&jump.id, "看版本", "SELECT version()", false).unwrap();
+        let mut dep_in = input(ConnectionKind::Mysql, "via-jump");
+        dep_in.tunnel_id = Some(jump.id.clone());
+        let dep = s.create_connection(&dep_in).unwrap();
+
+        let snap = s.snapshot_connection(&jump.id).unwrap();
+        s.delete_connection(&jump.id).unwrap();
+        assert!(s.get_connection(&jump.id).is_err());
+        assert_eq!(s.get_connection(&dep.id).unwrap().tunnel_id, None);
+        assert!(s.list_query_favorites(&jump.id).unwrap().is_empty());
+
+        // 恢复：原 ID、分组、排序和时间、密码（密文原样，解出来还是原来的）、收藏、经它连出去的连接
+        s.restore_connection(&snap).unwrap();
+        let back = s.get_connection(&jump.id).unwrap();
+        assert_eq!(back.group_id, Some(g.id.clone()));
+        assert_eq!(back.sort, jump.sort);
+        assert_eq!(back.created_at, jump.created_at);
+        assert_eq!(s.get_secret(&v, &jump.id, SecretField::Password).unwrap().as_deref().map(|s| s.as_str()), Some("hunter2"));
+        let favs = s.list_query_favorites(&jump.id).unwrap();
+        assert_eq!(favs.len(), 1);
+        assert_eq!((favs[0].name.as_str(), favs[0].sql.as_str()), ("看版本", "SELECT version()"));
+        assert_eq!(s.get_connection(&dep.id).unwrap().tunnel_id, Some(jump.id.clone()));
+        // 已经在了就不再插第二次（不覆盖现在的）
+        assert!(matches!(s.restore_connection(&snap), Err(AppError::Invalid(_))));
+
+        // 依赖的那台（跳板机）不在了：恢复出来只是不设隧道，不报错
+        let dep_snap = s.snapshot_connection(&dep.id).unwrap();
+        let jump_snap = s.snapshot_connection(&jump.id).unwrap();
+        s.delete_connection(&dep.id).unwrap();
+        s.delete_connection(&jump.id).unwrap();
+        s.restore_connection(&dep_snap).unwrap();
+        assert_eq!(s.get_connection(&dep.id).unwrap().tunnel_id, None);
+
+        // 分组后来被删了：恢复出来放到最外层
+        s.restore_connection(&jump_snap).unwrap();
+        assert_eq!(s.get_connection(&jump.id).unwrap().group_id, Some(g.id.clone()));
+        s.move_connection(&jump.id, None).unwrap();
+        let jump_snap2 = s.snapshot_connection(&jump.id).unwrap();
+        s.move_connection(&jump.id, Some(&g.id)).unwrap();
+        let jump_snap3 = s.snapshot_connection(&jump.id).unwrap();
+        s.delete_connection(&jump.id).unwrap();
+        s.delete_group(&g.id).unwrap();
+        s.restore_connection(&jump_snap3).unwrap();
+        assert_eq!(s.get_connection(&jump.id).unwrap().group_id, None);
+        let _ = jump_snap2;
     }
 
     #[test]

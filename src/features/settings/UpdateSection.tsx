@@ -26,7 +26,7 @@ export function UpdateSection() {
           Qimen {version ? `v${version}` : "…"}
         </span>
         <span className="flex-1" />
-        <Button onClick={() => check()} disabled={busy} title={busy ? "正在处理…" : "到 GitHub Releases 上看有没有新版本"}>
+        <Button onClick={() => check()} loading={busy} title={busy ? "正在处理…" : "到 GitHub Releases 上看有没有新版本"}>
           {phase.kind === "checking" ? "检查中…" : "检查更新"}
         </Button>
       </div>

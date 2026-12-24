@@ -436,12 +436,12 @@ export function TableDesigner({
                         )}
                         <td className="px-1 text-center">
                           {c.deleted ? (
-                            <button className="rounded p-0.5 text-muted hover:bg-hover" title="恢复这一列" onClick={() => setCol(c.key, { deleted: false })}>
+                            <button className="rounded p-1 text-muted hover:bg-hover" title="恢复这一列" onClick={() => setCol(c.key, { deleted: false })}>
                               <Undo2 size={12} />
                             </button>
                           ) : (
                             <button
-                              className="rounded p-0.5 text-muted hover:bg-hover hover:text-danger"
+                              className="rounded p-1 text-muted hover:bg-hover hover:text-danger"
                               title={c.orig ? "删除这一列（数据会一起删掉）" : "去掉这一列"}
                               onClick={() => (c.orig ? setCol(c.key, { deleted: true }) : setCols((cs) => cs && cs.filter((x) => x.key !== c.key)))}
                             >
@@ -493,12 +493,12 @@ export function TableDesigner({
                             </td>
                             <td className="px-1 text-center">
                               {primary ? null : i.deleted ? (
-                                <button className="rounded p-0.5 text-muted hover:bg-hover" title="恢复这个索引" onClick={() => setIx(i.key, { deleted: false })}>
+                                <button className="rounded p-1 text-muted hover:bg-hover" title="恢复这个索引" onClick={() => setIx(i.key, { deleted: false })}>
                                   <Undo2 size={12} />
                                 </button>
                               ) : (
                                 <button
-                                  className="rounded p-0.5 text-muted hover:bg-hover hover:text-danger"
+                                  className="rounded p-1 text-muted hover:bg-hover hover:text-danger"
                                   title={i.orig ? "删除这个索引" : "去掉这个索引"}
                                   onClick={() => (i.orig ? setIx(i.key, { deleted: true }) : setIdx((is) => is.filter((x) => x.key !== i.key)))}
                                 >

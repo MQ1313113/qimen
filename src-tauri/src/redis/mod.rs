@@ -4,9 +4,9 @@
 //! 和可选的 SSH 隧道租约（经 `TunnelManager`，与终端共享同一套跳板逻辑）。
 //! 所有命令串行执行：SELECT 会改变共享连接的状态，串行能保证库切换和读写不互相干扰。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use redis::{cmd, Value};
 use serde::Serialize;
@@ -61,6 +61,8 @@ pub struct RedisManager {
     /// 进行中的订阅（订阅 ID → 句柄）
     subs: pubsub::Subs,
     sub_seq: std::sync::atomic::AtomicU64,
+    /// 删除键之前留下的快照（「撤销删除」用；只在内存里，按「组」留着最近几次）
+    undo: Mutex<VecDeque<UndoSlot>>,
 }
 
 impl RedisManager {
@@ -424,6 +426,57 @@ fn as_str(v: Value) -> String {
         Value::Okay => "OK".into(),
         other => format!("{other:?}"),
     }
+}
+
+/// 「撤销删除」记住的最近几组（单键删除一组、一次批量删除的几批算一组）最多留这么多
+const UNDO_KEEP: usize = 12;
+/// 一次删除最多给这么多个键拍快照、一共不超过这么多字节、单个键不超过这么多：太大的不留（占内存），撤销时也就恢复不了
+const UNDO_MAX_KEYS: usize = 2000;
+const UNDO_MAX_BYTES: usize = 8 * 1024 * 1024;
+const UNDO_MAX_ONE: usize = 4 * 1024 * 1024;
+
+/// 删之前一个键的样子：用 DUMP 导出的内容 + 还剩多少毫秒过期
+struct UndoEntry {
+    key: Vec<u8>,
+    dump: Vec<u8>,
+    /// -1 = 没有过期时间
+    ttl_ms: i64,
+    at: Instant,
+}
+
+struct UndoSlot {
+    conn_id: String,
+    group: String,
+    entries: Vec<UndoEntry>,
+}
+
+/// 给即将删除的键拍快照（DUMP + PTTL）。已经不在的、读不出来的、太大的跳过。
+async fn snapshot_keys(c: &mut Conn, keys: &[Vec<u8>]) -> Vec<UndoEntry> {
+    let mut out = Vec::new();
+    let mut bytes = 0usize;
+    for key in keys {
+        if out.len() >= UNDO_MAX_KEYS || bytes >= UNDO_MAX_BYTES {
+            break;
+        }
+        let ttl: i64 = match cmd("PTTL").arg(key).query_async::<i64>(c).await {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        if ttl == -2 {
+            continue; // 已经不在了（过期了、被别的程序删了）
+        }
+        let dump: Option<Vec<u8>> = match cmd("DUMP").arg(key).query_async::<Option<Vec<u8>>>(c).await {
+            Ok(d) => d,
+            Err(_) => continue,
+        };
+        let Some(dump) = dump else { continue };
+        if dump.len() > UNDO_MAX_ONE || bytes + dump.len() > UNDO_MAX_BYTES {
+            continue;
+        }
+        bytes += dump.len();
+        out.push(UndoEntry { key: key.clone(), dump, ttl_ms: ttl, at: Instant::now() });
+    }
+    out
 }
 
 /// 键名在界面和后端之间怎么传。
@@ -907,12 +960,22 @@ impl RedisManager {
     }
 
     /// 删除一组键（用 UNLINK 异步释放，老版本回退 DEL）。前端需已让用户确认。
-    pub async fn keys_delete(&self, conn_id: String, keys: Vec<String>) -> AppResult<u64> {
+    /// `group` 是「撤销」用的组号：删之前给每个键拍一份快照（DUMP + PTTL），同一组（一次批量删除的几批）一起恢复。
+    pub async fn keys_delete(&self, conn_id: String, keys: Vec<String>, group: Option<String>) -> AppResult<u64> {
         if keys.is_empty() {
             return Ok(0);
         }
         let keys = keys.iter().map(|k| key_in(k)).collect::<AppResult<Vec<_>>>()?;
-        with_conn(self, &conn_id, move |c| Box::pin(async move { c.delete_keys(&keys).await })).await
+        let (n, snap) = with_conn(self, &conn_id, move |c| {
+            Box::pin(async move {
+                let snap = snapshot_keys(c, &keys).await;
+                let n = c.delete_keys(&keys).await?;
+                Ok((n, snap))
+            })
+        })
+        .await?;
+        self.remember_undo(&conn_id, group.as_deref().unwrap_or(""), snap);
+        Ok(n)
     }
 
     /// 某个连接是否为生产环境（危险命令需确认）
@@ -921,12 +984,84 @@ impl RedisManager {
     }
 
 
-    pub async fn key_delete(&self, conn_id: String, key: String) -> AppResult<u64> {
+    pub async fn key_delete(&self, conn_id: String, key: String, group: Option<String>) -> AppResult<u64> {
         let key = key_in(&key)?;
-        with_conn(self, &conn_id, move |c| {
-            Box::pin(async move { cmd("DEL").arg(&key).query_async(c).await.map_err(redis_err) })
+        let (n, snap) = with_conn(self, &conn_id, move |c| {
+            Box::pin(async move {
+                let keys = vec![key];
+                let snap = snapshot_keys(c, &keys).await;
+                let n: u64 = cmd("DEL").arg(&keys[0]).query_async(c).await.map_err(redis_err)?;
+                Ok((n, snap))
+            })
         })
-        .await
+        .await?;
+        self.remember_undo(&conn_id, group.as_deref().unwrap_or(""), snap);
+        Ok(n)
+    }
+
+    /// 记下删之前的快照。`group` 空 = 记不住（不提供撤销）
+    fn remember_undo(&self, conn_id: &str, group: &str, entries: Vec<UndoEntry>) {
+        if group.is_empty() || entries.is_empty() {
+            return;
+        }
+        let Ok(mut q) = self.undo.lock() else { return };
+        q.push_back(UndoSlot { conn_id: conn_id.to_string(), group: group.to_string(), entries });
+        while q.len() > UNDO_KEEP {
+            q.pop_front();
+        }
+    }
+
+    /// 撤销删除：把这一组（同一次删除 / 同一轮批量删除）记下的键用 RESTORE 放回去。
+    /// 已经有同名的键（后来又建了）不动它；等的这段时间里已经过期的也不再放回。
+    /// 返回 { restored: 恢复了几个, total: 这一组记下了几个 }
+    pub async fn undo_delete(&self, conn_id: String, group: String) -> AppResult<J> {
+        let entries: Vec<UndoEntry> = {
+            let mut q = self.undo.lock().map_err(|_| AppError::Internal("Redis 会话锁已损坏".into()))?;
+            let mut mine = Vec::new();
+            let mut keep = VecDeque::with_capacity(q.len());
+            while let Some(mut s) = q.pop_front() {
+                if s.conn_id == conn_id && s.group == group {
+                    mine.append(&mut s.entries);
+                } else {
+                    keep.push_back(s);
+                }
+            }
+            *q = keep;
+            mine
+        };
+        let total = entries.len();
+        if total == 0 {
+            return Ok(json!({ "restored": 0, "total": 0 }));
+        }
+        let restored = with_conn(self, &conn_id, move |c| {
+            Box::pin(async move {
+                let mut ok = 0u64;
+                for e in &entries {
+                    let ttl = if e.ttl_ms < 0 {
+                        0
+                    } else {
+                        let left = e.ttl_ms - e.at.elapsed().as_millis() as i64;
+                        if left <= 0 {
+                            continue;
+                        }
+                        left
+                    };
+                    match cmd("RESTORE").arg(&e.key).arg(ttl).arg(&e.dump[..]).query_async::<()>(c).await {
+                        Ok(()) => ok += 1,
+                        Err(err) => {
+                            let text = err.to_string().to_ascii_lowercase();
+                            // 同名的键已经有了（删掉之后又建了一个）：不覆盖，跳过
+                            if !text.contains("busykey") {
+                                tracing::warn!("恢复键「{}」失败：{}", key_show(&e.key), err);
+                            }
+                        }
+                    }
+                }
+                Ok(ok)
+            })
+        })
+        .await?;
+        Ok(json!({ "restored": restored, "total": total }))
     }
 
 
@@ -1200,12 +1335,17 @@ pub async fn redis_keys_preview(mgr: State<'_, RedisManager>, conn_id: String, p
 }
 
 #[tauri::command]
-pub async fn redis_keys_delete(mgr: State<'_, RedisManager>, conn_id: String, keys: Vec<String>) -> AppResult<u64> {
-    mgr.keys_delete(conn_id, keys).await
+pub async fn redis_keys_delete(mgr: State<'_, RedisManager>, conn_id: String, keys: Vec<String>, group: Option<String>) -> AppResult<u64> {
+    mgr.keys_delete(conn_id, keys, group).await
 }
 #[tauri::command]
-pub async fn redis_key_delete(mgr: State<'_, RedisManager>, conn_id: String, key: String) -> AppResult<u64> {
-    mgr.key_delete(conn_id, key).await
+pub async fn redis_key_delete(mgr: State<'_, RedisManager>, conn_id: String, key: String, group: Option<String>) -> AppResult<u64> {
+    mgr.key_delete(conn_id, key, group).await
+}
+/// 撤销删除（`group` = 删除时给的组号）：把那一组键恢复回来
+#[tauri::command]
+pub async fn redis_undo_delete(mgr: State<'_, RedisManager>, conn_id: String, group: String) -> AppResult<J> {
+    mgr.undo_delete(conn_id, group).await
 }
 #[tauri::command]
 pub async fn redis_key_rename(mgr: State<'_, RedisManager>, conn_id: String, key: String, new_key: String) -> AppResult<()> {

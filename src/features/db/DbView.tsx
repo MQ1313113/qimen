@@ -30,7 +30,7 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 
-import { Button, ConfirmDialog, Modal, Select, TextInput } from "../../components/ui";
+import { Button, ConfirmDialog, Loading, Modal, Select, TextInput } from "../../components/ui";
 import {
   dbApi,
   errorMessage,
@@ -583,7 +583,7 @@ export function DbView({ conn, active, tabId }: { conn: Connection; active: bool
               <span className={`truncate ${s.isSystem ? "text-muted" : ""} ${info?.currentSchema === s.name ? "font-semibold" : ""}`}>{s.name}</span>
               <span className="flex-1" />
               <button
-                className="hidden shrink-0 rounded p-0.5 text-muted group-hover:block hover:bg-selected"
+                className="hidden shrink-0 rounded p-1 text-muted group-hover:block hover:bg-selected"
                 title="对象列表"
                 aria-label={`${s.name} 的对象列表`}
                 onClick={(e) => {
@@ -706,7 +706,7 @@ export function DbView({ conn, active, tabId }: { conn: Connection; active: bool
                   </ContextMenu.Portal>
                 </ContextMenu.Root>
               ))
-            : list === "loading" && <div className="py-1 pl-7 text-[11px] text-muted">读取中…</div>)}
+            : list === "loading" && <Loading className="py-1 pl-7 text-[11px]" />)}
         {open && Array.isArray(list) && list.length === 0 && <div className="py-1 pl-7 text-[11px] text-muted">空库</div>}
       </div>
     );
@@ -866,7 +866,7 @@ export function DbView({ conn, active, tabId }: { conn: Connection; active: bool
                 {dirtyTabs.has(t.id) && <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-amber-500" title="有未提交的修改" />}
                 {draftTabs.has(t.id) && <span className="h-1.5 w-1.5 shrink-0 rounded-full border border-muted" title="里面的 SQL 还没执行过、也没收藏（关掉就找不回来了）" data-tab-draft />}
                 <button
-                  className={`absolute top-1/2 right-1 -translate-y-1/2 rounded p-0.5 hover:bg-hover ${t.id === activeTab ? "" : "hidden group-hover:block"}`}
+                  className={`absolute top-1/2 right-1 -translate-y-1/2 rounded p-1 hover:bg-hover ${t.id === activeTab ? "" : "hidden group-hover:block"}`}
                   onMouseDown={(e) => e.stopPropagation()}
                   onClick={() => closeTab(t.id)}
                   aria-label="关闭"
@@ -1579,7 +1579,7 @@ function TableTab({
                 emptyText={filters.length ? "没有符合条件的行" : "空表"}
               />
             ) : (
-              <div className="p-3 text-[12px] text-muted">{loading ? "读取中…" : ""}</div>
+              <div className="p-3">{loading ? <Loading /> : null}</div>
             )}
           </div>
           {/* 分页条 */}

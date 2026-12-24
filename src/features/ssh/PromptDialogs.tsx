@@ -118,7 +118,7 @@ function ZmodemPicker(props: {
     })();
   }, [mode, fileName, defaultDir, onAnswer]);
   return (
-    <Modal open onOpenChange={() => {}} title={mode === "receive" ? "服务器正在发送文件（sz）" : "服务器正在等待接收文件（rz）"} width={400}>
+    <Modal open onOpenChange={() => {}} restoreFocus={false} title={mode === "receive" ? "服务器正在发送文件（sz）" : "服务器正在等待接收文件（rz）"} width={400}>
       <div className="text-[12px] leading-relaxed">
         {mode === "receive" ? (
           <>
@@ -151,6 +151,7 @@ function HostKeyDialog({
   return (
     <Modal
       open
+      restoreFocus={false}
       onOpenChange={(o) => !o && onAnswer({ type: "cancel" })}
       title={changed ? "警告：服务器指纹已变化" : "首次连接，请确认服务器指纹"}
       width={520}
@@ -234,6 +235,7 @@ function SecretDialog(props: {
   return (
     <Modal
       open
+      restoreFocus={false}
       onOpenChange={(o) => !o && props.onCancel()}
       title={props.title}
       width={420}
@@ -281,6 +283,7 @@ function InteractiveDialog({
   return (
     <Modal
       open
+      restoreFocus={false}
       onOpenChange={(o) => !o && onAnswer({ type: "cancel" })}
       title={p.name || "服务器要求验证"}
       width={440}

@@ -87,6 +87,8 @@ export const api = {
   updateConnection: (id: string, input: ConnectionInput) => invoke<Connection>("update_connection", { id, input }),
   moveConnection: (id: string, groupId: string | null) => invoke<void>("move_connection", { id, groupId }),
   deleteConnection: (id: string) => invoke<void>("delete_connection", { id }),
+  /** 撤销删除：把刚删掉的连接（连同密码和收藏的查询）原样放回去 */
+  undoDeleteConnection: (id: string) => invoke<void>("undo_delete_connection", { id }),
   /** value 为 null 表示清除已保存的值 */
   setSecret: (connId: string, field: SecretField, value: string | null) =>
     invoke<void>("set_secret", { connId, field, value }),
@@ -571,8 +573,11 @@ export const redisApi = {
     invoke<void>("redis_key_create", { connId, key, kind, value, ttl }),
   keysPreview: (connId: string, pattern: string, limit = 500) =>
     invoke<{ keys: string[]; more: boolean }>("redis_keys_preview", { connId, pattern, limit }),
-  keysDelete: (connId: string, keys: string[]) => invoke<number>("redis_keys_delete", { connId, keys }),
-  keyDelete: (connId: string, key: string) => invoke<number>("redis_key_delete", { connId, key }),
+  /** group：撤销用的组号（删之前后端会拍一份快照，同一次删除的几批放一起恢复） */
+  keysDelete: (connId: string, keys: string[], group?: string) => invoke<number>("redis_keys_delete", { connId, keys, group: group ?? null }),
+  keyDelete: (connId: string, key: string, group?: string) => invoke<number>("redis_key_delete", { connId, key, group: group ?? null }),
+  /** 撤销删除：恢复这一组记下的键；返回恢复了几个、这一组记下了几个 */
+  undoDelete: (connId: string, group: string) => invoke<{ restored: number; total: number }>("redis_undo_delete", { connId, group }),
   keyRename: (connId: string, key: string, newKey: string) => invoke<void>("redis_key_rename", { connId, key, newKey }),
   keyExpire: (connId: string, key: string, ttl: number | null) => invoke<void>("redis_key_expire", { connId, key, ttl }),
   /** keepTtl：过期时间原样留着（只改了值）；否则按 ttl 重设（null = 永久） */

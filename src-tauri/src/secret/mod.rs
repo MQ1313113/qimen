@@ -13,7 +13,8 @@ use zeroize::Zeroizing;
 
 use crate::error::{AppError, AppResult};
 
-pub const KEYRING_SERVICE: &str = "com.qimen.app";
+/// 钥匙串里的服务名：开发版单独一条（和装好的正式版互不影响；和 tauri.dev.conf.json 里的标识符一致）
+pub const KEYRING_SERVICE: &str = if cfg!(debug_assertions) { "com.qimen.app.dev" } else { "com.qimen.app" };
 const KEYRING_USER: &str = "master-key";
 const KEY_LEN: usize = 32;
 #[cfg(test)]

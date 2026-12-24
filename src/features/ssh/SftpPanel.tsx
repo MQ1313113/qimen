@@ -18,6 +18,7 @@ import {
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 
 import { Button, ConfirmDialog, Field, FormError, Modal, PromptDialog, TextInput } from "../../components/ui";
+import { copyText } from "../../lib/clipboard";
 import { errorMessage, sftpApi, type OnExists, type SftpEntry } from "../../lib/ipc";
 import { isMac } from "../../lib/shortcuts";
 import { paneOf, useTransfers, type Transfer } from "../../stores/transfers";
@@ -558,10 +559,7 @@ export function SftpPanel({ sessionId, connected, shellCwd, onClose }: SftpPanel
     e.preventDefault();
   };
 
-  const copyPath = async (p: string) => {
-    const { writeText } = await import("@tauri-apps/plugin-clipboard-manager");
-    await writeText(p).catch(() => {});
-  };
+  const copyPath = (p: string) => void copyText(p);
 
   const toolbarBtn = "rounded p-1 text-muted hover:bg-hover disabled:opacity-40";
 
@@ -684,7 +682,7 @@ export function SftpPanel({ sessionId, connected, shellCwd, onClose }: SftpPanel
       {error && (
         <div className="flex shrink-0 items-start gap-1 border-b border-line bg-red-500/10 px-2 py-1 text-danger" role="alert" data-sftp-error>
           <span className="selectable min-w-0 flex-1 break-all">{error}</span>
-          <button className="shrink-0 rounded p-0.5 hover:bg-danger/10" title="知道了" aria-label="知道了" onClick={() => setError(null)}>
+          <button className="shrink-0 rounded p-1 hover:bg-danger/10" title="知道了" aria-label="知道了" onClick={() => setError(null)}>
             <X size={11} />
           </button>
         </div>
@@ -1050,16 +1048,16 @@ function TransferList({ items, onCancel, onRemove, onClear, onRetry }: { items: 
                 {t.status === "error" && <span className="text-danger">失败</span>}
               </span>
               {(t.status === "cancelled" || t.status === "error" || (t.status === "done" && t.filesFailed > 0)) && onRetry && (
-                <button className="rounded p-0.5 hover:bg-hover" title="再传一次（设置和上次一样）" aria-label={`重试 ${name}`} onClick={() => onRetry(t)}>
+                <button className="rounded p-1 hover:bg-hover" title="再传一次（设置和上次一样）" aria-label={`重试 ${name}`} onClick={() => onRetry(t)}>
                   <RotateCw size={12} />
                 </button>
               )}
               {t.status === "running" || t.status === "queued" ? (
-                <button className="rounded p-0.5 hover:bg-hover" title="取消" onClick={() => onCancel(t.id)}>
+                <button className="rounded p-1 hover:bg-hover" title="取消" onClick={() => onCancel(t.id)}>
                   <X size={12} />
                 </button>
               ) : (
-                <button className="rounded p-0.5 hover:bg-hover" title="移除" onClick={() => onRemove(t.id)}>
+                <button className="rounded p-1 hover:bg-hover" title="移除" onClick={() => onRemove(t.id)}>
                   <X size={12} />
                 </button>
               )}

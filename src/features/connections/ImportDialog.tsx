@@ -172,7 +172,7 @@ export function ImportDialog({ onClose }: { onClose: () => void }) {
           {error && <span className="mr-auto self-center text-[12px] text-danger">{error}</span>}
           <Button onClick={onClose}>{result ? "完成" : "取消"}</Button>
           {!result && preview && (
-            <Button variant="primary" disabled={busy || checked.size === 0} onClick={apply}>
+            <Button variant="primary" disabled={checked.size === 0} loading={busy} onClick={apply}>
               导入 {checked.size} 项
             </Button>
           )}
@@ -222,7 +222,7 @@ export function ImportDialog({ onClose }: { onClose: () => void }) {
               />
               {meta.pick !== "none" && <Button onClick={pick}>选文件…</Button>}
               {meta.pick === "dir-or-file" && <Button onClick={pickDir}>选文件夹…</Button>}
-              <Button variant="primary" disabled={busy || (needsPath && !path.trim())} onClick={() => void scan()}>
+              <Button variant="primary" disabled={needsPath && !path.trim()} loading={busy} onClick={() => void scan()}>
                 读取
               </Button>
             </span>

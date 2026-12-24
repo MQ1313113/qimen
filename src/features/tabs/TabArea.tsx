@@ -1,5 +1,5 @@
 import { Megaphone, X } from "lucide-react";
-import { useEffect, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import * as ContextMenu from "@radix-ui/react-context-menu";
 
 import { ConfirmDialog, KindIcon } from "../../components/ui";
@@ -25,7 +25,44 @@ function milestone(): string {
 }
 
 export function TabArea() {
-  const { tabs, activeId, activate, requestClose, confirmCloseId, cancelClose, close, confirmCloseMany, requestCloseMany, closeMany, confirmClosePaneId, closePane, duplicateTab, moveTab } = useTabs();
+  const { tabs, activeId, activate, requestClose, confirmCloseId, cancelClose, close, confirmCloseMany, requestCloseMany, closeMany, confirmClosePaneId, closePane, duplicateTab, moveTab, moveTabTo } = useTabs();
+  // 拖动标签换位置：按住往左 / 右拖过旁边的标签就和它换位（和浏览器标签一样）。不拖（没挪过 6 像素）就只是原来的点击切换
+  const tablistRef = useRef<HTMLDivElement>(null);
+  const [dragging, setDragging] = useState<string | null>(null);
+  const beginDrag = (e: React.MouseEvent, id: string) => {
+    if (e.button !== 0) return;
+    const startX = e.clientX;
+    let started = false;
+    const onMove = (ev: MouseEvent) => {
+      if (!started) {
+        if (Math.abs(ev.clientX - startX) < 6) return;
+        started = true;
+        setDragging(id);
+      }
+      const list = tablistRef.current;
+      if (!list) return;
+      const els = Array.from(list.querySelectorAll<HTMLElement>('[role="tab"]'));
+      if (els.length === 0) return;
+      let to = -1;
+      for (let i = 0; i < els.length; i++) {
+        const r = els[i].getBoundingClientRect();
+        if (ev.clientX >= r.left && ev.clientX <= r.right) {
+          to = i;
+          break;
+        }
+      }
+      if (to < 0) to = ev.clientX < els[0].getBoundingClientRect().left ? 0 : els.length - 1;
+      const cur = useTabs.getState().tabs.findIndex((t) => t.id === id);
+      if (cur !== to) moveTabTo(id, to);
+    };
+    const onUp = () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+      setDragging(null);
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  };
   const connections = useConnections((s) => s.connections);
   const byId = new Map(connections.map((c) => [c.id, c]));
 
@@ -91,6 +128,7 @@ export function TabArea() {
       {/* 标签多到一排放不下时横向滚动。不显示滚动条：标签栏一共才 33 像素高，系统的横向滚动条会盖住标签的下半截
           （点上去点到的是滚动条）；Windows 和接了鼠标的 Mac 上滚动条是一直占着地方的，半个标签栏都没了。鼠标滚轮直接左右滚 */}
       <div
+        ref={tablistRef}
         className="flex min-w-0 flex-1 items-end overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
         role="tablist"
         onWheel={(e) => {
@@ -112,12 +150,17 @@ export function TabArea() {
             <div
               role="tab"
               aria-selected={isActive}
-              onMouseDown={(e) => e.button === 0 && activate(t.id)}
+              onMouseDown={(e) => {
+                if (e.button !== 0) return;
+                activate(t.id);
+                beginDrag(e, t.id);
+              }}
               onAuxClick={(e) => e.button === 1 && requestClose(t.id)}
+              data-tab-dragging={dragging === t.id || undefined}
               // 标签多时按比例缩窄（最窄 96px，保证标题还能看到几个字），再放不下才横向滚动
               className={`group relative flex h-[30px] max-w-[220px] min-w-[96px] flex-[1_1_180px] items-center gap-1.5 border-r border-line pl-2 text-[12px] ${
                 isActive ? "bg-bg pr-6" : "pr-2 text-muted hover:bg-hover hover:pr-6"
-              }`}
+              } ${dragging === t.id ? "opacity-60" : ""}`}
               title={tabHint(t)}
             >
               <span className={`absolute top-0 right-0 left-0 h-[2px] ${isActive && env !== "prod" ? "bg-accent" : ENV_CLASS[env]}`} />
@@ -135,7 +178,7 @@ export function TabArea() {
               {kind === "ssh" && <StatusDot status={tabStatus(t)} dropped={Object.values(t.panes).filter((p) => p.status === "closed").length} />}
               {/* 关闭按钮浮在右侧：非活动标签不占位，悬停才出现，窄标签把空间留给标题 */}
               <button
-                className={`absolute top-1/2 right-1 -translate-y-1/2 rounded p-0.5 hover:bg-hover ${isActive ? "" : "hidden group-hover:block"}`}
+                className={`absolute top-1/2 right-1 -translate-y-1/2 rounded p-1 hover:bg-hover ${isActive ? "" : "hidden group-hover:block"}`}
                 onMouseDown={(e) => e.stopPropagation()}
                 onClick={() => requestClose(t.id)}
                 aria-label="关闭标签"
@@ -235,6 +278,7 @@ export function TabArea() {
         title={closeWarn ? "关闭标签" : "关闭会话"}
         message={closeWarn ?? "该标签的 SSH 会话仍处于连接状态，关闭后会话将断开。确定关闭吗？"}
         confirmText={closeWarn ? "放弃修改并关闭" : "关闭"}
+        tone={closeWarn ? "danger" : "normal"}
         onClose={cancelClose}
         onConfirm={async () => {
           if (confirmCloseId) close(confirmCloseId);
@@ -249,6 +293,7 @@ export function TabArea() {
           return `这个窗格（${pane ? titleOf(pane.connId, pane.adhoc) : ""}）的 SSH 会话还连着，关闭后会话将断开。确定关闭吗？`;
         })()}
         confirmText="关闭"
+        tone="normal"
         onClose={cancelClose}
         onConfirm={async () => {
           if (confirmClosePaneId) closePane(confirmClosePaneId);
@@ -266,6 +311,7 @@ export function TabArea() {
           return `要关闭 ${targets.length} 个标签，其中 ${parts.join("；")}。确定关闭吗？`;
         })()}
         confirmText="全部关闭"
+        tone={(confirmCloseMany ?? []).some((id) => closeWarning(id)) ? "danger" : "normal"}
         onClose={cancelClose}
         onConfirm={async () => {
           if (confirmCloseMany) closeMany(confirmCloseMany);

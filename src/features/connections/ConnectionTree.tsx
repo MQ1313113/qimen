@@ -3,11 +3,12 @@ import { ChevronDown, ChevronRight, ChevronsDownUp, ChevronsUpDown, Folder, Fold
 import { forwardRef, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
 import { ConfirmDialog, KindIcon, PromptDialog } from "../../components/ui";
-import { dbApi, type Connection, type ConnectionKind, type Group } from "../../lib/ipc";
+import { dbApi, errorMessage, type Connection, type ConnectionKind, type Group } from "../../lib/ipc";
 import { ENV_CLASS, ENV_LABEL, KINDS } from "../../lib/kinds";
 import { useConnections } from "../../stores/connections";
 import { useDeploy } from "../../stores/deploy";
 import { useTabs } from "../../stores/tabs";
+import { toastError, toastSuccess, UNDO_TTL } from "../../stores/toast";
 import { copyText } from "../deploy/ConnInfo";
 import { QuickConnectBar } from "../ssh/QuickConnectBar";
 import { ConnectionDialog, groupOptions, lastNewKind, type ConnectionDialogTarget } from "./ConnectionDialog";
@@ -541,7 +542,7 @@ export function ConnectionTree({ searchRef }: { searchRef: React.RefObject<HTMLI
           />
           {query !== "" && (
             <button
-              className="absolute top-1/2 right-1 -translate-y-1/2 rounded p-0.5 text-muted hover:bg-hover"
+              className="absolute top-1/2 right-1 -translate-y-1/2 rounded p-1 text-muted hover:bg-hover"
               title="清空搜索"
               aria-label="清空连接的搜索"
               onClick={() => {
@@ -640,7 +641,7 @@ function countIn(groupId: string, groups: Group[], conns: Connection[]): number 
  * 原来只有一句「以它作为隧道的连接将改为直连」，不说是哪几个；部署和标签的事提都没提
  */
 function DeleteConnDialog({ conn, onClose }: { conn: Connection; onClose: () => void }) {
-  const { connections, deleteConnection } = useConnections();
+  const { connections, deleteConnection, undoDeleteConnection } = useConnections();
   const closeByConn = useTabs((s) => s.closeByConn);
   const tabs = useTabs((s) => s.tabs);
   const deployments = useDeploy((s) => s.deployments);
@@ -667,7 +668,7 @@ function DeleteConnDialog({ conn, onClose }: { conn: Connection; onClose: () => 
       width={impact ? 460 : undefined}
       message={
         <>
-          确定删除连接「{conn.name}」吗？已保存的密码会一并删除，此操作不可撤销。
+          确定删除连接「{conn.name}」吗？已保存的密码会一并删除。删掉之后可以点右下角提示里的「撤销」放回来。
           {impact && (
             <ul className="mt-2 list-disc space-y-1 pl-5" data-delete-impact>
               {via.length > 0 && (
@@ -690,6 +691,19 @@ function DeleteConnDialog({ conn, onClose }: { conn: Connection; onClose: () => 
       onConfirm={async () => {
         await deleteConnection(conn.id);
         closeByConn(conn.id);
+        toastSuccess(`已删除连接「${conn.name}」`, {
+          ttl: UNDO_TTL,
+          action: {
+            label: "撤销",
+            run: () => {
+              // 提示里点「撤销」：把连接（连同密码和收藏）放回去，树跟着刷新
+              void undoDeleteConnection(conn.id).then(
+                () => toastSuccess(`已恢复连接「${conn.name}」`),
+                (e) => toastError(errorMessage(e)),
+              );
+            },
+          },
+        });
       }}
     />
   );

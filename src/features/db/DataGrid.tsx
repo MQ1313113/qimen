@@ -21,10 +21,9 @@ function MenuItem({ children, onSelect, danger }: { children: ReactNode; onSelec
   );
 }
 
-export async function copyText(t: string) {
-  const { writeText } = await import("@tauri-apps/plugin-clipboard-manager");
-  await writeText(t).catch(() => {});
-}
+// 复制到剪贴板（统一带「已复制」提示）
+import { copyText } from "../../lib/clipboard";
+export { copyText };
 
 /** 单元格显示文本 */
 export function cellText(v: DbCell): string {

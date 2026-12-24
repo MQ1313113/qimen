@@ -14,6 +14,7 @@ import { ToolsHome } from "./features/nav/ToolsHome";
 import { rememberWorkspace, WorkspaceNav, workspaceTitle, type Workspace } from "./features/nav/WorkspaceNav";
 import { QuickOpen } from "./features/connections/QuickOpen";
 import { TooltipLayer } from "./components/TooltipLayer";
+import { Toasts } from "./components/Toasts";
 import { SettingsDialog } from "./features/settings/SettingsDialog";
 import { useAutoBackupTimer } from "./features/settings/AutoBackup";
 import { TabArea } from "./features/tabs/TabArea";
@@ -23,6 +24,7 @@ import { loadSnapshot, useTabs } from "./stores/tabs";
 import { useSettings } from "./stores/settings";
 import { pendingVersion, useUpdate } from "./stores/update";
 import { useUpdateTimer } from "./features/settings/useUpdateTimer";
+import { toastError } from "./stores/toast";
 
 const SIDEBAR_KEY = "qimen.sidebarWidth";
 
@@ -58,6 +60,17 @@ export default function App() {
     };
   }, []);
   const [workspace, setWorkspace] = useState<Workspace>("conn");
+  // 提示里的「查看」按钮：切到对应的页面（部署 / 压测）
+  useEffect(() => {
+    const onShow = (e: Event) => {
+      const w = (e as CustomEvent<Workspace>).detail;
+      if (!w) return;
+      rememberWorkspace(w);
+      setWorkspace(w);
+    };
+    window.addEventListener("qimen:show-workspace", onShow);
+    return () => window.removeEventListener("qimen:show-workspace", onShow);
+  }, []);
   // 定时自动备份：到点了在后台做一份（没开就什么都不做）
   useAutoBackupTimer();
   // 自动检查更新：启动一会儿之后，一天最多查一次；查到了底栏提示，不自己装
@@ -113,10 +126,11 @@ export default function App() {
     if (usable.length > 0) useTabs.getState().restore({ ...snap, tabs: usable });
   }, [loaded, connections, tabs.tabs.length]);
 
+  // 连接操作失败原来是底栏一行红字（6 秒没了，还常被截断）——统一走右下角的提示
   useEffect(() => {
     if (!toast) return;
-    const t = setTimeout(() => setToast(null), 6000);
-    return () => clearTimeout(t);
+    toastError(toast);
+    setToast(null);
   }, [toast, setToast]);
 
   const openSplit = (dir: "row" | "col") => {
@@ -244,14 +258,9 @@ export default function App() {
       <footer className="flex h-[22px] shrink-0 items-center gap-4 border-t border-line bg-panel px-3 text-[11px] text-muted">
         <span>{connections.length} 个连接</span>
         <span>{tabs.tabs.length} 个标签</span>
-        {toast && (
-          <span className="ml-auto truncate text-danger" title={toast} onClick={() => setToast(null)}>
-            {toast}
-          </span>
-        )}
         {newVersion && (
           <button
-            className={`${toast ? "" : "ml-auto"} rounded px-1.5 text-accent hover:bg-hover`}
+            className="ml-auto rounded px-1.5 text-accent hover:bg-hover"
             title="有新版本，点开看看更新了什么"
             data-update-badge
             onClick={() => setSettingsOpen("update")}
@@ -260,7 +269,7 @@ export default function App() {
           </button>
         )}
         <button
-          className={`${toast || newVersion ? "" : "ml-auto"} rounded p-0.5 hover:bg-hover hover:text-fg`}
+          className={`${newVersion ? "" : "ml-auto"} rounded p-1 hover:bg-hover hover:text-fg`}
           title={`设置（${formatShortcut("mod+,")}）`}
           aria-label="设置"
           onClick={() => setSettingsOpen(true)}
@@ -271,12 +280,24 @@ export default function App() {
       <SettingsDialog open={settingsOpen !== false} section={settingsOpen === true || settingsOpen === false ? undefined : settingsOpen} onClose={() => setSettingsOpen(false)} />
 
       {/* 在部署页面里用 ⌘K 打开连接：切回「连接」，不然标签开在部署页面后面，看着像没反应 */}
-      <QuickOpen open={quickOpen} onClose={() => setQuickOpen(false)} onOpened={() => setWorkspace("conn")} />
+      <QuickOpen
+        open={quickOpen}
+        onClose={() => setQuickOpen(false)}
+        onOpened={() => setWorkspace("conn")}
+        workspace={workspace}
+        onNewConnection={() => setNewConn(true)}
+        onOpenSettings={() => setSettingsOpen(true)}
+        onWorkspace={(w) => {
+          rememberWorkspace(w);
+          setWorkspace(w);
+        }}
+      />
       {newConn && (
         <ConnectionDialog target={{ editing: null, kind: lastNewKind(), groupId: null }} onClose={() => setNewConn(false)} onOpened={() => setWorkspace("conn")} />
       )}
       <DeployPrompts />
       <TooltipLayer />
+      <Toasts />
     </div>
   );
 }

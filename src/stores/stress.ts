@@ -3,6 +3,9 @@
 import { Channel } from "@tauri-apps/api/core";
 import { create } from "zustand";
 
+import { toastSuccess } from "./toast";
+
+import { notify } from "../lib/notify";
 import { errorMessage, stressApi, type StressDeviceConfig, type StressDeviceStatus, type StressEvent, type StressLoadConfig, type StressSensor, type StressStats } from "../lib/ipc";
 
 export interface StressLog {
@@ -74,7 +77,14 @@ export const useStress = create<StressState>((set, get) => ({
     };
     try {
       const fin = await stressApi.loadStart(cfg, ch);
+      // 到点自己停的才说一声；用户自己点的「停止」不用再提醒
+      const stoppedByUser = get().loadStopping;
       set({ stats: fin });
+      if (!stoppedByUser) {
+        const view = () => window.dispatchEvent(new CustomEvent("qimen:show-workspace", { detail: "stress" }));
+        toastSuccess("并发测试跑完了", { action: { label: "查看", run: view } });
+        void notify("压测完成", "并发测试跑完了，回来看看统计和曲线");
+      }
     } catch (e) {
       set((s) => ({ loadLogs: addLog(s.loadLogs, hms(), `没有开始：${errorMessage(e)}`, "error") }));
     } finally {

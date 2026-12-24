@@ -2,7 +2,8 @@
 import { listen } from "@tauri-apps/api/event";
 import { create } from "zustand";
 
-import { sshApi, type Answer, type PromptEvent } from "../lib/ipc";
+import { notify } from "../lib/notify";
+import { sshApi, type Answer, type Prompt, type PromptEvent } from "../lib/ipc";
 
 interface PromptsState {
   queue: PromptEvent[];
@@ -34,6 +35,29 @@ export const wasAsked = (sessionId: string) => asked.has(sessionId);
 
 let installed = false;
 
+/** 这个提问是在等什么（系统通知里说一句人话） */
+function describePrompt(p: Prompt): { title: string; body: string } {
+  switch (p.type) {
+    case "hostKey":
+      return {
+        title: "有会话在等你确认服务器指纹",
+        body: p.status === "changed" ? `${p.host} 的指纹和上次不一样，要不要继续连等你决定` : `${p.host} 首次连接，等你确认指纹`,
+      };
+    case "password":
+      return { title: "有会话在等你输入密码", body: `${p.username}@${p.host}` };
+    case "passphrase":
+      return { title: "有会话在等你输入私钥口令", body: p.keyPath };
+    case "sudo":
+      return { title: "有操作在等你输入 sudo 密码", body: `${p.username}@${p.host}` };
+    case "keyboardInteractive":
+      return { title: "有会话在等你回答验证", body: `${p.username}@${p.host}` };
+    case "zmodemReceive":
+      return { title: "服务器要发文件给你", body: `${p.fileName}，等你选存到哪儿` };
+    case "zmodemSend":
+      return { title: "服务器在等你选要发的文件", body: "" };
+  }
+}
+
 /** 应用启动时调用一次 */
 export function installPromptListener() {
   if (installed) return;
@@ -46,6 +70,9 @@ export function installPromptListener() {
       return;
     }
     usePrompts.setState((s) => ({ queue: [...s.queue, e.payload] }));
+    // 窗口不在前台才提醒（在后台的标签等输入也能被看到 / 听到）
+    const d = describePrompt(e.payload.prompt);
+    void notify(d.title, d.body);
   }).catch(() => {
     installed = false;
   });

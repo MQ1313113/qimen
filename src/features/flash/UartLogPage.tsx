@@ -557,6 +557,7 @@ export function UartLogPage() {
         title="停止采集"
         message="停止之后不再记录这个串口的数据（已经记下的都在文件里）。"
         confirmText="停止"
+        tone="normal"
         onClose={() => setConfirmStop(false)}
         onConfirm={async () => {
           setConfirmStop(false);

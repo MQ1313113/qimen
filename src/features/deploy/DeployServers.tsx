@@ -4,9 +4,10 @@ import { Pencil, Plus, Server, Trash2 } from "lucide-react";
 import { useState } from "react";
 
 import { Button, ConfirmDialog, Modal } from "../../components/ui";
-import type { Connection } from "../../lib/ipc";
+import { errorMessage, type Connection } from "../../lib/ipc";
 import { useConnections } from "../../stores/connections";
 import { useDeploy } from "../../stores/deploy";
+import { toastError, toastSuccess, UNDO_TTL } from "../../stores/toast";
 import { ConnectionDialog } from "../connections/ConnectionDialog";
 
 /** 这个项目的部署服务器（按名字排） */
@@ -28,6 +29,7 @@ export function DeployServersDialog({
 }) {
   const connections = useConnections((s) => s.connections);
   const deleteConnection = useConnections((s) => s.deleteConnection);
+  const undoDeleteConnection = useConnections((s) => s.undoDeleteConnection);
   const deployments = useDeploy((s) => s.deployments);
   const servers = deployServersOf(connections, project);
   // 正在新建 / 编辑哪台（null = 没开连接对话框）
@@ -145,8 +147,21 @@ export function DeployServersDialog({
               throw new Error(`「${used.map((d) => d.name).join("」「")}」还在用这台服务器：先编辑这些部署，把它从服务器清单里移走，再删`);
             }
             // 失败就把错误抛给确认框，它会显示在框里、框不关
-            await deleteConnection(removing.id);
+            const gone = removing;
+            await deleteConnection(gone.id);
             setRemoving(null);
+            toastSuccess(`已删除服务器「${gone.name}」`, {
+              ttl: UNDO_TTL,
+              action: {
+                label: "撤销",
+                run: () => {
+                  void undoDeleteConnection(gone.id).then(
+                    () => toastSuccess(`已恢复服务器「${gone.name}」`),
+                    (e) => toastError(errorMessage(e)),
+                  );
+                },
+              },
+            });
           }}
         />
       )}

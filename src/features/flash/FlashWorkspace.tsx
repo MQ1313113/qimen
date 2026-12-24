@@ -126,7 +126,7 @@ function LogPanel({ lines, onClear, label }: { lines: LogLine[]; onClear: () => 
       <div className="flex h-7 shrink-0 items-center border-b border-line px-2 text-[11px] text-muted">
         <FileText size={12} className="mr-1" />
         日志
-        <button className="ml-auto rounded p-0.5 hover:bg-hover hover:text-fg" title="清空日志" aria-label={`清空${label}日志`} onClick={onClear}>
+        <button className="ml-auto rounded p-1 hover:bg-hover hover:text-fg" title="清空日志" aria-label={`清空${label}日志`} onClick={onClear}>
           <Trash2 size={12} />
         </button>
       </div>

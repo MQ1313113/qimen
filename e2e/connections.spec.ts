@@ -414,8 +414,9 @@ test("设置：恢复默认先问一句，而且不动文件面板的偏好；�
   await expect(dlg.getByText("历史行数")).toBeVisible();
   // 长的勾选项是「标题一行 + 说明一行」（原来说明都在括号里，一项折成两行，几项上下贴在一起）
   await expect(dlg.locator("label", { hasText: "重启后恢复上次打开的标签" }).locator("[data-checkbox-hint]")).toHaveText("只恢复标签和连接，不恢复终端里的历史输出");
+  await expect(dlg.locator("label", { hasText: "窗口不在前台时发系统通知" }).locator("[data-checkbox-hint]")).toContainText("等你输密码");
   // 自动备份、版本与更新那两块各有一个带说明的勾选框，不算在「终端行为」里
-  await expect(dlg.locator("[data-checkbox-hint]")).toHaveCount(5 + 1 + 1);
+  await expect(dlg.locator("[data-checkbox-hint]")).toHaveCount(6 + 1 + 1);
   await expect(dlg.locator("[data-update-section] [data-checkbox-hint]")).toHaveCount(1);
   await expect(dlg.locator("[data-auto-backup] [data-checkbox-hint]")).toHaveCount(1);
   await dlg.getByLabel("字号").fill("20");

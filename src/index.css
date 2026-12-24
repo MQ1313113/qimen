@@ -17,9 +17,9 @@
 :root {
   --q-bg: #ffffff;
   --q-panel: #f5f5f6;
-  --q-line: #e3e3e6;
+  --q-line: #dedee2;
   --q-fg: #1c1c1f;
-  --q-muted: #74747c;
+  --q-muted: #62626a;
   --q-accent: #2563eb;
   --q-hover: #eaeaec;
   --q-selected: #dce7fd;
@@ -33,7 +33,7 @@
     --q-panel: #252529;
     --q-line: #36363c;
     --q-fg: #e6e6e9;
-    --q-muted: #8e8e96;
+    --q-muted: #9a9aa3;
     --q-accent: #4f8cff;
     --q-hover: #2f2f34;
     --q-selected: #1f3a6b;
@@ -66,4 +66,24 @@ select,
 .selectable {
   user-select: text;
   -webkit-user-select: text;
+}
+
+/* 键盘操作时的焦点框：原来按钮、树、标签这些一律 outline-none，用键盘走的时候看不出焦点在哪。
+   放在 @layer 外面（Tailwind 的 outline-none 在 utilities 层里压不住这里）。
+   文字输入框不套：它们聚焦时边框自己会变蓝（再套一圈就重了）；菜单项是 Radix 用背景色标当前项的，也不套 */
+:focus-visible {
+  outline: 2px solid var(--q-accent);
+  outline-offset: 1px;
+}
+
+input:focus-visible,
+textarea:focus-visible,
+select:focus-visible,
+[contenteditable="true"]:focus-visible,
+[role="menuitem"]:focus-visible,
+[role="menuitemradio"]:focus-visible,
+[role="menuitemcheckbox"]:focus-visible,
+[role="option"]:focus-visible,
+.xterm textarea:focus-visible {
+  outline: none;
 }

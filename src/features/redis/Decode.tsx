@@ -4,6 +4,7 @@ import { Copy } from "lucide-react";
 import { useEffect, useState } from "react";
 
 import { Button, Modal, Select } from "../../components/ui";
+import { copyText } from "../../lib/clipboard";
 import { errorMessage, redisApi, type RedisDecoded, type RedisRawValue } from "../../lib/ipc";
 
 const FORMATS = [
@@ -31,11 +32,6 @@ export function toRawValue(text: string): RedisRawValue {
 
 export const isBinaryValue = (v: unknown): v is { $binaryHex: string } =>
   typeof v === "object" && v !== null && !Array.isArray(v) && typeof (v as { $binaryHex?: unknown }).$binaryHex === "string";
-
-async function copyText(t: string) {
-  const { writeText } = await import("@tauri-apps/plugin-clipboard-manager");
-  await writeText(t).catch(() => {});
-}
 
 export function DecodeDialog({ raw, title, onClose }: { raw: RedisRawValue; title: string; onClose: () => void }) {
   const [format, setFormat] = useState("auto");

@@ -184,7 +184,7 @@ export function RedisPubSub({ connId, cluster, onClose }: { connId: string; clus
               <Square size={11} /> 停止订阅
             </Button>
           ) : (
-            <Button variant="primary" disabled={busy} onClick={() => void start()}>
+            <Button variant="primary" loading={busy} onClick={() => void start()}>
               {busy ? "订阅中…" : "订阅"}
             </Button>
           )}

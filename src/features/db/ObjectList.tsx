@@ -1,9 +1,9 @@
 // 对象列表页：一个库（schema）下所有表和视图的清单——名称、行数、大小、引擎、注释。可筛选、可按列排序。
 import * as ContextMenu from "@radix-ui/react-context-menu";
 import { ArrowDown, ArrowUp, Eraser, Eye, FileCode2, FileDown, FileUp, PencilRuler, PenLine, Plus, RefreshCw, Search, Table2, Trash2 } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 
-import { Button } from "../../components/ui";
+import { Button, Empty, ErrorState, Loading } from "../../components/ui";
 import type { DbTable } from "../../lib/ipc";
 import type { TableOpKind } from "./Manage";
 
@@ -58,6 +58,9 @@ export function ObjectList({
   const [q, setQ] = useState("");
   const [sort, setSort] = useState<{ key: SortKey; desc: boolean }>({ key: "name", desc: false });
   const list = Array.isArray(tables) ? tables : null;
+  // 键盘走到的那一行（没有用「当前打开的表」——那个是另一件事）
+  const [cursor, setCursor] = useState<string | null>(null);
+  const boxRef = useRef<HTMLDivElement>(null);
 
   const shown = useMemo(() => {
     if (!list) return [];
@@ -76,6 +79,35 @@ export function ObjectList({
     return rows;
   }, [list, q, sort]);
 
+  const curIdx = cursor ? shown.findIndex((t) => t.name === cursor) : -1;
+  const moveTo = (i: number) => {
+    const row = shown[Math.max(0, Math.min(shown.length - 1, i))];
+    if (!row) return;
+    setCursor(row.name);
+    requestAnimationFrame(() => {
+      boxRef.current?.querySelector(`[data-object="${CSS.escape(row.name)}"]`)?.scrollIntoView({ block: "nearest" });
+    });
+  };
+  // 列表里的键盘操作：↑ ↓ 走行、Home / End 到头尾、PageUp / PageDown 翻一屏、回车打开数据、F5 / ⌘R 刷新、Esc 取消选中
+  const onListKey = (e: React.KeyboardEvent) => {
+    if (!list || shown.length === 0) return;
+    const mod = e.metaKey || e.ctrlKey;
+    const at = curIdx < 0 ? 0 : curIdx;
+    if (e.key === "ArrowDown") moveTo(curIdx < 0 ? 0 : at + 1);
+    else if (e.key === "ArrowUp") moveTo(curIdx < 0 ? shown.length - 1 : at - 1);
+    else if (e.key === "PageDown") moveTo(at + 10);
+    else if (e.key === "PageUp") moveTo(at - 10);
+    else if (e.key === "Home") moveTo(0);
+    else if (e.key === "End") moveTo(shown.length - 1);
+    else if (e.key === "Enter") {
+      if (curIdx >= 0) onOpen(shown[curIdx], "data");
+      else return;
+    } else if (e.key === "F5" || (mod && e.key.toLowerCase() === "r")) onRefresh();
+    else if (e.key === "Escape") setCursor(null);
+    else return;
+    e.preventDefault();
+  };
+
   const nTables = list?.filter((t) => t.kind === "table").length ?? 0;
   const nViews = (list?.length ?? 0) - nTables;
   const totalBytes = list?.reduce((a, t) => a + (t.sizeBytes ?? 0), 0) ?? 0;
@@ -93,7 +125,20 @@ export function ObjectList({
         <span className="flex-1" />
         <div className="relative w-44 min-w-[110px] shrink-[100]">
           <Search size={13} className="pointer-events-none absolute top-1/2 left-2 -translate-y-1/2 text-muted" />
-          <input value={q} onChange={(e) => setQ(e.target.value)} placeholder="按名称或注释筛选" spellCheck={false} className="h-6 w-full rounded border border-line bg-bg pr-2 pl-7 text-[12px] outline-none focus:border-accent" />
+          <input
+            value={q}
+            onChange={(e) => setQ(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "ArrowDown" && shown.length > 0) {
+                e.preventDefault();
+                boxRef.current?.focus();
+                moveTo(curIdx < 0 ? 0 : curIdx);
+              }
+            }}
+            placeholder="按名称或注释筛选"
+            spellCheck={false}
+            className="h-6 w-full rounded border border-line bg-bg pr-2 pl-7 text-[12px] outline-none focus:border-accent"
+          />
         </div>
         <Button onClick={() => onDump()}>
           <FileDown size={12} /> 转储 SQL 文件
@@ -112,15 +157,12 @@ export function ObjectList({
           <RefreshCw size={13} className={tables === "loading" ? "animate-spin" : ""} />
         </button>
       </div>
-      <div className="min-h-0 flex-1 overflow-auto">
+      <div ref={boxRef} tabIndex={0} onKeyDown={onListKey} data-own-keys aria-label="对象列表" className="min-h-0 flex-1 overflow-auto">
         {!list ? (
           error && tables !== "loading" ? (
-            <div className="flex flex-col items-start gap-2 p-3" data-objects-error>
-              <div className="selectable break-words whitespace-pre-wrap text-danger">这个库的表读不出来：{error}</div>
-              <Button onClick={onRefresh}>重试</Button>
-            </div>
+            <ErrorState data-objects-error message={`这个库的表读不出来：${error}`} onRetry={onRefresh} />
           ) : (
-            <div className="p-3 text-muted">读取中…</div>
+            <Loading className="p-3" />
           )
         ) : (
           <table className="w-full border-collapse">
@@ -145,7 +187,17 @@ export function ObjectList({
               {shown.map((t) => (
                 <ContextMenu.Root key={t.name}>
                   <ContextMenu.Trigger asChild>
-                    <tr className="cursor-default border-b border-line/60 hover:bg-hover" data-object={t.name} onDoubleClick={() => onOpen(t, "data")}>
+                    <tr
+                      className={`cursor-default border-b border-line/60 hover:bg-hover ${cursor === t.name ? "bg-selected hover:bg-selected" : ""}`}
+                      data-object={t.name}
+                      data-object-cursor={cursor === t.name || undefined}
+                      aria-selected={cursor === t.name}
+                      onClick={() => {
+                        setCursor(t.name);
+                        boxRef.current?.focus({ preventScroll: true });
+                      }}
+                      onDoubleClick={() => onOpen(t, "data")}
+                    >
                       <td className="px-2 py-1">
                         <span className="flex items-center gap-1.5">
                           {t.kind === "view" ? <Eye size={13} className="shrink-0 text-muted" /> : <Table2 size={13} className="shrink-0 text-muted" />}
@@ -201,7 +253,7 @@ export function ObjectList({
             </tbody>
           </table>
         )}
-        {list && shown.length === 0 && <div className="px-3 py-6 text-center text-muted">{list.length === 0 ? "这个库里还没有表" : "没有符合条件的表"}</div>}
+        {list && shown.length === 0 && <Empty className="py-6" title={list.length === 0 ? "这个库里还没有表" : "没有符合条件的表"} />}
       </div>
     </div>
   );

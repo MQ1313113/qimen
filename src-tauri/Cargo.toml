@@ -49,6 +49,7 @@ p384 = { version = "0.14", features = ["pkcs8", "pem"] }
 p521 = { version = "0.14", features = ["pkcs8", "pem"] }
 tauri-plugin-clipboard-manager = "~2.5"
 tauri-plugin-opener = "~2.7"
+tauri-plugin-notification = "~2"
 zmodem2 = "0.7"
 argon2 = "0.5"
 roxmltree = "0.20"

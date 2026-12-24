@@ -115,7 +115,7 @@ export function ExportDialog({ onClose, target }: { onClose: () => void; target?
           {error && <span className="mr-auto self-center text-[12px] text-danger">{error}</span>}
           <Button onClick={onClose}>{done ? "完成" : "取消"}</Button>
           {!done && (
-            <Button variant="primary" type="submit" form="backup-export-form" disabled={busy}>
+            <Button variant="primary" type="submit" form="backup-export-form" loading={busy}>
               选择位置并导出
             </Button>
           )}
@@ -255,12 +255,12 @@ function ImportBackupDialog({ onClose, initialPath = "" }: { onClose: () => void
           {error && <span className="mr-auto self-center text-[12px] text-danger">{error}</span>}
           <Button onClick={onClose}>{result ? "完成" : "取消"}</Button>
           {!result && !summary && (
-            <Button variant="primary" disabled={busy || !path} onClick={inspect}>
+            <Button variant="primary" disabled={!path} loading={busy} onClick={inspect}>
               校验
             </Button>
           )}
           {!result && summary && (
-            <Button variant="primary" disabled={busy} onClick={restore}>
+            <Button variant="primary" loading={busy} onClick={restore}>
               恢复
             </Button>
           )}

@@ -2,6 +2,9 @@
 import { listen } from "@tauri-apps/api/event";
 import { create } from "zustand";
 
+import { notify } from "../lib/notify";
+import { toastError, toastSuccess } from "./toast";
+
 import {
   deployApi,
   errorMessage,
@@ -323,6 +326,19 @@ export const useDeploy = create<DeployState>((set, get) => ({
       // 连接过程中没回答完的提问（主机指纹、密码）不该留在屏幕上
       usePrompts.getState().dropSession(`deploy-${runId}`);
       set((s) => (s.runs[deployId]?.runId === runId ? { runs: { ...s.runs, [deployId]: { ...s.runs[deployId], ...patch, cancelling: false, endedAt: Date.now() } } } : s));
+      // 后台做完 / 失败时说一声（右下角一条提示，窗口不在前台再发系统通知 + 响一声）
+      const status = patch.status;
+      if (status === "ok" || status === "failed") {
+        const name = get().deployments.find((d) => d.id === deployId)?.name ?? "部署";
+        const view = () => window.dispatchEvent(new CustomEvent("qimen:show-workspace", { detail: "deploy" }));
+        if (status === "ok") {
+          toastSuccess(`部署「${name}」的「${label}」做完了`, { action: { label: "查看", run: view } });
+          void notify(`部署「${name}」做完了`, `命令「${label}」已经执行完成`);
+        } else {
+          toastError(`部署「${name}」的「${label}」失败了`, { action: { label: "查看", run: view } });
+          void notify(`部署「${name}」执行失败`, `命令「${label}」没有做成，回来看看原因`);
+        }
+      }
     };
     // 会把新密码存进部署的命令（修改账号密码）：做完重新读一遍部署，「已保存的密码」才是新的
     const reloadIfSaves = async () => {

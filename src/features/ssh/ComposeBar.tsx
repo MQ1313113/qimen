@@ -4,7 +4,7 @@ import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import { BookMarked, Pencil, Plus, Send, Trash2, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 
-import { Button, ConfirmDialog, Field, Modal, Select, TextInput } from "../../components/ui";
+import { Button, ConfirmDialog, Field, Loading, Modal, Select, TextInput } from "../../components/ui";
 import { errorMessage, snippetApi, type Snippet } from "../../lib/ipc";
 import { useConnections } from "../../stores/connections";
 import { useTabs } from "../../stores/tabs";
@@ -285,7 +285,7 @@ function SnippetManager({ initial, onClose }: { initial?: { id: number | null; n
         draft ? (
           <>
             <Button onClick={() => setDraft(null)}>取消</Button>
-            <Button variant="primary" type="submit" form="snippet-form" disabled={busy || !draft.name.trim() || !draft.content.trim()}>
+            <Button variant="primary" type="submit" form="snippet-form" disabled={!draft.name.trim() || !draft.content.trim()} loading={busy}>
               保存
             </Button>
           </>
@@ -321,7 +321,7 @@ function SnippetManager({ initial, onClose }: { initial?: { id: number | null; n
           </form>
         ) : (
           <>
-            {!list && <div className="text-muted">读取中…</div>}
+            {!list && <Loading />}
             {list?.length === 0 && <div className="py-4 text-center text-muted">还没有片段</div>}
             <div className="flex max-h-[50vh] flex-col overflow-auto">
               {list?.map((s) => (

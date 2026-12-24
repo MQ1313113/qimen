@@ -42,6 +42,7 @@ pub fn run() {
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_notification::init())
         .setup(|app| {
             let paths = app.path();
             logging::init(&paths.app_log_dir()?);
@@ -63,7 +64,9 @@ pub fn run() {
             app.manage(uartlog::UartManager::new());
             app.manage(stress::StressManager::new());
             app.manage(updater::UpdaterState::new());
-            let backup_dir = paths.document_dir().map(|d| d.join("Qimen备份")).unwrap_or_else(|_| data_dir.join("..").join("Qimen备份"));
+            // 开发版（debug）和装好的正式版用不同的数据目录（标识符 com.qimen.app.dev，见 tauri.dev.conf.json）和备份文件夹，互不干扰
+            let backup_name = if cfg!(debug_assertions) { "Qimen备份-dev" } else { "Qimen备份" };
+            let backup_dir = paths.document_dir().map(|d| d.join(backup_name)).unwrap_or_else(|_| data_dir.join("..").join(backup_name));
             app.manage(autobackup::AutoBackup::new(data_dir.join("auto-backup.json"), data_dir.clone(), backup_dir));
             app.manage(deploy::DeployManager::new(builtin_packs, data_dir.join("packs")).with_history(data_dir.join("deploy-runs")));
             Ok(())
@@ -106,6 +109,7 @@ pub fn run() {
             commands::update_connection,
             commands::move_connection,
             commands::delete_connection,
+            commands::undo_delete_connection,
             commands::set_secret,
             conntest::connection_test,
             commands::snippet_list,
@@ -151,6 +155,7 @@ pub fn run() {
             redis::redis_keys_preview,
             redis::redis_keys_delete,
             redis::redis_key_delete,
+            redis::redis_undo_delete,
             redis::redis_key_rename,
             redis::redis_key_expire,
             redis::redis_string_set,
@@ -239,7 +244,8 @@ fn macos_menu(app: &tauri::AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::
     use tauri::menu::{MenuBuilder, MenuItemBuilder, SubmenuBuilder};
     // 「设置…」放在应用菜单里：macOS 上找设置都先到这里来（原来只有窗口右下角的小齿轮）。⌘, 由菜单接管
     let settings = MenuItemBuilder::with_id("settings", "设置…").accelerator("Cmd+,").build(app)?;
-    let app_menu = SubmenuBuilder::new(app, "Qimen")
+    let menu_title = if cfg!(debug_assertions) { "Qimen 开发版" } else { "Qimen" };
+    let app_menu = SubmenuBuilder::new(app, menu_title)
         .about(None)
         .separator()
         .item(&settings)

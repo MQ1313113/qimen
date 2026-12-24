@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 
 import { Button, Checkbox, ConfirmDialog, Field, Modal, Select, TextInput } from "../../components/ui";
 import { api } from "../../lib/ipc";
+import { requestNotifyPermission } from "../../lib/notify";
 import { isMac } from "../../lib/shortcuts";
 import { useSettings } from "../../stores/settings";
 import { BackupSection } from "./BackupSection";
@@ -184,6 +185,15 @@ export function SettingsDialog({ open, section, onClose }: { open: boolean; /** 
         <Checkbox label="关闭已连接的标签 / 分屏窗格前先确认" checked={s.confirmClose} onChange={(v) => update({ confirmClose: v })} />
         <Checkbox label="重启后恢复上次打开的标签" hint="只恢复标签和连接，不恢复终端里的历史输出" checked={s.restoreSessions} onChange={(v) => update({ restoreSessions: v })} />
         <Checkbox label="终端底部显示服务器状态" hint="系统、CPU、内存、硬盘、网络。另开一个通道读取，不往终端里输入任何东西" checked={s.monitorBar} onChange={(v) => update({ monitorBar: v })} />
+        <Checkbox
+          label="窗口不在前台时发系统通知并响一声"
+          hint="有会话在等你输密码 / 确认指纹，或者后台的部署、压测做完了"
+          checked={s.notify}
+          onChange={(v) => {
+            update({ notify: v });
+            if (v) void requestNotifyPermission();
+          }}
+        />
         <div className="mt-1 text-[11px] text-muted">
           复制 / 粘贴：{isMac ? "⌘C / ⌘V" : "Ctrl+Shift+C / Ctrl+Shift+V，或 Ctrl+Insert / Shift+Insert"}；{isMac ? "⌃C" : "Ctrl+C"} 始终发送给服务器用于中断程序。
         </div>
@@ -223,6 +233,7 @@ export function SettingsDialog({ open, section, onClose }: { open: boolean; /** 
           title="恢复默认设置"
           message="把这一页上的终端外观和行为设置都改回默认值？改回去之后不能撤销。连接、密码、备份都不受影响。"
           confirmText="恢复默认"
+          tone="normal"
           onClose={() => setAsking(false)}
           onConfirm={async () => reset()}
         />

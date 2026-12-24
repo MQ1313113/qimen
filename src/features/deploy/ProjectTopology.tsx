@@ -4,7 +4,7 @@
 // 只用 Qimen 里保存的信息画（不连服务器）：画的是「打算 / 已经这么部署」，不代表服务现在是不是在运行。
 import { Maximize2, Minus, Plus } from "lucide-react";
 import { useState } from "react";
-import { Modal } from "../../components/ui";
+import { Empty, Modal } from "../../components/ui";
 import type { Connection, DeployPackEntry, Deployment } from "../../lib/ipc";
 import { ConnInfoPanel } from "./ConnInfo";
 
@@ -120,7 +120,7 @@ export function ProjectTopology(props: {
     <Modal open onOpenChange={(o) => !o && props.onClose()} title={`「${props.project}」的架构拓扑图`} width={empty ? 520 : MODAL_W}>
       <div className="text-[12px]" data-topology={props.project}>
         {empty ? (
-          <div className="py-10 text-center text-muted">这个项目（连同它的子项目）里还没有部署</div>
+          <Empty className="py-10" title="这个项目（连同它的子项目）里还没有部署" />
         ) : (
           <>
             <div className="mb-2 flex items-center gap-2">

@@ -120,7 +120,7 @@ export function CreateDatabaseDialog({ connId, onClose, onDone }: { connId: stri
       footer={
         <>
           <LeftButton connId={connId} busy={busy} onClose={onClose} />
-          <Button variant="primary" type="submit" form="db-create-form" disabled={busy || !kind || !name.trim()}>
+          <Button variant="primary" type="submit" form="db-create-form" disabled={!kind || !name.trim()} loading={busy}>
             {busy ? "正在创建…" : "创建"}
           </Button>
         </>

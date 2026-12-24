@@ -1,9 +1,10 @@
 // 一个项目里所有部署的连接信息：业务系统要对接时用——每个服务连哪个地址、哪个端口、用什么账号，管理界面在哪。
 // 只用 Qimen 里保存的信息算（不连服务器）：端口、账号来自部署的参数，地址来自部署选的服务器；
 // 「连哪些端口」由各个包在清单里用 [[endpoint]] 声明。密码不显示：点「复制」由后端直接放进剪贴板。
+import { writeClipboard } from "../../lib/clipboard";
 import { Copy } from "lucide-react";
 import { useState } from "react";
-import { Button } from "../../components/ui";
+import { Button, Empty } from "../../components/ui";
 import { deployApi, deployParamValue, errorMessage, type Connection, type DeployEndpoint, type DeployPack, type DeployPackEntry, type Deployment } from "../../lib/ipc";
 
 export interface ConnAddr {
@@ -140,14 +141,8 @@ export function connInfoText(project: string, groups: ConnGroup[]): string {
   return out.join("\n").trimEnd() + "\n";
 }
 
-export async function copyText(text: string): Promise<void> {
-  try {
-    const { writeText } = await import("@tauri-apps/plugin-clipboard-manager");
-    await writeText(text);
-  } catch {
-    await navigator.clipboard?.writeText(text).catch(() => {});
-  }
-}
+// 复制到剪贴板（统一带「已复制」提示）；下面自己有一行说明的地方用 writeClipboard，不重复提示
+export { copyText } from "../../lib/clipboard";
 
 export function ConnInfoPanel(props: { project: string; deployments: Deployment[]; packs: DeployPackEntry[]; connections: Connection[]; onPick: (deployId: string) => void }) {
   const groups = buildConnInfo(props.deployments, props.packs, props.connections);
@@ -162,7 +157,7 @@ export function ConnInfoPanel(props: { project: string; deployments: Deployment[
       setNote({ text: errorMessage(e), error: true });
     }
   };
-  if (groups.length === 0) return <div className="py-10 text-center text-muted">这个项目（连同它的子项目）里还没有部署</div>;
+  if (groups.length === 0) return <Empty className="py-10" title="这个项目（连同它的子项目）里还没有部署" />;
   return (
     <div className="text-[12px]" data-conn-info={props.project}>
       <div className="mb-2 flex items-start gap-2">
@@ -173,7 +168,7 @@ export function ConnInfoPanel(props: { project: string; deployments: Deployment[
         <Button
           disabled={withRows.length === 0}
           onClick={() => {
-            void copyText(connInfoText(props.project, groups));
+            void writeClipboard(connInfoText(props.project, groups));
             setNote({ text: "已复制全部连接信息（不含密码）" });
           }}
         >
@@ -238,7 +233,7 @@ export function ConnInfoPanel(props: { project: string; deployments: Deployment[
                       title="复制这个地址"
                       aria-label={`复制地址 ${a.url}`}
                       onClick={() => {
-                        void copyText(a.url);
+                        void writeClipboard(a.url);
                         setNote({ text: `已复制 ${a.url}` });
                       }}
                     >

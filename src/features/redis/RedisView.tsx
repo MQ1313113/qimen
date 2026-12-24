@@ -2,12 +2,13 @@ import * as ContextMenu from "@radix-ui/react-context-menu";
 import { Activity, ArrowDownWideNarrow, ArrowUpNarrowWide, Binary, Braces, Check, ChevronDown, ChevronRight, ChevronRight as Caret, ChevronsDownUp, ChevronsUpDown, Copy, Loader2, Pencil, Plus, Radio, RefreshCw, Save, Search, ShieldAlert, Terminal, Trash2, Unplug, X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
-import { Button, ConfirmDialog, Field, FormError, Modal, PromptDialog, Select, TextInput } from "../../components/ui";
+import { Button, ConfirmDialog, Empty, ErrorState, Field, FormError, Loading, Modal, PromptDialog, Select, TextInput } from "../../components/ui";
 import { errorMessage, isConnectionLost, redisApi, type AppError, type Connection, type RedisInfo, type RedisKeyInfo, type RedisKeyValue, type RedisNewKind } from "../../lib/ipc";
 import { formatShortcut } from "../../lib/shortcuts";
 import { PromptHost } from "../ssh/PromptDialogs";
 import { completeCommand, describeCommand, type RedisCmd } from "./commands";
 import { setCloseGuard } from "../../stores/tabs";
+import { toastError, toastInfo, toastSuccess, UNDO_TTL } from "../../stores/toast";
 import { DecodeDialog, isBinaryValue, toRawValue } from "./Decode";
 import { detectJsonStyle, formatJson, minifyJson, restyleJson, type JsonStyle } from "./jsonText";
 import { copyableKey, displayKey, idOfName, isBinaryKey, keyParts, rawOfId } from "./keyName";
@@ -39,6 +40,11 @@ function asText(v: unknown): string {
   return typeof v === "string" ? v : JSON.stringify(v, null, 2);
 }
 
+/** 「撤销删除」的组号：一次删除（或一轮批量删除的几批）用同一个，删之前后端按它记快照 */
+function newUndoGroup(): string {
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
 function fmtBytes(n: number | null | undefined): string {
   if (n == null || !Number.isFinite(n)) return "";
   if (n < 1024) return `${n} B`;
@@ -53,6 +59,9 @@ function fmtTtl(secs: number): string {
   if (secs < 86400) return `${Math.floor(secs / 3600)}h ${Math.floor((secs % 3600) / 60)}m`;
   return `${Math.floor(secs / 86400)}d ${Math.floor((secs % 86400) / 3600)}h`;
 }
+
+/** 连接设置里会影响「怎么连、连上之后能做什么」的那几项（名字、分组、排序不算），和数据库那边一样 */
+const settingsOf = (c: Connection) => JSON.stringify([c.kind, c.host, c.port, c.username, c.tunnelId, c.env, c.options]);
 
 const KEYS_WIDTH_KEY = "qimen.redis.keysWidth";
 const KEYS_MIN = 200;
@@ -140,6 +149,8 @@ export function RedisView({ conn, active, tabId }: { conn: Connection; active: b
   const [connError, setConnError] = useState<string | null>(null);
   /** 点一次「重新连接」加一：连接的那个 effect 跟着重跑 */
   const [attempt, setAttempt] = useState(0);
+  /** 连上的那一刻连接是怎么设置的：之后在设置里改了（去掉只读、换地址…），这里还是按原来的连着，要说一声 */
+  const [connectedAs, setConnectedAs] = useState<string | null>(null);
   /** 各库的键数（INFO keyspace）；null = 问不出来（INFO 被禁用了），这时只知道当前库的（dbSize） */
   const [counts, setCounts] = useState<Map<number, number> | null>(null);
   const [dbSize, setDbSize] = useState<number | null>(null);
@@ -300,6 +311,7 @@ export function RedisView({ conn, active, tabId }: { conn: Connection; active: b
         }
         setInfo(i);
         setStatus("ready");
+        setConnectedAs(settingsOf(conn));
         setLost(null);
         setConnError(null);
         setDbSize(want.db === i.db || attempt === 0 ? i.dbSize : null);
@@ -487,6 +499,33 @@ export function RedisView({ conn, active, tabId }: { conn: Connection; active: b
     await loadKeys(0);
     if (info && info.mode !== "standalone") void redisApi.ping(conn.id).then(syncNodes, () => {});
   };
+
+  /** 撤销删除：把这一组（单键是一个组号，批量删除是一串组号）删掉的键放回去，然后把键列表和键数刷新 */
+  async function undoDelete(groups: string[]) {
+    let restored = 0;
+    let total = 0;
+    try {
+      for (const g of groups) {
+        const r = await redisApi.undoDelete(conn.id, g);
+        restored += r.restored;
+        total += r.total;
+      }
+    } catch (e) {
+      toastError(errorMessage(e));
+      return;
+    }
+    if (total === 0) {
+      toastError("没能恢复：已经不记得删的是哪些键了（重连过，或者又删了别的键）");
+      return;
+    }
+    void refreshCounts();
+    void loadKeys(0, applied);
+    if (restored < total) {
+      toastInfo(`已恢复 ${restored} 个键，还有 ${total - restored} 个没能恢复（同名的键已经重新建了，或者已经过期）`);
+    } else {
+      toastSuccess(`已恢复 ${restored} 个键`);
+    }
+  }
 
   async function pickKey(key: string, filter: string = "", limit: number | null = null) {
     const seq = ++pickSeq.current;
@@ -1019,6 +1058,14 @@ export function RedisView({ conn, active, tabId }: { conn: Connection; active: b
         </button>
       </div>
 
+      {status === "ready" && !lost && connectedAs !== null && connectedAs !== settingsOf(conn) && (
+        <div className="flex items-center gap-2 border-b border-line bg-accent/10 px-3 py-1.5 text-[12px]" data-redis-stale>
+          <span className="min-w-0 flex-1">这个连接的设置改过了，这里还是按改之前的设置连着的（地址、账号、只读、生产环境都还是原来的）。重新连接之后才按新的来，打开的键和没保存的修改都留着。</span>
+          <Button variant="primary" onClick={reconnect}>
+            重新连接
+          </Button>
+        </div>
+      )}
       {lost && info && (
         <div className="flex items-center gap-2 border-b border-line bg-amber-400/20 px-3 py-1.5 text-[12px] text-amber-900" data-redis-lost>
           <Unplug size={13} className="shrink-0" />
@@ -1072,7 +1119,7 @@ export function RedisView({ conn, active, tabId }: { conn: Connection; active: b
               />
               {pattern !== "" && (
                 <button
-                  className="absolute top-1/2 right-1 -translate-y-1/2 rounded p-0.5 text-muted hover:bg-hover"
+                  className="absolute top-1/2 right-1 -translate-y-1/2 rounded p-1 text-muted hover:bg-hover"
                   title="清空搜索，回到全部键"
                   aria-label="清空搜索"
                   onClick={() => {
@@ -1122,9 +1169,7 @@ export function RedisView({ conn, active, tabId }: { conn: Connection; active: b
                       </button>
                     </div>
                   ) : (
-                    <div className="px-3 py-2 text-[12px] text-muted" data-redis-empty>
-                      {applied === "" ? "这个库是空的" : "没有匹配的键"}
-                    </div>
+                    <Empty className="px-3 py-2 text-left [&>div]:text-[12px]" data-redis-empty title={applied === "" ? "这个库是空的" : "没有匹配的键"} />
                   ))}
                 {groups.map((g, i) => renderNode(g, 0, i === 0))}
                 {cursor !== 0 && status === "ready" && keys.length > 0 && (
@@ -1171,7 +1216,7 @@ export function RedisView({ conn, active, tabId }: { conn: Connection; active: b
                   <span className="selectable max-w-[50%] truncate font-mono font-semibold" title={selText} data-redis-key-name>
                     {selText}
                   </span>
-                  <button className="rounded p-0.5 text-muted hover:bg-hover" title="复制键名" aria-label="复制键名" onClick={() => copy(copyableKey(sel), "键名")}>
+                  <button className="rounded p-1 text-muted hover:bg-hover" title="复制键名" aria-label="复制键名" onClick={() => copy(copyableKey(sel), "键名")}>
                     <Copy size={12} />
                   </button>
                   {selBinary && (
@@ -1280,12 +1325,9 @@ export function RedisView({ conn, active, tabId }: { conn: Connection; active: b
                 )}
 
                 {readError && (
-                  <div className="mb-2 flex items-start gap-2 rounded bg-red-500/10 px-2 py-1.5 text-[12px] text-danger" data-redis-read-error>
-                    <span className="selectable min-w-0 flex-1 break-words whitespace-pre-wrap">这个键没读出来：{readError}</span>
-                    <Button onClick={() => void reloadKey()}>重试</Button>
-                  </div>
+                  <ErrorState className="mb-2 rounded bg-red-500/10 py-1.5" data-redis-read-error message={`这个键没读出来：${readError}`} onRetry={() => void reloadKey()} />
                 )}
-                {!kv && !readError && <div className="text-[12px] text-muted">读取中…</div>}
+                {!kv && !readError && <Loading />}
                 {kv && kv.type === "none" && <div className="text-[12px] text-muted">键不存在（可能已被删除或过期）</div>}
                 {kv && !KNOWN_TYPES.includes(kv.type) && (
                   <div className="text-[12px] text-muted" data-redis-unknown-type>
@@ -1323,7 +1365,7 @@ export function RedisView({ conn, active, tabId }: { conn: Connection; active: b
                       <button className="flex items-center gap-1 rounded px-1.5 py-0.5 text-muted hover:bg-hover" title="按 MsgPack / gzip 等方式解码查看（看的是服务器上保存的值，不含未保存的修改）" onClick={() => setDecoding({ raw: String(kv.value ?? ""), title: selText })}>
                         <Binary size={12} /> 解码查看
                       </button>
-                      <button className="rounded p-0.5 text-muted hover:bg-hover" title="复制值" aria-label="复制值" onClick={() => copy(draft, "值")}>
+                      <button className="rounded p-1 text-muted hover:bg-hover" title="复制值" aria-label="复制值" onClick={() => copy(draft, "值")}>
                         <Copy size={12} />
                       </button>
                     </div>
@@ -1342,7 +1384,7 @@ export function RedisView({ conn, active, tabId }: { conn: Connection; active: b
                       className="min-h-[160px] flex-1 resize-none rounded border border-line bg-panel p-2 font-mono text-[12px] outline-none focus:border-accent"
                     />
                     <div className="flex items-center gap-2">
-                      <Button variant="primary" disabled={busy} onClick={() => void saveString()} title={`保存值（${formatShortcut("mod+s")}）。过期时间不动，除非上面 TTL 那一格也改了`}>
+                      <Button variant="primary" loading={busy} onClick={() => void saveString()} title={`保存值（${formatShortcut("mod+s")}）。过期时间不动，除非上面 TTL 那一格也改了`}>
                         <Save size={13} /> 保存
                       </Button>
                       {dirty && (
@@ -1622,13 +1664,14 @@ export function RedisView({ conn, active, tabId }: { conn: Connection; active: b
         <ConfirmDialog
           open
           title="删除键"
-          message={<>确定删除键「{displayKey(pending.key)}」吗？此操作不可撤销。</>}
+          message={<>确定删除键「{displayKey(pending.key)}」吗？删掉之后可以点右下角提示里的「撤销」恢复。</>}
           confirmText="删除"
           onClose={() => setPending(null)}
           onConfirm={async () => {
             const key = pending.key;
+            const group = newUndoGroup();
             // 没删成：原因显示在对话框里，右边开着的键不动（原来不管成没成都把它收起来，像是删掉了）
-            await redisApi.keyDelete(conn.id, key);
+            await redisApi.keyDelete(conn.id, key, group);
             if (sel === key) {
               setSel(null);
               setKv(null);
@@ -1638,6 +1681,10 @@ export function RedisView({ conn, active, tabId }: { conn: Connection; active: b
             // 只把它从左边去掉，不从头重新扫（「加载更多」出来的键还在）
             setKeys((list) => list.filter((k) => k !== key));
             void refreshCounts();
+            toastSuccess(`已删除键「${displayKey(key)}」`, {
+              ttl: UNDO_TTL,
+              action: { label: "撤销", run: () => void undoDelete([group]) },
+            });
           }}
         />
       )}
@@ -1753,7 +1800,7 @@ export function RedisView({ conn, active, tabId }: { conn: Connection; active: b
           initial={bulk.initial}
           protectedConn={!!info?.protected}
           onClose={() => setBulk(null)}
-          onDeleted={(gone) => {
+          onDeleted={(gone, groups, total) => {
             const set = new Set(gone);
             setKeys((list) => list.filter((k) => !set.has(k)));
             if (sel && set.has(sel)) {
@@ -1762,6 +1809,10 @@ export function RedisView({ conn, active, tabId }: { conn: Connection; active: b
               setLoaded(null);
             }
             void refreshCounts();
+            toastSuccess(`已删除 ${total} 个键`, {
+              ttl: UNDO_TTL,
+              action: { label: "撤销", run: () => void undoDelete([...groups]) },
+            });
           }}
         />
       )}
@@ -1851,7 +1902,7 @@ function NewKeyDialog(props: {
         <>
           {err && <span className="mr-auto self-center text-[12px] text-danger">{err}</span>}
           <Button onClick={props.onClose}>取消</Button>
-          <Button variant="primary" type="submit" form="new-key-form" disabled={busy || !key.trim() || (kind !== "string" && !text.trim())}>
+          <Button variant="primary" type="submit" form="new-key-form" disabled={!key.trim() || (kind !== "string" && !text.trim())} loading={busy}>
             创建
           </Button>
         </>
@@ -1932,7 +1983,7 @@ function ItemEditDialog(props: {
       footer={
         <>
           <Button onClick={props.onClose}>取消</Button>
-          <Button variant="primary" disabled={busy || bad} onClick={() => void submit()}>
+          <Button variant="primary" disabled={bad} loading={busy} onClick={() => void submit()}>
             保存
           </Button>
         </>
@@ -1979,8 +2030,8 @@ function BulkDeleteDialog(props: {
   initial: string;
   protectedConn: boolean;
   onClose: () => void;
-  /** 删掉了这些键：界面上跟着去掉 */
-  onDeleted: (keys: string[]) => void;
+  /** 删掉了这些键：界面上跟着去掉；groups 是这次打开以来每批删除的撤销组号，total 是一共删了多少个 */
+  onDeleted: (keys: string[], groups: string[], total: number) => void;
 }) {
   const [pattern, setPattern] = useState(props.initial);
   const [preview, setPreview] = useState<{ pattern: string; keys: string[]; more: boolean } | null>(null);
@@ -1989,6 +2040,8 @@ function BulkDeleteDialog(props: {
   const [error, setError] = useState<string | null>(null);
   /** 这次打开以来一共删了多少个 */
   const [deleted, setDeleted] = useState<number | null>(null);
+  /** 这次打开以来每批删除的撤销组号（撤销时一起恢复） */
+  const groupsRef = useRef<string[]>([]);
   const seq = useRef(0);
 
   /** 问一次预览。这期间又问了一次的话，先问的那次回来的结果不要了 */
@@ -2011,7 +2064,10 @@ function BulkDeleteDialog(props: {
   };
   const run = (pat: string) => {
     // 换了一个模式：上一个模式删了多少那句话收起来（留着的话像是在说这个模式）
-    if (preview && pat.trim() !== preview.pattern) setDeleted(null);
+    if (preview && pat.trim() !== preview.pattern) {
+      setDeleted(null);
+      groupsRef.current = [];
+    }
     setLoading(true);
     setError(null);
     void ask(pat.trim());
@@ -2027,9 +2083,12 @@ function BulkDeleteDialog(props: {
     setBusy(true);
     setError(null);
     try {
-      const n = await redisApi.keysDelete(props.connId, preview.keys);
-      props.onDeleted(preview.keys);
-      setDeleted((d) => (d ?? 0) + n);
+      const group = newUndoGroup();
+      const n = await redisApi.keysDelete(props.connId, preview.keys, group);
+      groupsRef.current = [...groupsRef.current, group];
+      const total = (deleted ?? 0) + n;
+      props.onDeleted(preview.keys, [...groupsRef.current], total);
+      setDeleted(total);
       if (preview.more) {
         // 还有没列出来的：接着预览下一批
         setLoading(true);
@@ -2055,7 +2114,7 @@ function BulkDeleteDialog(props: {
         <>
           <Button onClick={props.onClose}>{done ? "关闭" : "取消"}</Button>
           {!done && (
-            <Button variant="danger" disabled={busy || loading || !preview || preview.keys.length === 0} onClick={() => void remove()}>
+            <Button variant="danger" loading={busy} disabled={loading || !preview || preview.keys.length === 0} onClick={() => void remove()}>
               {busy ? "正在删除…" : `删除这 ${preview?.keys.length ?? 0} 个键${preview?.more ? "（先删列出的这些）" : ""}`}
             </Button>
           )}

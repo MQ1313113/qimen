@@ -25,6 +25,7 @@
     importScans: [],
     prompts: [],
     opens: [],
+    notifications: [],
     fs: {
       "/": [entry("home", "dir"), entry("etc", "dir"), entry("var", "dir")],
       "/home": [entry("mm5dps2", "dir")],
@@ -335,6 +336,14 @@
   // 键的编号 → 匹配模式时看的文字：名字不是文本的键（标记 + 十六进制）按字节还原成一串字符，和真的服务器一样按内容匹配
   const redisKeyText = (id) => (id.startsWith("\u0001hex:") ? (id.slice(5).match(/../g) ?? []).map((h) => String.fromCharCode(parseInt(h, 16))).join("") : id);
 
+  // 「撤销删除」记下的键（组号 → [[键, 值], …]），最近 12 组
+  const rememberRedisUndo = (group, snap) => {
+    db.redisUndo ??= {};
+    db.redisUndo[group] = [...(db.redisUndo[group] ?? []), ...snap];
+    const groups = Object.keys(db.redisUndo);
+    while (groups.length > 12) delete db.redisUndo[groups.shift()];
+  };
+
   // 存着的一个名字（Hash 的字段、Set / ZSet 的成员）→ 界面送回来的编号：不是文本的是标记 + 十六进制
   const redisName = (x) => (x && typeof x === "object" && typeof x.$binaryHex === "string" ? "\u0001hex:" + x.$binaryHex : x);
 
@@ -530,9 +539,34 @@
     },
     move_connection: ({ id, groupId }) => void (db.connections.find((c) => c.id === id).groupId = groupId),
     delete_connection: ({ id }) => {
+      const conn = db.connections.find((c) => c.id === id);
+      if (!conn) return err("not_found", `连接 ${id}`);
+      const deps = db.connections.filter((c) => c.tunnelId === id).map((c) => c.id);
+      // 「撤销删除」用的快照（和真的一样只在内存里留最近 5 条）
+      db.connUndo ??= {};
+      db.connUndo[id] = JSON.parse(JSON.stringify({ conn, secrets: db.secrets[id] ?? null, favorites: db.favorites?.[id] ?? [], deps }));
+      const ids = Object.keys(db.connUndo);
+      while (ids.length > 5) delete db.connUndo[ids.shift()];
       db.connections = db.connections.filter((c) => c.id !== id);
       db.connections.forEach((c) => c.tunnelId === id && (c.tunnelId = null));
       delete db.secrets[id];
+      if (db.favorites?.[id]) delete db.favorites[id];
+    },
+    undo_delete_connection: ({ id }) => {
+      const snap = db.connUndo?.[id];
+      if (!snap) return err("not_found", "撤销的信息已经过期了（Qimen 重启过，或者又删了别的连接）");
+      delete db.connUndo[id];
+      if (db.connections.some((c) => c.id === id)) return err("invalid", "已经有一条同样 ID 的连接了，没有重复恢复");
+      db.connections.push(JSON.parse(JSON.stringify(snap.conn)));
+      if (snap.secrets) db.secrets[id] = JSON.parse(JSON.stringify(snap.secrets));
+      if (snap.favorites.length) {
+        db.favorites ??= {};
+        db.favorites[id] = JSON.parse(JSON.stringify(snap.favorites));
+      }
+      for (const dep of snap.deps) {
+        const c = db.connections.find((x) => x.id === dep);
+        if (c && c.tunnelId == null) c.tunnelId = id;
+      }
     },
     connection_test: async ({ editingId, input, password, cleared }) => {
       db.connTests = [...(db.connTests ?? []), { editingId, input, password, cleared }];
@@ -1030,18 +1064,36 @@
       const all = Object.keys(db.redisDb[db.redisCur] ?? {}).filter((k) => re.test(redisKeyText(k)));
       return { keys: all.slice(0, limit), more: all.length > limit };
     },
-    redis_keys_delete: ({ keys }) => {
+    redis_keys_delete: ({ keys, group }) => {
       db.redisBulkDeleted = keys;
       db.redisBulkBatches = [...(db.redisBulkBatches ?? []), keys.length];
       const d = db.redisDb[db.redisCur];
+      const snap = [];
       let n = 0;
-      for (const k of keys) if (k in d) { delete d[k]; n++; }
+      for (const k of keys) if (k in d) { snap.push([k, JSON.parse(JSON.stringify(d[k]))]); delete d[k]; n++; }
+      if (group && snap.length) rememberRedisUndo(group, snap);
       return n;
     },
     // db.redisDeny：这几个键服务器不让删（测试「没删成」时界面怎么说）
-    redis_key_delete: ({ key }) => {
+    redis_key_delete: ({ key, group }) => {
       if ((db.redisDeny ?? []).includes(key)) return err("redis", "没有权限执行这条命令");
-      const d = db.redisDb[db.redisCur]; const had = key in d; delete d[key]; return had ? 1 : 0;
+      const d = db.redisDb[db.redisCur]; const had = key in d;
+      const snap = had ? [[key, JSON.parse(JSON.stringify(d[key]))]] : [];
+      delete d[key];
+      if (group && snap.length) rememberRedisUndo(group, snap);
+      return had ? 1 : 0;
+    },
+    // 撤销删除：把这一组记下的键放回去；同名的键已经有了就跳过（和 RESTORE 不带 REPLACE 一样）
+    redis_undo_delete: ({ group }) => {
+      const slot = (db.redisUndo ?? {})[group];
+      if (!slot) return { restored: 0, total: 0 };
+      delete db.redisUndo[group];
+      const d = db.redisDb[db.redisCur];
+      let restored = 0;
+      for (const [k, v] of slot) {
+        if (!(k in d)) { d[k] = JSON.parse(JSON.stringify(v)); restored++; }
+      }
+      return { restored, total: slot.length };
     },
     redis_key_rename: ({ key, newKey }) => {
       const d = db.redisDb[db.redisCur];
@@ -1658,7 +1710,8 @@
     },
     db_favorite_delete: ({ connId, id }) => void (db.favorites[connId] = (db.favorites?.[connId] ?? []).filter((f) => f.id !== id)),
     // ---- 部署编排 ----
-    deploy_packs: () => deployPacks,
+    // db.deployPacks：测试里可以换成改过的包清单（比如给命令加一段很长的说明）
+    deploy_packs: () => db.deployPacks ?? deployPacks,
     // 和后端一样：按项目（「默认」第一个）、再按名字
     deploy_list: () => {
       ensureProjects();
@@ -2174,6 +2227,8 @@
         sent += online;
         received += Math.floor(online / 2);
         elapsed += step;
+        // 设了运行时长就自己停（真的后端也是这样），不算用户点的「停止」
+        if (config.durationSecs > 0 && elapsed >= config.durationSecs * 1000) break;
         if (online === config.count && config.count <= 5 && !run.announced) {
           run.announced = true;
           pushChannel(events, { type: "log", at: at(), text: `客户端上线 ${online}/${config.count} (MAC=${from})`, level: "ok" });
@@ -2286,6 +2341,9 @@
     "plugin:event|unlisten": ({ event, eventId }) => void listeners.get(event)?.delete(eventId),
     "plugin:clipboard-manager|read_text": () => db.clipboard ?? "",
     "plugin:clipboard-manager|write_text": ({ text }) => (db.clipboardFail ? err("internal", "剪贴板不可用") : void (db.clipboard = text)),
+    "plugin:notification|is_permission_granted": () => true,
+    "plugin:notification|request_permission": () => "granted",
+    "plugin:notification|notify": ({ options }) => void db.notifications.push({ title: options?.title ?? "", body: options?.body ?? "" }),
   };
   // 测试用：模拟从系统拖入文件。按类型发到 Tauri 的四条独立事件上（见 @tauri-apps/api 的 TauriEvent）
   db.sessionIds = [];
@@ -2321,6 +2379,18 @@
     db.uartEvents.push(n);
     emit("uartlog://push", { type: "notice", ...n });
   };
+  // 系统通知：真的应用里由通知插件注入 window.Notification；这里换成模拟的，记下发了什么（测试查 db.notifications）
+  db.notifications = db.notifications ?? [];
+  class MockNotification {
+    static get permission() {
+      return "granted";
+    }
+    static requestPermission = async () => "granted";
+    constructor(title, options) {
+      db.notifications.push({ title, body: options?.body ?? "" });
+    }
+  }
+  window.Notification = MockNotification;
   window.__QIMEN_MOCK__ = db;
   window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener: () => {} };
   // db.dbSerial：一条连接同时只执行一条语句（真的后端就是这样）——查询、读表数据排着队来。测试「等的时候说清在等谁」用

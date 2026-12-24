@@ -340,7 +340,7 @@ export function DeployEditor({ editing, packs, defaultProject, onClose, onSaved 
       footer={
         <>
           <Button onClick={onClose}>取消</Button>
-          <Button variant="primary" type="submit" form="deploy-form" disabled={busy || !pack}>
+          <Button variant="primary" type="submit" form="deploy-form" disabled={!pack} loading={busy}>
             保存
           </Button>
         </>

@@ -12,10 +12,10 @@ export default defineConfig(() => ({
   // Tauri 开发约定：不清屏（保留 Rust 报错）、固定端口、不监听 src-tauri
   clearScreen: false,
   server: {
-    port: 1420,
+    port: 1430,
     strictPort: true,
     host: host || false,
-    hmr: host ? { protocol: "ws", host, port: 1421 } : undefined,
+    hmr: host ? { protocol: "ws", host, port: 1431 } : undefined,
     // QIMEN_NO_WATCH=1：关闭文件监听（UI 测试用；机器上有挂死的卷时 FSEvents 会阻塞启动）
     watch: process.env.QIMEN_NO_WATCH ? null : { ignored: ["**/src-tauri/**"] },
   },

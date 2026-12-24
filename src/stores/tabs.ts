@@ -89,6 +89,8 @@ interface TabsState {
   duplicateTab: (id: string) => void;
   /** 标签左移 / 右移一格（⌘1–9 按的是这个顺序） */
   moveTab: (id: string, delta: 1 | -1) => void;
+  /** 把标签拖到第 index 个位置（0 起，拖完之后的最终位置） */
+  moveTabTo: (id: string, index: number) => void;
 
   /** 把窗格一分为二：row = 左右并排（新窗格在右），col = 上下（新窗格在下）；新窗格复用同一连接 */
   splitPane: (paneId: string, dir: "row" | "col") => void;
@@ -276,6 +278,18 @@ export const useTabs = create<TabsState>((set, get) => {
         if (idx < 0 || to < 0 || to >= s.tabs.length) return s;
         const tabs = [...s.tabs];
         [tabs[idx], tabs[to]] = [tabs[to], tabs[idx]];
+        return { tabs };
+      }),
+
+    moveTabTo: (id, index) =>
+      set((s) => {
+        const idx = s.tabs.findIndex((t) => t.id === id);
+        if (idx < 0) return s;
+        const to = Math.max(0, Math.min(s.tabs.length - 1, index));
+        if (to === idx) return s;
+        const tabs = [...s.tabs];
+        const [tab] = tabs.splice(idx, 1);
+        tabs.splice(to, 0, tab);
         return { tabs };
       }),
 

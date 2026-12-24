@@ -138,7 +138,7 @@ async fn direct_connect_and_all_types() {
     assert!(err.to_string().contains("键「s:gone」已经不在了"), "{err}");
     // 名字没变：什么都不做（RENAMENX 对同一个名字会回「已存在」）
     m.key_rename(id.clone(), "s:2".into(), "s:2".into()).await.unwrap();
-    assert_eq!(m.key_delete(id.clone(), "s:2".into()).await.unwrap(), 1);
+    assert_eq!(m.key_delete(id.clone(), "s:2".into(), None).await.unwrap(), 1);
 
     // 切库后互不可见
     m.select(id.clone(), 3).await.unwrap();
@@ -202,7 +202,7 @@ async fn direct_connect_and_all_types() {
     assert_eq!((p2["keys"].as_array().unwrap().len(), p2["more"].as_bool()), (2, Some(true)));
     assert!(matches!(m.keys_preview(id.clone(), "*".into(), 10).await, Err(AppError::Invalid(_))));
     let keys: Vec<String> = p["keys"].as_array().unwrap().iter().map(|k| k.as_str().unwrap().to_string()).collect();
-    assert_eq!(m.keys_delete(id.clone(), keys).await.unwrap(), 5);
+    assert_eq!(m.keys_delete(id.clone(), keys, None).await.unwrap(), 5);
     assert_eq!(m.keys_preview(id.clone(), "n:*".into(), 100).await.unwrap()["keys"].as_array().unwrap().len(), 0);
 }
 
@@ -254,7 +254,7 @@ async fn keys_whose_names_are_not_text_can_be_opened_changed_and_deleted() {
     // 批量删除：预览里列的也是编号，照着删得掉
     let p = m.keys_preview(id.clone(), "*cache:h".into(), 10).await.unwrap();
     assert_eq!(p["keys"], json!([bin_h]));
-    assert_eq!(m.keys_delete(id.clone(), vec![bin_h.clone()]).await.unwrap(), 1);
+    assert_eq!(m.keys_delete(id.clone(), vec![bin_h.clone()], None).await.unwrap(), 1);
     assert_eq!(m.key_info(id.clone(), bin_h.clone()).await.unwrap().kind, "none");
 
     // 改名：名字被占着时不改，报错里的名字是给人看的写法（不是编号）
@@ -273,7 +273,7 @@ async fn keys_whose_names_are_not_text_can_be_opened_changed_and_deleted() {
     assert_eq!(m.key_value(id.clone(), bin.clone(), None).await.unwrap()["value"], json!(["A", "c"]));
     let err = m.key_create(id.clone(), bin.clone(), "string".into(), json!("x"), None).await.unwrap_err();
     assert!(err.to_string().contains(r"键「\xff\xfecache:1」已存在"), "{err}");
-    assert_eq!(m.key_delete(id.clone(), bin.clone()).await.unwrap(), 1);
+    assert_eq!(m.key_delete(id.clone(), bin.clone(), None).await.unwrap(), 1);
     assert_eq!(cli(srv.port, &["--no-raw", "KEYS", "*cache*"]), "1) \"cache:1\"");
 
     // 字段名、成员也一样：不是文本的能改值、改分数、删掉（原来名字送不回服务器，界面上不给删）
@@ -310,7 +310,7 @@ async fn keys_whose_names_are_not_text_can_be_opened_changed_and_deleted() {
     assert_eq!(m.key_value(id.clone(), odd.clone(), None).await.unwrap()["value"], "odd");
     // 写坏了的编号：直接拒绝，不发给服务器
     assert!(matches!(m.key_info(id.clone(), "\u{1}hex:zz".into()).await, Err(AppError::Invalid(_))));
-    assert!(matches!(m.keys_delete(id.clone(), vec!["plain".into(), "\u{1}hex:f".into()]).await, Err(AppError::Invalid(_))));
+    assert!(matches!(m.keys_delete(id.clone(), vec!["plain".into(), "\u{1}hex:f".into()], None).await, Err(AppError::Invalid(_))));
     assert_eq!(m.key_info(id.clone(), "plain".into()).await.unwrap().kind, "string", "有一个编号不对时一个都不删");
 }
 
@@ -513,6 +513,44 @@ async fn slow_commands_ttl_kept_and_list_indexes() {
     // 所以界面上筛出来的「b2」是第 3 个：按这个下标删，删的就是它
     m.list_remove(id.clone(), "l:f".into(), 3).await.unwrap();
     assert_eq!(m.key_value(id.clone(), "l:f".into(), None).await.unwrap()["value"], json!(["a", "b1", "c"]));
+}
+
+#[tokio::test]
+#[ignore]
+async fn deleting_keys_can_be_undone() {
+    let srv = redis_server(None);
+    let (session, _) = open_session(&spec(srv.port, None), None).await.unwrap();
+    let (m, id) = manager_with(session).await;
+
+    // 单键：值、类型、剩下的过期时间都恢复；同一组只能撤销一次
+    m.string_set(id.clone(), "k1".into(), "hello".into(), Some(60)).await.unwrap();
+    assert_eq!(m.key_delete(id.clone(), "k1".into(), Some("g1".into())).await.unwrap(), 1);
+    assert_eq!(m.key_info(id.clone(), "k1".into()).await.unwrap().kind, "none");
+    let r = m.undo_delete(id.clone(), "g1".into()).await.unwrap();
+    assert_eq!((r["restored"].as_u64(), r["total"].as_u64()), (Some(1), Some(1)));
+    assert_eq!(m.key_value(id.clone(), "k1".into(), None).await.unwrap()["value"], "hello");
+    let ttl = m.key_info(id.clone(), "k1".into()).await.unwrap().ttl;
+    assert!(ttl > 0 && ttl <= 60, "ttl={ttl}");
+    let r = m.undo_delete(id.clone(), "g1".into()).await.unwrap();
+    assert_eq!((r["restored"].as_u64(), r["total"].as_u64()), (Some(0), Some(0)));
+
+    // 批量（几批用同一个组号）：一次撤销都恢复；后来新建的同名键不覆盖
+    m.exec(id.clone(), "MSET a 1 b 2 c 3".into(), false).await.unwrap();
+    assert_eq!(m.keys_delete(id.clone(), vec!["a".into(), "b".into()], Some("g2".into())).await.unwrap(), 2);
+    assert_eq!(m.keys_delete(id.clone(), vec!["c".into()], Some("g2".into())).await.unwrap(), 1);
+    m.string_set(id.clone(), "b".into(), "new".into(), None).await.unwrap();
+    let r = m.undo_delete(id.clone(), "g2".into()).await.unwrap();
+    assert_eq!((r["restored"].as_u64(), r["total"].as_u64()), (Some(2), Some(3)));
+    assert_eq!(m.key_value(id.clone(), "a".into(), None).await.unwrap()["value"], "1");
+    assert_eq!(m.key_value(id.clone(), "b".into(), None).await.unwrap()["value"], "new");
+    assert_eq!(m.key_value(id.clone(), "c".into(), None).await.unwrap()["value"], "3");
+
+    // 没给组号（或删的时候键已经不在）：记不下快照，撤销时什么也没有
+    m.string_set(id.clone(), "plain".into(), "x".into(), None).await.unwrap();
+    assert_eq!(m.key_delete(id.clone(), "plain".into(), None).await.unwrap(), 1);
+    assert_eq!(m.key_delete(id.clone(), "gone".into(), Some("g3".into())).await.unwrap(), 0);
+    let r = m.undo_delete(id.clone(), "g3".into()).await.unwrap();
+    assert_eq!((r["restored"].as_u64(), r["total"].as_u64()), (Some(0), Some(0)));
 }
 
 #[tokio::test]
@@ -918,7 +956,7 @@ async fn cluster_routes_scans_and_survives_failover() {
     let preview = mgr.keys_preview(id.clone(), "k:1*".into(), 1000).await.unwrap();
     let keys: Vec<String> = preview["keys"].as_array().unwrap().iter().map(|k| k.as_str().unwrap().to_string()).collect();
     assert_eq!(keys.len(), 111, "k:1 k:10..19 k:100..199");
-    assert_eq!(mgr.keys_delete(id.clone(), keys).await.unwrap(), 111);
+    assert_eq!(mgr.keys_delete(id.clone(), keys, None).await.unwrap(), 111);
     assert_eq!(mgr.dbsize(id.clone()).await.unwrap(), 300 - 111 + 4);
 
     // 命令行：带键的命令自动路由；KEYS 合并各节点；SELECT 非 0 库说明原因

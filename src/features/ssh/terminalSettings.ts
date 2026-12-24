@@ -25,6 +25,8 @@ export interface TerminalSettings {
   restoreSessions: boolean;
   /** 终端底部显示服务器的运行状态（CPU、内存、硬盘……） */
   monitorBar: boolean;
+  /** 窗口不在前台时：有会话在等你输入、后台的部署 / 压测做完了，发系统通知并响一声 */
+  notify: boolean;
   themeMode: ThemeMode;
   palette: PaletteId;
 }
@@ -50,6 +52,7 @@ export const DEFAULT_SETTINGS: TerminalSettings = {
   confirmClose: true,
   restoreSessions: true,
   monitorBar: true,
+  notify: true,
   themeMode: "system",
   palette: "default",
 };

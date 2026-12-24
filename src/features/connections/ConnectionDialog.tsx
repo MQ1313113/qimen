@@ -659,7 +659,7 @@ export function ConnectionDialog({ target, onClose, onOpened }: { target: Connec
           )}
           <span className="mr-auto" />
           <Button onClick={onClose}>取消</Button>
-          <Button variant="primary" type="submit" form="conn-form" disabled={busy}>
+          <Button variant="primary" type="submit" form="conn-form" loading={busy}>
             保存
           </Button>
         </>

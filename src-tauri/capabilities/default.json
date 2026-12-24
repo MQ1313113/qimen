@@ -12,6 +12,7 @@
     "dialog:allow-save",
     "clipboard-manager:allow-read-text",
     "clipboard-manager:allow-write-text",
+    "notification:default",
     {
       "identifier": "opener:allow-open-url",
       "allow": [

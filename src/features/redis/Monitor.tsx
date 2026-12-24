@@ -2,7 +2,7 @@
 import { ArrowDown, RefreshCw, Search, ShieldAlert, Trash2 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 
-import { Button, ConfirmDialog, Modal } from "../../components/ui";
+import { Button, ConfirmDialog, Loading, Modal } from "../../components/ui";
 import { errorMessage, redisApi, type RedisNodeInfo, type RedisSlowLog } from "../../lib/ipc";
 
 const REFRESH_MS = 3000;
@@ -149,7 +149,7 @@ export function RedisMonitor({ connId, protectedConn, onClose }: { connId: strin
         {tab === "overview" && (
           <>
             {infoError && <div className="mb-2 rounded bg-red-500/10 px-2 py-1 text-danger">{infoError}</div>}
-            {!nodes && !infoError && <div className="text-muted">读取中…</div>}
+            {!nodes && !infoError && <Loading />}
             {nodes && (
               <>
                 <div className="overflow-x-auto rounded border border-line">
@@ -255,7 +255,7 @@ export function RedisMonitor({ connId, protectedConn, onClose }: { connId: strin
         {tab === "slowlog" && (
           <>
             {slowError && <div className="mb-2 rounded bg-red-500/10 px-2 py-1 text-danger">{slowError}</div>}
-            {!slow && !slowError && <div className="text-muted">读取中…</div>}
+            {!slow && !slowError && <Loading />}
             {slow && (
               <>
                 <div className="mb-1 text-muted" data-slow-summary>
