@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // 推开一次发布：升版本号 → 打 macOS 包 → 生成 latest.json → 提交版本号 → 推分支和 tag → 建 GitHub Release。
 // 每次推送到 main 都跑它（代替直接 git push）。工作区要先干净（改动先提交好）。
+// 中途网络断了的话，直接再跑一次同样的命令：会认出 HEAD 是「发布 vX」，接着没发完的步骤继续。
 //
 // 用法：npm run release [-- 选项]
 //   --notes "说明"        更新说明（不写就用上次发布以来的几条提交）
@@ -24,6 +25,7 @@ const arg = (name, fallback = null) => {
   return i >= 0 && i + 1 < argv.length ? argv[i + 1] : fallback;
 };
 const flag = (name) => argv.includes(`--${name}`);
+const sleepSync = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 
 function fail(msg) {
   console.error(`\n✗ ${msg}`);
@@ -41,8 +43,24 @@ function run(cmd, args, { capture = false, allowFail = false } = {}) {
   }
   return { status: r.status, out: (r.stdout ?? "").trim(), err: (r.stderr ?? "").trim() };
 }
+// 网络不稳：推 / 拉失败时等几秒再试，最多 3 次
+function runRetry(cmd, args, { capture = false, tries = 3, waitMs = 5000 } = {}) {
+  for (let i = 1; i <= tries; i++) {
+    const r = spawnSync(cmd, args, { encoding: "utf8", stdio: capture ? ["ignore", "pipe", "pipe"] : "inherit" });
+    if (r.error) fail(`没法运行 ${cmd}：${r.error.message}`);
+    if (r.status === 0) return { status: 0, out: (r.stdout ?? "").trim(), err: (r.stderr ?? "").trim() };
+    if (i === tries) {
+      if (capture && r.stderr) console.error(r.stderr.trim());
+      fail(`${cmd} ${args.join(" ")} 失败（退出码 ${r.status}，试了 ${tries} 次）。网络好一点后重跑同样的命令会接着发。`);
+    }
+    console.log(`  ${cmd} ${args[1] ?? ""} 第 ${i} 次没成，${waitMs / 1000} 秒后再试…`);
+    sleepSync(waitMs);
+  }
+}
 
 const VERSION_FILES = ["package.json", "package-lock.json", "src-tauri/tauri.conf.json", "src-tauri/Cargo.toml", "src-tauri/Cargo.lock"];
+const releaseExists = (v) =>
+  spawnSync("gh", ["release", "view", `v${v}`, "--json", "tagName"], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).status === 0;
 
 // ── 检查前提 ────────────────────────────────────────────────
 const branch = run("git", ["rev-parse", "--abbrev-ref", "HEAD"], { capture: true }).out;
@@ -52,17 +70,16 @@ if (run("git", ["remote", "get-url", "origin"], { capture: true, allowFail: true
 if (run("gh", ["auth", "status"], { capture: true, allowFail: true }).status !== 0) fail("gh 还没登录（gh auth login）。");
 
 const subject = run("git", ["log", "-1", "--format=%s"], { capture: true }).out;
-if (subject.startsWith("发布 v")) fail("最近一次提交就是发布提交，没有新的改动可发布。");
 // 上次的 tag 可能只在远端有，拉下来才能算「上次发布以来」的提交
 run("git", ["fetch", "origin", "--tags", "--quiet"], { capture: true, allowFail: true });
 
-// ── 版本号：当前版本还没有 tag 就用它，已经发布过就升一级 ────────
 const readConf = () => JSON.parse(readFileSync("src-tauri/tauri.conf.json", "utf8"));
 const curVer = readConf().version;
 const remoteTags = run("git", ["ls-remote", "--tags", "origin"], { capture: true }).out
   .split("\n")
   .map((l) => /refs\/tags\/(v[^\s^]+)$/.exec(l)?.[1])
-  .filter(Boolean);
+  .filter(Boolean)
+  .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
 const tagExists = (v) => remoteTags.includes(`v${v}`);
 
 function nextVersion(v, how) {
@@ -74,16 +91,34 @@ function nextVersion(v, how) {
   if (kind === "patch") return `${maj}.${min}.${pat + 1}`;
   fail(`--bump 只能是 minor 或 major。`);
 }
-let version = curVer;
-let prevTag = remoteTags.sort((a, b) => a.localeCompare(b, undefined, { numeric: true })).at(-1) ?? null;
+
+// ── 版本号：接着上一次没发完的 / 当前版本还没 tag 就用它 / 发布过就升一级 ──
+const resumeMatch = /^发布 v(\d+\.\d+\.\d+)$/.exec(subject);
+let version;
+let prevTag;
 let bumped = false;
-if (tagExists(curVer)) {
-  version = nextVersion(curVer, arg("bump"));
-  bumped = true;
+if (resumeMatch) {
+  version = resumeMatch[1];
+  if (version !== curVer) fail(`最近一次提交是「发布 v${version}」，但配置文件里的版本号是 ${curVer}。`);
+  if (releaseExists(version)) {
+    console.log(`✓ v${version} 已经发布过了：https://github.com/MQ1313113/qimen/releases/tag/v${version}`);
+    process.exit(0);
+  }
+  prevTag = remoteTags.filter((t) => t !== `v${version}`).at(-1) ?? null;
+  say(`接着发 v${version}（上次没发完的）`);
+} else {
+  if (subject.startsWith("发布 v")) fail("最近一次提交是发布提交但没有新的改动，先提交这次的改动再发布。");
+  version = curVer;
+  prevTag = remoteTags.at(-1) ?? null;
+  if (tagExists(curVer)) {
+    version = nextVersion(curVer, arg("bump"));
+    bumped = true;
+  }
+  if (tagExists(version)) fail(`v${version} 已经发布过了。`);
+  if (bumped) say(`版本号 ${curVer} → ${version}`);
+  else say(`版本号 ${version}（还没发布过，不升）`);
 }
-if (tagExists(version)) fail(`v${version} 已经发布过了。`);
-if (bumped) say(`版本号 ${curVer} → ${version}`);
-else say(`版本号 ${version}（还没发布过，不升）`);
+const skipBuild = flag("skip-build") || !!resumeMatch;
 
 // ── 打包前把版本号改掉（打不成包就改回去）────────────────────
 const originals = Object.fromEntries(VERSION_FILES.map((f) => [f, readFileSync(f, "utf8")]));
@@ -107,7 +142,7 @@ if (bumped) {
 const bundleDir = path.join(root, "src-tauri/target/universal-apple-darwin/release/bundle");
 const macDir = path.join(bundleDir, "macos");
 const dmgDir = path.join(bundleDir, "dmg");
-if (!flag("skip-build")) {
+if (!skipBuild) {
   say("打 macOS 包（Universal）…");
   const r = spawnSync("npm", ["run", "build:mac"], { stdio: "inherit" });
   if (r.status !== 0) {
@@ -178,15 +213,50 @@ if (bumped) {
   run("git", ["commit", "-m", `发布 v${version}`]);
 }
 say("推送 main …");
-run("git", ["push", "origin", "main"]);
-say(`打 tag v${version} 并推送 …`);
-run("git", ["tag", `v${version}`]);
-run("git", ["push", "origin", `v${version}`]);
+runRetry("git", ["push", "origin", "main"]);
+if (!tagExists(version)) {
+  say(`打 tag v${version} 并推送 …`);
+  if (run("git", ["tag", "-l", `v${version}`], { capture: true }).out !== `v${version}`) run("git", ["tag", `v${version}`]);
+  runRetry("git", ["push", "origin", `v${version}`]);
+}
 say("建 GitHub Release 并上传 …");
-const created = run(
-  "gh",
-  ["release", "create", `v${version}`, "--title", `Qimen v${version}`, "--notes-file", notesFile, "--verify-tag", ...assets],
-  { capture: true },
-);
-const url = created.out.split("\n").at(-1)?.trim() || `https://github.com/MQ1313113/qimen/releases/tag/v${version}`;
+const releaseUrl = `https://github.com/MQ1313113/qimen/releases/tag/v${version}`;
+let url = null;
+for (let i = 1; i <= 3 && !url; i++) {
+  const r = spawnSync(
+    "gh",
+    ["release", "create", `v${version}`, "--title", `Qimen v${version}`, "--notes-file", notesFile, "--verify-tag", ...assets],
+    { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
+  );
+  if (r.status === 0) {
+    url = (r.stdout ?? "").trim().split("\n").at(-1)?.trim() || releaseUrl;
+    break;
+  }
+  // 可能上一次已经把 Release 建好了、只是上传到一半断了：补传缺的
+  const view = spawnSync("gh", ["release", "view", `v${version}`, "--json", "assets", "--jq", ".assets[].name"], {
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  if (view.status === 0) {
+    const have = new Set((view.stdout ?? "").trim().split("\n").filter(Boolean));
+    const missing = assets.filter((f) => !have.has(path.basename(f)));
+    if (!missing.length) {
+      url = releaseUrl;
+      break;
+    }
+    console.log(`  补传 ${missing.length} 个文件…`);
+    const up = spawnSync("gh", ["release", "upload", `v${version}`, ...missing, "--clobber"], { encoding: "utf8", stdio: "inherit" });
+    if (up.status === 0) {
+      url = releaseUrl;
+      break;
+    }
+  }
+  if (i < 3) {
+    console.log(`  上传 Release 第 ${i} 次没成，${5} 秒后再试…`);
+    sleepSync(5000);
+  } else {
+    console.error((r.stderr ?? "").trim());
+    fail("gh release create 失败。网络好一点后重跑同样的命令会接着发。");
+  }
+}
 console.log(`\n✓ 已发布 v${version}：${url}`);
