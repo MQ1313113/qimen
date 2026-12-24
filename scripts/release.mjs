@@ -53,6 +53,8 @@ if (run("gh", ["auth", "status"], { capture: true, allowFail: true }).status !==
 
 const subject = run("git", ["log", "-1", "--format=%s"], { capture: true }).out;
 if (subject.startsWith("发布 v")) fail("最近一次提交就是发布提交，没有新的改动可发布。");
+// 上次的 tag 可能只在远端有，拉下来才能算「上次发布以来」的提交
+run("git", ["fetch", "origin", "--tags", "--quiet"], { capture: true });
 
 // ── 版本号：当前版本还没有 tag 就用它，已经发布过就升一级 ────────
 const readConf = () => JSON.parse(readFileSync("src-tauri/tauri.conf.json", "utf8"));
