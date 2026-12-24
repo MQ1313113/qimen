@@ -23,7 +23,7 @@ export interface ToolInfo {
 /** 工具清单：「工具」分组的二级页签和「全部工具」页面都按它画 */
 export const TOOLS: ToolInfo[] = [
   { id: "flash", label: "烧录", icon: Cpu, hint: "给 MCU 和 WIFI 模组烧录固件", detail: ["MCU：CMSIS-DAP 探针 · SWD · HC32", "WIFI 模组：乐鑫 ESP · 串口", "串口日志 · 烧录记录"] },
-  { id: "stress", label: "压测", icon: Gauge, hint: "MQTT 并发压测和整机模拟", detail: ["并发测试：N 台假设备连 MQTT", "整机模拟：A 板参数 + B 板行为", "统计、曲线、云端调试"] },
+  { id: "stress", label: "压测", icon: Gauge, hint: "整机模拟 + MQTT 并发压测", detail: ["先整机模拟：A 板参数 + B 板行为", "再用模拟数据并发压测：N 台、统计、曲线", "云端调试"] },
 ];
 
 const SERVER_KEY = "qimen.nav.server";

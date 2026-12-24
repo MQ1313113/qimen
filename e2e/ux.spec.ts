@@ -202,6 +202,7 @@ test("系统通知：窗口不在前台时，等输入 / 压测跑完会发通�
   // 压测到点自己停：右下角提示 + 通知；点「查看」回到压测页
   await page.locator("[data-workspace-switch]").getByRole("button", { name: "工具", exact: true }).click();
   await page.locator("[data-workspace-switch]").getByRole("button", { name: "压测", exact: true }).click();
+  await page.locator('[data-stress-step="load"]').click();
   const load = page.locator('[data-stress-page="load"]');
   await load.getByLabel("客户端数量").fill("3");
   await load.getByLabel("运行时长（秒，0 = 手动停止）").fill("1");

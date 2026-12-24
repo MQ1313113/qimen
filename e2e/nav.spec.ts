@@ -51,6 +51,7 @@ test("大菜单：两级切换、记住上次的页、工具箱、后台在跑�
 
   // 压测在跑、人在「服务器」那边：「工具」上有小圆点，压测页签上转圈
   await btn(page, "压测").click();
+  await page.locator('[data-stress-step="load"]').click();
   const load = page.locator('[data-stress-page="load"]');
   await load.getByLabel("客户端数量").fill("2");
   await load.getByRole("button", { name: "开始并发测试" }).click();

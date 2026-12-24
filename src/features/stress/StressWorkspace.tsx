@@ -1,8 +1,10 @@
-// 压测工作区：照 DeskBoxSim（用户给的 Windows 压测工具）重做的两页——
-// 「并发测试」（N 台假设备连 MQTT broker）和「整机模拟」（A 板传感器数据 + B 板 MQTT 行为）。
+// 压测工作区：照 DeskBoxSim（用户给的 Windows 压测工具）重做的「整机模拟压测」——
+// 原工具两页：「整机模拟」（A 板传感器数据 + B 板 MQTT 行为）和「并发测试」（N 台假设备连 MQTT broker），
+// 并发测试直接用整机模拟页 A 板面板里的参数。这里合成一个页面、一个三级菜单：
+// 上面是两边共用的 Broker 和 A 板参数面板，下面按步骤切 ① 整机模拟（先拿 1 台验证）→ ② 并发压测。
 // 协议和帧都在后端（src-tauri/src/stress/）；这里管界面、参数（localStorage）和曲线。
-// 两页都挂着只隐藏；切到别的工作区时状态在 store 里（src/stores/stress.ts），测试照跑。
-import { Activity, FlaskConical, Gauge, Trash2 } from "lucide-react";
+// 两步的面板都挂着只隐藏；切到别的工作区时状态在 store 里（src/stores/stress.ts），测试照跑。
+import { Activity, FlaskConical, Trash2 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 
 import { Button, Checkbox, Field, Select, TextInput } from "../../components/ui";
@@ -95,6 +97,23 @@ function store(key: string, v: unknown) {
   } catch {
     // 存不了只是下次不记得
   }
+}
+
+/** 合并之前「整机模拟」和「并发测试」各存一份 Broker 设置；现在共用一份（以整机模拟的为准，
+ *  没存过整机模拟、只填过并发测试的，沿用并发测试里填的那套），老数据照旧读得出来。 */
+function initialSettings(): { device: DeviceSettings; load: LoadSettings } {
+  const device = load(DEVICE_KEY, DEVICE_DEFAULT);
+  let l = load(LOAD_KEY, LOAD_DEFAULT);
+  try {
+    if (localStorage.getItem(DEVICE_KEY) == null && localStorage.getItem(LOAD_KEY) != null) {
+      const b = { host: l.host, port: l.port, username: l.username, password: l.password };
+      Object.assign(device, b);
+      l = { ...l, ...b };
+    }
+  } catch {
+    // localStorage 用不了就用默认值
+  }
+  return { device, load: { ...l, host: device.host, port: device.port, username: device.username, password: device.password } };
 }
 
 // ---------------------------------------------------------------- 小工具
@@ -310,13 +329,7 @@ function Stat({ name, label, value, tone }: { name: string; label: string; value
   );
 }
 
-function LoadPage({ device }: { device: DeviceSettings }) {
-  const [s, setS] = useState<LoadSettings>(() => load(LOAD_KEY, LOAD_DEFAULT));
-  const set = (patch: Partial<LoadSettings>) => {
-    const next = { ...s, ...patch };
-    setS(next);
-    store(LOAD_KEY, next);
-  };
+function LoadPage({ settings: s, onChange: set, sensor }: { settings: LoadSettings; onChange: (patch: Partial<LoadSettings>) => void; sensor: StressSensor }) {
   const running = useStress((x) => x.loadRunning);
   const stopping = useStress((x) => x.loadStopping);
   const stats = useStress((x) => x.stats);
@@ -346,7 +359,7 @@ function LoadPage({ device }: { device: DeviceSettings }) {
     if (!range) return setFormError("起始 MAC 不对：要 12 位十六进制，如 000000000000");
     if (s.count < 1 || s.count > 10000) return setFormError("客户端数量要在 1～10000 之间");
     if (s.reportIntervalMs < 200) return setFormError("数据上报间隔不能小于 200 毫秒");
-    const cfg: StressLoadConfig = { host: s.host, port: s.port, username: s.username, password: s.password, count: s.count, startMac: range.from, reportIntervalMs: s.reportIntervalMs, connectIntervalMs: s.connectIntervalMs, deviceInfo: s.deviceInfo, heartbeat: s.heartbeat, replyQuery: s.replyQuery, durationSecs: s.durationSecs, sensor: device.sensor };
+    const cfg: StressLoadConfig = { host: s.host, port: s.port, username: s.username, password: s.password, count: s.count, startMac: range.from, reportIntervalMs: s.reportIntervalMs, connectIntervalMs: s.connectIntervalMs, deviceInfo: s.deviceInfo, heartbeat: s.heartbeat, replyQuery: s.replyQuery, durationSecs: s.durationSecs, sensor };
     void startLoad(cfg);
   };
   const clear = () => {
@@ -357,9 +370,8 @@ function LoadPage({ device }: { device: DeviceSettings }) {
   const last = points.length ? points[points.length - 1] : null;
 
   return (
-    <div className="flex h-full min-h-0 flex-col gap-2 overflow-auto p-3">
-      <Card title="并发测试配置（每台设备以 MAC 作为 ClientID 连接 MQTT）">
-        <BrokerFields value={s} onChange={set} disabled={running} />
+    <div className="flex flex-col gap-2">
+      <Card title="并发压测配置（用上面 A 板参数，每台设备以 MAC 作为 ClientID 连接 MQTT）">
         <div className="grid grid-cols-2 gap-x-6">
           <Field label="客户端数量">
             <TextInput type="number" min={1} max={10000} value={String(s.count)} disabled={running} onChange={(e) => set({ count: Math.max(0, Math.floor(Number(e.target.value) || 0)) })} />
@@ -391,7 +403,7 @@ function LoadPage({ device }: { device: DeviceSettings }) {
           </div>
         </Field>
         <p className="mb-2 text-[11px] leading-snug text-muted" data-load-sensor-hint>
-          上报数据用「整机模拟」页 A 板面板当前的参数（呼吸率 {device.sensor.rate}、压力系数 {device.sensor.onbedRatio}、在床 {device.sensor.stateInBed}、体动 {device.sensor.bodyMovement}、报警 {device.sensor.mergedAlarm}）；每台的 IMEI 字段自动换成各自的 MAC。开始后再改 A 板参数不影响这次测试。
+          上报数据用上面「A 板模拟参数」当前的参数（呼吸率 {sensor.rate}、压力系数 {sensor.onbedRatio}、在床 {sensor.stateInBed}、体动 {sensor.bodyMovement}、报警 {sensor.mergedAlarm}）；每台的 IMEI 字段自动换成各自的 MAC。开始后再改 A 板参数不影响这次测试。
         </p>
         {formError && (
           <div className="mb-2 text-[12px] text-danger" role="alert" data-load-error>
@@ -485,7 +497,7 @@ function DevicePage({ device, onDevice }: { device: DeviceSettings; onDevice: (d
   const stopping = useStress((x) => x.deviceStopping);
   const status = useStress((x) => x.device);
   const logs = useStress((x) => x.deviceLogs);
-  const { startDevice, stopDevice, clearDeviceLogs, pushSensor } = useStress.getState();
+  const { startDevice, stopDevice, clearDeviceLogs } = useStress.getState();
   const [formError, setFormError] = useState<string | null>(null);
   const [cloudText, setCloudText] = useState(QUERY_25);
   const [sendError, setSendError] = useState<string | null>(null);
@@ -496,11 +508,6 @@ function DevicePage({ device, onDevice }: { device: DeviceSettings; onDevice: (d
   const set = (patch: Partial<DeviceSettings>) => {
     const next = { ...device, ...patch };
     onDevice(next);
-  };
-  const setSensor = (patch: Partial<StressSensor>) => {
-    const next = { ...device.sensor, ...patch };
-    onDevice({ ...device, sensor: next });
-    pushSensor(next);
   };
 
   useEffect(() => {
@@ -535,10 +542,9 @@ function DevicePage({ device, onDevice }: { device: DeviceSettings; onDevice: (d
   const online = !!status && status.phase === "online";
 
   return (
-    <div className="flex h-full min-h-0 flex-col gap-2 overflow-auto p-3">
+    <div className="flex flex-col gap-2">
       <div className="grid grid-cols-1 gap-2 xl:grid-cols-2">
         <Card title="B 板模拟器（ESP32 通讯模组）">
-          <BrokerFields value={device} onChange={set} disabled={running} />
           <div className="grid grid-cols-2 gap-x-6">
             <Field label="设备ID(MAC)">
               <TextInput value={device.mac} disabled={running} className="font-mono" onChange={(e) => set({ mac: e.target.value })} />
@@ -634,51 +640,6 @@ function DevicePage({ device, onDevice }: { device: DeviceSettings; onDevice: (d
         </Card>
       </div>
 
-      <Card title="A 板模拟器（HC32F4A0 传感器采集板）—— 面板参数，下一帧起生效">
-        <div className="grid grid-cols-2 gap-x-6 md:grid-cols-3 2xl:grid-cols-4">
-          {SENSOR_NUM.map((f) => (
-            <label key={f.key} className="mb-1.5 flex items-center gap-2 text-[12px]">
-              <span className="w-48 shrink-0 truncate text-muted" title={f.label}>
-                {f.label}
-              </span>
-              <TextInput type="number" min={0} max={255} className="!w-20 font-mono" value={String(device.sensor[f.key])} onChange={(e) => setSensor({ [f.key]: byte255(e.target.value) } as Partial<StressSensor>)} />
-            </label>
-          ))}
-          <label className="mb-1.5 flex items-center gap-2 text-[12px]">
-            <span className="w-48 shrink-0 truncate text-muted">床型 bed_type</span>
-            <Select<"66" | "67"> value={String(device.sensor.bedType) === "67" ? "67" : "66"} onChange={(v) => setSensor({ bedType: Number(v) })} options={[{ value: "66", label: "66 (1024矩阵)" }, { value: "67", label: "67 (160矩阵)" }]} />
-          </label>
-          <label className="mb-1.5 flex items-center gap-2 text-[12px]">
-            <span className="w-48 shrink-0 truncate text-muted">压力矩阵图案</span>
-            <Select<StressPattern> value={device.sensor.pattern} onChange={(v) => setSensor({ pattern: v })} options={[{ value: "supine", label: "平躺" }, { value: "side", label: "侧躺" }, { value: "empty", label: "空床（全 0）" }]} />
-          </label>
-          <div className="mb-1.5 flex items-center gap-2 text-[12px]">
-            <span className="w-48 shrink-0 truncate text-muted" title="分钟帧最后 3 字节：主 / 次 / 修订">
-              MCU 版本（主 / 次 / 修订）
-            </span>
-            <div className="flex gap-1">
-              {[0, 1, 2].map((i) => (
-                <TextInput
-                  key={i}
-                  type="number"
-                  min={0}
-                  max={255}
-                  className="!w-14 font-mono"
-                  aria-label={`MCU 版本第 ${i + 1} 位`}
-                  value={String(device.sensor.version[i] ?? 0)}
-                  onChange={(e) => {
-                    const v: [number, number, number] = [...device.sensor.version] as [number, number, number];
-                    v[i] = byte255(e.target.value);
-                    setSensor({ version: v });
-                  }}
-                />
-              ))}
-            </div>
-          </div>
-        </div>
-        <p className="text-[11px] leading-snug text-muted">合并报警填 10（离床）或 14（坐床边）时马上发报警帧；体动标志从 1 改成 0（大体动结束）也发一帧。帧里的字段位置照 A 板源码 app_protocol.c。</p>
-      </Card>
-
       <Card title="云端调试（模拟 broker 往设备的订阅 Topic 下发）">
         <div className="mb-2 flex flex-wrap items-center gap-2">
           <Button onClick={() => setCloudText(QUERY_25)}>查询设备信息 (0x25)</Button>
@@ -705,15 +666,80 @@ function DevicePage({ device, onDevice }: { device: DeviceSettings; onDevice: (d
   );
 }
 
+// ---------------------------------------------------------------- A 板参数面板（整机模拟和并发压测共用）
+
+function SensorCard({ sensor, onChange }: { sensor: StressSensor; onChange: (patch: Partial<StressSensor>) => void }) {
+  return (
+    <Card title="A 板模拟参数（HC32F4A0 传感器采集板）—— 整机模拟和并发压测共用">
+      <div className="grid grid-cols-2 gap-x-6 md:grid-cols-3 2xl:grid-cols-4">
+        {SENSOR_NUM.map((f) => (
+          <label key={f.key} className="mb-1.5 flex items-center gap-2 text-[12px]">
+            <span className="w-48 shrink-0 truncate text-muted" title={f.label}>
+              {f.label}
+            </span>
+            <TextInput type="number" min={0} max={255} className="!w-20 font-mono" value={String(sensor[f.key])} onChange={(e) => onChange({ [f.key]: byte255(e.target.value) } as Partial<StressSensor>)} />
+          </label>
+        ))}
+        <label className="mb-1.5 flex items-center gap-2 text-[12px]">
+          <span className="w-48 shrink-0 truncate text-muted">床型 bed_type</span>
+          <Select<"66" | "67"> value={String(sensor.bedType) === "67" ? "67" : "66"} onChange={(v) => onChange({ bedType: Number(v) })} options={[{ value: "66", label: "66 (1024矩阵)" }, { value: "67", label: "67 (160矩阵)" }]} />
+        </label>
+        <label className="mb-1.5 flex items-center gap-2 text-[12px]">
+          <span className="w-48 shrink-0 truncate text-muted">压力矩阵图案</span>
+          <Select<StressPattern> value={sensor.pattern} onChange={(v) => onChange({ pattern: v })} options={[{ value: "supine", label: "平躺" }, { value: "side", label: "侧躺" }, { value: "empty", label: "空床（全 0）" }]} />
+        </label>
+        <div className="mb-1.5 flex items-center gap-2 text-[12px]">
+          <span className="w-48 shrink-0 truncate text-muted" title="分钟帧最后 3 字节：主 / 次 / 修订">
+            MCU 版本（主 / 次 / 修订）
+          </span>
+          <div className="flex gap-1">
+            {[0, 1, 2].map((i) => (
+              <TextInput
+                key={i}
+                type="number"
+                min={0}
+                max={255}
+                className="!w-14 font-mono"
+                aria-label={`MCU 版本第 ${i + 1} 位`}
+                value={String(sensor.version[i] ?? 0)}
+                onChange={(e) => {
+                  const v: [number, number, number] = [...sensor.version] as [number, number, number];
+                  v[i] = byte255(e.target.value);
+                  onChange({ version: v });
+                }}
+              />
+            ))}
+          </div>
+        </div>
+      </div>
+      <p className="text-[11px] leading-snug text-muted">
+        合并报警填 10（离床）或 14（坐床边）时马上发报警帧；体动标志从 1 改成 0（大体动结束）也发一帧。帧里的字段位置照 A 板源码 app_protocol.c。整机模拟运行中改这里，下一帧起生效；并发压测用的是点「开始并发测试」那一刻的参数。
+      </p>
+    </Card>
+  );
+}
+
 // ---------------------------------------------------------------- 外壳
 
-type Page = "load" | "device";
+type Step = "device" | "load";
 
 export function StressWorkspace({ sidebarWidth, switcher }: { sidebarWidth: number; switcher: React.ReactNode }) {
-  const [page, setPageState] = useState<Page>(() => (localStorage.getItem(PAGE_KEY) === "device" ? "device" : "load"));
-  const [device, setDeviceState] = useState<DeviceSettings>(() => load(DEVICE_KEY, DEVICE_DEFAULT));
-  const setPage = (p: Page) => {
-    setPageState(p);
+  const [init] = useState(initialSettings);
+  const [step, setStepState] = useState<Step>(() => {
+    try {
+      return localStorage.getItem(PAGE_KEY) === "load" ? "load" : "device";
+    } catch {
+      return "device";
+    }
+  });
+  const [device, setDeviceState] = useState<DeviceSettings>(init.device);
+  const [loadS, setLoadState] = useState<LoadSettings>(init.load);
+  const deviceRunning = useStress((x) => x.deviceRunning);
+  const loadRunning = useStress((x) => x.loadRunning);
+  const deviceStatus = useStress((x) => x.device);
+
+  const setStep = (p: Step) => {
+    setStepState(p);
     try {
       localStorage.setItem(PAGE_KEY, p);
     } catch {
@@ -724,38 +750,87 @@ export function StressWorkspace({ sidebarWidth, switcher }: { sidebarWidth: numb
     setDeviceState(d);
     store(DEVICE_KEY, d);
   };
-  const item = (p: Page, label: string, hint: string, icon: React.ReactNode) => (
+  const setLoadAll = (l: LoadSettings) => {
+    setLoadState(l);
+    store(LOAD_KEY, l);
+  };
+  const setLoad = (patch: Partial<LoadSettings>) => setLoadAll({ ...loadS, ...patch });
+  // Broker 两边共用一份（原工具两页各填一套）：改一处，两份配置一起变
+  const setBroker = (b: StressBroker) => {
+    const bb = { host: b.host, port: b.port, username: b.username, password: b.password };
+    setDevice({ ...device, ...bb });
+    setLoadAll({ ...loadS, ...bb });
+  };
+  const setSensor = (patch: Partial<StressSensor>) => {
+    const next = { ...device.sensor, ...patch };
+    setDevice({ ...device, sensor: next });
+    useStress.getState().pushSensor(next);
+  };
+  const locked = deviceRunning || loadRunning;
+  const deviceText = deviceRunning ? (deviceStatus ? (PHASE_TEXT[deviceStatus.phase] ?? deviceStatus.phase) : "运行中") : "未运行";
+  const loadText = loadRunning ? "运行中" : "未运行";
+  const stepBtn = (p: Step, no: string, label: string, hint: string, state: string) => (
     <button
-      key={p}
-      className={`flex w-full items-start gap-2 rounded px-2 py-2 text-left ${page === p ? "bg-accent/10 text-fg" : "text-muted hover:bg-hover hover:text-fg"}`}
-      aria-current={page === p ? "page" : undefined}
-      onClick={() => setPage(p)}
+      role="tab"
+      aria-selected={step === p}
+      data-stress-step={p}
+      className={`flex items-center gap-2 border-b-2 px-2 py-1.5 text-left ${step === p ? "border-accent text-fg" : "border-transparent text-muted hover:text-fg"}`}
+      onClick={() => setStep(p)}
     >
-      <span className="mt-px shrink-0">{icon}</span>
+      <span className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-[11px] font-medium ${step === p ? "bg-accent text-white" : "border border-line bg-bg"}`}>{no}</span>
       <span className="min-w-0">
-        <span className="block text-[12px] font-medium">{label}</span>
+        <span className="block text-[12px] font-medium">
+          {label}
+          <span className="ml-1.5 font-normal text-muted" data-step-state={p}>
+            {state}
+          </span>
+        </span>
         <span className="block text-[11px] leading-snug text-muted">{hint}</span>
       </span>
     </button>
   );
+
   return (
     <div className="flex h-full bg-bg text-[12px]" data-stress-workspace>
       <aside className="flex shrink-0 flex-col border-r border-line bg-panel" style={{ width: sidebarWidth }}>
         {switcher}
         <nav className="flex flex-col gap-0.5 p-1.5" aria-label="压测">
-          {item("load", "并发测试", "N 台假设备连 MQTT · 统计和曲线", <Gauge size={15} />)}
-          {item("device", "整机模拟", "A 板参数面板 + B 板 MQTT · 云端调试", <Activity size={15} />)}
+          <button className="flex w-full items-start gap-2 rounded bg-accent/10 px-2 py-2 text-left text-fg" aria-current="page" data-stress-nav="merged">
+            <span className="mt-px shrink-0">
+              <Activity size={15} />
+            </span>
+            <span className="min-w-0">
+              <span className="block text-[12px] font-medium">整机模拟压测</span>
+              <span className="block text-[11px] leading-snug text-muted">A 板参数 + B 板 MQTT → 用模拟数据并发压测</span>
+            </span>
+          </button>
         </nav>
         <div className="mt-auto p-2 text-[11px] leading-snug text-muted">
           <FlaskConical size={12} className="mr-1 inline" />
           照 DeskBoxSim 重做：帧格式对照 A 板源码，MQTT 3.1.1 走明文 TCP（1883）。切到别的工作区测试照常跑。
         </div>
       </aside>
-      <div className={`min-w-0 flex-1 flex-col ${page === "load" ? "flex" : "hidden"}`} data-stress-page="load">
-        <LoadPage device={device} />
-      </div>
-      <div className={`min-w-0 flex-1 flex-col ${page === "device" ? "flex" : "hidden"}`} data-stress-page="device">
-        <DevicePage device={device} onDevice={setDevice} />
+      <div className="flex min-w-0 flex-1 flex-col">
+        <div role="tablist" aria-label="压测步骤" className="flex shrink-0 items-stretch gap-1 border-b border-line bg-panel px-2">
+          {stepBtn("device", "1", "整机模拟", "A 板参数 + B 板 MQTT，先连 1 台验证", deviceText)}
+          <span className="self-center text-muted" aria-hidden>→</span>
+          {stepBtn("load", "2", "并发压测", "用同一套 A 板参数，N 台假设备压 broker", loadText)}
+          <span className="ml-auto self-center pr-1 text-[11px] text-muted">Broker 和 A 板参数两步共用</span>
+        </div>
+        <div className="flex min-h-0 flex-1 flex-col overflow-auto p-3">
+          <div className="flex flex-col gap-2">
+            <Card title="MQTT Broker（整机模拟和并发压测共用）">
+              <BrokerFields value={device} onChange={setBroker} disabled={locked} />
+            </Card>
+            <SensorCard sensor={device.sensor} onChange={setSensor} />
+            <div className={`flex-col gap-2 ${step === "device" ? "flex" : "hidden"}`} data-stress-page="device">
+              <DevicePage device={device} onDevice={setDevice} />
+            </div>
+            <div className={`flex-col gap-2 ${step === "load" ? "flex" : "hidden"}`} data-stress-page="load">
+              <LoadPage settings={loadS} onChange={setLoad} sensor={device.sensor} />
+            </div>
+          </div>
+        </div>
       </div>
     </div>
   );

@@ -398,11 +398,11 @@ npm run build:mac          # macOS Universal .app + .dmg（要更新签名私钥
 
 ## 压测（src-tauri/src/stress/ + src/features/stress/，2026-12-23 起）
 
-- 用户给的 Windows 压测工具 `~/Downloads/DeskBoxSim.zip`（只读，不改不挪）照着重做进 Qimen：「工具」分组下的「压测」（`App.tsx` 的 `Workspace` 加了 `"stress"`，和部署 / 烧录一样盖在上面一层）。两页：**并发测试**（N 台假设备连 MQTT，统计 + 曲线 + 日志）、**整机模拟**（A 板参数面板 + B 板 MQTT 行为 + 云端调试）。没搬：串口模式、TLS（只做明文 TCP 1883）、旧版分钟帧、SOS 帧（0x03，A 板源码里也没调用）、A0 消息。
+- 用户给的 Windows 压测工具 `~/Downloads/DeskBoxSim.zip`（只读，不改不挪）照着重做进 Qimen：「工具」分组下的「压测」（`App.tsx` 的 `Workspace` 加了 `"stress"`，和部署 / 烧录一样盖在上面一层）。左侧只有一个三级菜单**「整机模拟压测」**（2026-12-24 合并，用户要求）：原工具是「整机模拟」+「MQTT 并发测试」两页（exe 里的字：「上报数据内容使用〔整机模拟〕页 A 板面板当前配置的传感器参数」），现在合成一页——上面是两边共用的 Broker 设置和 A 板参数面板，下面按步骤切 ① 整机模拟（B 板 MQTT 行为 + 上报状态 + 云端调试，先连 1 台验证）→ ② 并发压测（同一个 A 板参数 + N 台假设备，统计 + 曲线 + 日志）。两步的面板都挂着只隐藏（`data-stress-step="device|load"` 的 tab 切换、`data-stress-page`），步骤记在 `qimen.stress.page`（默认 device）；老数据里两页各存一份 Broker，以整机模拟的为准（只存过并发测试的沿用它的）。没搬：串口模式、TLS（只做明文 TCP 1883）、旧版分钟帧、SOS 帧（0x03，A 板源码里也没调用）、A0 消息。
 - 后端三块：`frames.rs`（帧 + JSON 报文）、`mqtt.rs`（**自己写的 MQTT 3.1.1 客户端**：离线缓存里没有 MQTT crate；CONNECT / PUBLISH QoS0/1 / SUBSCRIBE / PING / DISCONNECT）、`mod.rs`（`StressManager` + 命令 `stress_load_start / _stop / _status`、`stress_device_start / _stop / _status / _sensor / _publish`，进度走 `Channel<StressEvent>`：log / stats / device）。start 命令跑完才返回；`StopOnDrop` 保证命令被取消也会停。并发测试最多 10000 台、上报间隔 ≥ 200ms，`durationSecs` 到点自己停；断线 / 连不上每 10 秒重连；日志节流（上线 / 失败只打前 20 条和每 200 条）。
 - **帧照 A 板源码核对过**（`utf8_view/app_protocol.c` 的 `App_2d2realtime` / `App_2d2Minute_data` / `package_riskreportingdata`）：实时帧 56B、分钟帧 1108B（带 1024 点压力矩阵、末尾 MCU 版本 05 01 02）、报警帧 1029B（合并报警是 10 / 14 时发一次，回到 0 才能再发；体动标志 1→0 也发）。参数下发 `FC id val`（0x16 = breath_th，改了下一帧生效）。
 - 平台报文照 DeskBoxSim 的字符串模板：上行 `/server/4g`，设备订阅 `/sensor/<MAC>`，ClientID 和 IMEI 都是 MAC。**十六进制大写、Timestamp 用秒是我定的，没和平台核对过。**
-- 前端：`src/stores/stress.ts`（运行状态放 store，切走工作区测试照跑、回来日志 / 曲线 / 统计都在；曲线最多 600 点、日志 2000 条）、`src/features/stress/StressWorkspace.tsx`（两张曲线：在线数、发 / 收速率——不做双 Y 轴）。设置在 localStorage：`qimen.stress.load` / `.device`（含 A 板面板，并发测试也用它的参数）/ `.page`；**没进 `.qimen-backup`**。
+- 前端：`src/stores/stress.ts`（运行状态放 store，切走工作区测试照跑、回来日志 / 曲线 / 统计都在；曲线最多 600 点、日志 2000 条）、`src/features/stress/StressWorkspace.tsx`（两张曲线：在线数、发 / 收速率——不做双 Y 轴）。设置在 localStorage：`qimen.stress.load` / `.device`（含 A 板面板，并发测试也用它的参数）/ `.page`（合并后 Broker 改一处两份一起写）；**没进 `.qimen-backup`**。
 - 测试：`cargo test --offline --lib stress`（16 条，带一个假 broker：按 ClientID 拒绝、订阅路由）；界面 `e2e/stress.spec.ts`（3 条，mock 的 `stress_*`：`stressFail / stressTickMs / stressLoads / stressDevices / stressSensors / stressPublished`）。
 - **没在真 broker、真平台上跑过**；1 万台连接时本机的文件句柄上限（macOS 默认 256）可能先撞到，没处理。
 

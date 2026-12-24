@@ -1,7 +1,7 @@
 import { expect, test, type Page } from "@playwright/test";
 import path from "node:path";
 
-// 压测工作区：并发测试（N 台假设备连 MQTT —— 配置校验、统计、曲线、日志、停止）、整机模拟（A 板参数面板、B 板状态、云端调试、运行中改参数）、切走再回来状态还在
+// 压测工作区：一个三级菜单「整机模拟压测」，共用 Broker 和 A 板参数，下面按步骤切 ① 整机模拟（A 板参数面板、B 板状态、云端调试、运行中改参数）、② 并发压测（N 台假设备连 MQTT —— 用同一套 A 板参数、统计、曲线、日志、停止）、切走再回来状态还在
 const mock = (page: Page) => page.evaluate(() => JSON.parse(JSON.stringify((window as unknown as { __QIMEN_MOCK__: Record<string, unknown> }).__QIMEN_MOCK__, (k, v) => (k === "events" || v instanceof Set ? undefined : v))) as Record<string, unknown>);
 const setMock = (page: Page, patch: Record<string, unknown>) => page.evaluate((p) => Object.assign((window as unknown as { __QIMEN_MOCK__: object }).__QIMEN_MOCK__, p), patch);
 
@@ -14,18 +14,27 @@ const ws = (page: Page) => page.locator("[data-stress-workspace]");
 const openStress = (page: Page) => (async () => { await page.locator("[data-workspace-switch]").getByRole("button", { name: "工具", exact: true }).click(); await page.locator("[data-workspace-switch]").getByRole("button", { name: "压测", exact: true }).click(); })();
 const backToConn = (page: Page) => (async () => { await page.locator("[data-workspace-switch]").getByRole("button", { name: "服务器", exact: true }).click(); await page.locator("[data-workspace-switch]").getByRole("button", { name: "连接", exact: true }).click(); })();
 const pageOf = (page: Page, name: "load" | "device") => page.locator(`[data-stress-page="${name}"]`);
-const nav = (page: Page, name: string) => ws(page).getByRole("navigation", { name: "压测" }).getByRole("button", { name: new RegExp(name) }).click();
+const step = (page: Page, name: "load" | "device") => ws(page).locator(`[data-stress-step="${name}"]`).click();
 
 test("压测：并发测试——MAC 范围、校验、开始后在线数上涨并画出曲线、停止、清空", async ({ page }) => {
   await openStress(page);
   await expect(ws(page)).toBeVisible();
   await expect.poll(() => page.evaluate(() => (window as unknown as { __QIMEN_MOCK__: { windowTitle?: string } }).__QIMEN_MOCK__.windowTitle)).toBe("压测 — Qimen");
+  // 左侧只有一个三级菜单「整机模拟压测」；默认停在第一步「整机模拟」
+  await expect(ws(page).getByRole("navigation", { name: "压测" }).getByRole("button")).toHaveCount(1);
+  await expect(ws(page).getByRole("navigation", { name: "压测" })).toContainText("整机模拟压测");
+  await expect(pageOf(page, "device")).toBeVisible();
+  await expect(pageOf(page, "load")).toBeHidden();
+  // 共用的 Broker 设置
+  await expect(ws(page).getByLabel("Broker 地址")).toHaveValue("broker.example.com");
+  await expect(ws(page).getByLabel("端口")).toHaveValue("1883");
+  await expect(ws(page).getByLabel("用户名")).toHaveValue("admin");
+  await expect(ws(page).getByLabel("密码")).toHaveValue("public");
+  await step(page, "load");
   const load = pageOf(page, "load");
+  await expect(load).toBeVisible();
+  await expect(pageOf(page, "device")).toBeHidden();
   // 默认值（照 DeskBoxSim）
-  await expect(load.getByLabel("Broker 地址")).toHaveValue("broker.example.com");
-  await expect(load.getByLabel("端口")).toHaveValue("1883");
-  await expect(load.getByLabel("用户名")).toHaveValue("admin");
-  await expect(load.getByLabel("密码")).toHaveValue("public");
   await expect(load.getByLabel("客户端数量")).toHaveValue("100");
   await expect(load.getByLabel("起始MAC(12位十六进制)")).toHaveValue("000000000000");
   await expect(load.locator("[data-mac-range]")).toHaveText("000000000000 ~ 000000000063（共 100 台）");
@@ -38,19 +47,24 @@ test("压测：并发测试——MAC 范围、校验、开始后在线数上涨�
   await expect(load.locator("[data-load-error]")).toContainText("起始 MAC 不对");
   expect((await mock(page)).stressLoads).toBeUndefined();
 
+  // 先在上面共用的 A 板参数和 Broker 里改两处：并发压测要原样用上（先调参数、再压测）
+  await ws(page).getByLabel("呼吸率 rate", { exact: true }).fill("21");
+  await ws(page).getByLabel("Broker 地址").fill("broker2.example.com");
+  await expect(load.locator("[data-load-sensor-hint]")).toContainText("呼吸率 21");
+
   // 改 3 台、起始 MAC 带小写和冒号也认
   await load.getByLabel("起始MAC(12位十六进制)").fill("00:00:00:00:00:0a");
   await load.getByLabel("客户端数量").fill("3");
   await expect(load.locator("[data-mac-range]")).toHaveText("00000000000A ~ 00000000000C（共 3 台）");
   await load.getByRole("button", { name: "开始并发测试" }).click();
   await expect(load.locator('[data-stat="online"] [data-stat-value]')).toHaveText("3");
-  await expect(load.locator("[data-stress-log]")).toContainText("开始并发测试: 客户端数=3 起始MAC=00000000000A 结束MAC=00000000000C Broker=broker.example.com:1883 上报间隔=2000ms");
+  await expect(load.locator("[data-stress-log]")).toContainText("开始并发测试: 客户端数=3 起始MAC=00000000000A 结束MAC=00000000000C Broker=broker2.example.com:1883 上报间隔=2000ms");
   await expect(load.locator("[data-stress-log]")).toContainText("客户端上线 3/3 (MAC=00000000000A)");
-  // 发出去的配置：小写 + 冒号规整成大写 12 位；A 板参数跟着带上
+  // 发出去的配置：小写 + 冒号规整成大写 12 位；共用的 Broker 和 A 板参数跟着带上
   const loads = (await mock(page)).stressLoads as Record<string, unknown>[];
   expect(loads).toHaveLength(1);
-  expect(loads[0]).toMatchObject({ count: 3, startMac: "00000000000A", reportIntervalMs: 2000, connectIntervalMs: 50, deviceInfo: true, heartbeat: true, replyQuery: true, durationSecs: 0 });
-  expect((loads[0].sensor as Record<string, unknown>).rate).toBe(16);
+  expect(loads[0]).toMatchObject({ host: "broker2.example.com", port: 1883, count: 3, startMac: "00000000000A", reportIntervalMs: 2000, connectIntervalMs: 50, deviceInfo: true, heartbeat: true, replyQuery: true, durationSecs: 0 });
+  expect((loads[0].sensor as Record<string, unknown>).rate).toBe(21);
   // 曲线有了点（在线数 + 消息速率两张图）
   await expect(load.locator('[data-chart="online"] [data-series="online"]')).toHaveCount(1);
   await expect(load.locator('[data-chart="rate"] [data-series="sendRate"]')).toHaveCount(1);
@@ -81,9 +95,10 @@ test("压测：并发测试——MAC 范围、校验、开始后在线数上涨�
 
 test("压测：整机模拟——A 板参数面板、B 板连接与上报、运行中改参数、云端调试、停止", async ({ page }) => {
   await openStress(page);
-  await nav(page, "整机模拟");
+  // 默认就在第 1 步「整机模拟」
   const dev = pageOf(page, "device");
   await expect(dev).toBeVisible();
+  await expect(ws(page).locator('[data-stress-step="device"]')).toHaveAttribute("aria-selected", "true");
   await expect(dev.getByLabel("设备ID(MAC)")).toHaveValue("000000000001");
   await expect(dev.getByLabel("订阅 Topic")).toHaveAttribute("placeholder", "/sensor/000000000001");
   await expect(dev.getByLabel("发布 Topic")).toHaveValue("/server/4g");
@@ -97,11 +112,11 @@ test("压测：整机模拟——A 板参数面板、B 板连接与上报、运�
   await expect(dev.locator("[data-device-error]")).toContainText("设备 ID（MAC）不对");
   await dev.getByLabel("设备ID(MAC)").fill("aabbccddeeff");
 
-  // A 板面板：改呼吸率和合并报警（用 label 里的字段名找）
-  await dev.getByLabel("呼吸率 rate", { exact: true }).fill("21");
-  await dev.getByLabel("合并报警 merged_alarm").fill("10");
-  await dev.getByLabel("压力矩阵图案").selectOption("side");
-  await dev.getByLabel("MCU 版本第 2 位").fill("2");
+  // A 板面板（两步共用，在步骤上面）：改呼吸率和合并报警（用 label 里的字段名找）
+  await ws(page).getByLabel("呼吸率 rate", { exact: true }).fill("21");
+  await ws(page).getByLabel("合并报警 merged_alarm").fill("10");
+  await ws(page).getByLabel("压力矩阵图案").selectOption("side");
+  await ws(page).getByLabel("MCU 版本第 2 位").fill("2");
 
   await dev.getByRole("button", { name: "开始整机模拟" }).click();
   await expect(dev.locator("[data-device-phase]")).toHaveText("在线");
@@ -123,7 +138,7 @@ test("压测：整机模拟——A 板参数面板、B 板连接与上报、运�
   expect(devices[0].sensor).toMatchObject({ rate: 21, mergedAlarm: 10, pattern: "side", version: [5, 2, 2], bedType: 66 });
 
   // 运行中改面板参数：推给后端，之后发的帧用新值
-  await dev.getByLabel("呼吸率 rate", { exact: true }).fill("27");
+  await ws(page).getByLabel("呼吸率 rate", { exact: true }).fill("27");
   await expect.poll(async () => ((await mock(page)).stressSensors as Record<string, unknown>[] | undefined)?.at(-1)).toMatchObject({ rate: 27 });
   await expect(log).toContainText("实时帧 56B 呼吸=27");
   // 面板参数存进 localStorage
@@ -156,23 +171,26 @@ test("压测：整机模拟——A 板参数面板、B 板连接与上报、运�
   await expect(dev.locator("[data-device-phase]")).toHaveText("已停止");
   await expect(dev.getByRole("button", { name: "开始整机模拟" })).toBeVisible();
   await expect(dev.getByRole("button", { name: "发送到设备" })).toBeDisabled();
-  // 切到别的页再切回来，日志还在
-  await nav(page, "并发测试");
+  // 切到第 2 步再切回来，日志还在（两步的面板都挂着只隐藏）
+  await step(page, "load");
   await expect(pageOf(page, "load")).toBeVisible();
-  await nav(page, "整机模拟");
+  await expect(pageOf(page, "device")).toBeHidden();
+  await step(page, "device");
+  await expect(dev).toBeVisible();
   await expect(log).toContainText("MQTT CONNACK 成功");
 });
 
 test("压测：开始失败了——原因写进日志，按钮回到可以再点的样子", async ({ page }) => {
   await openStress(page);
   await setMock(page, { stressFail: "Broker 地址解析不了" });
+  await step(page, "load");
   const load = pageOf(page, "load");
   await load.getByRole("button", { name: "开始并发测试" }).click();
   await expect(load.locator("[data-stress-log]")).toContainText("没有开始：Broker 地址解析不了");
   await expect(load.getByRole("button", { name: "开始并发测试" })).toBeVisible();
   await expect(load.locator('[data-stat="online"] [data-stat-value]')).toHaveText("0");
 
-  await nav(page, "整机模拟");
+  await step(page, "device");
   const dev = pageOf(page, "device");
   await dev.getByRole("button", { name: "开始整机模拟" }).click();
   await expect(dev.locator("[data-stress-log]")).toContainText("没有开始：Broker 地址解析不了");
