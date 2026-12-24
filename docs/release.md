@@ -2,6 +2,31 @@
 
 Qimen 的自动更新走 **GitHub Releases**：程序启动 30 秒后（一天最多一次）以及设置页「版本与更新 → 检查更新」时，去读仓库最新 Release 里的 `latest.json`；有更新的版本就提示用户，用户点了才下载，下载完校验**更新包签名**，通过才安装。
 
+## 一条命令发布（推荐，每次推送都跑）
+
+```bash
+npm run release
+```
+
+工作区先提交干净、在 `main` 上，然后它会：
+
+1. 当前版本已经发布过就自动把 patch 版本号 +1（`package.json`、`tauri.conf.json`、`Cargo.toml` 和两个 lock 文件一起改）；还没有 tag 就用当前版本号
+2. 打 macOS Universal 包（`npm run build:mac`）
+3. 生成 `latest.json`（更新说明默认用上次发布以来的提交标题）
+4. 提交「发布 vX.Y.Z」、推送 `main`、打 tag `vX.Y.Z` 并推送
+5. `gh release create` 直接发布，带上 `latest.json`、`Qimen.app.tar.gz(.sig)`、`Qimen_<版本>_universal.dmg`
+
+常用选项：
+
+- `npm run release -- --notes "这一版的说明"`，或 `--notes-file 说明.txt`
+- `npm run release -- --bump minor`（或 `major`）——手动指定升哪一位
+- `npm run release -- --win ~/qimen-win`——把同一版本的 Windows 安装包（`Qimen_<版本>_x64-setup.exe` 和 `.sig`）一起发出去；不写时自动看 `~/qimen-win` 里有没有
+- `npm run release -- --skip-build`——用已经打好的包（不重新打包）
+
+打包失败时会把版本号改回去、什么都不推。没带 Windows 包时只发 macOS，Windows 用户这一版收不到更新。
+
+下面的手动步骤留着备用。
+
 ## 一次性准备
 
 ### 1. 签名密钥（已经生成，千万别丢、别提交）

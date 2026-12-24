@@ -14,6 +14,7 @@
     "build:win": "node scripts/tauri-build.mjs",
     "build:win-offline": "node scripts/tauri-build.mjs --config src-tauri/tauri.offline.conf.json",
     "version:set": "node scripts/set-version.mjs",
+    "release": "node scripts/release.mjs",
     "update:repo": "node scripts/set-update-repo.mjs",
     "release:latest-json": "node scripts/make-latest-json.mjs"
   },
