@@ -54,7 +54,7 @@ if (run("gh", ["auth", "status"], { capture: true, allowFail: true }).status !==
 const subject = run("git", ["log", "-1", "--format=%s"], { capture: true }).out;
 if (subject.startsWith("发布 v")) fail("最近一次提交就是发布提交，没有新的改动可发布。");
 // 上次的 tag 可能只在远端有，拉下来才能算「上次发布以来」的提交
-run("git", ["fetch", "origin", "--tags", "--quiet"], { capture: true });
+run("git", ["fetch", "origin", "--tags", "--quiet"], { capture: true, allowFail: true });
 
 // ── 版本号：当前版本还没有 tag 就用它，已经发布过就升一级 ────────
 const readConf = () => JSON.parse(readFileSync("src-tauri/tauri.conf.json", "utf8"));
@@ -144,7 +144,8 @@ else console.log("\n  提示：这次没有 Windows 包（Windows 用户这次�
 // ── 更新说明 ────────────────────────────────────────────────
 let notes = arg("notes-file") ? readFileSync(arg("notes-file"), "utf8").trim() : arg("notes", "");
 if (!notes) {
-  const range = prevTag ? `${prevTag}..HEAD` : "HEAD";
+  const hasPrev = prevTag && run("git", ["rev-parse", "--verify", "--quiet", `refs/tags/${prevTag}`], { capture: true, allowFail: true }).status === 0;
+  const range = hasPrev ? `${prevTag}..HEAD` : "-15";
   const lines = run("git", ["log", range, "--pretty=format:%s"], { capture: true }).out
     .split("\n")
     .map((l) => l.trim())
