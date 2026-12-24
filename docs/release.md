@@ -127,6 +127,19 @@ node scripts/make-latest-json.mjs \
 2. 应该显示「发现新版本 v0.2.0」、更新说明，点「下载并安装」→ 进度走完 →「立即重启」
 3. 重启后设置里版本号变成 0.2.0
 
+## 常见问题：自动更新报「Read-only file system」/「App Translocation」
+
+macOS 上从浏览器下载的 `Qimen.app` 带着隔离属性，而程序现在还没有 Apple 开发者签名公证，系统会把它放到
+`/private/var/folders/…/T/AppTranslocation/…` 这个**只读**的临时位置运行——程序替换不了自己，自动更新装不上。
+解决办法（一次就好）：退出 Qimen，在终端执行
+
+```bash
+xattr -dr com.apple.quarantine /Applications/Qimen.app
+```
+
+再重新打开 Qimen 就能自动更新了（程序检测到自己在 App Translocation 里时也会提示这句话）。
+彻底解决要等做 Apple 开发者签名 + 公证（见 CLAUDE.md 的 M5）。
+
 ## 说明
 
 - **更新源地址是在打包时编进程序里的**：改了 `npm run update:repo` 之后要重新打包才生效。

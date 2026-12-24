@@ -6,11 +6,14 @@
 
 到 [Releases](../../releases) 下载最新版本：macOS 用 `.dmg`，Windows 用 `-setup.exe`。装好之后程序会自己检查新版本（设置 → 版本与更新）。
 
+> **macOS 装好后请去掉下载隔离属性**（现在还没做 Apple 签名公证）：把 `Qimen.app` 拖进「应用程序」后，在终端执行
+> `xattr -dr com.apple.quarantine /Applications/Qimen.app`。不去掉的话 macOS 会把程序放到只读的临时位置（App Translocation）里跑，自动更新会装不上。
+
 ## 开发
 
 ```bash
 npm ci
-npm run tauri dev       # 开发
+npm run tauri:dev       # 开发（端口 1430，数据目录和装好的正式版分开）
 npm run lint            # eslint + tsc
 cd src-tauri && cargo test
 npx playwright test     # 界面测试

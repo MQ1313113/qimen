@@ -82,9 +82,34 @@ fn map_err(e: tauri_plugin_updater::Error) -> AppError {
         E::TargetsNotFound(t) => format!("这次发布的更新包里没有当前系统 / 架构的版本（{}）", t.join("、")),
         E::Minisign(_) => "更新包的签名校验没有通过，已取消安装".to_string(),
         E::Network(m) => format!("下载更新失败：{m}"),
+        // 只读文件系统（macOS 的 App Translocation 就是这么报的）：程序替换不了自己
+        E::Io(io) if io.raw_os_error() == Some(30) => {
+            if translocated() {
+                translocated_msg()
+            } else {
+                "更新失败：程序所在的磁盘是只读的，没法替换程序".to_string()
+            }
+        }
         other => format!("更新失败：{other}"),
     };
     AppError::Update(msg)
+}
+
+/// macOS 的 App Translocation：带着下载隔离属性、又没有签名公证的程序，系统会把它放到一个
+/// 只读的随机目录（`…/AppTranslocation/<UUID>/d/…`）里运行——程序替换不了自己，自动更新装不上。
+fn is_translocated(path: &std::path::Path) -> bool {
+    cfg!(target_os = "macos") && path.to_string_lossy().contains("/AppTranslocation/")
+}
+
+fn translocated() -> bool {
+    std::env::current_exe().is_ok_and(|p| is_translocated(&p))
+}
+
+fn translocated_msg() -> String {
+    "更新没法安装：macOS 把 Qimen 放到只读的临时位置运行（App Translocation），程序没法替换自己。\n\
+     先退出 Qimen，在终端里执行：xattr -dr com.apple.quarantine /Applications/Qimen.app\n\
+     再重新打开 Qimen 后点「重试安装」；或者直接下载新版本的 .dmg 重新安装。"
+        .to_string()
 }
 
 /// 当前程序的版本号（来自 tauri.conf.json / Cargo.toml）
@@ -131,6 +156,10 @@ pub async fn update_install(
     // 开发版（tauri dev）的程序不在 .app / 安装目录里，换不了，别去动它
     if cfg!(debug_assertions) {
         return Err(AppError::Update("开发版不能自动安装更新，请用打包好的正式版".into()));
+    }
+    // 只读的临时位置里跑着（App Translocation）：下载完也装不上，先说清楚怎么办
+    if translocated() {
+        return Err(AppError::Update(translocated_msg()));
     }
     let update = {
         let pending = state.pending.lock().map_err(|_| AppError::Internal("更新状态锁已损坏".into()))?;
@@ -192,6 +221,26 @@ mod tests {
         let key = conf["plugins"]["updater"]["pubkey"].as_str().unwrap();
         assert!(key.len() > 40, "tauri.conf.json 里要有更新包签名的公钥");
         assert_eq!(conf["bundle"]["createUpdaterArtifacts"], json!(true));
+    }
+
+    #[test]
+    fn spots_app_translocation() {
+        let translated = std::path::Path::new(
+            "/private/var/folders/b7/k528p2b978bdyjky3cb27hlc0000gn/T/AppTranslocation/901009C1-47BD-49C3-AEF7-06DD21EA9867/d/Qimen.app/Contents/MacOS/qimen",
+        );
+        // 只有 macOS 会被移到这个位置
+        assert_eq!(is_translocated(translated), cfg!(target_os = "macos"));
+        assert!(!is_translocated(std::path::Path::new("/Applications/Qimen.app/Contents/MacOS/qimen")));
+        assert!(translocated_msg().contains("xattr -dr com.apple.quarantine"));
+    }
+
+    #[test]
+    fn a_read_only_disk_says_so_in_chinese() {
+        // EROFS = 30：App Translocation 装不上时 macOS 报的就是它
+        let e = tauri_plugin_updater::Error::Io(std::io::Error::from_raw_os_error(30));
+        let AppError::Update(msg) = map_err(e) else { panic!("应该是 AppError::Update") };
+        assert!(msg.contains("只读"), "只读磁盘要说明白：{msg}");
+        assert!(!msg.contains("os error 30"), "不要把英文的系统错误直接甩给用户：{msg}");
     }
 
     #[test]
