@@ -6,8 +6,9 @@
 
 到 [Releases](../../releases) 下载最新版本：macOS 用 `.dmg`，Windows 用 `-setup.exe`。装好之后程序会自己检查新版本（设置 → 版本与更新）。
 
-> **macOS 装好后请去掉下载隔离属性**（现在还没做 Apple 签名公证）：把 `Qimen.app` 拖进「应用程序」后，在终端执行
-> `xattr -dr com.apple.quarantine /Applications/Qimen.app`。不去掉的话 macOS 会把程序放到只读的临时位置（App Translocation）里跑，自动更新会装不上。
+> **macOS 安装**：打开 `.dmg` 后把 `Qimen.app` **拖进「应用程序」**，再在访达里推出 Qimen 的安装盘，从「应用程序」里打开。
+> 直接双击安装盘里的 Qimen 也能用，但系统会把它放在只读的临时位置（App Translocation）里跑，自动更新装不上。
+> 如果已经是从「应用程序」打开的还提示只读，再执行 `xattr -dr com.apple.quarantine /Applications/Qimen.app`。
 
 ## 开发
 

@@ -106,9 +106,9 @@ fn translocated() -> bool {
 }
 
 fn translocated_msg() -> String {
-    "更新没法安装：macOS 把 Qimen 放到只读的临时位置运行（App Translocation），程序没法替换自己。\n\
-     先退出 Qimen，在终端里执行：xattr -dr com.apple.quarantine /Applications/Qimen.app\n\
-     再重新打开 Qimen 后点「重试安装」；或者直接下载新版本的 .dmg 重新安装。"
+    "更新没法安装：Qimen 现在是从只读的临时位置运行的（多半是直接从 .dmg 安装盘里打开的，或者没把程序拖进「应用程序」）。\n\
+     请退出 Qimen，在访达里推出 Qimen 的安装盘，把 Qimen.app 拖进「应用程序」后再从那里打开；\n\
+     如果已经是从「应用程序」打开的，在终端执行：xattr -dr com.apple.quarantine /Applications/Qimen.app 再重新打开。"
         .to_string()
 }
 

@@ -129,15 +129,17 @@ node scripts/make-latest-json.mjs \
 
 ## 常见问题：自动更新报「Read-only file system」/「App Translocation」
 
-macOS 上从浏览器下载的 `Qimen.app` 带着隔离属性，而程序现在还没有 Apple 开发者签名公证，系统会把它放到
-`/private/var/folders/…/T/AppTranslocation/…` 这个**只读**的临时位置运行——程序替换不了自己，自动更新装不上。
-解决办法（一次就好）：退出 Qimen，在终端执行
+原因：直接从 `.dmg` 安装盘里双击打开的 Qimen（或者带着隔离属性、没有放进「应用程序」的），macOS 会把它放到
+`/private/var/folders/…/T/AppTranslocation/…` 这个**只读**的临时位置运行——程序替换不了自己，自动更新装不上
+（诊断：`ps` 里 Qimen 的路径是 `…/AppTranslocation/…`，`mount | grep Qimen` 能看到安装盘还挂着）。
+解决办法：退出 Qimen，在访达里**推出 Qimen 的安装盘**，把 `Qimen.app` 拖进「应用程序」，从那里打开。
+如果已经是从「应用程序」打开的还是这样，再执行
 
 ```bash
 xattr -dr com.apple.quarantine /Applications/Qimen.app
 ```
 
-再重新打开 Qimen 就能自动更新了（程序检测到自己在 App Translocation 里时也会提示这句话）。
+程序检测到自己在 App Translocation 里时也会提示上面这些。
 彻底解决要等做 Apple 开发者签名 + 公证（见 CLAUDE.md 的 M5）。
 
 ## 说明
