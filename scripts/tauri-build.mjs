@@ -3,11 +3,19 @@
 // 环境变量 TAURI_SIGNING_PRIVATE_KEY 已经设了就用它；没设就用用户目录下的 .tauri/qimen.key。
 // 都没有时停下并说清楚——不签名的包装上之后收不到自动更新。
 // 用法：node scripts/tauri-build.mjs [tauri build 的参数…]
+//
+// macOS Universal 包：不让 tauri 做 dmg —— 它的 bundle_dmg.sh 会挂一个临时磁盘映像、跑 Finder AppleScript
+// 给装机窗口摆图标，每打一次包（每次 npm run release）桌面上就会弹一次「Qimen / Applications」窗口。
+// 这里改成只打 .app（顺带生成自动更新的 .app.tar.gz + .sig），dmg 自己用 hdiutil 包（不弹窗）。
 import { spawnSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const args = process.argv.slice(2);
+const win = process.platform === "win32";
 const env = { ...process.env };
 if (!env.TAURI_SIGNING_PRIVATE_KEY) {
   const key = path.join(os.homedir(), ".tauri", "qimen.key");
@@ -22,6 +30,43 @@ if (!env.TAURI_SIGNING_PRIVATE_KEY) {
   env.TAURI_SIGNING_PRIVATE_KEY = key;
   env.TAURI_SIGNING_PRIVATE_KEY_PASSWORD ??= "";
 }
-const npx = process.platform === "win32" ? "npx.cmd" : "npx";
-const r = spawnSync(npx, ["tauri", "build", ...process.argv.slice(2)], { stdio: "inherit", env, shell: process.platform === "win32" });
-process.exit(r.status ?? 1);
+const npx = win ? "npx.cmd" : "npx";
+const targetIdx = args.indexOf("--target");
+const target = targetIdx >= 0 ? args[targetIdx + 1] : null;
+const macUniversal = process.platform === "darwin" && target === "universal-apple-darwin";
+
+const buildArgs = ["tauri", "build", ...args, ...(macUniversal ? ["--bundles", "app"] : [])];
+const r = spawnSync(npx, buildArgs, { stdio: "inherit", env, shell: win });
+if ((r.status ?? 1) !== 0) process.exit(r.status ?? 1);
+if (!macUniversal) process.exit(0);
+
+// 自己包 dmg（相当于 tauri 的 dmg 打包，但不挂盘、不跑 Finder 脚本）
+const conf = JSON.parse(readFileSync(path.join(root, "src-tauri/tauri.conf.json"), "utf8"));
+const product = conf.productName || "Qimen";
+const version = conf.version;
+const bundle = path.join(root, "src-tauri/target", target, "release/bundle");
+const app = path.join(bundle, "macos", `${product}.app`);
+const dmgDir = path.join(bundle, "dmg");
+const dmg = path.join(dmgDir, `${product}_${version}_universal.dmg`);
+if (!existsSync(app)) {
+  console.error(`没找到 ${app}，没法做 dmg（tauri build --bundles app 没有留下 .app）`);
+  process.exit(1);
+}
+const stage = path.join(root, "src-tauri/target/release-assets", `.dmg-stage-${process.pid}`);
+rmSync(stage, { recursive: true, force: true });
+mkdirSync(stage, { recursive: true });
+mkdirSync(dmgDir, { recursive: true });
+const step = (cmd, cmdArgs) => {
+  const res = spawnSync(cmd, cmdArgs, { stdio: "inherit" });
+  if (res.status !== 0) {
+    rmSync(stage, { recursive: true, force: true });
+    process.exit(res.status ?? 1);
+  }
+};
+// ditto：保留签名、权限、符号链接
+step("ditto", [app, path.join(stage, `${product}.app`)]);
+symlinkSync("/Applications", path.join(stage, "Applications"));
+rmSync(dmg, { force: true });
+step("hdiutil", ["create", "-volname", product, "-srcfolder", stage, "-ov", "-format", "UDZO", dmg]);
+rmSync(stage, { recursive: true, force: true });
+console.log(`dmg 已生成：${dmg}`);
