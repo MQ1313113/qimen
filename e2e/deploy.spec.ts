@@ -2139,3 +2139,70 @@ test("部署：服务器按项目配置、绑定项目——不在连接树里�
   await expect(confirm).toContainText("prod-1 在连接设置里标着「生产环境」");
   await confirm.getByRole("button", { name: "取消" }).click();
 });
+
+test("部署：左侧列表能拖着换位置——项目在同一级里拖、部署在项目里拖，部署还能拖到别的项目（服务器绑定项目的照样拦下）", async ({ page }) => {
+  await newSshConn(page, "dr-a", "10.0.0.1", "项目甲");
+  await newSshConn(page, "dr-b", "10.0.0.2", "项目乙");
+  await openDeploy(page);
+  const one: NodePlan[] = [{ conn: "dr-a", roles: ["数据节点", "协调节点"], fields: { 分片号: "1", 副本号: "1", "Keeper 编号": "1" } }];
+  const oneB: NodePlan[] = [{ conn: "dr-b", roles: ["数据节点", "协调节点"], fields: { 分片号: "1", 副本号: "1", "Keeper 编号": "1" } }];
+  await createDeployment(page, "甲一", one, "项目甲");
+  await createDeployment(page, "甲二", one, "项目甲");
+  await createDeployment(page, "乙一", oneB, "项目乙");
+  // 草稿（还没选服务器）：可以挪到别的项目里
+  await createDeployment(page, "草稿甲", [], "项目甲");
+  const groups = page.locator("[data-project-group]");
+  const groupNames = async () => (await groups.evaluateAll((els) => els.map((e) => e.getAttribute("data-project-group")))) ?? [];
+  const rowNames = async (project: string) =>
+    (await page.locator(`[data-project-group="${project}"] [data-deploy-row]`).evaluateAll((els) => els.map((e) => e.getAttribute("data-deploy-row")))) ?? [];
+  const rowIn = (project: string, name: string) => page.locator(`[data-project-group="${project}"] [data-deploy-row="${name}"]`);
+  const headerOf = (project: string) => page.locator(`[data-project-group="${project}"] > div`).first();
+  expect(await groupNames()).toEqual(["项目甲", "项目乙"]);
+  expect(await rowNames("项目甲")).toEqual(["甲一", "甲二", "草稿甲"]);
+  expect(await rowNames("项目乙")).toEqual(["乙一"]);
+
+  /** 从 from 拖到 to 的上半 / 下半；松手前确认指示线画在了该画的地方 */
+  const drag = async (from: Locator, to: Locator, part: "top" | "bottom") => {
+    const a = (await from.boundingBox())!;
+    const b = (await to.boundingBox())!;
+    await page.mouse.move(a.x + a.width / 2, a.y + a.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(a.x + a.width / 2 + 12, a.y + a.height / 2 + 16, { steps: 3 });
+    await page.mouse.move(b.x + b.width / 2, part === "top" ? b.y + 3 : b.y + b.height - 3, { steps: 8 });
+    await expect(page.locator(`[data-drop-edge="${part}"]`)).toHaveCount(1);
+    await page.mouse.up();
+  };
+
+  // 部署拖到另一套部署的前面 / 后面（同一个项目里）
+  await drag(rowIn("项目甲", "甲二"), rowIn("项目甲", "甲一"), "top");
+  await expect.poll(() => rowNames("项目甲")).toEqual(["甲二", "甲一", "草稿甲"]);
+  await drag(rowIn("项目甲", "甲二"), rowIn("项目甲", "草稿甲"), "bottom");
+  await expect.poll(() => rowNames("项目甲")).toEqual(["甲一", "草稿甲", "甲二"]);
+  const sorts = (await mock(page)).deployments as unknown as { name: string; sort: number }[];
+  // 存下来的先后（不是只在界面上排了一下）
+  expect(Object.fromEntries(sorts.filter((d) => ["甲一", "草稿甲", "甲二"].includes(d.name)).map((d) => [d.name, d.sort]))).toEqual({ 甲一: 0, 草稿甲: 1, 甲二: 2 });
+
+  // 部署拖到别的项目标题上 = 放到那个项目的最后
+  await drag(rowIn("项目甲", "草稿甲"), headerOf("项目乙"), "bottom");
+  await expect.poll(() => rowNames("项目乙")).toEqual(["乙一", "草稿甲"]);
+  expect(await rowNames("项目甲")).toEqual(["甲一", "甲二"]);
+  const moved = (await mock(page)).deployments as unknown as { name: string; project: string }[];
+  expect(moved.find((d) => d.name === "草稿甲")!.project).toBe("项目乙");
+
+  // 服务器属于原项目的部署拖不过去：和右键「移到项目」一样拦下并说明原因，原地不动
+  await drag(rowIn("项目乙", "乙一"), headerOf("项目甲"), "bottom");
+  await expect(page.locator("[data-deploy-list-error]")).toContainText("「dr-b」是项目「项目乙」的服务器，不能用到项目「项目甲」的部署里");
+  expect(await rowNames("项目甲")).toEqual(["甲一", "甲二"]);
+  expect(await rowNames("项目乙")).toEqual(["乙一", "草稿甲"]);
+
+  // 项目拖到同级另一个项目的上面 / 下面；拖到列表空白处 = 放到最后
+  await drag(headerOf("项目乙"), headerOf("项目甲"), "top");
+  await expect.poll(groupNames).toEqual(["项目乙", "项目甲"]);
+  // 拖完不会误触项目标题的点击（没有把项目收起）
+  await expect(rowIn("项目甲", "甲一")).toBeVisible();
+  await drag(headerOf("项目乙"), headerOf("项目甲"), "bottom");
+  await expect.poll(groupNames).toEqual(["项目甲", "项目乙"]);
+  // 空白处的落点指示线画在空白区顶上（edge 记的是 bottom，和项目标题下半部分一样 = 放到最后）
+  await drag(headerOf("项目甲"), page.locator("[data-deploy-blank]"), "bottom");
+  await expect.poll(groupNames).toEqual(["项目乙", "项目甲"]);
+});

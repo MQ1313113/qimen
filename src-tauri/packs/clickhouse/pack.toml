@@ -8,6 +8,7 @@
 id = "clickhouse"
 name = "ClickHouse 高可用集群"
 version = "0.1.0"
+order = 30
 description = "ClickHouse Server + Keeper + HAProxy（+ keepalived VIP），Docker Compose 部署。"
 # 一个都还没有：这个包没在真实 Linux 节点上端到端跑过
 verified = []
@@ -877,6 +878,17 @@ steps = ["status"]
 hint = "每台节点的容器、各容器现在用了多少内存 / 上限多少、Keeper 身份、复制延迟"
 
 [[command]]
+id = "smoke"
+label = "冒烟测试"
+steps = ["smoke"]
+hint = "建复制表和分布式表、写 10 万行、核对各分片副本一致，完成后清理测试库"
+[[command.param]]
+key = "SMOKE_KEEP"
+label = "保留测试库"
+type = "bool"
+default = "false"
+
+[[command]]
 id = "passwd"
 label = "修改账号密码"
 steps = ["passwd", "render", "localize", "apply", "passwd-verify"]
@@ -906,45 +918,6 @@ type = "password"
 hint = "留空 = 自动生成一个强密码。自己填的话至少 6 位，不能有空白和 < > & \" ' 。改完在部署页面上点「复制」取用"
 
 [[command]]
-id = "restart"
-label = "滚动重启"
-steps = ["restart-keeper", "restart-ch", "restart-proxy", "vip-restart", "vip-release"]
-danger = true
-confirm = "会逐台重启 Keeper（先 follower 后 leader）、ClickHouse（每台恢复后才动下一台）和 HAProxy。开始前会先检查全集群，有不健康的节点就一台都不动。确认继续？"
-
-[[command]]
-id = "down"
-label = "停止集群"
-steps = ["stop-proxy", "stop-ch", "stop-keeper", "down-all"]
-danger = true
-confirm = "会停止所有容器（数据保留）。VIP 会从本集群名下的机器上让出。确认继续？"
-
-[[command]]
-id = "uninstall"
-label = "卸载"
-after = "down"
-steps = ["vip-drop", "uninstall"]
-danger = true
-confirm = "会把这套 ClickHouse 在所有服务器上的容器停掉并移除，所有客户端都会断开。配了 VIP 的话会先让出。默认保留数据和配置（再点「安装」会接着用）；勾选「同时删除数据」后数据目录和部署目录一起删掉，不可恢复。确认继续？"
-[[command.param]]
-key = "PURGE"
-label = "同时删除数据"
-type = "bool"
-default = "false"
-hint = "连数据目录和部署目录一起删，不可恢复"
-
-[[command]]
-id = "smoke"
-label = "冒烟测试"
-steps = ["smoke"]
-hint = "建复制表和分布式表、写 10 万行、核对各分片副本一致，完成后清理测试库"
-[[command.param]]
-key = "SMOKE_KEEP"
-label = "保留测试库"
-type = "bool"
-default = "false"
-
-[[command]]
 id = "upgrade-ch"
 label = "滚动升级 ClickHouse"
 steps = ["image-upload", "image-load", "set-image-ch", "restart-ch"]
@@ -971,6 +944,34 @@ label = "新镜像"
 type = "string"
 required = true
 pattern = "[A-Za-z0-9._/:@-]+"
+
+[[command]]
+id = "restart"
+label = "滚动重启"
+steps = ["restart-keeper", "restart-ch", "restart-proxy", "vip-restart", "vip-release"]
+danger = true
+confirm = "会逐台重启 Keeper（先 follower 后 leader）、ClickHouse（每台恢复后才动下一台）和 HAProxy。开始前会先检查全集群，有不健康的节点就一台都不动。确认继续？"
+
+[[command]]
+id = "down"
+label = "停止集群"
+steps = ["stop-proxy", "stop-ch", "stop-keeper", "down-all"]
+danger = true
+confirm = "会停止所有容器（数据保留）。VIP 会从本集群名下的机器上让出。确认继续？"
+
+[[command]]
+id = "uninstall"
+label = "卸载"
+after = "down"
+steps = ["vip-drop", "uninstall"]
+danger = true
+confirm = "会把这套 ClickHouse 在所有服务器上的容器停掉并移除，所有客户端都会断开。配了 VIP 的话会先让出。默认保留数据和配置（再点「安装」会接着用）；勾选「同时删除数据」后数据目录和部署目录一起删掉，不可恢复。确认继续？"
+[[command.param]]
+key = "PURGE"
+label = "同时删除数据"
+type = "bool"
+default = "false"
+hint = "连数据目录和部署目录一起删，不可恢复"
 
 # ---------------- 部署方式 ----------------
 # single = 单节点（一台服务器、一个节点）；local = 单机集群（一台服务器上起一整套集群）；cluster = 多机集群。

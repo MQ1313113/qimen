@@ -7,6 +7,7 @@
 id = "rabbitmq"
 name = "RabbitMQ 高可用集群"
 version = "0.1.0"
+order = 80
 description = "RabbitMQ 4.x 集群（默认仲裁队列）+ HAProxy 统一入口（+ keepalived VIP），Docker Compose 部署。"
 # 一个都还没有：这个包没在真实 Linux 节点上端到端跑过
 verified = []
@@ -818,13 +819,6 @@ steps = ["status"]
 hint = "容器、VIP 在哪台、各节点告警、集群成员、副本不足的仲裁队列"
 
 [[command]]
-id = "restart"
-label = "滚动重启"
-steps = ["roll-rabbit", "rebalance", "roll-proxy", "vip-restart", "vip-release"]
-danger = true
-confirm = "会逐台重建 RabbitMQ 容器：每台先确认停掉它之后队列仍有多数派，再进入维护模式（队列 leader 转走、客户端断开并经入口重连到别的节点），重建后等集群成员到齐才动下一台。最后逐台重建 HAProxy。开始前要求集群成员全部在线。确认继续？"
-
-[[command]]
 id = "smoke"
 label = "冒烟测试"
 steps = ["smoke"]
@@ -881,15 +875,18 @@ required = true
 pattern = "[A-Za-z0-9._/:@-]+"
 
 [[command]]
+id = "restart"
+label = "滚动重启"
+steps = ["roll-rabbit", "rebalance", "roll-proxy", "vip-restart", "vip-release"]
+danger = true
+confirm = "会逐台重建 RabbitMQ 容器：每台先确认停掉它之后队列仍有多数派，再进入维护模式（队列 leader 转走、客户端断开并经入口重连到别的节点），重建后等集群成员到齐才动下一台。最后逐台重建 HAProxy。开始前要求集群成员全部在线。确认继续？"
+
+[[command]]
 id = "down"
 label = "停止集群"
 steps = ["vip-stop", "stop-proxy", "stop-rabbit", "down-all"]
 danger = true
 confirm = "会停止整个 RabbitMQ 集群（数据保留），所有客户端都会断开。VIP 会从本集群名下的机器上让出。确认继续？"
-
-# ---------------- 部署方式 ----------------
-# single = 单节点（一台服务器、一个节点）；local = 单机集群（一台服务器上起一整套集群）；cluster = 多机集群。
-# 前两种用户只挑一台服务器，角色和字段照这里的预设来；[layout.params] 里的参数在这种方式下固定，表单里不让填。
 
 [[command]]
 id = "uninstall"
@@ -904,6 +901,10 @@ label = "同时删除数据"
 type = "bool"
 default = "false"
 hint = "连数据目录和部署目录一起删，不可恢复"
+
+# ---------------- 部署方式 ----------------
+# single = 单节点（一台服务器、一个节点）；local = 单机集群（一台服务器上起一整套集群）；cluster = 多机集群。
+# 前两种用户只挑一台服务器，角色和字段照这里的预设来；[layout.params] 里的参数在这种方式下固定，表单里不让填。
 
 [[layout]]
 id = "single"

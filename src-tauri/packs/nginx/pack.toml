@@ -15,6 +15,7 @@
 id = "nginx"
 name = "Nginx 网站 / 反向代理"
 version = "0.1.0"
+order = 100
 description = "Nginx（Docker）：反向代理 + 负载均衡、静态网站、跳转，上传证书开 HTTPS；一个部署一个站点，同一台服务器上的站点共用一个 Nginx。多台服务器可加 keepalived VIP。"
 verified = []
 
@@ -693,12 +694,6 @@ steps = ["reload"]
 hint = "你在服务器上手动改了配置（conf.d/ 下自己的文件）之后用：先 nginx -t 检查，通过才让 Nginx 读新配置；不通过原样报出来，什么都不动"
 
 [[command]]
-id = "status"
-label = "状态"
-steps = ["status"]
-hint = "Nginx 容器、版本、内存、配置检查结果、这台服务器上有哪些站点、证书还有几天到期、本机访问这个站点回什么"
-
-[[command]]
 id = "publish"
 label = "发布网站文件"
 steps = ["package-upload", "publish"]
@@ -717,6 +712,12 @@ pair = "reverse"
 steps = ["rollback-files"]
 danger = true
 confirm = "会把每台服务器上这个站点的网站文件换回上一次发布之前的那一版（现在这版变成「上一版」，可以再换回来）。确认继续？"
+
+[[command]]
+id = "status"
+label = "状态"
+steps = ["status"]
+hint = "Nginx 容器、版本、内存、配置检查结果、这台服务器上有哪些站点、证书还有几天到期、本机访问这个站点回什么"
 
 [[command]]
 id = "restart"

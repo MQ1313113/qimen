@@ -7,6 +7,7 @@
 id = "rocketmq"
 name = "RocketMQ 高可用集群"
 version = "0.1.0"
+order = 70
 description = "RocketMQ 5.x：NameServer + Controller、broker 副本组（自动切主）、可选 gRPC Proxy 和管理界面，Docker Compose 部署。"
 # 一个都还没有：这个包没在真实 Linux 节点上端到端跑过
 verified = []
@@ -846,6 +847,18 @@ steps = ["status"]
 hint = "容器、每个容器的内存用量和上限、Controller、各 broker 组的主和同步副本数、clusterList"
 
 [[command]]
+id = "smoke"
+label = "冒烟测试"
+steps = ["smoke"]
+hint = "建一个测试 topic，发 10 条消息再读回来核对，完成后删除"
+[[command.param]]
+key = "SMOKE_KEEP"
+label = "保留测试 topic"
+type = "bool"
+default = "false"
+hint = "测试完不删除"
+
+[[command]]
 id = "passwd"
 label = "修改账号密码"
 steps = ["passwd", "render", "localize", "apply", "passwd-ui"]
@@ -874,25 +887,6 @@ type = "password"
 hint = "留空 = 自动生成一个强密码。改完在部署页面上点「复制」取用"
 
 [[command]]
-id = "restart"
-label = "滚动重启"
-steps = ["roll-namesrv", "roll-broker", "roll-proxy", "recreate-dashboard"]
-danger = true
-confirm = "会逐台重建容器：\n· NameServer 先 follower 后 leader\n· broker 先从后主（主下线时 Controller 自动从同步副本里选出新主）\n· 最后是 Proxy 和管理界面\n\n开始重启 broker 前要求每个组的副本都已同步；每台之后等所在的组恢复同步才动下一台。确认继续？"
-
-[[command]]
-id = "smoke"
-label = "冒烟测试"
-steps = ["smoke"]
-hint = "建一个测试 topic，发 10 条消息再读回来核对，完成后删除"
-[[command.param]]
-key = "SMOKE_KEEP"
-label = "保留测试 topic"
-type = "bool"
-default = "false"
-hint = "测试完不删除"
-
-[[command]]
 id = "upgrade"
 label = "滚动升级"
 steps = ["image-upload", "image-load", "roll-namesrv", "roll-broker", "roll-proxy", "recreate-dashboard"]
@@ -907,15 +901,18 @@ required = true
 pattern = "[A-Za-z0-9._/:@-]+"
 
 [[command]]
+id = "restart"
+label = "滚动重启"
+steps = ["roll-namesrv", "roll-broker", "roll-proxy", "recreate-dashboard"]
+danger = true
+confirm = "会逐台重建容器：\n· NameServer 先 follower 后 leader\n· broker 先从后主（主下线时 Controller 自动从同步副本里选出新主）\n· 最后是 Proxy 和管理界面\n\n开始重启 broker 前要求每个组的副本都已同步；每台之后等所在的组恢复同步才动下一台。确认继续？"
+
+[[command]]
 id = "down"
 label = "停止集群"
 steps = ["stop-dashboard", "stop-proxy", "stop-broker", "stop-namesrv", "down-all"]
 danger = true
 confirm = "会停止整个 RocketMQ 集群（数据保留），所有生产者和消费者都会断开。确认继续？"
-
-# ---------------- 部署方式 ----------------
-# single = 单节点（一台服务器、一个节点）；local = 单机集群（一台服务器上起一整套集群）；cluster = 多机集群。
-# 前两种用户只挑一台服务器，角色和字段照这里的预设来；[layout.params] 里的参数在这种方式下固定，表单里不让填。
 
 [[command]]
 id = "uninstall"
@@ -930,6 +927,10 @@ label = "同时删除数据"
 type = "bool"
 default = "false"
 hint = "连数据目录和部署目录一起删，不可恢复"
+
+# ---------------- 部署方式 ----------------
+# single = 单节点（一台服务器、一个节点）；local = 单机集群（一台服务器上起一整套集群）；cluster = 多机集群。
+# 前两种用户只挑一台服务器，角色和字段照这里的预设来；[layout.params] 里的参数在这种方式下固定，表单里不让填。
 
 [[layout]]
 id = "single"

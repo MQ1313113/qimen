@@ -224,6 +224,8 @@ pub fn run() {
             deploy::deploy_project_rename,
             deploy::deploy_project_delete,
             deploy::deploy_project_move,
+            deploy::deploy_project_move_to,
+            deploy::deploy_move,
             deploy::deploy_save,
             deploy::deploy_delete,
             deploy::deploy_check,

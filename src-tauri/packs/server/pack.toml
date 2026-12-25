@@ -7,6 +7,7 @@
 id = "server"
 name = "服务器准备"
 version = "0.1.0"
+order = 10
 description = "装集群之前先把服务器备好：检查环境、配置软件源、装常用工具 / Docker；系统设置：防火墙、SSH 端口、登录密码、固定 IP。每件事一个按钮，互不牵连。"
 # 一个都还没有：这个包没在真实 Linux 服务器上跑过
 verified = []
@@ -979,54 +980,6 @@ steps = ["fw-list"]
 hint = "只看不改：放行的端口、服务、限来源的规则；firewalld 和 ufw 都认"
 
 [[command]]
-id = "offline-repo"
-label = "配置离线软件源"
-group = "离线安装"
-steps = ["iso-upload", "offline-repo"]
-hint = "服务器不能上网时用：把系统安装光盘挂成软件源。配好之后，这台服务器上「安装常用工具 / 对时」这些就只从它这里装，不再去连网上的源。只读挂载，开机自动挂上；当场验证，用不了就撤掉。下面两项填一项就行"
-[[command.param]]
-key = "OFFLINE_ISO"
-label = "系统安装光盘 ISO"
-type = "file"
-hint = "这台电脑上的 ISO 文件：这台服务器所装系统的完整安装光盘（DVD ISO，几个 GB；不是 boot / netinstall 那种小的）。会传到服务器上，第一次要传一会儿，传过的不会重传"
-[[command.param]]
-key = "OFFLINE_ISO_PATH"
-label = "服务器上的光盘路径"
-type = "string"
-pattern = "(/[A-Za-z0-9/_.+@-]+)?"
-hint = "光盘已经在服务器上时填这一项就不用传：ISO 文件的路径（如 /root/CentOS-8.5.2111-x86_64-dvd1.iso），或者光驱 / U 盘（如 /dev/sr0）。上一项选了文件就以上一项为准"
-[[command.param]]
-key = "OFFLINE_ISO_NOVERIFY"
-label = "不校验签名"
-type = "bool"
-default = "false"
-hint = "不校验光盘里软件包的签名（默认校验：用系统自带的公钥，确认包是发行版原版）。只在光盘来源可靠、又确实校验不了时勾"
-
-[[command]]
-id = "offline-repo-off"
-label = "撤掉离线软件源"
-group = "离线安装"
-steps = ["offline-repo-off"]
-after = "offline-repo"
-pair = "reverse"
-danger = true
-confirm = "会把离线软件源撤掉：卸掉挂着的系统光盘，去掉离线源的配置（传上去的光盘文件不删）。\n撤掉之后装软件走网上的软件源——这台服务器要是还不能上网，装什么都会失败，得再点一次「配置离线软件源」。\n确认继续？"
-hint = "这台服务器以后能上网了，想改回用网上的软件源时点它：卸掉光盘、去掉离线源。传上去的光盘文件不删"
-
-[[command]]
-id = "offline-pkgs"
-label = "安装离线软件包"
-group = "离线安装"
-steps = ["pkgs-upload", "offline-pkgs"]
-hint = "服务器不能上网时用：把一个离线软件包传上去，里面的 rpm / deb 全部装上（不碰任何软件源）。光盘里没有的软件（如 htop）用它"
-[[command.param]]
-key = "OFFLINE_PKGS"
-label = "离线软件包"
-type = "file"
-required = true
-hint = "这台电脑上的一个 .tar / .tar.gz，里面是 .rpm（CentOS 系）或 .deb（Ubuntu / Debian）文件，依赖要带齐；也可以是单个 .rpm / .deb"
-
-[[command]]
 id = "hostname"
 label = "修改主机名"
 group = "系统基础"
@@ -1107,6 +1060,22 @@ group = "系统基础"
 steps = ["hosts-extra"]
 uses = ["HOSTS_EXTRA"]
 hint = "把参数里的「IP 名字…」写进 /etc/hosts 里 Qimen 自己的那一段，整段替换，不碰别人写的行"
+
+[[command]]
+id = "selinux-stop"
+label = "停止 SELinux"
+group = "系统基础"
+steps = ["selinux-stop"]
+danger = true
+confirm = "会把 SELinux 切到宽容模式（只记日志、不再拦截）：这次开机期间就生效，重启后按原来的设置恢复。生产环境请确认确实需要再继续。确认继续？"
+
+[[command]]
+id = "selinux-disable"
+label = "禁用 SELinux"
+group = "系统基础"
+steps = ["selinux-disable"]
+danger = true
+confirm = "会把 SELinux 永久设为禁用（/etc/selinux/config 里改成 SELINUX=disabled，这次开机先切到宽容模式，重启后彻底关闭）。关闭后系统的强制访问控制不再生效，应用出问题时也少了一层隔离。确认继续？"
 
 [[command]]
 id = "disk-mount"
@@ -1227,6 +1196,54 @@ uses = ["PYTHON_VERSION", "PYTHON_LINK", "PIP_INDEX_URL"]
 hint = "从系统的软件源装 Python 3 和 pip（CPython，PSF 许可，可以免费商用）；可以顺手配好 pip 镜像。系统自己的 python3 不动"
 
 [[command]]
+id = "offline-repo"
+label = "配置离线软件源"
+group = "离线安装"
+steps = ["iso-upload", "offline-repo"]
+hint = "服务器不能上网时用：把系统安装光盘挂成软件源。配好之后，这台服务器上「安装常用工具 / 对时」这些就只从它这里装，不再去连网上的源。只读挂载，开机自动挂上；当场验证，用不了就撤掉。下面两项填一项就行"
+[[command.param]]
+key = "OFFLINE_ISO"
+label = "系统安装光盘 ISO"
+type = "file"
+hint = "这台电脑上的 ISO 文件：这台服务器所装系统的完整安装光盘（DVD ISO，几个 GB；不是 boot / netinstall 那种小的）。会传到服务器上，第一次要传一会儿，传过的不会重传"
+[[command.param]]
+key = "OFFLINE_ISO_PATH"
+label = "服务器上的光盘路径"
+type = "string"
+pattern = "(/[A-Za-z0-9/_.+@-]+)?"
+hint = "光盘已经在服务器上时填这一项就不用传：ISO 文件的路径（如 /root/CentOS-8.5.2111-x86_64-dvd1.iso），或者光驱 / U 盘（如 /dev/sr0）。上一项选了文件就以上一项为准"
+[[command.param]]
+key = "OFFLINE_ISO_NOVERIFY"
+label = "不校验签名"
+type = "bool"
+default = "false"
+hint = "不校验光盘里软件包的签名（默认校验：用系统自带的公钥，确认包是发行版原版）。只在光盘来源可靠、又确实校验不了时勾"
+
+[[command]]
+id = "offline-repo-off"
+label = "撤掉离线软件源"
+group = "离线安装"
+steps = ["offline-repo-off"]
+after = "offline-repo"
+pair = "reverse"
+danger = true
+confirm = "会把离线软件源撤掉：卸掉挂着的系统光盘，去掉离线源的配置（传上去的光盘文件不删）。\n撤掉之后装软件走网上的软件源——这台服务器要是还不能上网，装什么都会失败，得再点一次「配置离线软件源」。\n确认继续？"
+hint = "这台服务器以后能上网了，想改回用网上的软件源时点它：卸掉光盘、去掉离线源。传上去的光盘文件不删"
+
+[[command]]
+id = "offline-pkgs"
+label = "安装离线软件包"
+group = "离线安装"
+steps = ["pkgs-upload", "offline-pkgs"]
+hint = "服务器不能上网时用：把一个离线软件包传上去，里面的 rpm / deb 全部装上（不碰任何软件源）。光盘里没有的软件（如 htop）用它"
+[[command.param]]
+key = "OFFLINE_PKGS"
+label = "离线软件包"
+type = "file"
+required = true
+hint = "这台电脑上的一个 .tar / .tar.gz，里面是 .rpm（CentOS 系）或 .deb（Ubuntu / Debian）文件，依赖要带齐；也可以是单个 .rpm / .deb"
+
+[[command]]
 id = "ip-static"
 label = "固定 IP"
 group = "网络和防火墙"
@@ -1324,22 +1341,6 @@ danger = true
 confirm = "会关掉防火墙并让它开机不再启动（firewalld：停止并 disable；ufw：disable）。这之后所有端口长期对外敞开，直到再点「打开防火墙」。确认继续？"
 
 [[command]]
-id = "selinux-stop"
-label = "停止 SELinux"
-group = "系统基础"
-steps = ["selinux-stop"]
-danger = true
-confirm = "会把 SELinux 切到宽容模式（只记日志、不再拦截）：这次开机期间就生效，重启后按原来的设置恢复。生产环境请确认确实需要再继续。确认继续？"
-
-[[command]]
-id = "selinux-disable"
-label = "禁用 SELinux"
-group = "系统基础"
-steps = ["selinux-disable"]
-danger = true
-confirm = "会把 SELinux 永久设为禁用（/etc/selinux/config 里改成 SELINUX=disabled，这次开机先切到宽容模式，重启后彻底关闭）。关闭后系统的强制访问控制不再生效，应用出问题时也少了一层隔离。确认继续？"
-
-[[command]]
 id = "fw-open"
 label = "防火墙放行端口"
 group = "网络和防火墙"
@@ -1383,6 +1384,15 @@ label = "公钥（一行一把，可以多把）"
 type = "text"
 required = true
 hint = "公钥文件（.pub）里的那些行，如 ssh-ed25519 AAAA… 备注。不是私钥；一次可以贴多行，已经有的不重复加"
+
+[[command]]
+id = "ssh-password-off"
+label = "禁止密码登录"
+group = "SSH 和账号"
+steps = ["ssh-password-off"]
+after = "ssh-key"
+danger = true
+confirm = "会让 SSH 只能用私钥登录，密码登录关掉。只有 Qimen 里这台服务器的连接本来就是用私钥（或 Agent）登录的才会做；是用密码登录的话什么都不动，并告诉你原因。注意：这台服务器上别的靠密码登录的人、别的工具，做完之后都登不进来了。确认继续？"
 
 [[command]]
 id = "root-login"
@@ -1472,15 +1482,6 @@ uses = ["SSH_PORT"]
 needs = ["SSH_PORT"]
 danger = true
 confirm = "会让 SSH 只听新端口，旧端口关掉。只有 Qimen 这次就是从新端口连进来的才会做；不是的话什么都不动，并告诉你原因。确认继续？"
-
-[[command]]
-id = "ssh-password-off"
-label = "禁止密码登录"
-group = "SSH 和账号"
-steps = ["ssh-password-off"]
-after = "ssh-key"
-danger = true
-confirm = "会让 SSH 只能用私钥登录，密码登录关掉。只有 Qimen 里这台服务器的连接本来就是用私钥（或 Agent）登录的才会做；是用密码登录的话什么都不动，并告诉你原因。注意：这台服务器上别的靠密码登录的人、别的工具，做完之后都登不进来了。确认继续？"
 
 [[command]]
 id = "custom"

@@ -7,6 +7,7 @@
 id = "kafka"
 name = "Kafka 高可用集群"
 version = "0.1.0"
+order = 60
 description = "Kafka 4.x（KRaft）controller + broker，可选 kafka-ui 管理界面和消费延迟指标，Docker Compose 部署。"
 # 一个都还没有：这个包没在真实 Linux 节点上端到端跑过
 verified = []
@@ -810,6 +811,18 @@ steps = ["status"]
 hint = "容器、每个容器的内存用量和上限、KRaft 仲裁、在线 broker、未同步分区、无 leader 分区"
 
 [[command]]
+id = "smoke"
+label = "冒烟测试"
+steps = ["smoke"]
+hint = "建一个测试 topic，用业务账号写入 2 万条再读回来核对，完成后删除"
+[[command.param]]
+key = "SMOKE_KEEP"
+label = "保留测试 topic"
+type = "bool"
+default = "false"
+hint = "测试完不删除"
+
+[[command]]
 id = "passwd"
 label = "修改账号密码"
 steps = ["passwd", "fetch-jmx", "render", "localize", "apply", "passwd-ui"]
@@ -838,25 +851,6 @@ type = "password"
 hint = "留空 = 自动生成一个强密码。改完在部署页面上点「复制」取用"
 
 [[command]]
-id = "restart"
-label = "滚动重启"
-steps = ["roll-kafka", "recreate-ui"]
-danger = true
-confirm = "会逐台重建 Kafka 容器：先纯 controller（当前的 leader 最后），再 broker。开始前要求没有未同步分区；每台重启后要等它重新注册、副本追平才动下一台（数据多时可能要等很久）。确认继续？"
-
-[[command]]
-id = "smoke"
-label = "冒烟测试"
-steps = ["smoke"]
-hint = "建一个测试 topic，用业务账号写入 2 万条再读回来核对，完成后删除"
-[[command.param]]
-key = "SMOKE_KEEP"
-label = "保留测试 topic"
-type = "bool"
-default = "false"
-hint = "测试完不删除"
-
-[[command]]
 id = "upgrade"
 label = "滚动升级"
 steps = ["image-upload", "image-load", "roll-kafka"]
@@ -871,15 +865,18 @@ required = true
 pattern = "[A-Za-z0-9._/:@-]+"
 
 [[command]]
+id = "restart"
+label = "滚动重启"
+steps = ["roll-kafka", "recreate-ui"]
+danger = true
+confirm = "会逐台重建 Kafka 容器：先纯 controller（当前的 leader 最后），再 broker。开始前要求没有未同步分区；每台重启后要等它重新注册、副本追平才动下一台（数据多时可能要等很久）。确认继续？"
+
+[[command]]
 id = "down"
 label = "停止集群"
 steps = ["stop-ui", "stop-broker", "stop-controller", "down-all"]
 danger = true
 confirm = "会停止整个 Kafka 集群（数据保留），所有生产者和消费者都会断开。确认继续？"
-
-# ---------------- 部署方式 ----------------
-# single = 单节点（一台服务器、一个节点）；local = 单机集群（一台服务器上起一整套集群）；cluster = 多机集群。
-# 前两种用户只挑一台服务器，角色和字段照这里的预设来；[layout.params] 里的参数在这种方式下固定，表单里不让填。
 
 [[command]]
 id = "uninstall"
@@ -894,6 +891,10 @@ label = "同时删除数据"
 type = "bool"
 default = "false"
 hint = "连数据目录和部署目录一起删，不可恢复"
+
+# ---------------- 部署方式 ----------------
+# single = 单节点（一台服务器、一个节点）；local = 单机集群（一台服务器上起一整套集群）；cluster = 多机集群。
+# 前两种用户只挑一台服务器，角色和字段照这里的预设来；[layout.params] 里的参数在这种方式下固定，表单里不让填。
 
 [[layout]]
 id = "single"

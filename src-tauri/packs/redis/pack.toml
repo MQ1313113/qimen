@@ -7,6 +7,7 @@
 id = "redis"
 name = "Redis Cluster"
 version = "0.1.0"
+order = 40
 description = "Redis Cluster：N 个分片、每片 1 主 + 若干从，自动分配到各主机（任意一台宕机不影响服务）。每个实例一个 Docker 容器。"
 # 一个都还没有：这个包没在真实 Linux 节点上端到端跑过
 verified = []
@@ -577,6 +578,12 @@ steps = ["smoke"]
 hint = "在第一台主机上写几个带 60 秒过期的测试键（Cluster 写 8 个，落到不同的分片上；单机版写 1 个），读回来核对，再删掉。不动业务数据"
 
 [[command]]
+id = "info"
+label = "连接信息"
+steps = ["info"]
+hint = "客户端要配置的节点地址和注意事项"
+
+[[command]]
 id = "passwd"
 label = "修改账号密码"
 steps = ["passwd", "passwd-conf", "passwd-verify"]
@@ -619,12 +626,6 @@ id = "restore-masters"
 label = "主节点归位"
 steps = ["restore"]
 hint = "故障转移后主节点可能集中到少数主机上；让初始主节点重新接管（不丢数据）"
-
-[[command]]
-id = "info"
-label = "连接信息"
-steps = ["info"]
-hint = "客户端要配置的节点地址和注意事项"
 
 [[command]]
 id = "start"

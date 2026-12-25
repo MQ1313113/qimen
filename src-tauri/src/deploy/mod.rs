@@ -141,16 +141,25 @@ impl DeployManager {
         let Ok(rd) = std::fs::read_dir(dir) else { return };
         let mut dirs: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.is_dir() && p.join("pack.toml").is_file()).collect();
         dirs.sort();
+        // 按清单里写的 [pack] order 排（小的在前），没写 order 的排在后面、按目录名
+        let mut loaded: Vec<(i64, String, PackEntry)> = Vec::new();
         for d in dirs {
             let folder = d.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            match Pack::load(&d) {
+            let (order, entry) = match Pack::load(&d) {
                 Ok(p) if out.iter().any(|e| e.id == p.meta.id) => {
-                    out.push(PackEntry { id: format!("{}（{folder}）", p.meta.id), builtin, pack: None, error: Some(format!("包的 id「{}」和已有的包重复，没有加载", p.meta.id)) });
+                    let order = p.meta.order.unwrap_or(i64::MAX);
+                    (order, PackEntry { id: format!("{}（{folder}）", p.meta.id), builtin, pack: None, error: Some(format!("包的 id「{}」和已有的包重复，没有加载", p.meta.id)) })
                 }
-                Ok(p) => out.push(PackEntry { id: p.meta.id.clone(), builtin, pack: Some(p), error: None }),
-                Err(e) => out.push(PackEntry { id: folder, builtin, pack: None, error: Some(e.to_string()) }),
-            }
+                Ok(p) => {
+                    let order = p.meta.order.unwrap_or(i64::MAX);
+                    (order, PackEntry { id: p.meta.id.clone(), builtin, pack: Some(p), error: None })
+                }
+                Err(e) => (i64::MAX, PackEntry { id: folder.clone(), builtin, pack: None, error: Some(e.to_string()) }),
+            };
+            loaded.push((order, folder, entry));
         }
+        loaded.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        out.extend(loaded.into_iter().map(|(_, _, e)| e));
     }
 
     /// 全部部署包：内置的在前，用户自己放进 `packs/` 的在后
@@ -1176,6 +1185,47 @@ pub async fn deploy_project_move(state: State<'_, AppState>, id: String, up: boo
     state.store()?.move_deploy_project(&id, up)
 }
 
+/// 左侧列表用拖拽换项目位置：把项目挪到同一级里 `before` 那个项目的前面（不给 = 挪到最后）
+#[tauri::command]
+pub async fn deploy_project_move_to(state: State<'_, AppState>, id: String, before: Option<String>) -> AppResult<()> {
+    state.store()?.move_deploy_project_to(&id, before.as_deref())
+}
+
+/// 左侧列表用拖拽换部署位置：把这个部署挪到 `project` 项目里 `before` 那个部署的前面（不给 = 放到那个项目的最后）。
+/// 项目不一样 = 移到那个项目里
+#[tauri::command]
+pub async fn deploy_move(state: State<'_, AppState>, mgr: State<'_, DeployManager>, id: String, project: String, before: Option<String>) -> AppResult<()> {
+    move_deployment(&state, &mgr, &id, &project, before.as_deref())
+}
+
+/// 拖拽换位置。换项目时和保存（右键「移到项目」）同样的规矩：执行中不许挪；用到的服务器绑定在别的项目上时拦下
+pub fn move_deployment(state: &AppState, mgr: &DeployManager, id: &str, project: &str, before: Option<&str>) -> AppResult<()> {
+    let store = state.store()?;
+    let d = store.get_deployment(id)?;
+    let target = project.trim();
+    let target = if target.is_empty() { "默认" } else { target };
+    if d.project != target {
+        if mgr.is_running(id) {
+            return Err(AppError::Invalid("这个部署正在执行命令，等它结束再挪".into()));
+        }
+        let mut errs = Vec::new();
+        for n in &d.nodes {
+            if let Ok(c) = store.get_connection(&n.conn_id) {
+                match c.deploy_project.as_deref() {
+                    Some(p) if p != target => errs.push(format!("「{}」是项目「{p}」的服务器，不能用到项目「{target}」的部署里", c.name)),
+                    // 没绑定项目的普通 SSH 连接只能留在原来的项目里（和保存时一样：老部署的兼容只在原项目有效）
+                    None => errs.push(format!("「{}」不在项目「{target}」的部署服务器里", c.name)),
+                    _ => {}
+                }
+            }
+        }
+        if !errs.is_empty() {
+            return Err(AppError::Invalid(format!("{}。先在编辑部署里换成项目「{target}」的服务器", errs.join("；"))));
+        }
+    }
+    store.move_deployment(id, target, before)
+}
+
 #[tauri::command]
 pub async fn deploy_save(
     state: State<'_, AppState>,
@@ -1401,5 +1451,45 @@ mod tests {
         let v = serde_json::to_value(ch).unwrap();
         assert!(v["pack"]["meta"]["id"] == "clickhouse" && v["pack"]["params"].is_array() && v["pack"]["commands"][0]["steps"].is_array(), "{v}");
         assert!(v["pack"]["roles"][0]["fields"].is_array());
+    }
+
+    #[test]
+    fn builtin_packs_are_listed_in_install_order_with_commands_in_lifecycle_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("packs-builtin");
+        install_builtin(&dest).unwrap();
+        let mgr = DeployManager::new(dest, dir.path().join("packs"));
+        let packs = mgr.packs();
+        // 新建部署时的下拉框：服务器准备在最前面，然后按「数据库 → 缓存 → 对象存储 → 消息队列 → 网关」
+        let ids: Vec<&str> = packs.iter().filter(|e| e.builtin).map(|e| e.id.as_str()).collect();
+        assert_eq!(ids, ["server", "mysql", "clickhouse", "redis", "minio", "kafka", "rocketmq", "rabbitmq", "emqx", "nginx"], "{ids:?}");
+        // 每个服务包：安装是第一个，卸载在最后（接着停止）；「服务器准备」的分组按先看环境 → 系统基础 → … → 其它
+        for e in packs.iter().filter(|e| e.builtin && e.id != "server") {
+            let p = e.pack.as_ref().unwrap();
+            let first = p.commands.first().map(|c| c.id.as_str());
+            assert_eq!(first, Some("install"), "{}", e.id);
+            let tail: Vec<&str> = p.commands.iter().rev().take(2).map(|c| c.id.as_str()).collect();
+            assert!(tail.contains(&"uninstall") || tail.contains(&"destroy"), "{} 的最后两条命令里应该有卸载：{tail:?}", e.id);
+        }
+        let server = packs.iter().find(|e| e.id == "server").unwrap().pack.as_ref().unwrap();
+        let mut groups: Vec<&str> = Vec::new();
+        for c in &server.commands {
+            if let Some(g) = c.group.as_deref()
+                && !groups.contains(&g)
+            {
+                groups.push(g);
+            }
+        }
+        assert_eq!(groups, ["先看一眼", "系统基础", "数据盘", "软件", "开发环境", "离线安装", "网络和防火墙", "SSH 和账号", "其它"]);
+        // 每一组里的命令在清单里是挨着的、按清单顺序显示（不夹着别组的）
+        let mut seen = std::collections::HashSet::new();
+        let mut last: Option<&str> = None;
+        for c in &server.commands {
+            let g = c.group.as_deref().unwrap_or("");
+            if last != Some(g) {
+                assert!(seen.insert(g), "分组「{g}」里的命令在清单里是散开的（界面会按第一次出现的位置排）");
+                last = Some(g);
+            }
+        }
     }
 }

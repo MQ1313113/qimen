@@ -166,6 +166,10 @@ interface DeployState {
   /** 删除：里面的部署挪到「默认」 */
   deleteProject: (id: string) => Promise<void>;
   moveProject: (id: string, up: boolean) => Promise<void>;
+  /** 拖到同一级的 `before` 前面（null = 放到最后） */
+  moveProjectTo: (id: string, before: string | null) => Promise<void>;
+  /** 把部署拖到某个项目里、放在 `before` 前面（null = 放到那个项目的最后） */
+  moveDeployment: (id: string, project: string, before: string | null) => Promise<void>;
   remove: (id: string) => Promise<void>;
   /**
    * 执行一条命令。一知道下文就返回（见 `StartResult`）：开始了 / 要先确认 / 没有执行。
@@ -296,6 +300,16 @@ export const useDeploy = create<DeployState>((set, get) => ({
 
   moveProject: async (id, up) => {
     await deployApi.projectMove(id, up);
+    await get().load();
+  },
+
+  moveProjectTo: async (id, before) => {
+    await deployApi.projectMoveTo(id, before);
+    await get().load();
+  },
+
+  moveDeployment: async (id, project, before) => {
+    await deployApi.move(id, project, before);
     await get().load();
   },
 

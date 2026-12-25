@@ -147,6 +147,10 @@ const MIGRATIONS: &[&str] = &[
     r#"
     ALTER TABLE connections ADD COLUMN deploy_project TEXT;
     "#,
+    // v11：部署在自己项目里的先后（左侧列表可以拖动换位置）。已有的部署都是 0，相互之间按名字排（和原来一样）
+    r#"
+    ALTER TABLE deployments ADD COLUMN sort INTEGER NOT NULL DEFAULT 0;
+    "#,
 ];
 
 pub const LATEST: i64 = MIGRATIONS.len() as i64;

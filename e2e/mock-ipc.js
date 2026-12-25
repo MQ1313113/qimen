@@ -1720,15 +1720,17 @@
     // ---- 部署编排 ----
     // db.deployPacks：测试里可以换成改过的包清单（比如给命令加一段很长的说明）
     deploy_packs: () => db.deployPacks ?? deployPacks,
-    // 和后端一样：按项目（「默认」第一个）、再按名字
+    // 和后端一样：按项目（「默认」第一个）、项目里的先后（sort）、再按名字
     deploy_list: () => {
       ensureProjects();
-      return [...(db.deployments ??=[])].sort((a, b) => {
-        const pa = a.project || "默认";
-        const pb = b.project || "默认";
-        if (pa !== pb) return pa === "默认" ? -1 : pb === "默认" ? 1 : pa.localeCompare(pb);
-        return a.name.localeCompare(b.name);
-      }).map(deployView);
+      return [...(db.deployments ?? [])]
+        .sort((a, b) => {
+          const pa = a.project || "默认";
+          const pb = b.project || "默认";
+          if (pa !== pb) return pa === "默认" ? -1 : pb === "默认" ? 1 : pa.localeCompare(pb);
+          return (a.sort ?? 0) - (b.sort ?? 0) || a.name.localeCompare(b.name);
+        })
+        .map(deployView);
     },
     deploy_projects: () =>
       ensureProjects()
@@ -1791,6 +1793,54 @@
       [sibs[i], sibs[j]] = [sibs[j], sibs[i]];
       sibs.forEach((p, k) => (p.sort = k));
     },
+    // 拖到同一级的 before 前面（null = 放到最后）；before 不是同一级 / 就是自己时不动
+    deploy_project_move_to: ({ id: pid, before }) => {
+      const list = ensureProjects();
+      const me = list.find((x) => x.id === pid);
+      if (!me) return err("not_found", "未找到：项目（可能已被删除）");
+      const sibs = list.filter((x) => (x.parentId ?? null) === (me.parentId ?? null) && x.id !== pid);
+      if (before != null && before !== pid && !sibs.some((x) => x.id === before)) return;
+      if (before === pid) return;
+      const i = before == null ? sibs.length : sibs.findIndex((x) => x.id === before);
+      sibs.splice(i, 0, me);
+      sibs.forEach((p, k) => (p.sort = k));
+    },
+    // 把部署拖到某个项目里、放在 before 前面（null = 放到最后）；那边有同名的自动加编号
+    deploy_move: ({ id: did, project, before }) => {
+      ensureProjects();
+      const list = db.deployments ?? [];
+      const me = list.find((x) => x.id === did);
+      if (!me) return err("not_found", "未找到：部署（可能已被删除）");
+      const target = (project ?? "").trim() || "默认";
+      const old = me.project || "默认";
+      if (target !== old && !db.deployProjects.some((p) => p.name === target)) return err("not_found", `未找到：项目「${target}」`);
+      if (target !== old) {
+        const bad = (me.nodes ?? [])
+          .map((nd) => (db.connections ?? []).find((c) => c.id === nd.connId))
+          .filter((c) => c && c.deployProject !== target)
+          .map((c) => (c.deployProject ? `「${c.name}」是项目「${c.deployProject}」的服务器，不能用到项目「${target}」的部署里` : `「${c.name}」不在项目「${target}」的部署服务器里`));
+        if (bad.length) return err("invalid", `参数无效：${bad.join("；")}。先在编辑部署里换成项目「${target}」的服务器`);
+      }
+      const ids = list.filter((x) => (x.project || "默认") === target && x.id !== did).map((x) => x.id);
+      if (before === did) return;
+      if (before != null && !ids.includes(before)) return;
+      if (before == null) ids.push(did);
+      else ids.splice(ids.indexOf(before), 0, did);
+      const byId = new Map(list.map((x) => [x.id, x]));
+      ids.forEach((xid, k) => (byId.get(xid).sort = k));
+      if (target !== old) {
+        me.project = target;
+        const taken = (n) => list.some((x) => x.id !== did && (x.project || "默认") === target && x.name === n);
+        if (taken(me.name)) {
+          const base = me.name;
+          let n = 2;
+          while (taken(`${base} ${n}`)) n++;
+          me.name = `${base} ${n}`;
+        }
+        const rest = list.filter((x) => (x.project || "默认") === old).map((x) => x.id);
+        rest.forEach((xid, k) => (byId.get(xid).sort = k));
+      }
+    },
     deploy_save: ({ id: did, input, secrets }) => {
       db.deployments ??= [];
       db.deploySecrets ??= {};
@@ -1835,8 +1885,13 @@
       if (bad.length) return err("invalid", `参数无效：${bad.join("；")}`);
       const now = Date.now();
       let d = db.deployments.find((x) => x.id === did);
-      if (d) Object.assign(d, { ...input, name, updatedAt: now });
-      else db.deployments.push((d = { ...input, name, id: id(), createdAt: now, updatedAt: now }));
+      if (d) {
+        const nextSort = d.project === project ? d.sort ?? 0 : Math.max(-1, ...db.deployments.filter((x) => (x.project || "默认") === project && x.id !== did).map((x) => x.sort ?? 0)) + 1;
+        Object.assign(d, { ...input, name, updatedAt: now, sort: nextSort });
+      } else {
+        const sort = Math.max(-1, ...db.deployments.filter((x) => (x.project || "默认") === project).map((x) => x.sort ?? 0)) + 1;
+        db.deployments.push((d = { ...input, name, id: id(), createdAt: now, updatedAt: now, sort }));
+      }
       const store = (db.deploySecrets[d.id] ??= {});
       for (const [k, v] of Object.entries(secrets ?? {})) if (v) store[k] = v;
       // 标了自动生成、又从没存过的密码：生成一次

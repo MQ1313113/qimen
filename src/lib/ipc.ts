@@ -1110,7 +1110,7 @@ export interface DeployLayout {
 }
 
 export interface DeployPack {
-  meta: { id: string; name: string; version: string; description: string; verified: string[] };
+  meta: { id: string; name: string; version: string; description: string; verified: string[]; order?: number };
   params: DeployParam[];
   roles: DeployRole[];
   steps: DeployStep[];
@@ -1178,6 +1178,8 @@ export interface Deployment extends DeploymentInput {
   id: string;
   createdAt: number;
   updatedAt: number;
+  /** 在项目里的先后（左侧列表可以拖动换位置）：小的排前面 */
+  sort: number;
   /** 已经保存了值的密码类参数（只有名字） */
   secretKeys: string[];
 }
@@ -1268,6 +1270,10 @@ export const deployApi = {
   /** 删除：里面的部署挪到「默认」，不删部署 */
   projectDelete: (id: string) => invoke<void>("deploy_project_delete", { id }),
   projectMove: (id: string, up: boolean) => invoke<void>("deploy_project_move", { id, up }),
+  /** 拖到同一级的 `before` 前面（null = 放到最后）。`before` 不在同一级或就是自己时不动 */
+  projectMoveTo: (id: string, before: string | null) => invoke<void>("deploy_project_move_to", { id, before }),
+  /** 把部署拖到某个项目里、放在 `before` 前面（null = 放到那个项目的最后）；换项目时 project 传目标项目名 */
+  move: (id: string, project: string, before: string | null) => invoke<void>("deploy_move", { id, project, before }),
   /** 只删 Qimen 里的记录和保存的密码，不动节点上的任何东西 */
   remove: (id: string) => invoke<void>("deploy_delete", { id }),
   /** 这个部署现在能不能执行命令；返回全部问题（空 = 可以） */

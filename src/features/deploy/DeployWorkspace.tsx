@@ -15,6 +15,11 @@ import { DeployEditor, ParamInput, SERVER_FILE } from "./DeployEditor";
 import { deployServersOf, DeployServersDialog } from "./DeployServers";
 import { ProjectTopology } from "./ProjectTopology";
 
+/** 拖到列表的上 / 下边这么多像素以内，列表自己滚 */
+const DRAG_EDGE = 28;
+/** 拖着的时候指针的落点：`key` 是要画指示线的那一行（`project:<id>` / `deploy:<id>`；"" = 列表空白处） */
+type DropSpot = { kind: "project" | "deploy"; key: string; edge: "top" | "bottom"; project: string; before: string | null };
+
 /** 项目标题的右键菜单项（和连接树里的一样） */
 /** reason：灰掉的原因，照常的颜色写在这一项后面（灰掉的菜单项收不到鼠标，悬停说明出不来；跟着一起变淡又看不清） */
 function ProjItem({ children, onSelect, danger, disabled, reason }: { children: React.ReactNode; onSelect: () => void; danger?: boolean; disabled?: boolean; reason?: string }) {
@@ -36,6 +41,8 @@ export function DeployWorkspace({ sidebarWidth, switcher }: { sidebarWidth: numb
   const renameProject = useDeploy((s) => s.renameProject);
   const deleteProject = useDeploy((s) => s.deleteProject);
   const moveProject = useDeploy((s) => s.moveProject);
+  const moveProjectTo = useDeploy((s) => s.moveProjectTo);
+  const moveDeployment = useDeploy((s) => s.moveDeployment);
   const [projDialog, setProjDialog] = useState<{ type: "new"; parentId?: string } | { type: "rename"; id: string; name: string } | { type: "delete"; id: string; name: string } | null>(null);
   const runs = useDeploy((s) => s.runs);
   const reminders = useDeploy((s) => s.reminders);
@@ -68,6 +75,12 @@ export function DeployWorkspace({ sidebarWidth, switcher }: { sidebarWidth: numb
     });
   const [removing, setRemoving] = useState<Deployment | null>(null);
   const [listError, setListError] = useState<string | null>(null);
+  // 左侧列表的拖拽：项目（同一级里换位置）、部署（同项目里换位置、拖到别的项目）
+  const [drag, setDrag] = useState<{ kind: "project" | "deploy"; id: string; label: string; x: number; y: number } | null>(null);
+  const [drop, setDrop] = useState<DropSpot | null>(null);
+  const dropRef = useRef<DropSpot | null>(null);
+  const suppressClick = useRef(false);
+  const listRef = useRef<HTMLDivElement>(null);
   const [editor, setEditor] = useState<{ editing: Deployment | null; project?: string } | null>(null);
   // 正在看哪个项目的架构拓扑图（项目 ID）
   const [topo, setTopoId] = useState<string | null>(null);
@@ -121,6 +134,111 @@ export function DeployWorkspace({ sidebarWidth, switcher }: { sidebarWidth: numb
       setListError(`「${d.name}」没有挪成：${errorMessage(e)}`);
     }
   };
+  /** 拖着的时候：指针落在这两行里哪个位置（画一条指示线） */
+  const dropStyle = (key: string): React.CSSProperties | undefined =>
+    drop && drop.key === key ? { boxShadow: drop.edge === "top" ? "inset 0 2px 0 0 var(--q-accent)" : "inset 0 -2px 0 0 var(--q-accent)" } : undefined;
+  /**
+   * 拖拽用指针事件（和连接树一样：Tauri 的 WKWebView 里 HTML5 拖放不可靠）。
+   * 项目：只在同一级里换位置（放到某个同级项目的前面 / 后面，空白处 = 这一级的最后）。
+   * 部署：放到某套部署的前面 / 后面（在它所在的项目里），放到项目标题上 = 移到那个项目的最后。
+   */
+  const beginDrag = (e: React.PointerEvent, kind: "project" | "deploy", id: string, label: string) => {
+    if (e.button !== 0) return;
+    const sx = e.clientX;
+    const sy = e.clientY;
+    let active = false;
+    dropRef.current = null;
+    const hover = (x: number, y: number) => {
+      const el = (document.elementFromPoint(x, y) as HTMLElement | null)?.closest<HTMLElement>("[data-deploy-node]");
+      let next: DropSpot | null = null;
+      if (el) {
+        const key = el.dataset.deployNode!;
+        const rect = el.getBoundingClientRect();
+        const edge: "top" | "bottom" = y < rect.top + rect.height / 2 ? "top" : "bottom";
+        if (key.startsWith("project:")) {
+          const pid = key.slice(8);
+          const p = projects.find((x) => x.id === pid);
+          if (p && kind === "deploy") next = { kind, key, edge: "bottom", project: p.name, before: null };
+          else if (p && p.id !== id && (p.parentId ?? null) === (projects.find((x) => x.id === id)?.parentId ?? null)) {
+            const sibs = tree.byParent.get(p.parentId ?? null) ?? [];
+            const after = sibs[sibs.findIndex((x) => x.id === p.id) + 1];
+            next = { kind, key, edge, project: p.name, before: edge === "top" ? p.id : after && after.id !== id ? after.id : null };
+          }
+        } else if (key.startsWith("deploy:") && kind === "deploy") {
+          const did = key.slice(7);
+          if (did !== id) {
+            const target = deployments.find((d) => d.id === did);
+            if (target) {
+              const proj = target.project || "默认";
+              // 目标项目里现在的顺序（去掉自己——后端也是先把自己拿出来再插）
+              const ids = deploymentsOf(proj).filter((d) => d.id !== id).map((d) => d.id);
+              const i = ids.indexOf(did);
+              const before = edge === "top" ? did : i >= 0 && i + 1 < ids.length ? ids[i + 1] : null;
+              next = { kind, key, edge, project: proj, before };
+            }
+          }
+        }
+      } else if (kind === "project" && (document.elementFromPoint(x, y) as HTMLElement | null)?.closest("[data-deploy-blank]")) {
+        // 列表下面的空白处：放到这一级的最后
+        next = { kind, key: "", edge: "bottom", project: "", before: null };
+      }
+      if (next === dropRef.current || (next && dropRef.current && next.key === dropRef.current.key && next.edge === dropRef.current.edge && next.before === dropRef.current.before && next.project === dropRef.current.project)) return;
+      dropRef.current = next;
+      setDrop(next);
+    };
+    // 指针到了列表的上 / 下边（或更外面）：列表自己慢慢滚，滚动时落点重新算
+    const scroll = { dir: 0, raf: 0, x: 0, y: 0 };
+    const tick = () => {
+      const box = listRef.current;
+      if (!scroll.dir || !box) {
+        scroll.raf = 0;
+        return;
+      }
+      const before = box.scrollTop;
+      box.scrollTop += scroll.dir * 8;
+      if (box.scrollTop !== before) hover(scroll.x, scroll.y);
+      scroll.raf = requestAnimationFrame(tick);
+    };
+    const move = (ev: PointerEvent) => {
+      if (!active) {
+        if (Math.hypot(ev.clientX - sx, ev.clientY - sy) < 4) return;
+        active = true;
+        document.body.style.cursor = "grabbing";
+      }
+      setDrag({ kind, id, label, x: ev.clientX, y: ev.clientY });
+      hover(ev.clientX, ev.clientY);
+      const box = listRef.current?.getBoundingClientRect();
+      scroll.x = ev.clientX;
+      scroll.y = ev.clientY;
+      scroll.dir = !box || ev.clientX < box.left || ev.clientX > box.right ? 0 : ev.clientY < box.top + DRAG_EDGE ? -1 : ev.clientY > box.bottom - DRAG_EDGE ? 1 : 0;
+      if (scroll.dir && !scroll.raf) scroll.raf = requestAnimationFrame(tick);
+    };
+    const up = () => {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", up);
+      window.removeEventListener("pointercancel", up);
+      scroll.dir = 0;
+      if (scroll.raf) cancelAnimationFrame(scroll.raf);
+      document.body.style.cursor = "";
+      setDrag(null);
+      setDrop(null);
+      if (!active) return;
+      // pointerup 之后紧跟着的 click 要忽略（不然拖完还会选中 / 展开收起）
+      suppressClick.current = true;
+      window.setTimeout(() => (suppressClick.current = false), 0);
+      const spot = dropRef.current;
+      dropRef.current = null;
+      if (!spot) return;
+      const fail = (err: unknown) => setListError(`「${label}」没有挪成：${errorMessage(err)}`);
+      // before 是 null 的意思是「放到最后」——不能拿它当「位置没变」，照常交给后端（位置本来就在最后时后端重编号也无妨）
+      if (kind === "project") moveProjectTo(id, spot.before).catch(fail);
+      else moveDeployment(id, spot.project, spot.before).catch(fail);
+    };
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", up);
+    window.addEventListener("pointercancel", up);
+  };
+
   const renderDeployment = (d: Deployment, depth: number) => {
     const pack = packs.find((e) => e.id === d.packId)?.pack;
     const run = runs[d.id];
@@ -136,11 +254,14 @@ export function DeployWorkspace({ sidebarWidth, switcher }: { sidebarWidth: numb
             role="option"
             aria-selected={d.id === current?.id}
             className={`flex w-full items-center gap-2 rounded px-2 py-1.5 text-left ${d.id === current?.id ? "bg-selected" : "hover:bg-hover"}`}
-            style={{ paddingLeft: 16 + depth * 12 }}
+            style={{ paddingLeft: 16 + depth * 12, ...dropStyle(`deploy:${d.id}`) }}
             // 名字、服务器长了会被截断：悬停看全的
             title={`${d.name}\n${packName} · ${names.length > 0 ? names.join("、") : "还没选服务器"}`}
             data-deploy-row={d.name}
-            onClick={() => setSelected(d.id)}
+            data-deploy-node={`deploy:${d.id}`}
+            data-drop-edge={drop?.key === `deploy:${d.id}` ? drop.edge : undefined}
+            onPointerDown={(e) => beginDrag(e, "deploy", d.id, d.name)}
+            onClick={() => !suppressClick.current && setSelected(d.id)}
           >
             <span className="min-w-0 flex-1">
               <span className="block truncate font-medium">{d.name}</span>
@@ -205,13 +326,14 @@ export function DeployWorkspace({ sidebarWidth, switcher }: { sidebarWidth: numb
         <div key={p.id} className="mb-1" data-project-group={p.name} data-project-depth={depth}>
           <ContextMenu.Root>
             <ContextMenu.Trigger asChild>
-              <div className="flex items-center">
+              <div className="flex items-center" data-deploy-node={`project:${p.id}`} data-drop-edge={drop?.key === `project:${p.id}` ? drop.edge : undefined} style={dropStyle(`project:${p.id}`)}>
               <button
                 className="flex min-w-0 flex-1 items-center gap-1 rounded px-2 py-1 text-left text-[11px] font-medium text-muted hover:bg-hover"
                 style={{ paddingLeft: 8 + depth * 12 }}
                 aria-expanded={open}
-                title="点一下展开 / 收起；右键可以新建部署、新建子项目、改名、上移下移、删除"
-                onClick={() => toggleFold(p.name)}
+                title="点一下展开 / 收起；右键可以新建部署、新建子项目、改名、上移下移、删除；按住拖动可以换位置"
+                onPointerDown={(e) => beginDrag(e, "project", p.id, p.name)}
+                onClick={() => !suppressClick.current && toggleFold(p.name)}
               >
                 <ChevronRight size={12} className={`shrink-0 transition-transform ${open ? "rotate-90" : ""}`} aria-hidden />
                 <span className="truncate">{p.name}</span>
@@ -294,7 +416,7 @@ export function DeployWorkspace({ sidebarWidth, switcher }: { sidebarWidth: numb
             </button>
           </div>
         )}
-        <div className="min-h-0 flex-1 overflow-auto p-1" role="listbox" aria-label="部署列表">
+        <div ref={listRef} className="min-h-0 flex-1 overflow-auto p-1" role="listbox" aria-label="部署列表">
           {loaded && deployments.length === 0 && <Empty className="py-6" title="还没有部署。点上面的「新建部署」开始" />}
           {renderProject(null, 0)}
           {tree.orphans.map((name) => (
@@ -314,7 +436,13 @@ export function DeployWorkspace({ sidebarWidth, switcher }: { sidebarWidth: numb
           {/* 空白处右键：新建项目 / 新建部署（不然弹的是浏览器的「Reload / Inspect Element」） */}
           <ContextMenu.Root>
             <ContextMenu.Trigger asChild>
-              <div className="min-h-[120px] flex-1" data-deploy-blank aria-label="部署列表空白处（右键新建）" />
+              <div
+                className="min-h-[120px] flex-1"
+                data-deploy-blank
+                aria-label="部署列表空白处（右键新建）"
+                data-drop-edge={drop && drop.key === "" ? drop.edge : undefined}
+                style={drop && drop.key === "" ? { boxShadow: "inset 0 2px 0 0 var(--q-accent)" } : undefined}
+              />
             </ContextMenu.Trigger>
             <ContextMenu.Portal>
               <ContextMenu.Content className="min-w-[160px] rounded-md border border-line bg-bg p-1 text-[12px] shadow-lg">
@@ -339,6 +467,12 @@ export function DeployWorkspace({ sidebarWidth, switcher }: { sidebarWidth: numb
           </div>
         )}
       </aside>
+      {drag && (
+        <div className="pointer-events-none fixed z-50 max-w-56 truncate rounded border border-accent bg-bg px-2 py-1 text-[12px] shadow-lg" style={{ left: drag.x + 12, top: drag.y + 8 }} data-deploy-drag>
+          {drag.kind === "project" ? "📁 " : ""}
+          {drag.label}
+        </div>
+      )}
 
       {/* 补上侧栏拖动条的那 4 像素，右边的内容和连接那一侧对齐 */}
       <main className="ml-1 min-w-0 flex-1">

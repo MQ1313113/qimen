@@ -190,6 +190,9 @@ pub struct Meta {
     /// 在哪些系统上端到端验证过；空着的包在界面上标「未经真机验证」
     #[serde(default)]
     pub verified: Vec<String>,
+    /// 在界面上的先后（新建部署时的下拉框、包列表）：小的排前面，越大越靠后；不写 = 排在内置包之后、按目录名排
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order: Option<i64>,
 }
 
 /// 挂在另一条命令后面（`after`）的命令和那条是什么关系

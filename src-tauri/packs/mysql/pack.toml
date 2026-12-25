@@ -11,6 +11,7 @@
 id = "mysql"
 name = "MySQL InnoDB Cluster"
 version = "0.1.0"
+order = 20
 description = "单节点：Docker 里的一个 MySQL 8.4 实例。集群：MySQL 8.4 组复制（单主，自动选主）+ MySQL Router 读写分离入口（+ keepalived VIP），二进制包安装，systemd 管理。"
 # 一个都还没有：这个包没在真实 Linux 节点上端到端跑过
 verified = []
@@ -1081,22 +1082,6 @@ type = "password"
 hint = "留空 = 自动生成一个强密码。改完在部署页面上点「复制」取用"
 
 [[command]]
-id = "restart"
-label = "重启"
-layouts = ["single"]
-steps = ["d-restart"]
-danger = true
-confirm = "会重启这个 MySQL（改过的配置这时候生效）。重启的十几秒到几十秒里应用连不上，已有的连接会断开。确认继续？"
-
-[[command]]
-id = "stop"
-label = "停止"
-layouts = ["single"]
-steps = ["d-stop"]
-danger = true
-confirm = "会停掉这个 MySQL，应用连不上，直到再点「重启」或「安装」。数据不动。确认继续？"
-
-[[command]]
 id = "switchover"
 label = "切换主节点"
 layouts = ["local", "cluster"]
@@ -1153,6 +1138,22 @@ layouts = ["local", "cluster"]
 steps = ["cert-upload", "key-upload", "ca-upload", "certs", "tls"]
 danger = true
 confirm = "会把每个 MySQL 实例和 Router 的证书换成参数里选的那张：实例不用重启（新连接就用新证书，已有的连接不受影响）；Router 要重启，一台一台来，重启的一两秒里经它的连接会断开重连。证书有问题会自动放回原来的。参数里没选证书 = 恢复成自带的证书。确认继续？"
+
+[[command]]
+id = "restart"
+label = "重启"
+layouts = ["single"]
+steps = ["d-restart"]
+danger = true
+confirm = "会重启这个 MySQL（改过的配置这时候生效）。重启的十几秒到几十秒里应用连不上，已有的连接会断开。确认继续？"
+
+[[command]]
+id = "stop"
+label = "停止"
+layouts = ["single"]
+steps = ["d-stop"]
+danger = true
+confirm = "会停掉这个 MySQL，应用连不上，直到再点「重启」或「安装」。数据不动。确认继续？"
 
 [[command]]
 id = "uninstall"

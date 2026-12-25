@@ -84,6 +84,8 @@ pub struct Deployment {
     pub layout: String,
     pub created_at: i64,
     pub updated_at: i64,
+    /// 在自己项目里的先后（小的在前；新建的排在最后；左侧列表拖动换位置）
+    pub sort: i64,
     /// 已经保存了值的密码类参数（只有名字，没有值）
     pub secret_keys: Vec<String>,
 }
@@ -98,16 +100,16 @@ fn bad_json(what: &str) -> AppError {
 }
 
 /// 表里的一行（JSON 还没解析）
-type Row = (String, String, String, String, String, String, bool, i64, i64, String);
-const COLUMNS: &str = "id, name, project, pack_id, params_json, nodes_json, prod, created_at, updated_at, layout";
+type Row = (String, String, String, String, String, String, bool, i64, i64, String, i64);
+const COLUMNS: &str = "id, name, project, pack_id, params_json, nodes_json, prod, created_at, updated_at, layout, sort";
 
 fn read_row(r: &rusqlite::Row) -> rusqlite::Result<Row> {
-    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?))
+    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?))
 }
 
 impl Store {
     fn deployment_from_row(&self, row: Row) -> AppResult<Deployment> {
-        let (id, name, project, pack_id, params, nodes, prod, created_at, updated_at, layout) = row;
+        let (id, name, project, pack_id, params, nodes, prod, created_at, updated_at, layout, sort) = row;
         let secret_keys = self.deploy_secret_keys(&id)?;
         Ok(Deployment {
             params: serde_json::from_str(&params).map_err(|_| bad_json("参数"))?,
@@ -120,12 +122,15 @@ impl Store {
             layout,
             created_at,
             updated_at,
+            sort,
             secret_keys,
         })
     }
 
+    /// 全部部署：按项目（「默认」在第一个、其余按项目名）、项目里的先后（sort）、再按名字。
+    /// 界面上左侧是按项目分组后各自按这个顺序排的
     pub fn list_deployments(&self) -> AppResult<Vec<Deployment>> {
-        let mut stmt = self.db.prepare(&format!("SELECT {COLUMNS} FROM deployments ORDER BY name COLLATE NOCASE"))?;
+        let mut stmt = self.db.prepare(&format!("SELECT {COLUMNS} FROM deployments ORDER BY CASE WHEN project = '默认' THEN 0 ELSE 1 END, project, sort, name COLLATE NOCASE"))?;
         let rows = stmt.query_map([], read_row)?.collect::<Result<Vec<_>, _>>()?;
         rows.into_iter().map(|r| self.deployment_from_row(r)).collect()
     }
@@ -163,6 +168,10 @@ impl Store {
         let params = serde_json::to_string(&input.params).map_err(|e| AppError::Internal(e.to_string()))?;
         let nodes = serde_json::to_string(&input.nodes).map_err(|e| AppError::Internal(e.to_string()))?;
         let now = now_ms();
+        // 排在所在项目的最后（换了项目也排到新项目的最后）
+        let next_sort = |project: &str| -> AppResult<i64> {
+            Ok(self.db.query_row("SELECT COALESCE(MAX(sort), -1) + 1 FROM deployments WHERE project = ?1", [project], |r| r.get(0))?)
+        };
         let id = match id {
             Some(id) => {
                 let old = self.get_deployment(id)?;
@@ -172,17 +181,19 @@ impl Store {
                 if old.layout != input.layout {
                     return Err(AppError::Invalid("已有的部署不能改部署方式（单节点 / 单机集群 / 多机集群），请新建一个部署".into()));
                 }
+                let sort = if old.project != project { next_sort(&project)? } else { old.sort };
                 self.db.execute(
-                    "UPDATE deployments SET name = ?2, project = ?7, params_json = ?3, nodes_json = ?4, prod = ?5, updated_at = ?6 WHERE id = ?1",
-                    params![id, name, params, nodes, input.prod, now, project],
+                    "UPDATE deployments SET name = ?2, project = ?7, params_json = ?3, nodes_json = ?4, prod = ?5, updated_at = ?6, sort = ?8 WHERE id = ?1",
+                    params![id, name, params, nodes, input.prod, now, project, sort],
                 )?;
                 id.to_string()
             }
             None => {
                 let id = new_id();
+                let sort = next_sort(&project)?;
                 self.db.execute(
-                    "INSERT INTO deployments (id, name, project, pack_id, params_json, nodes_json, prod, created_at, updated_at, layout) VALUES (?1, ?2, ?9, ?3, ?4, ?5, ?6, ?7, ?7, ?8)",
-                    params![id, name, input.pack_id, params, nodes, input.prod, now, input.layout, project],
+                    "INSERT INTO deployments (id, name, project, pack_id, params_json, nodes_json, prod, created_at, updated_at, layout, sort) VALUES (?1, ?2, ?9, ?3, ?4, ?5, ?6, ?7, ?7, ?8, ?10)",
+                    params![id, name, input.pack_id, params, nodes, input.prod, now, input.layout, project, sort],
                 )?;
                 id
             }
@@ -322,6 +333,93 @@ impl Store {
         let tx = self.db.unchecked_transaction()?;
         for (k, p) in siblings.iter().enumerate() {
             tx.execute("UPDATE deploy_projects SET sort = ?2 WHERE id = ?1", params![p.id, k as i64])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// 拖拽换位置：把项目挪到同一级里 `before` 那个项目的前面（None = 挪到最后）。只在同一级里换
+    pub fn move_deploy_project_to(&self, id: &str, before: Option<&str>) -> AppResult<()> {
+        let all = self.list_deploy_projects()?;
+        let me = all.iter().find(|p| p.id == id).ok_or_else(|| AppError::NotFound(format!("项目 {id}")))?;
+        let parent = me.parent_id.clone();
+        let mut sibs: Vec<String> = all.iter().filter(|p| p.parent_id == parent).map(|p| p.id.clone()).collect();
+        sibs.retain(|x| x != id);
+        match before {
+            Some(b) => {
+                if b == id {
+                    return Ok(());
+                }
+                let Some(i) = sibs.iter().position(|x| x == b) else { return Ok(()) };
+                sibs.insert(i, id.to_string());
+            }
+            None => sibs.push(id.to_string()),
+        }
+        let tx = self.db.unchecked_transaction()?;
+        for (k, sid) in sibs.iter().enumerate() {
+            tx.execute("UPDATE deploy_projects SET sort = ?2 WHERE id = ?1", params![sid, k as i64])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// 拖拽换位置：把这个部署挪到 `project` 项目里、`before` 那个部署的前面（None = 放到那个项目的最后）。
+    /// 同一个项目里就是换顺序；项目不一样 = 移到那个项目里。两边的先后都整串重新编号
+    pub fn move_deployment(&self, id: &str, project: &str, before: Option<&str>) -> AppResult<()> {
+        let list: Vec<(String, String)> = {
+            let mut stmt = self.db.prepare("SELECT id, project FROM deployments ORDER BY CASE WHEN project = '默认' THEN 0 ELSE 1 END, project, sort, name COLLATE NOCASE")?;
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<Vec<_>, _>>()?
+        };
+        let old_project = list.iter().find(|(i, _)| i == id).map(|(_, p)| p.clone()).ok_or_else(|| AppError::NotFound("部署（可能已被删除）".into()))?;
+        let target = project.trim();
+        let target = if target.is_empty() { default_project() } else { target.to_string() };
+        if target != old_project {
+            let exists: bool = self.db.query_row("SELECT EXISTS(SELECT 1 FROM deploy_projects WHERE name = ?1)", [&target], |r| r.get(0))?;
+            if !exists {
+                return Err(AppError::NotFound(format!("项目「{target}」")));
+            }
+        }
+        let mut target_ids: Vec<String> = list.iter().filter(|(i, p)| p == &target && i != id).map(|(i, _)| i.clone()).collect();
+        match before {
+            Some(b) if b != id => {
+                let Some(pos) = target_ids.iter().position(|x| x == b) else { return Ok(()) };
+                target_ids.insert(pos, id.to_string());
+            }
+            // before 就是自己：不动
+            Some(_) => return Ok(()),
+            None => target_ids.push(id.to_string()),
+        }
+        // 挪到别的项目时，那边有同名的：和保存时一样自动加编号（同一个项目里名字不能重复）
+        let mut new_name: Option<String> = None;
+        if old_project != target {
+            let base: String = self.db.query_row("SELECT name FROM deployments WHERE id = ?1", [id], |r| r.get(0))?;
+            let taken = |name: &str| -> AppResult<bool> {
+                let other: Option<String> = self.db.query_row("SELECT id FROM deployments WHERE name = ?1 AND project = ?2", params![name, target], |r| r.get(0)).optional()?;
+                Ok(other.is_some_and(|o| o != id))
+            };
+            if taken(&base)? {
+                let mut name = base.clone();
+                let mut n = 2;
+                while taken(&name)? {
+                    name = format!("{base} {n}");
+                    n += 1;
+                }
+                new_name = Some(name);
+            }
+        }
+        let tx = self.db.unchecked_transaction()?;
+        for (k, did) in target_ids.iter().enumerate() {
+            tx.execute("UPDATE deployments SET sort = ?2 WHERE id = ?1", params![did, k as i64])?;
+        }
+        if old_project != target {
+            let old_ids: Vec<String> = list.iter().filter(|(i, p)| p == &old_project && i != id).map(|(i, _)| i.clone()).collect();
+            for (k, did) in old_ids.iter().enumerate() {
+                tx.execute("UPDATE deployments SET sort = ?2 WHERE id = ?1", params![did, k as i64])?;
+            }
+            match &new_name {
+                Some(name) => tx.execute("UPDATE deployments SET project = ?2, name = ?3, updated_at = ?4 WHERE id = ?1", params![id, target, name, now_ms()])?,
+                None => tx.execute("UPDATE deployments SET project = ?2, updated_at = ?3 WHERE id = ?1", params![id, target, now_ms()])?,
+            };
         }
         tx.commit()?;
         Ok(())
@@ -542,5 +640,74 @@ mod tests {
         let left: i64 = store.db.query_row("SELECT COUNT(*) FROM deployment_secrets WHERE deploy_id = ?1", [&a.id], |r| r.get(0)).unwrap();
         assert_eq!(left, 0);
         assert!(store.get_deployment(&a.id).is_err());
+    }
+
+    #[test]
+    fn deployments_can_be_reordered_by_drag_and_moved_between_projects() {
+        let store = Store::open_in_memory().unwrap();
+        // 新建的按先后排在项目最后（不再按名字排）
+        let c = store.save_deployment(None, &input("c")).unwrap();
+        let a = store.save_deployment(None, &input("a")).unwrap();
+        let b = store.save_deployment(None, &input("b")).unwrap();
+        let names = |s: &Store, project: &str| s.list_deployments().unwrap().into_iter().filter(|d| d.project == project).map(|d| d.name).collect::<Vec<_>>();
+        assert_eq!(names(&store, "默认"), ["c", "a", "b"]);
+        // 拖到某个的前面
+        store.move_deployment(&b.id, "默认", Some(&c.id)).unwrap();
+        assert_eq!(names(&store, "默认"), ["b", "c", "a"]);
+        store.move_deployment(&b.id, "默认", Some(&a.id)).unwrap();
+        assert_eq!(names(&store, "默认"), ["c", "b", "a"]);
+        // 不给 before = 放到最后
+        store.move_deployment(&c.id, "默认", None).unwrap();
+        assert_eq!(names(&store, "默认"), ["b", "a", "c"]);
+        // 拖到自己身上、或者 before 不在这个项目里：不做任何事
+        store.move_deployment(&b.id, "默认", Some(&b.id)).unwrap();
+        store.move_deployment(&b.id, "默认", Some("nope")).unwrap();
+        assert_eq!(names(&store, "默认"), ["b", "a", "c"]);
+        // 移到另一个项目：排到那个项目里指定位置；没有这个项目报错
+        store.create_deploy_project("项目二", None).unwrap();
+        let e = store.move_deployment(&a.id, "没有的项目", None).unwrap_err().to_string();
+        assert!(e.contains("没有的项目"), "{e}");
+        store.move_deployment(&a.id, "项目二", None).unwrap();
+        assert_eq!(names(&store, "默认"), ["b", "c"]);
+        assert_eq!(names(&store, "项目二"), ["a"]);
+        store.move_deployment(&b.id, "项目二", Some(&a.id)).unwrap();
+        assert_eq!(names(&store, "默认"), ["c"]);
+        assert_eq!(names(&store, "项目二"), ["b", "a"]);
+        // 在编辑部署里换了项目：排在新项目的最后
+        let mut moved = input("c");
+        moved.project = "项目二".into();
+        store.save_deployment(Some(&c.id), &moved).unwrap();
+        assert_eq!(names(&store, "项目二"), ["b", "a", "c"]);
+        // 拖进别的项目时那边有同名的：自动加编号（同一个项目里名字不能重复）
+        let dup = store.save_deployment(None, &input("b")).unwrap();
+        store.move_deployment(&dup.id, "项目二", Some(&a.id)).unwrap();
+        assert_eq!(names(&store, "项目二"), ["b", "b 2", "a", "c"]);
+    }
+
+    #[test]
+    fn projects_can_be_reordered_by_drag_among_siblings() {
+        let store = Store::open_in_memory().unwrap();
+        let p1 = store.create_deploy_project("一", None).unwrap();
+        let p2 = store.create_deploy_project("二", None).unwrap();
+        let p3 = store.create_deploy_project("三", None).unwrap();
+        let order = |s: &Store| s.list_deploy_projects().unwrap().into_iter().filter(|p| p.parent_id.is_none()).map(|p| p.name).collect::<Vec<_>>();
+        assert_eq!(order(&store), ["一", "二", "三"]);
+        store.move_deploy_project_to(&p3.id, Some(&p1.id)).unwrap();
+        assert_eq!(order(&store), ["三", "一", "二"]);
+        store.move_deploy_project_to(&p1.id, Some(&p2.id)).unwrap();
+        assert_eq!(order(&store), ["三", "一", "二"]);
+        store.move_deploy_project_to(&p3.id, None).unwrap();
+        assert_eq!(order(&store), ["一", "二", "三"]);
+        // 子项目只在同级里换；before 不是同级的不动
+        let s1 = store.create_deploy_project("子一", Some(&p1.id)).unwrap();
+        let s2 = store.create_deploy_project("子二", Some(&p1.id)).unwrap();
+        store.move_deploy_project_to(&s2.id, Some(&s1.id)).unwrap();
+        store.move_deploy_project_to(&s1.id, Some(&p2.id)).unwrap();
+        let subs: Vec<String> = store.list_deploy_projects().unwrap().into_iter().filter(|p| p.parent_id.as_deref() == Some(p1.id.as_str())).map(|p| p.name).collect();
+        assert_eq!(subs, ["子二", "子一"]);
+        assert_eq!(order(&store), ["一", "二", "三"]);
+        // 上移下移的旧做法照样能用
+        store.move_deploy_project(&p3.id, true).unwrap();
+        assert_eq!(order(&store), ["一", "三", "二"]);
     }
 }

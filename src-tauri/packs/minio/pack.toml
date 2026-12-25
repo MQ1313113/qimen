@@ -6,6 +6,7 @@
 id = "minio"
 name = "MinIO 对象存储"
 version = "0.1.0"
+order = 50
 description = "MinIO（S3 兼容的对象存储）：单机，或多台组成纠删码集群（坏盘、坏节点不丢数据）+ HAProxy 统一入口，Docker Compose 部署。"
 # 一个都还没有：这个包没在真实 Linux 节点上端到端跑过
 verified = []
@@ -501,6 +502,18 @@ steps = ["status"]
 hint = "容器、各容器现在用了多少内存 / 上限多少、每台在不在响应、整个集群各台各盘在不在线、用了多少空间"
 
 [[command]]
+id = "smoke"
+label = "冒烟测试"
+steps = ["smoke"]
+hint = "用管理员账号建一个临时存储桶，写一个对象再读回来核对，完成后删除"
+[[command.param]]
+key = "SMOKE_KEEP"
+label = "保留测试用的存储桶"
+type = "bool"
+default = "false"
+hint = "测试完不删除"
+
+[[command]]
 id = "passwd"
 label = "修改账号密码"
 steps = ["passwd", "passwd-root", "wait-cluster", "passwd-verify"]
@@ -529,25 +542,6 @@ type = "password"
 hint = "留空 = 自动生成一个强密码。自己填的话 8～64 位，只能含字母、数字和 _ . ~ -。改完在部署页面上点「复制」取用"
 
 [[command]]
-id = "restart"
-label = "滚动重启"
-steps = ["roll-minio", "roll-proxy"]
-danger = true
-confirm = "会逐台重建 MinIO 容器：每台先确认停掉它之后集群还能读写，重建后等集群恢复才动下一台；最后重建入口。只有一台时，重启的十几秒里服务不可用。开始前要求集群可以正常读写。确认继续？"
-
-[[command]]
-id = "smoke"
-label = "冒烟测试"
-steps = ["smoke"]
-hint = "用管理员账号建一个临时存储桶，写一个对象再读回来核对，完成后删除"
-[[command.param]]
-key = "SMOKE_KEEP"
-label = "保留测试用的存储桶"
-type = "bool"
-default = "false"
-hint = "测试完不删除"
-
-[[command]]
 id = "upgrade"
 label = "滚动升级"
 steps = ["image-upload", "image-load", "roll-minio"]
@@ -562,15 +556,18 @@ required = true
 pattern = "[A-Za-z0-9._/:@-]+"
 
 [[command]]
+id = "restart"
+label = "滚动重启"
+steps = ["roll-minio", "roll-proxy"]
+danger = true
+confirm = "会逐台重建 MinIO 容器：每台先确认停掉它之后集群还能读写，重建后等集群恢复才动下一台；最后重建入口。只有一台时，重启的十几秒里服务不可用。开始前要求集群可以正常读写。确认继续？"
+
+[[command]]
 id = "down"
 label = "停止"
 steps = ["stop-proxy", "stop-minio", "down-all"]
 danger = true
 confirm = "会停止这套 MinIO（数据保留），所有应用都连不上，直到再点「安装」。确认继续？"
-
-# ---------------- 部署方式 ----------------
-# single = 单节点（一台服务器、一个节点）；local = 单机集群（一台服务器上起一整套集群）；cluster = 多机集群。
-# 前两种用户只挑一台服务器，角色和字段照这里的预设来；[layout.params] 里的参数在这种方式下固定，表单里不让填。
 
 [[command]]
 id = "uninstall"
@@ -585,6 +582,10 @@ label = "同时删除数据"
 type = "bool"
 default = "false"
 hint = "连数据目录和部署目录一起删，不可恢复"
+
+# ---------------- 部署方式 ----------------
+# single = 单节点（一台服务器、一个节点）；local = 单机集群（一台服务器上起一整套集群）；cluster = 多机集群。
+# 前两种用户只挑一台服务器，角色和字段照这里的预设来；[layout.params] 里的参数在这种方式下固定，表单里不让填。
 
 [[layout]]
 id = "single"
