@@ -1,6 +1,6 @@
 // 设置页「备份与恢复」里的「定时自动备份」，以及在后台按时去做的那个定时器。
 // 真正的活在后端（src-tauri/src/autobackup.rs）：口令只存在那边（主密钥加密），这里只知道「设没设」。
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { Button, Checkbox, Field, FormError, Select, TextInput } from "../../components/ui";
 import { backupApi, errorMessage, type AutoBackupFile, type AutoBackupStatus, type BackupLockMode } from "../../lib/ipc";
@@ -51,16 +51,27 @@ const size = (n: number) => (n < 1024 ? `${n} B` : n < 1024 * 1024 ? `${(n / 102
 
 export function AutoBackupSection({ onRestore }: { onRestore: (file: AutoBackupFile) => void }) {
   const [st, setSt] = useState<AutoBackupStatus | null>(null);
+  /** 备份文件夹里的文件：null = 还没去读过。**打开设置时不读**（默认文件夹在「文稿」里，一读就弹 macOS 权限框） */
+  const [files, setFiles] = useState<AutoBackupFile[] | null>(null);
   const [form, setForm] = useState<{ enabled: boolean; mode: BackupLockMode; dir: string; interval: string; keep: string } | null>(null);
   const [pw, setPw] = useState("");
   const [pw2, setPw2] = useState("");
   const [busy, setBusy] = useState<"save" | "run" | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [note, setNote] = useState<string | null>(null);
+  /** 上一次看到的状态里「上次写出备份」的时间：变了 = 后台真的写了一份新文件，可以顺带刷新清单 */
+  const lastAtRef = useRef<number | null>(null);
 
   const take = (s: AutoBackupStatus, resetForm: boolean) => {
+    lastAtRef.current = s.lastAt;
     setSt(s);
     if (resetForm) setForm({ enabled: s.enabled, mode: s.mode, dir: s.dir, interval: String(s.intervalHours), keep: String(s.keep) });
+  };
+  const loadFiles = () => {
+    backupApi
+      .autoFiles()
+      .then(setFiles)
+      .catch((e) => setError(errorMessage(e)));
   };
   useEffect(() => {
     let gone = false;
@@ -68,8 +79,18 @@ export function AutoBackupSection({ onRestore }: { onRestore: (file: AutoBackupF
       .autoStatus()
       .then((s) => !gone && take(s, true))
       .catch((e) => !gone && setError(errorMessage(e)));
-    // 后台定时做完一份：只刷新状态，不冲掉正在改的表单
-    const on = () => void backupApi.autoStatus().then((s) => !gone && take(s, false)).catch(() => {});
+    // 后台定时做完一份：刷新状态，不冲掉正在改的表单。只有真的写出了一份（lastAt 变了）才去读文件夹——
+    // 光是看设置不碰备份文件夹
+    const on = () =>
+      void backupApi
+        .autoStatus()
+        .then((s) => {
+          if (gone) return;
+          const wrote = s.lastAt !== lastAtRef.current;
+          take(s, false);
+          if (wrote) backupApi.autoFiles().then((f) => !gone && setFiles(f)).catch(() => {});
+        })
+        .catch(() => {});
     window.addEventListener(AUTO_BACKUP_DONE, on);
     return () => {
       gone = true;
@@ -113,6 +134,8 @@ export function AutoBackupSection({ onRestore }: { onRestore: (file: AutoBackupF
     try {
       const o = await backupApi.autoRun(flashSnapshot(), true);
       setNote(o.message);
+      // 写出来了 / 内容没变（都读过备份文件夹了）才把清单刷新一下；空配置、没到时间这些没碰文件夹，不去读
+      if (o.kind === "written" || o.kind === "unchanged") backupApi.autoFiles().then(setFiles).catch(() => {});
     } catch (e) {
       setError(errorMessage(e));
     } finally {
@@ -131,7 +154,7 @@ export function AutoBackupSection({ onRestore }: { onRestore: (file: AutoBackupF
   };
   const reveal = async () => {
     const { revealItemInDir } = await import("@tauri-apps/plugin-opener");
-    await revealItemInDir(st.files[0]?.path ?? folder).catch(() => setError(`打不开文件夹 ${folder}（还没有备份过的话它可能还不存在）`));
+    await revealItemInDir(files?.[0]?.path ?? folder).catch(() => setError(`打不开文件夹 ${folder}（还没有备份过的话它可能还不存在）`));
   };
 
   return (
@@ -232,22 +255,35 @@ export function AutoBackupSection({ onRestore }: { onRestore: (file: AutoBackupF
           {next && <> · 下次大约 {when(next)}</>}
           {!st.enabled && <> · 自动备份没有打开</>}
         </div>
-        {st.files.length > 0 && (
+        {files === null ? (
+          <div className="mt-1" data-auto-backup-list>
+            <Button onClick={loadFiles} title="列出这个文件夹里 Qimen 自动写的备份（会读取这个文件夹）">
+              查看文件夹里的备份
+            </Button>
+          </div>
+        ) : (
           <div className="mt-1" data-auto-backup-files>
-            <div className="mb-1 text-[11px] text-muted">文件夹里的自动备份（共 {st.files.length} 份，新的在前）：</div>
-            <ul className="overflow-hidden rounded border border-line">
-              {st.files.slice(0, 5).map((f) => (
-                <li key={f.path} className="flex items-center gap-2 border-b border-line px-2 py-1 last:border-b-0" data-auto-backup-file={f.name}>
-                  <span className="selectable min-w-0 flex-1 truncate font-mono text-[11px]" title={f.path}>
-                    {f.name}
-                  </span>
-                  <span className="shrink-0 text-[11px] text-muted">{size(f.size)}</span>
-                  <button className="shrink-0 rounded px-1.5 py-0.5 text-[11px] text-accent hover:bg-hover" onClick={() => onRestore(f)}>
-                    恢复…
-                  </button>
-                </li>
-              ))}
-            </ul>
+            <div className="mb-1 flex items-center gap-2 text-[11px] text-muted">
+              <span>{files.length > 0 ? `文件夹里的自动备份（共 ${files.length} 份，新的在前）：` : "文件夹里还没有自动备份。"}</span>
+              <button className="shrink-0 rounded px-1.5 py-0.5 text-[11px] text-accent hover:bg-hover" onClick={loadFiles}>
+                刷新
+              </button>
+            </div>
+            {files.length > 0 && (
+              <ul className="overflow-hidden rounded border border-line">
+                {files.slice(0, 5).map((f) => (
+                  <li key={f.path} className="flex items-center gap-2 border-b border-line px-2 py-1 last:border-b-0" data-auto-backup-file={f.name}>
+                    <span className="selectable min-w-0 flex-1 truncate font-mono text-[11px]" title={f.path}>
+                      {f.name}
+                    </span>
+                    <span className="shrink-0 text-[11px] text-muted">{size(f.size)}</span>
+                    <button className="shrink-0 rounded px-1.5 py-0.5 text-[11px] text-accent hover:bg-hover" onClick={() => onRestore(f)}>
+                      恢复…
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
           </div>
         )}
       </div>

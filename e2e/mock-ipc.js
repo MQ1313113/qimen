@@ -229,8 +229,15 @@
   const err = (code, message) => Promise.reject({ code, message });
 
   const autoStatus = () => {
+    db.autoStatusCalls = (db.autoStatusCalls ?? 0) + 1;
     const a = db.autoBackup ?? { enabled: false, dir: "", intervalHours: 24, keep: 30, password: null, lastCheckedAt: null, lastAt: null, lastFile: null, lastError: null, lastNote: null, files: [] };
-    return { enabled: a.enabled, usePassword: a.mode === "password" || (!a.mode && !!a.password), mode: a.mode ?? (a.password ? "password" : "keychain"), dir: a.dir, defaultDir: "/Users/me/Documents/Qimen备份", intervalHours: a.intervalHours, keep: a.keep, hasPassword: !!a.password, lastCheckedAt: a.lastCheckedAt, lastAt: a.lastAt, lastFile: a.lastFile, lastError: a.lastError, lastNote: a.lastNote, files: a.files };
+    // 和真的后端一样：状态里不带文件清单（列文件夹另走 backup_auto_files）
+    return { enabled: a.enabled, usePassword: a.mode === "password" || (!a.mode && !!a.password), mode: a.mode ?? (a.password ? "password" : "keychain"), dir: a.dir, defaultDir: "/Users/me/Documents/Qimen备份", intervalHours: a.intervalHours, keep: a.keep, hasPassword: !!a.password, lastCheckedAt: a.lastCheckedAt, lastAt: a.lastAt, lastFile: a.lastFile, lastError: a.lastError, lastNote: a.lastNote };
+  };
+  // 读备份文件夹（真的后端会去 read_dir，默认在「文稿」里会弹 macOS 权限框）：记下调用次数，测试检查「打开设置没调它」
+  const autoFiles = () => {
+    db.autoFilesCalls = (db.autoFilesCalls ?? 0) + 1;
+    return db.autoBackup?.files ?? [];
   };
   // 数据库：新建 / 删除库、表上的操作要执行的语句（真实程序在后端按各库的语法生成，这里只模拟 MySQL）
   const SYSTEM_DBS = ["mysql", "information_schema", "performance_schema", "sys"];
@@ -782,6 +789,7 @@
     },
     // 定时自动备份（后端 autobackup.rs）：口令只记在 mock 里，界面拿到的只有 hasPassword
     backup_auto_status: () => autoStatus(),
+    backup_auto_files: () => autoFiles(),
     backup_auto_save: ({ settings, password }) => {
       const a = (db.autoBackup ??= { enabled: false, dir: "", intervalHours: 24, keep: 30, password: null, lastCheckedAt: null, lastAt: null, lastFile: null, lastError: null, lastNote: null, digest: null, files: [] });
       const mode = settings.mode ?? (settings.usePassword ? "password" : "keychain");

@@ -132,8 +132,8 @@ pub struct Status {
     pub last_file: Option<String>,
     pub last_error: Option<String>,
     pub last_note: Option<String>,
-    /// 文件夹里自动备份的文件，新的在前（最多 50 个）
-    pub files: Vec<FileItem>,
+    // 这里**不放**备份文件夹里的文件清单：列它要读用户选的文件夹（默认在「文稿」里），
+    // 打开设置时一读就会弹 macOS「想访问文稿文件夹」的权限框。清单另走 `files()`（命令 `backup_auto_files`）。
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -238,11 +238,9 @@ impl AutoBackup {
         v
     }
 
+    /// 现在的设置和上次的结果。**只读数据目录里的 auto-backup.json，不碰备份文件夹**（见 `Status` 的说明）
     pub fn status(&self) -> Status {
         let s = self.load();
-        let dir = self.dir_of(&s);
-        let mut files = Self::files_in(&dir);
-        files.truncate(50);
         Status {
             enabled: s.enabled,
             dir: s.dir.clone(),
@@ -256,8 +254,16 @@ impl AutoBackup {
             last_file: s.last_file,
             last_error: s.last_error,
             last_note: s.last_note,
-            files,
         }
+    }
+
+    /// 备份文件夹里自动写的备份，新的在前（最多 50 个）。**会读用户的文件夹**（默认在「文稿」里），
+    /// 只在用户主动要看、或者刚做完一次备份时调；打开设置时不调。
+    pub fn files(&self) -> Vec<FileItem> {
+        let s = self.load();
+        let mut v = Self::files_in(&self.dir_of(&s));
+        v.truncate(50);
+        v
     }
 
     /// 保存设置。`password` 有值 = 换口令（要用主密钥加密，所以要 vault）；没值 = 口令不变
@@ -525,7 +531,7 @@ mod tests {
         let t0 = 1_800_000_000_000i64;
         // 空的配置：不写
         assert_eq!(ab.run_at(&st, || Ok(v.clone()), None, false, t0).unwrap().kind, "empty");
-        assert!(ab.status().files.is_empty());
+        assert!(ab.files().is_empty());
         // 没到时间：不碰钥匙串
         assert_eq!(ab.run_at(&st, || panic!("不该读钥匙串"), None, false, t0 + HOUR_MS).unwrap().kind, "notDue");
         add_conn(&st, "a");
@@ -541,7 +547,7 @@ mod tests {
             add_conn(&st, n);
             assert_eq!(ab.run_at(&st, || Ok(v.clone()), None, true, t0 + (40 + i as i64) * HOUR_MS).unwrap().kind, "written");
         }
-        let files = ab.status().files;
+        let files = ab.files();
         assert_eq!(files.len(), 2);
         assert!(dir.join("我的笔记.txt").exists() && dir.join("qimen-backup-手动.qimen-backup").exists());
         // 最新那份是标准备份文件：用口令打得开、四个连接都在
@@ -557,6 +563,27 @@ mod tests {
         let o = ab.run_at(&st, || Ok(v.clone()), None, false, t0 + 100 * HOUR_MS).unwrap();
         assert_eq!(o.kind, "written");
         assert!(crate::backup::inspect(&std::fs::read_to_string(o.file.unwrap()).unwrap(), "secret2").is_ok());
+    }
+
+    #[test]
+    fn status_does_not_read_the_backup_folder_only_files_does() {
+        // 打开设置时只调 status()：它不能去读备份文件夹（默认在「文稿」里，macOS 会弹权限框）。
+        // 文件夹里的清单只在用户要看、或者刚备份完时另调 files() 才读。
+        let (t, ab, st, v) = setup();
+        on(&ab, 3, &v, Some("secret1")).unwrap();
+        add_conn(&st, "a");
+        assert_eq!(ab.run(&st, || Ok(v.clone()), None, true).unwrap().kind, "written");
+        // Status 里不再带文件清单（结构上保证 status() 不用去读文件夹）
+        let json = serde_json::to_value(ab.status()).unwrap();
+        assert!(json.get("files").is_none(), "status 里不该再有文件清单: {json}");
+        // 清单要另调 files()
+        let files = ab.files();
+        assert_eq!(files.len(), 1);
+        assert!(files[0].name.starts_with("qimen-auto-"));
+        // 文件夹不存在 / 读不了时，status() 照常返回，files() 给空的
+        let ab2 = AutoBackup::new(t.path().join("data2/auto-backup.json"), t.path().join("data2"), t.path().join("不存在/也没有"));
+        assert!(!ab2.status().enabled);
+        assert!(ab2.files().is_empty());
     }
 
     #[test]

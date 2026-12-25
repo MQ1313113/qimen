@@ -125,6 +125,7 @@ pub fn run() {
             commands::backup_export,
             commands::backup_inspect,
             commands::backup_auto_status,
+            commands::backup_auto_files,
             commands::backup_auto_save,
             commands::backup_auto_run,
             commands::backup_restore,

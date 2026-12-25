@@ -2,8 +2,8 @@ import { expect, test, type Page } from "@playwright/test";
 import path from "node:path";
 
 // 定时自动备份：要先设口令；立即备份；配置是空的不备份；内容没变不重复写；列表里点「恢复…」带上文件；后台定时到点自己做；没做成时底栏提醒
-type Auto = { enabled: boolean; intervalHours: number; keep: number; password: string | null; files: { name: string }[] };
-type Db = { autoBackup?: Auto; autoSaves?: { settings: { enabled: boolean; mode: string; dir: string; intervalHours: number; keep: number }; password: string | null }[]; backup?: { mode?: string; password: string } };
+type Auto = { enabled: boolean; intervalHours: number; keep: number; password: string | null; files: { name: string; path?: string; size?: number; modifiedAt?: number }[] };
+type Db = { autoBackup?: Auto; autoSaves?: { settings: { enabled: boolean; mode: string; dir: string; intervalHours: number; keep: number }; password: string | null }[]; backup?: { mode?: string; password: string }; autoStatusCalls?: number; autoFilesCalls?: number };
 const mock = (page: Page) => page.evaluate(() => JSON.parse(JSON.stringify((window as unknown as { __QIMEN_MOCK__: Db }).__QIMEN_MOCK__, (_k, v) => (v instanceof Set ? undefined : v))) as Db);
 const setMock = (page: Page, patch: Record<string, unknown>) => page.evaluate((p) => Object.assign((window as unknown as { __QIMEN_MOCK__: object }).__QIMEN_MOCK__, p), patch);
 
@@ -26,6 +26,11 @@ test("定时自动备份：不设口令也能备份和恢复；改成用口令�
   const settings = page.getByRole("dialog", { name: "设置" });
   const box = settings.locator("[data-auto-backup]");
   await expect(box).toContainText("还没有自动备份过");
+  // 打开设置只读设置本身，不去读备份文件夹（默认在「文稿」里，macOS 会弹「想访问文稿文件夹」的权限框）
+  await expect(box.locator("[data-auto-backup-list]")).toBeVisible();
+  await expect(box.locator("[data-auto-backup-files]")).toHaveCount(0);
+  expect((await mock(page)).autoFilesCalls ?? 0).toBe(0);
+  expect((await mock(page)).autoStatusCalls ?? 0).toBeGreaterThan(0);
 
   // 默认「不设口令」：不出口令框，直接能保存
   await expect(box.getByRole("radio", { name: /不设口令/ })).toBeChecked();
@@ -188,4 +193,58 @@ test("定时自动备份：后台到点自己做，没做成时右下角提示",
   await expect(page.locator('[data-toast="error"]')).toContainText("自动备份没做成：写不进备份文件夹");
   await page.getByRole("button", { name: "设置" }).click();
   await expect(box.locator("[data-auto-backup-error]")).toContainText("Permission denied");
+});
+
+test("打开设置不读备份文件夹（不弹「访问文稿文件夹」）：只有点了「查看文件夹里的备份」或刚备份完才去读", async ({ page }) => {
+  await page.goto("/");
+  await page.getByRole("button", { name: "设置" }).click();
+  const settings = page.getByRole("dialog", { name: "设置" });
+  const box = settings.locator("[data-auto-backup]");
+  await expect(box).toContainText("还没有自动备份过");
+  // 打开设置：只问了状态，没去列文件夹
+  expect((await mock(page)).autoStatusCalls ?? 0).toBeGreaterThan(0);
+  expect((await mock(page)).autoFilesCalls ?? 0).toBe(0);
+  await expect(box.locator("[data-auto-backup-files]")).toHaveCount(0);
+  await expect(box.getByRole("button", { name: "查看文件夹里的备份" })).toBeVisible();
+  await settings.getByRole("button", { name: "完成" }).click();
+
+  // 文件夹里已经有两份（用户以前备份过）：再打开设置还是不去读
+  await setMock(page, {
+    autoBackup: {
+      enabled: false,
+      dir: "",
+      intervalHours: 24,
+      keep: 30,
+      password: null,
+      lastCheckedAt: null,
+      lastAt: null,
+      lastFile: null,
+      lastError: null,
+      lastNote: null,
+      files: [
+        { name: "qimen-auto-20261225-100000.qimen-backup", path: "/Users/me/Documents/Qimen备份/qimen-auto-20261225-100000.qimen-backup", size: 2048, modifiedAt: 1 },
+        { name: "qimen-auto-20261224-100000.qimen-backup", path: "/Users/me/Documents/Qimen备份/qimen-auto-20261224-100000.qimen-backup", size: 1024, modifiedAt: 0 },
+      ],
+    },
+  });
+  await page.getByRole("button", { name: "设置" }).click();
+  await expect(box).toContainText("还没有自动备份过");
+  expect((await mock(page)).autoFilesCalls ?? 0).toBe(0);
+  await expect(box.locator("[data-auto-backup-files]")).toHaveCount(0);
+
+  // 用户自己点「查看文件夹里的备份」：这时候才去读，列出文件
+  await box.getByRole("button", { name: "查看文件夹里的备份" }).click();
+  await expect(box.locator("[data-auto-backup-files]")).toContainText("共 2 份");
+  await expect(box.locator("[data-auto-backup-file]")).toHaveCount(2);
+  await expect(box.locator("[data-auto-backup-file]").first()).toContainText("qimen-auto-20261225-100000.qimen-backup");
+  expect((await mock(page)).autoFilesCalls ?? 0).toBe(1);
+  // 「刷新」是用户自己再点，才再读一次
+  await box.getByRole("button", { name: "刷新" }).click();
+  await expect.poll(async () => (await mock(page)).autoFilesCalls ?? 0).toBe(2);
+  await settings.getByRole("button", { name: "完成" }).click();
+
+  // 关掉再打开设置：清单又回到没读的状态（每次打开设置都不读）
+  await page.getByRole("button", { name: "设置" }).click();
+  await expect(box.locator("[data-auto-backup-files]")).toHaveCount(0);
+  expect((await mock(page)).autoFilesCalls ?? 0).toBe(2);
 });

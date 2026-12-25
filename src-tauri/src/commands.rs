@@ -218,10 +218,17 @@ pub async fn backup_export(
     Ok(summary)
 }
 
-/// 自动备份：现在的设置、上次的结果、文件夹里有哪些（不碰钥匙串）
+/// 自动备份：现在的设置和上次的结果（不碰钥匙串、也不读备份文件夹——打开设置不会弹「访问文稿文件夹」）
 #[tauri::command]
 pub async fn backup_auto_status(auto: State<'_, crate::autobackup::AutoBackup>) -> AppResult<crate::autobackup::Status> {
     Ok(auto.status())
+}
+
+/// 自动备份：备份文件夹里有哪些文件（新的在前）。会读用户的文件夹（默认在「文稿」里）：
+/// 只在用户点「查看文件夹里的备份」或者刚做完一次备份时调
+#[tauri::command]
+pub async fn backup_auto_files(auto: State<'_, crate::autobackup::AutoBackup>) -> AppResult<Vec<crate::autobackup::FileItem>> {
+    Ok(auto.files())
 }
 
 /// 自动备份：保存设置。`password` 有值才换口令（明文只进不出）

@@ -411,6 +411,8 @@ export const backupApi = {
   restore: (path: string, password: string, conflict: "skip" | "overwrite") =>
     invoke<RestoreResult>("backup_restore", { path, password, conflict }),
   autoStatus: () => invoke<AutoBackupStatus>("backup_auto_status"),
+  /** 备份文件夹里自动写的备份（新的在前）。会读用户的文件夹（默认在「文稿」里）——只在要看、或刚备份完时调，打开设置时不调 */
+  autoFiles: () => invoke<AutoBackupFile[]>("backup_auto_files"),
   /** password 有值才换口令；null = 口令不变 */
   autoSave: (settings: AutoBackupSettings, password: string | null) => invoke<AutoBackupStatus>("backup_auto_save", { settings, password }),
   /** force = false：没开 / 没到时间直接返回 */
@@ -444,7 +446,6 @@ export interface AutoBackupStatus extends AutoBackupSettings {
   lastFile: string | null;
   lastError: string | null;
   lastNote: string | null;
-  files: AutoBackupFile[];
 }
 
 export interface AutoBackupOutcome {
