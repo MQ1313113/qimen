@@ -1,6 +1,6 @@
 [package]
 name = "qimen"
-version = "0.1.6"
+version = "0.1.7"
 description = "Qimen — SSH / 数据库 / Redis 连接工作台"
 authors = ["Qimen"]
 edition = "2024"
