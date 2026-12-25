@@ -94,7 +94,14 @@ case "$1" in
     exit 0 ;;
   rm) rm -f "$STATE/container"; echo "RM" >>"$CALLS"; exit 0 ;;
   logs) printf '%s\n' "${FAKE_LOGS:-}"; exit 0 ;;
-  ps) [ -f "$STATE/container" ] && echo "  qimen-nginx：Up 3 minutes（nginx:1.30-alpine）"; exit 0 ;;
+  ps)
+    names() { [ -f "$STATE/container" ] && echo qimen-nginx; local n; for n in ${FAKE_PS_NAMES:-}; do echo "$n"; done; }
+    case "$*" in
+      *'{{.ID}} {{.Names}}'*) names | while IFS= read -r n; do echo "${FAKE_CONTAINER_ID:-1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef} $n"; done; exit 0 ;;
+      *'{{.Names}} {{.Ports}}'*) printf '%s\n' "${FAKE_PS_PORTS:-}"; exit 0 ;;
+      *'{{.Names}}'*) names; exit 0 ;;
+      *) [ -f "$STATE/container" ] && echo "  qimen-nginx：Up 3 minutes（nginx:1.30-alpine）"; exit 0 ;;
+    esac ;;
   stats) echo "  内存：12MiB / 512MiB（2.3%）"; exit 0 ;;
   --version) echo "Docker version 29.7.2, build x"; exit 0 ;;
 esac
@@ -126,7 +133,7 @@ UP="$B/.upload/site"
 # 每个用例从干净的状态开始
 fresh() {
   rm -rf "$TMP/opt" "$STATE"; mkdir -p "$STATE"; : >"$CALLS"
-  unset FAKE_TEST_FAIL FAKE_TEST_WARN FAKE_CRASH FAKE_UP_FAIL FAKE_NO_IMAGE FAKE_PULL_FAIL FAKE_SS FAKE_CURL FAKE_NGVER FAKE_EXEC_TEST_FAIL FAKE_HOST_NGINX FAKE_PID
+  unset FAKE_TEST_FAIL FAKE_TEST_WARN FAKE_CRASH FAKE_UP_FAIL FAKE_NO_IMAGE FAKE_PULL_FAIL FAKE_SS FAKE_CURL FAKE_NGVER FAKE_EXEC_TEST_FAIL FAKE_HOST_NGINX FAKE_PID FAKE_PS_NAMES FAKE_PS_PORTS FAKE_CONTAINER_ID
 }
 # 跑节点脚本：带上一组默认参数，后面的「变量=值」覆盖它们
 agent() {
@@ -330,6 +337,16 @@ check "没写任何站点文件" test ! -e "$SITE"
 agent apply >/dev/null 2>&1
 expect "占着的是我们自己的 Nginx：可以" 0 "检查通过" env FAKE_PID=4242 FAKE_SS='LISTEN 0 511 0.0.0.0:80 0.0.0.0:* users:(("nginx",pid=4242,fd=6))' bash -c "$(declare -f agent); agent check"
 expect "8080 上的不算 80" 0 "检查通过" env FAKE_SS='LISTEN 0 511 0.0.0.0:8080 0.0.0.0:* users:(("java",pid=9,fd=6))' bash -c "$(declare -f agent); agent check"
+
+echo "== 目标机器可能不是新机器 =="
+fresh; mkdir -p "$B"; echo x >"$B/other.txt"
+expect "部署目录里有别的东西、又没有这套部署的痕迹：检查不过并列出来" 1 "部署目录 $B 里已经有别的东西（other.txt），不是这套部署放的" agent check
+check "安装也拦：什么都不改" bash -c "[ ! -e '$B/sites' ]"
+echo x >"$B/nginx.conf"
+expect "部署目录里有这套部署的配置（之前装过）：放行" 0 "检查通过" agent check
+fresh
+expect "别的容器占着端口（docker-proxy 映射的）：说出是哪个容器" 1 "端口 80 已经被别的程序占着（容器 other-web）" env FAKE_SS='LISTEN 0 511 0.0.0.0:80 0.0.0.0:* users:(("docker-proxy",pid=777,fd=4))' FAKE_PS_PORTS='other-web 0.0.0.0:80->80/tcp' bash -c "$(declare -f agent); agent check"
+expect "机器上还有别的容器在跑：只提醒" 0 "这台服务器上还有别的容器在运行：other-web（不影响安装，只是提醒）" env FAKE_PS_NAMES=other-web bash -c "$(declare -f agent); agent check"
 
 echo "== 重新加载（手动改过配置之后） =="
 fresh; agent apply >/dev/null 2>&1; : >"$CALLS"

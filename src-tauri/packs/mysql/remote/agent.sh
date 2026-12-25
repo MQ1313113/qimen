@@ -1615,10 +1615,32 @@ port_in_use() {
     netstat -ltn 2>/dev/null | awk '{print $4}' | grep -qE "[:.]$1\$"
   fi
 }
+# 占着端口的进程 / 容器（给人看）
+port_holder() {
+  local line pid pn cid cname
+  line=$(ss -ltnp 2>/dev/null | awk -v p="$1" '{ n = split($4, a, ":"); if (a[n] == p) { print; exit } }') || line=""
+  [ -n "$line" ] || { echo "别的程序"; return 0; }
+  pid=$(printf '%s\n' "$line" | grep -o 'pid=[0-9]*' | head -n 1 | cut -d= -f2) || pid=""
+  pn=$(printf '%s\n' "$line" | grep -o 'users:(("[^"]*' | head -n 1 | sed 's/users:(("//') || pn=""
+  if [ -n "$pid" ]; then
+    cid=$(grep -oE '[0-9a-f]{64}' "/proc/${pid}/cgroup" 2>/dev/null | head -n 1) || cid=""
+    if [ -n "$cid" ]; then
+      cname=$(docker ps --no-trunc --format '{{.ID}} {{.Names}}' 2>/dev/null | awk -v id="$cid" '$1 == id { print $2; exit }') || cname=""
+      echo "容器 ${cname:-${cid:0:12}}"
+      return 0
+    fi
+  fi
+  if [ "$pn" = docker-proxy ]; then
+    cname=$(docker ps --no-trunc --format '{{.Names}} {{.Ports}}' 2>/dev/null | awk -v p=":$1->" 'index($0, p) { print $1; exit }') || cname=""
+    if [ -n "$cname" ]; then echo "容器 ${cname}"; return 0; fi
+  fi
+  [ -n "$pn" ] || pn="进程 ${pid:-?}"
+  echo "$pn"
+}
 
 # agent_precheck 是否Router(0/1) 端口...
 agent_precheck() {
-  local has_router=$1 errs=0 p q free_gb probe msg
+  local has_router=$1 errs=0 p q free_gb probe msg e foreign
   shift
   err() { log_error "$*"; errs=$((errs + 1)); }
 
@@ -1650,13 +1672,24 @@ agent_precheck() {
       continue
     fi
     for q in "$p" $((p + 20000)) $((p + 30000)); do
-      port_in_use "$q" && err "端口 $q 已被占用: $(ss -ltnp 2>/dev/null | grep -E "[:.]$q " | head -n 1)"
+      port_in_use "$q" && err "端口 $q 已被占用（占用者：$(port_holder "$q")）"
     done
   done
   if [ "$has_router" = 1 ] && ! systemctl is-active --quiet mysqlrouter 2>/dev/null; then
     for q in 6446 6447 6448 6449 6450 8443; do
-      port_in_use "$q" && err "Router 端口 $q 已被占用"
+      port_in_use "$q" && err "Router 端口 $q 已被占用（占用者：$(port_holder "$q")）"
     done
+  fi
+  # 数据目录里有没有不是这套部署放的东西（目标机器可能不是新机器）：
+  # 这套部署的是按端口命名的实例目录（3306 / 3307 …）
+  if [ -d "$DATA_ROOT" ]; then
+    while IFS= read -r e; do
+      [ -n "$e" ] || continue
+      case "$e" in lost+found | *[0-9]) ;; *) foreign="${foreign:+$foreign }$e" ;; esac
+    done <<EOF
+$(ls -A "$DATA_ROOT" 2>/dev/null | head -n 5 || true)
+EOF
+    [ -z "$foreign" ] || err "数据目录 $DATA_ROOT 里已经有别的东西（${foreign}），不是这套部署放的。请换一个数据目录，或者先把里面的东西移走"
   fi
   # VIP：绑定网卡要存在，本机的 keepalived 也不能已被别的集群占用。
   # 这两项到最后一步 vip 才会真正用到，放在预检查里是为了不等 MySQL、Router 都装完才发现

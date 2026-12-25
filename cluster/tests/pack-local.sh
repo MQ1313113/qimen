@@ -40,7 +40,28 @@ export STATE="$TMP/state" CALLS="$TMP/calls.log"
 cat >"$BIN/docker" <<'EOF'
 #!/bin/bash
 # 已有的网络：$STATE/net-<名字>（内容是网段）
+# 已有的容器：$STATE/containers，每行「名字|ID|compose 项目目录|运行中(true/false)|状态|端口映射」
 echo "docker $*" >>"$CALLS"
+# 在 $STATE/containers 里找：$1 = 名字
+c_line() { [ -f "$STATE/containers" ] && awk -F'|' -v n="$1" '$1 == n { print; exit }' "$STATE/containers"; }
+# 按 --format 打印 $STATE/containers 里的行（只打印运行中的，除非 -a）
+c_list() {
+  local fmt=$1 all=0 trunc=0; shift
+  for a in "$@"; do [ "$a" = -a ] && all=1; [ "$a" = --no-trunc ] && trunc=1; done
+  [ -f "$STATE/containers" ] || return 0
+  while IFS='|' read -r n id dir run st ports; do
+    [ -n "$n" ] || continue
+    [ "$all" = 1 ] || [ "$run" = true ] || continue
+    [ "$trunc" = 1 ] || id=${id:0:12}
+    case "$fmt" in
+      '{{.Names}}') echo "$n" ;;
+      '{{.ID}} {{.Names}}') echo "$id $n" ;;
+      '{{.Names}} {{.Ports}}') echo "$n $ports" ;;
+      '{{.ID}} {{.Names}} {{.Ports}}') echo "$id $n $ports" ;;
+      *) echo "$n" ;;
+    esac
+  done <"$STATE/containers"
+}
 case "$1 ${2:-}" in
   "network inspect") f="$STATE/net-${@: -1}"; [ -f "$f" ] || exit 1; cat "$f"; exit 0 ;;
   "network create") [ -z "${FAKE_CREATE_FAIL:-}" ] || exit 1
@@ -48,6 +69,20 @@ case "$1 ${2:-}" in
     echo "$sub" >"$STATE/net-$name"; echo id; exit 0 ;;
   "ps -q") [ -z "${FAKE_OURS:-}" ] || echo abc; exit 0 ;;
   "ps -a") echo "  ch-server-2：Up 3 minutes (healthy)"; exit 0 ;;
+  "ps "*) fmt=""; flags=""
+    while [ $# -gt 0 ]; do case "$1" in --format) fmt=$2; shift ;; -a|--no-trunc) flags="$flags $1" ;; esac; shift; done
+    c_list "$fmt" $flags; exit 0 ;;
+  "inspect "*) shift; fmt=""
+    if [ "${1:-}" = -f ]; then fmt=$2; shift 2; fi
+    line=$(c_line "${1:-}"); [ -n "$line" ] || { echo "Error: No such object: ${1:-}" >&2; exit 1; }
+    IFS='|' read -r n id dir run st ports <<<"$line"
+    case "$fmt" in
+      '{{index .Config.Labels "com.docker.compose.project.working_dir"}}') echo "$dir" ;;
+      '{{.Id}}') echo "$id" ;;
+      '{{.State.Running}}') echo "$run" ;;
+      '{{.State.Status}}') echo "$st" ;;
+    esac
+    exit 0 ;;
   "--version ") echo "Docker version 27.3.1, build x"; exit 0 ;;
   "exec -i") echo "复制表 3 张，只读 0 张，最大延迟 0 秒，最大队列 0"; exit 0 ;;
 esac
@@ -62,6 +97,11 @@ cat >"$BIN/ss" <<'EOF'
 #!/bin/bash
 echo "State Recv-Q Send-Q Local Address:Port Peer Address:Port"
 for p in ${FAKE_BUSY:-}; do echo "LISTEN 0 128 0.0.0.0:$p 0.0.0.0:*"; done
+# 带进程信息的（ss -ltnp 才有）：FAKE_USERS="端口:进程名:pid …"
+for t in ${FAKE_USERS:-}; do
+  port=${t%%:*}; rest=${t#*:}; name=${rest%%:*}; pid=${rest#*:}
+  echo "LISTEN 0 128 0.0.0.0:$port 0.0.0.0:* users:((\"$name\",pid=$pid,fd=6))"
+done
 EOF
 printf '#!/bin/bash\necho 8\n' >"$BIN/nproc"
 cat >"$BIN/timeout" <<'EOF'
@@ -193,11 +233,56 @@ done
 echo "== ClickHouse：预检查只看对外的端口，状态和探测连节点自己的地址 =="
 base_env
 FX="$TMP/fx"; mkdir -p "$FX"; printf 'MemTotal:       16384000 kB\n' >"$FX/meminfo"; printf 'PRETTY_NAME="Rocky Linux 9.4"\n' >"$FX/os-release"
-sed -e "s#/proc/meminfo#$FX/meminfo#g" -e "s#/etc/os-release#$FX/os-release#g" "$PACK/remote/check-node.sh" >"$TMP/check-node.sh"
+sed -e "s#/proc/meminfo#$FX/meminfo#g" -e "s#/etc/os-release#$FX/os-release#g" -e "s#/proc/#$FX/proc/#g" "$PACK/remote/check-node.sh" >"$TMP/check-node.sh"
+mkdir -p "$FX/proc"
 chk() { bash "$TMP/check-node.sh" </dev/null; }
+# 假容器：add_c <名字> <目录> <运行中> <状态> <ID> <端口映射>
+add_c() { printf '%s|%s|%s|%s|%s|%s\n' "$1" "${5:-$(printf 'a%.0s' {1..64})}" "$2" "${3:-true}" "${4:-running}" "${6:-}" >>"$STATE/containers"; }
+# 假 /proc/<pid>/cgroup：这个进程在哪个容器里
+cg() { mkdir -p "$FX/proc/$1"; echo "0::/system.slice/docker-$2.scope" >"$FX/proc/$1/cgroup"; }
+ID1=$(printf '1%.0s' {1..64}); ID2=$(printf '2%.0s' {1..64})
 expect "数据节点：服务器上 8123 / 9000 被别人占着也不要紧（节点有自己的地址）" 0 "检查通过" with "FAKE_BUSY=8123 9000 9181" chk
 expect "入口节点：对外的端口被占了要拦住" 1 "端口已被别的程序占用： 8123" with QIMEN_NODE_ROLES=proxy "FAKE_BUSY=8123 9181" chk
 expect "多机集群照旧：本机的端口被占就拦住" 1 "端口已被别的程序占用" with QIMEN_LAYOUT=cluster "FAKE_BUSY=9181" chk
+# ---- 目标机器不一定是新机器 ----
+run_chk() { eval "$1"; chk; }
+: >"$STATE/containers"
+expect "端口被占：说出占用者是谁（进程名）" 1 "占用者：9181（nginx）" with QIMEN_LAYOUT=cluster "FAKE_USERS=9181:nginx:4242" chk
+cg 4242 "$ID1"
+expect "端口是这套部署的容器在用（重复安装 / 重启）：放行" 0 "端口已被本集群的容器占用（重启场景，正常）： 9181" with QIMEN_LAYOUT=cluster QIMEN_SUFFIX= "FAKE_USERS=9181:clickhouse-server:4242" 'add_c ch-server "$BASE_DIR" true running "$ID1"; chk'
+: >"$STATE/containers"
+expect "端口是这套部署的容器在用（单机集群：名字带后缀）：放行" 0 "端口已被本集群的容器占用（重启场景，正常）： 8123" with QIMEN_NODE_ROLES=proxy "FAKE_USERS=8123:haproxy:4242" 'add_c ch-haproxy-2 "$BASE_DIR" true running "$ID1"; chk'
+: >"$STATE/containers"
+cg 4242 "$ID2"
+expect "端口是别的容器在用：说是哪个容器" 1 "占用者：9181（容器 other-app）" with QIMEN_LAYOUT=cluster QIMEN_SUFFIX= "FAKE_USERS=9181:nginx:4242" 'add_c other-app /opt/other true running "$ID2"; chk'
+: >"$STATE/containers"; rm -rf "$FX/proc"
+expect "看不到是哪个进程在听（ss 太老）：我们的容器在跑就当成重启，没在跑就拦住" 1 "看不到是哪个进程" with QIMEN_LAYOUT=cluster QIMEN_SUFFIX= "FAKE_BUSY=9181" chk
+expect "看不到进程、但我们的容器在跑：当成重启场景放行" 0 "端口已被本集群的容器占用（重启场景，正常）" with QIMEN_LAYOUT=cluster QIMEN_SUFFIX= "FAKE_BUSY=9181" 'add_c ch-server "$BASE_DIR" true running "$ID1"; chk'
+: >"$STATE/containers"
+expect "同名的容器不是这套部署的（别的部署 / 别的程序建的）：拦住，说清楚" 1 "已经有一个叫 ch-server-2 的容器（running），不是这套部署创建的" run_chk 'add_c ch-server-2 /opt/other-cluster true running "$ID1"'
+: >"$STATE/containers"
+expect "同名的容器是这套部署之前起的：接着用" 0 "容器 ch-server-2 是这套部署之前起的：接着用" run_chk 'add_c ch-server-2 "$BASE_DIR" true running "$ID1"'
+: >"$STATE/containers"
+expect "这台机器上还有别的容器：提醒一句，不拦" 0 "还有别的容器在运行：some-app" with QIMEN_LAYOUT=cluster QIMEN_SUFFIX= 'add_c some-app /opt/some-app true running "$ID2"; chk'
+: >"$STATE/containers"
+expect "部署目录里有别的东西（不是这套部署放的）：拦住" 1 "部署目录 $BASE_DIR 里已经有别的东西（other.txt）" run_chk 'rm -rf "$BASE_DIR"; mkdir -p "$BASE_DIR"; echo x >"$BASE_DIR/other.txt"'
+rm -rf "$BASE_DIR"; mkdir -p "$BASE_DIR/.incoming"; printf '%s' "$COMPOSE" >"$BASE_DIR/.incoming/docker-compose.yml"
+expect "部署目录里是这套部署之前放的（.incoming / compose 文件）：接着用" 0 "部署目录 $BASE_DIR 里有这套部署之前放的东西（.incoming）：会接着用" chk
+rm -rf "$TMP/data"; mkdir -p "$TMP/data"; echo x >"$TMP/data/other.db"
+expect "数据目录里有别的东西（不是这套部署放的）：拦住" 1 "数据目录 $TMP/data 里已经有别的东西（other.db）" with DATA_DIR="$TMP/data" chk
+rm -rf "$TMP/data"; mkdir -p "$TMP/data/data" "$TMP/data/lost+found"
+expect "数据目录里是这套部署之前的数据（data 子目录）：接着用" 0 "数据目录 $TMP/data 里有这套部署之前放的东西（data）：会接着用" with DATA_DIR="$TMP/data" chk
+rm -rf "$TMP/data"; mkdir -p "$TMP/data/lost+found"
+expect "数据目录只有新盘自带的 lost+found：不算有东西" 0 "检查通过" with DATA_DIR="$TMP/data" chk
+rm -rf "$TMP/data" "$TMP/kdata"; mkdir -p "$TMP/kdata"; echo x >"$TMP/kdata/other"
+expect "Keeper 数据目录里有别的东西：拦住" 1 "Keeper 数据目录 $TMP/kdata 里已经有别的东西（other）" with KEEPER_DIR="$TMP/kdata" chk
+rm -rf "$TMP/kdata"
+# 单机集群入口：端口由 docker-proxy 映射出来（映射的是自己的 net 容器）
+: >"$STATE/containers"
+expect "单机集群入口：映射端口的是这套部署自己的 net 容器：放行" 0 "端口已被本集群的容器占用（重启场景，正常）： 8123" with QIMEN_NODE_ROLES=proxy "FAKE_USERS=8123:docker-proxy:555" 'add_c clickhouse-net-2 "$BASE_DIR" true running "$ID1" "0.0.0.0:8123->8123/tcp, :::8123->8123/tcp"; chk'
+: >"$STATE/containers"
+expect "映射端口的 docker-proxy 是别的容器的：拦住，说是哪个容器" 1 "占用者：8123（容器 other-net）" with QIMEN_NODE_ROLES=proxy "FAKE_USERS=8123:docker-proxy:555" 'add_c other-net /opt/other true running "$ID2" "0.0.0.0:8123->8123/tcp"; chk'
+: >"$STATE/containers"
 : >"$CALLS"
 expect "状态：列出本节点的容器和 Keeper 的身份" 0 "Keeper：follower" run remote/status.sh
 grep -q 'probe exec 3<>/dev/tcp/172.30.71.12/9181 ' "$CALLS" && ok "连的是节点自己的内部地址" || bad "状态没有连节点的地址：$(grep probe "$CALLS")"

@@ -96,11 +96,34 @@ need_docker() {
   docker compose version >/dev/null 2>&1 || die "这台服务器的 Docker 没有 Compose 插件（docker compose 用不了）。在「服务器准备」里重新点一次「安装 Docker」会补上"
 }
 port_holder() {
-  # 输出占着端口的进程名；没人占就什么都不输出
-  local out
+  # 输出占着端口的进程名；没人占就什么都不输出。进程在别的容器里时输出「容器 <名字>」
+  local out line pid pn cid cname
   command -v ss >/dev/null 2>&1 || return 0
   out=$(ss -ltnp 2>/dev/null) || return 0
-  printf '%s\n' "$out" | awk -v p="$MYSQL_PORT" '{ n = split($4, a, ":"); if (a[n] == p) { who = "别的程序"; if (match($0, /\(\("[^"]+"/)) who = substr($0, RSTART + 3, RLENGTH - 4); print who; exit } }' || true
+  line=$(printf '%s\n' "$out" | awk -v p="$MYSQL_PORT" '{ n = split($4, a, ":"); if (a[n] == p) { print; exit } }') || line=""
+  [ -n "$line" ] || return 0
+  pid=$(printf '%s\n' "$line" | grep -o 'pid=[0-9]*' | head -n 1 | cut -d= -f2) || pid=""
+  pn=$(printf '%s\n' "$line" | grep -o 'users:(("[^"]*' | head -n 1 | sed 's/users:(("//') || pn=""
+  if [ -n "$pid" ]; then
+    cid=$(grep -oE '[0-9a-f]{64}' "/proc/${pid}/cgroup" 2>/dev/null | head -n 1) || cid=""
+    if [ -n "$cid" ]; then
+      cname=$(docker ps --no-trunc --format '{{.ID}} {{.Names}}' 2>/dev/null | awk -v id="$cid" '$1 == id { print $2; exit }') || cname=""
+      echo "容器 ${cname:-${cid:0:12}}"
+      return 0
+    fi
+  fi
+  if [ "$pn" = docker-proxy ]; then
+    cname=$(docker ps --no-trunc --format '{{.Names}} {{.Ports}}' 2>/dev/null | awk -v p=":${MYSQL_PORT}->" 'index($0, p) { print $1; exit }') || cname=""
+    if [ -n "$cname" ]; then echo "容器 ${cname}"; return 0; fi
+  fi
+  printf '%s\n' "$line" | awk '{ who = "别的程序"; if (match($0, /\(\("[^"]+"/)) who = substr($0, RSTART + 3, RLENGTH - 4); print who }' || true
+}
+# 容器是不是这套部署建的（compose 的项目目录就是 $D）
+container_ours() {
+  local d
+  d=$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project.working_dir"}}' "$C" 2>/dev/null) || return 1
+  d=$(printf '%s' "$d" | tr -d '[:space:]')
+  [ -n "$d" ] && [ "${d%/}" = "${D%/}" ]
 }
 
 # ---------------- 配置 ----------------
@@ -234,20 +257,45 @@ act_check() {
   need_docker
   tuning
   if container_exists; then
+    container_ours || die "这台服务器上已经有一个叫 ${C} 的容器（状态 $(container_health)），不是这套部署创建的：会挡住安装。请先把它删掉（docker rm -f ${C}），或者把这个部署的端口改成别的"
     log "容器 ${C} 已经在这台服务器上了（状态 $(container_health)）：接着做，不会重新初始化数据"
   else
     local who
     who=$(port_holder)
     if [ -n "$who" ]; then
       case "$who" in
+        容器\ *) die "端口 ${MYSQL_PORT} 已经被这台服务器上的${who} 占着（不是这套部署的）。换一个端口，或者先停掉那个容器" ;;
         mysqld | mariadbd) die "端口 ${MYSQL_PORT} 被这台服务器上另一个不在 Docker 里的 MySQL 占着（进程 ${who}）。如果它是以前用安装包装的那一套、已经不要了：点「卸载旧的安装包版」把它卸掉再装；还要留着它：把这个部署的端口改成别的" ;;
         *) die "端口 ${MYSQL_PORT} 已经被占用（${who}）。换一个端口，或者先停掉占着它的程序" ;;
       esac
+    fi
+    # 目标机器可能不是新机器：$D 里有别的东西、又没有这套部署的痕迹，就拦住
+    if [ -d "$D" ]; then
+      local e foreign=""
+      if [ ! -e "$D/docker-compose.yml" ] && [ ! -d "$D/conf" ] && [ ! -d "$D/secrets" ]; then
+        while IFS= read -r e; do
+          [ -n "$e" ] || continue
+          case "$e" in lost+found | data | .images) ;; *) foreign="${foreign:+$foreign }$e" ;; esac
+        done <<EOF
+$(ls -A "$D" 2>/dev/null | head -n 5 || true)
+EOF
+      fi
+      [ -z "$foreign" ] || die "目录 ${D} 里已经有别的东西（${foreign}），不是这套部署放的。请换一个数据目录或端口，或者先把里面的东西移走"
     fi
     if [ -d "$D/data" ] && [ -n "$(ls -A "$D/data" 2>/dev/null)" ]; then
       log "数据目录 ${D}/data 里已经有数据：会接着用它，不重新初始化（root 密码以当时设的为准）"
     fi
   fi
+  # 这台机器上别的容器：只提醒
+  local cn others=""
+  while IFS= read -r cn; do
+    [ -n "$cn" ] || continue
+    [ "$cn" = "$C" ] && continue
+    others="${others:+$others }$cn"
+  done <<EOF
+$(docker ps --format '{{.Names}}' 2>/dev/null | head -n 8 || true)
+EOF
+  [ -z "$others" ] || log "这台服务器上还有别的容器在运行：${others}（不影响安装，只是提醒）"
   log "检查通过：Docker 可用，端口 ${MYSQL_PORT}，数据放在 ${D}；${T_MEM_HOW}，缓冲池 ${T_BP}MB、最大连接数 ${T_CONN}，${T_CAP_SAID}"
 }
 

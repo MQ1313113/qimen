@@ -55,6 +55,7 @@ case "$1" in
     name="${@: -1}"
     [ -f "$STATE/container" ] || missing "$name"
     case "$*" in
+      *working_dir*) cat "$STATE/workdir" 2>/dev/null || echo "$D" ;;
       *RestartCount*) cat "$STATE/restarts" 2>/dev/null || echo 0 ;;
       *Health*) cat "$STATE/container" ;;
     esac
@@ -63,7 +64,13 @@ case "$1" in
   pull) [ -z "${FAKE_PULL_FAIL:-}" ] || { echo "pull 失败" >&2; exit 1; }; echo "${@: -1}" >>"$STATE/images"; exit 0 ;;
   load) cat "${@: -1}" >>"$STATE/images"; exit 0 ;;
   logs) printf '%s\n' "${FAKE_LOGS:-}"; exit 0 ;;
-  ps) echo "  mysql-3306：Up 2 minutes (healthy)（镜像 mysql:8.4）"; exit 0 ;;
+  ps)
+    case "$*" in
+      *'{{.ID}} {{.Names}}'*) [ -f "$STATE/container" ] && echo "$(printf '%s' mysql-3306 | md5) mysql-3306"; local n; for n in ${FAKE_PS_NAMES:-}; do echo "$n"; done; exit 0 ;;
+      *'{{.Names}} {{.Ports}}'*) printf '%s\n' "${FAKE_PS_PORTS:-}"; exit 0 ;;
+      *'{{.Names}}'*) [ -f "$STATE/container" ] && echo mysql-3306; printf '%s\n' ${FAKE_PS_NAMES:-} | sed '/^$/d'; exit 0 ;;
+      *) echo "  mysql-3306：Up 2 minutes (healthy)（镜像 mysql:8.4）"; exit 0 ;;
+    esac ;;
   stop) echo exited >"$STATE/container"; exit 0 ;;
   rm) rm -f "$STATE/container"; exit 0 ;;
   stats) [ -z "${FAKE_STATS_FAIL:-}" ] || { echo "Cannot connect to the Docker daemon" >&2; exit 1; }
@@ -177,15 +184,15 @@ base_env() {
   unset FAKE_SMOKE_WRITE_FAIL FAKE_SMOKE_WRONG FAKE_SMOKE_DROP_FAIL
   unset FAKE_SS FAKE_FW FAKE_LOGS FAKE_RESTARTS FAKE_HEALTH_AFTER_UP FAKE_PULL_FAIL FAKE_DOCKER_DOWN FAKE_NO_COMPOSE FAKE_UP_FAIL FAKE_DOWN_KEEPS
   unset FAKE_STATS_FAIL FAKE_ROOT_ALTER_FAIL FAKE_ROOT_ALTER_LIES FAKE_LOGIN_FAIL_AFTER_ALTER FAKE_CREATE_USER_FAIL FAKE_APP_ALTER_FAIL FAKE_APP_LOGIN_BAD
-  unset NEW_PASSWORD ACCOUNT
+  unset NEW_PASSWORD ACCOUNT FAKE_PS_NAMES FAKE_WORKDIR
 }
-reset() { rm -rf "$TMP/node" "$STATE"; mkdir -p "$STATE"; : >"$STATE/images"; : >"$CALLS"; }
+reset() { rm -rf "$TMP/node" "$STATE"; mkdir -p "$STATE"; : >"$STATE/images"; : >"$CALLS"; rm -f "$STATE/workdir"; }
 # 装好、能登录的状态：容器健康、root 密码是参数里的；业务账号在不在按最后的参数
 up_ready() { run render >/dev/null 2>&1; run up >/dev/null 2>&1; echo "$PW" >"$STATE/realpw"; : >"$CALLS"; }
 with_app() { echo app >"$STATE/app-user"; echo "$APW" >"$STATE/apppw"; }
 run() { bash "$PACK/remote/docker.sh" "$@" </dev/null; }
 with() { ( for kv in "${@:1:$#-1}"; do export "$kv"; done; eval "${@: -1}" ); }
-D="$TMP/node/data/mysql/docker-3306"
+D="$TMP/node/data/mysql/docker-3306"; export D
 
 bash -n "$PACK/remote/docker.sh" && ok "脚本语法" || bad "脚本语法"
 
@@ -208,6 +215,19 @@ echo healthy >"$STATE/container"
 expect "容器已经在：接着做，端口被它自己占着不算冲突" 0 "已经在这台服务器上了（状态 healthy）" with 'FAKE_SS=LISTEN 0 151 *:3306 *:* users:(("mysqld",pid=812,fd=22))' 'run check'
 rm -f "$STATE/container"
 out=$(run check 2>&1); printf '%s' "$out" | grep -q "已经在这台服务器上" && bad "查不到容器时（Docker 往标准输出打了个空行）被当成了「已经在」" || ok "查不到容器 = 不在（看退出码，不看输出）"
+echo "== 目标机器可能不是新机器 =="
+base_env; reset
+mkdir -p "$D"; : >"$D/other.db"
+expect "部署目录里有别的东西、又没有这套部署的痕迹：检查不过" 1 "目录 $D 里已经有别的东西（other.db），不是这套部署放的" run check
+rm -f "$D/other.db"; mkdir -p "$D/data"; : >"$D/data/ibdata1"
+expect "目录里只有 data/（以前建的、还没初始化）：放行并说明会接着用" 0 "数据目录 $D/data 里已经有数据：会接着用它" run check
+rm -rf "$D"; mkdir -p "$D/data"; : >"$D/docker-compose.yml"
+expect "有 docker-compose.yml（之前装过）：放行" 0 "检查通过" run check
+reset; echo healthy >"$STATE/container"; echo "$TMP/elsewhere/mysql" >"$STATE/workdir"
+expect "同名容器不是这套部署建的：拦住" 1 "已经有一个叫 mysql-3306 的容器（状态 healthy），不是这套部署创建的" run check
+rm -f "$STATE/container"
+expect "别的容器占着端口（docker-proxy 映射的）：说出是哪个容器" 1 "已经被这台服务器上的容器 other-db 占着（不是这套部署的）" with 'FAKE_SS=LISTEN 0 151 *:3306 *:* users:(("docker-proxy",pid=9,fd=6))' 'FAKE_PS_PORTS=other-db 0.0.0.0:3306->3306/tcp' 'run check'
+expect "机器上还有别的容器在跑：只提醒" 0 "这台服务器上还有别的容器在运行：other-db（不影响安装，只是提醒）" with 'FAKE_PS_NAMES=other-db' 'run check' 
 printf '%s' "$out" | grep -qF "$PW" && bad "检查的输出里有密码" || ok "检查的输出里没有密码"
 
 echo "== 建目录、放行端口 =="

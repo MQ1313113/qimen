@@ -39,9 +39,14 @@ echo "docker $*" >>"$CALLS"
 mkdir -p "$STATE/c"
 N="$STATE/nodes"
 last="${@: -1}"
+# 假容器 ID：64 位十六进制（名字算出来，同一个名字每次都一样）
+id64() { local h; h=$(printf '%s' "$1" | md5); echo "$h$h"; }
 case "$1" in
   version) [ -z "${FAKE_NO_DOCKER_DAEMON:-}" ] || exit 1; echo 27.3.1; exit 0 ;;
-  ps) for f in "$STATE"/c/*; do [ -f "$f" ] && [ "$(cat "$f")" = running ] && basename "$f"; done; exit 0 ;;
+  ps) case "$*" in
+        *'{{.ID}} {{.Names}}'*) for f in "$STATE"/c/*; do [ -f "$f" ] && [ "$(cat "$f")" = running ] && echo "$(id64 "$(basename "$f")") $(basename "$f")"; done ;;
+        *) for f in "$STATE"/c/*; do [ -f "$f" ] && [ "$(cat "$f")" = running ] && basename "$f"; done ;;
+      esac; exit 0 ;;
   image) [ -z "${FAKE_NO_IMAGE:-}" ] || [ -f "$STATE/image-loaded" ]; exit $? ;;
   load) [ -z "${FAKE_LOAD_FAIL:-}" ] || exit 1; [ -n "${FAKE_LOAD_OTHER:-}" ] || : >"$STATE/image-loaded"; exit 0 ;;
   pull) exit "${FAKE_PULL_RC:-0}" ;;
@@ -49,6 +54,11 @@ case "$1" in
   inspect) [ -f "$STATE/c/$last" ] || { echo; echo "Error response from daemon: No such container: $last" >&2; exit 1; }
     # 容器的内存上限（字节）：$STATE/mem/<容器名> 里记的是 MB，没有 = 0（不限制）
     case "$*" in *HostConfig.Memory*) [ -z "${FAKE_INSPECT_MEM_FAIL:-}" ] || exit 1; echo $(( $(cat "$STATE/mem/$last" 2>/dev/null || echo 0) * 1048576 )); exit 0 ;; esac
+    # 标签 redis-cluster：$STATE/label/<容器名> 里记（没有 = 就是本集群的 CLUSTER_NAME，和 instances.sh 起的一样）
+    case "$*" in *redis-cluster*) cat "$STATE/label/$last" 2>/dev/null || echo "${CLUSTER_NAME:-}"; exit 0 ;; esac
+    case "$*" in *'.Id'*) id64 "$last"; exit 0 ;; esac
+    case "$*" in *State.Running*) if [ "$(cat "$STATE/c/$last")" = running ]; then echo true; else echo false; fi; exit 0 ;; esac
+    case "$*" in *State.Status*) if [ "$(cat "$STATE/c/$last")" = running ]; then echo running; else echo exited; fi; exit 0 ;; esac
     if [ "$(cat "$STATE/c/$last")" = running ]; then echo true; else echo false; fi; exit 0 ;;
   run) [ -z "${FAKE_RUN_FAIL:-}" ] || { echo "docker: Error response from daemon: driver failed programming external connectivity" >&2; exit 125; }; name=""; mem=""; while [ $# -gt 0 ]; do [ "$1" = --name ] && name=$2; [ "$1" = --memory ] && mem=${2%m}; shift; done; echo running >"$STATE/c/$name"; mkdir -p "$STATE/mem"; [ -z "$mem" ] || echo "$mem" >"$STATE/mem/$name"; echo cid; exit 0 ;;
   update) [ -z "${FAKE_UPDATE_FAIL:-}" ] || { echo "Error response from daemon: Cannot update container: memory limit below current usage" >&2; exit 1; }
@@ -634,12 +644,18 @@ FX="$TMP/fx"; mkdir -p "$FX"
 printf 'MemTotal:       16384000 kB\n' >"$FX/meminfo"; printf 'PRETTY_NAME="Rocky Linux 9.4"\nID=rocky\n' >"$FX/os-release"
 echo "always madvise [never]" >"$FX/thp"; echo 1 >"$FX/overcommit"
 sed -e "s#/proc/meminfo#$FX/meminfo#g" -e "s#/etc/os-release#$FX/os-release#g" -e "s#/sys/kernel/mm/transparent_hugepage/enabled#$FX/thp#g" \
-  -e "s#/proc/sys/vm/overcommit_memory#$FX/overcommit#g" "$PACK/remote/check-node.sh" >"$TMP/check-node.sh"
+  -e "s#/proc/sys/vm/overcommit_memory#$FX/overcommit#g" -e "s#\"/proc/\\\${pid}#\"$FX/proc/\\\${pid}#g" "$PACK/remote/check-node.sh" >"$TMP/check-node.sh"
+grep -q "$FX/proc/" "$TMP/check-node.sh" && ok "进程的 cgroup 改读测试用的文件" || bad "没换掉 /proc/<pid>/cgroup"
 printf '#!/bin/bash\necho 8\n' >"$BIN/nproc"
 cat >"$BIN/ss" <<'EOS2'
 #!/bin/bash
 # ss -Hltn "sport = :端口"：FAKE_BUSY 里列出的端口有人在监听
 port=${2##*:}
+# FAKE_USERS="端口:进程名:pid …"：这些端口有人在听，并且看得到是哪个进程
+for u in ${FAKE_USERS:-}; do
+  [ "${u%%:*}" = "$port" ] || continue
+  r=${u#*:}; echo "LISTEN 0 511 0.0.0.0:$port 0.0.0.0:* users:((\"${r%%:*}\",pid=${r#*:},fd=6))"; exit 0
+done
 case " ${FAKE_BUSY:-} " in *" $port "*) echo "LISTEN 0 511 0.0.0.0:$port 0.0.0.0:*" ;; esac
 EOS2
 printf '#!/bin/bash\necho "${FAKE_NTP:-yes}"\n' >"$BIN/timedatectl"
@@ -655,6 +671,28 @@ expect "端口是本集群自己的容器在用：不算占用（重复安装）
 expect "Docker 装了但没在运行：不通过" 1 "守护进程未运行" with FAKE_NO_DOCKER_DAEMON=1 chk
 expect "时间没同步只是警告" 0 "警告: 时间未同步" with FAKE_NTP=no chk
 expect "还没规划过" 1 "请先执行「安装」" with DATA_DIR="$TMP/nowhere" chk
+echo "== 安装前的检查：目标机器可能正被别的业务用着 =="
+# 容器 ID 在假 docker 里是 cid-<名字>；/proc/<pid>/cgroup 里要是 64 位十六进制才认得出
+cgp() { mkdir -p "$FX/proc/$1"; printf '0::/system.slice/docker-%s.scope\n' "$2" >"$FX/proc/$1/cgroup"; }
+id64() { local h; h=$(printf '%s' "$1" | md5); echo "$h$h"; }
+cgp 4243 "$(id64 rc-7001)"
+expect "端口被别的程序占着：说出是哪个程序" 1 "端口 7001 已被其他进程占用（占用者：nginx）" with FAKE_USERS=7001:nginx:4242 chk
+expect "这套部署自己的容器在跑、端口上看到的正是它：不当成别人" 0 "预检通过" with FAKE_USERS=7001:redis-server:4243 chk
+mkdir -p "$STATE/label"; echo other-app >"$STATE/label/rc-7001"
+expect "已经有一个同名容器、不是这套部署的：拦住" 1 "已经有一个叫 rc-7001 的容器（running），不是这套部署创建的" chk
+rm -f "$STATE/label/rc-7001"
+expect "同名容器是这套部署的：说明会接着用" 0 "容器 rc-7001 是这套部署之前起的：接着用" chk
+echo running >"$STATE/c/web-1"
+expect "机器上别的容器在运行：只提醒" 0 "这台机器上还有别的容器在运行：web-1（不影响安装，只是提醒）" chk
+expect "端口上看到的是另一个容器（不是这套部署的）：说出容器名" 1 "端口 7001 已被其他进程占用（占用者：容器 web-1）" with FAKE_USERS=7001:redis-server:4244 'cgp 4244 "$(id64 web-1)"; chk'
+rm -f "$STATE/c/web-1"
+mkdir -p "$TMP/data/7000"; : >"$TMP/data/7000/x"
+expect "数据目录里只有这套部署的东西（拓扑、按端口的目录）：通过" 0 "预检通过" chk
+: >"$TMP/data/other.db"
+expect "数据目录里有别的东西：拦住并列出来" 1 "数据目录 $TMP/data 里已经有别的东西（other.db）" chk
+rm -f "$TMP/data/other.db"; mkdir -p "$TMP/data/lost+found"
+expect "数据目录里的 lost+found 不算别的东西" 0 "预检通过" chk
+rmdir "$TMP/data/lost+found"
 
 echo "== 初始化脚本从参数算出的变量 =="
 MARK='# ======== 以下原样取自 cluster/redis-cluster/lib/os_tune.sh ========'

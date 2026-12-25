@@ -381,6 +381,46 @@ require_topology
 PORTS=$(host_ports "$QIMEN_NODE_HOST")
 NAME_PREFIX=$CLUSTER_NAME
 
+# ---- 这台机器可能不是新机器（可能正在被别的业务用着）：分清「这套部署自己的」和「别人放的东西」----
+# 这套部署之前装过（重复安装 / 升级 / 改配置）的放行；别的程序、别的部署放的东西拦住，一台都不动。
+docker_ok=0
+if command -v docker >/dev/null 2>&1 && docker ps >/dev/null 2>&1; then docker_ok=1; fi
+# 这套部署在这台主机上的容器名（名字是 <集群名>-<端口>）
+ours_names=" "
+for p in $PORTS; do ours_names="${ours_names}${NAME_PREFIX}-${p} "; done
+# 正在运行的、属于这套部署的容器 ID（和 /proc/<pid>/cgroup 里的对得上）
+ours_ids=" "; ours_running=0
+# 一个容器是不是这套部署的：带着 redis-cluster=<集群名> 的标签（instances.sh 起的容器都带）
+is_ours() {
+  local d
+  d=$(docker inspect -f '{{index .Config.Labels "redis-cluster"}}' "$1" 2>/dev/null) || return 1
+  d=$(printf '%s' "$d" | tr -d '[:space:]')
+  [ "$d" = "$CLUSTER_NAME" ]
+}
+# 端口上是谁在听：空 = 没人听；ours = 这套部署的容器；看不清 = 有人听但看不到是哪个进程；别的 = 占用者
+listen_owner() { # $1 = 端口
+  local out pids pid cid pn cname name="" all_ours=1
+  out=$(ss -ltnp "sport = :$1" 2>/dev/null | awk -v p=":$1" '$1 ~ /^LISTEN/ && $4 ~ p"$" { print }') || out=""
+  [ -n "$out" ] || out=$(ss -ltnp 2>/dev/null | awk -v p=":$1" '$1 ~ /^LISTEN/ && $4 ~ p"$" { print }') || out=""
+  [ -n "$out" ] || return 0
+  pids=$(printf '%s\n' "$out" | grep -o 'pid=[0-9]*' | cut -d= -f2 | sort -u) || pids=""
+  if [ -z "$pids" ]; then echo "看不清"; return 0; fi
+  for pid in $pids; do
+    pn=$(printf '%s\n' "$out" | grep -o "(\"[^\"]*\",pid=${pid}," | head -n 1 | sed 's/^("//; s/",pid=.*//') || pn=""
+    cid=$(grep -oE '[0-9a-f]{64}' "/proc/${pid}/cgroup" 2>/dev/null | head -n 1) || cid=""
+    if [ -n "$cid" ]; then
+      case "$ours_ids" in *" $cid "*) continue ;; esac
+      cname=""
+      if [ "$docker_ok" = 1 ]; then cname=$(docker ps --no-trunc --format '{{.ID}} {{.Names}}' 2>/dev/null | awk -v id="$cid" '$1 == id { print $2; exit }') || cname=""; fi
+      if [ -n "$cname" ]; then name="${name:+$name }容器 ${cname}"; else name="${name:+$name }容器 ${cid:0:12}"; fi
+      all_ours=0; continue
+    fi
+    [ -n "$pn" ] || pn="进程 ${pid}"
+    name="${name:+$name }${pn}"; all_ours=0
+  done
+  if [ "$all_ours" = 1 ]; then echo "ours"; else echo "$name"; fi
+}
+
 # 采集（原样取自 cluster/redis-cluster/lib/precheck.sh）
 collect_info() {
 echo "MEM_KB=$(awk '/^MemTotal:/{print $2}' /proc/meminfo)"
@@ -393,16 +433,39 @@ if command -v docker >/dev/null 2>&1; then
 else
   echo "DOCKER=none"
 fi
-running=$(docker ps --format '{{.Names}}' 2>/dev/null || true)
-listening() {
-  if command -v ss >/dev/null 2>&1; then [ -n "$(ss -Hltn "sport = :$1")" ]
-  else [ -n "$(netstat -ltn 2>/dev/null | awk -v p="$1" '$4 ~ "[:.]"p"$"')" ]; fi
-}
+if [ "$docker_ok" = 1 ]; then
+  for p in $PORTS; do
+    n="${NAME_PREFIX}-${p}"
+    if docker inspect "$n" >/dev/null 2>&1; then
+      if is_ours "$n"; then
+        echo "NOTE=容器 ${n} 是这套部署之前起的：接着用"
+        id=$(docker inspect -f '{{.Id}}' "$n" 2>/dev/null | tr -d '[:space:]') || id=""
+        [ -n "$id" ] && ours_ids="${ours_ids}${id} "
+        case "$(docker inspect -f '{{.State.Running}}' "$n" 2>/dev/null | tr -d '[:space:]')" in true) ours_running=$((ours_running + 1)) ;; esac
+      else
+        st=$(docker inspect -f '{{.State.Status}}' "$n" 2>/dev/null | tr -d '[:space:]') || st=""
+        echo "ERR=这台机器上已经有一个叫 ${n} 的容器（${st:-状态未知}），不是这套部署创建的：会挡住安装。请先把它删掉（docker rm -f ${n}），或者换一台机器"
+      fi
+    fi
+  done
+  # 这台机器上别的容器：只提醒（端口被它们占着的话，下面会拦住）
+  others=""
+  while read -r n; do
+    [ -n "$n" ] || continue
+    case "$ours_names" in *" $n "*) ;; *) others="$others $n" ;; esac
+  done <<EOF
+$(docker ps --format '{{.Names}}' 2>/dev/null || true)
+EOF
+  [ -z "${others// /}" ] || echo "NOTE=这台机器上还有别的容器在运行：${others# }（不影响安装，只是提醒）"
+fi
 for p in $PORTS; do
   for q in $p $((p + 10000)); do
-    if listening "$q" && ! printf '%s\n' "$running" | grep -qx "$NAME_PREFIX-$p"; then
-      echo "ERR=端口 $q 已被其他进程占用"
-    fi
+    who=$(listen_owner "$q")
+    case "$who" in
+      ""|ours) ;;
+      看不清) if [ "$ours_running" -eq 0 ]; then echo "ERR=端口 $q 已被其他进程占用（看不到是哪个进程）"; fi ;;
+      *) echo "ERR=端口 $q 已被其他进程占用（占用者：${who}）" ;;
+    esac
   done
 done
 d=$DATA_DIR; while [ ! -d "$d" ]; do d=$(dirname "$d"); done
@@ -424,6 +487,30 @@ while IFS= read -r v; do
 done <<EOF
 $(printf '%s\n' "$out" | sed -n 's/^ERR=//p')
 EOF
+while IFS= read -r v; do
+  if [ -n "$v" ]; then echo "$v"; fi
+done <<EOF
+$(printf '%s\n' "$out" | sed -n 's/^NOTE=//p')
+EOF
+
+# 数据目录里有没有不是这套部署放的东西（目标机器可能不是新机器）：
+# 这套部署自己的是 topology.txt、.certs 和按端口命名的实例目录（7000 / 7001 …）
+if [ -d "$DATA_DIR" ]; then
+  foreign=""
+  while IFS= read -r e; do
+    [ -n "$e" ] || continue
+    case "$e" in
+      topology.txt|.certs|lost+found) ;;
+      *[!0-9]*) foreign="$foreign $e" ;;
+    esac
+  done <<EOF
+$(ls -A "$DATA_DIR" 2>/dev/null || true)
+EOF
+  if [ -n "${foreign// /}" ]; then
+    echo "错误: 数据目录 $DATA_DIR 里已经有别的东西（${foreign# }），不是这套部署放的。请换一个数据目录，或者先把里面的东西移走"
+    rc=1
+  fi
+fi
 
 case "$(_get DOCKER)" in
   none) if is_yes "${INSTALL_DOCKER:-true}"; then echo "提示: 未安装 Docker，安装时自动安装"

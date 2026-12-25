@@ -633,6 +633,23 @@ EOF
   fi
 }
 
+# 占着端口的别的程序：进程名；在容器里的话说出是哪个容器（这台机器上可能还跑着别的服务）
+holder_text() { # $1 = 端口，$2 = 进程名，$3 = pid
+  local port=$1 pn=$2 pid=$3 cid cname
+  cid=$(grep -oE '[0-9a-f]{64}' "/proc/${pid}/cgroup" 2>/dev/null | head -n 1) || cid=""
+  if [ -n "$cid" ]; then
+    cname=$(docker ps --no-trunc --format '{{.ID}} {{.Names}}' 2>/dev/null | awk -v id="$cid" '$1 == id { print $2; exit }') || cname=""
+    if [ -n "$cname" ]; then echo "容器 ${cname}"; else echo "容器 ${cid:0:12}"; fi
+    return 0
+  fi
+  if [ "$pn" = docker-proxy ]; then
+    cname=$(docker ps --no-trunc --format '{{.Names}} {{.Ports}}' 2>/dev/null | awk -v p=":${port}->" 'index($0, p) { print $1; exit }') || cname=""
+    if [ -n "$cname" ]; then echo "容器 ${cname}"; return 0; fi
+  fi
+  [ -n "$pn" ] || pn="进程 ${pid}"
+  echo "$pn"
+}
+
 # 端口有没有被别的程序（不是这台服务器上的 qimen-nginx）占着。占着就在标准错误说是谁，返回 1
 port_free_or_ours() {
   local port=$1 lines pids mpid p pp
@@ -652,7 +669,10 @@ port_free_or_ours() {
     pp=$(awk '{print $4}' "/proc/$p/stat" 2>/dev/null) || pp=""
     if [ "$pp" = "$mpid" ]; then return 0; fi
   done
-  echo "端口 ${port} 已经被别的程序占着（$(printf '%s\n' "$lines" | grep -o 'users:(("[^"]*' | head -n 1 | sed 's/users:(("//')）" >&2
+  local first pfirst
+  first=$(printf '%s\n' "$lines" | grep -o 'users:(("[^"]*' | head -n 1 | sed 's/users:(("//') || first=""
+  pfirst=$(printf '%s\n' "$pids" | head -n 1)
+  echo "端口 ${port} 已经被别的程序占着（$(holder_text "$port" "$first" "$pfirst")）" >&2
   return 1
 }
 
@@ -679,6 +699,24 @@ check_dir_conflict() {
   if [ -n "$d" ] && [ "$d" != "$B" ]; then
     die "这台服务器上的 Nginx（容器 ${C}）是按部署目录 ${d} 装的。同一台服务器上的站点共用一个 Nginx，「部署目录」要填 ${d}"
   fi
+}
+
+# 部署目录 $B 里有没有不是这套部署放的东西（目标机器可能不是新机器）。
+# 有这套部署的痕迹（nginx.conf / docker-compose.yml / sites）就是之前装过：接着用
+check_dir_foreign() {
+  local dir=$1 e foreign=""
+  [ -d "$dir" ] || return 0
+  if [ -e "$dir/nginx.conf" ] || [ -e "$dir/docker-compose.yml" ] || [ -d "$dir/sites" ]; then return 0; fi
+  while IFS= read -r e; do
+    [ -n "$e" ] || continue
+    case "$e" in lost+found) ;; *) foreign="${foreign:+$foreign }$e" ;; esac
+  done <<EOF
+$(ls -A "$dir" 2>/dev/null | head -n 5 || true)
+EOF
+  if [ -n "$foreign" ]; then
+    die "部署目录 ${dir} 里已经有别的东西（${foreign}），不是这套部署放的。请换一个部署目录，或者先把里面的东西移走"
+  fi
+  return 0
 }
 
 # 同一个端口上别的站点已经是默认站点
@@ -733,10 +771,28 @@ do_check() {
   echo "系统：${PRETTY_NAME:-未知}；Docker $(docker --version 2>/dev/null | awk '{print $3}' | tr -d , || true)"
   if command -v docker >/dev/null 2>&1; then
     check_dir_conflict
+    if container_exists; then
+      if [ -z "$(container_dir)" ]; then
+        die "这台服务器上已经有一个叫 ${C} 的容器，不是这套部署创建的：会挡住安装。请先把它删掉（docker rm -f ${C}），或者换一台机器"
+      fi
+    else
+      check_dir_foreign "$B"
+    fi
+    # 这台机器上别的容器：只提醒（端口被它们占着的话，下面会拦住）
+    local cn others=""
+    while IFS= read -r cn; do
+      [ -n "$cn" ] || continue
+      [ "$cn" = "$C" ] && continue
+      others="${others:+$others }$cn"
+    done <<EOF
+$(docker ps --format '{{.Names}}' 2>/dev/null || true)
+EOF
+    [ -z "$others" ] || echo "这台服务器上还有别的容器在运行：${others}（不影响安装，只是提醒）"
     if [ -d "$B/sites" ]; then check_default_conflict; fi
     check_ports || fail=1
   else
     echo "还没有 Docker（下一步会装）"
+    check_dir_foreign "$B"
     check_ports || fail=1
   fi
   if [ -d "$B/sites" ]; then

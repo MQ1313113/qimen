@@ -181,6 +181,11 @@ expect "配了 VIP、网卡名写错：预检查就拦住" 1 "网卡 bond9 不�
 printf '# managed-by: clickhouse-cluster/ck\n' >"$FAKE_ROOT/etc/keepalived/keepalived.conf"
 expect "配了 VIP、本机的 keepalived 已被别的集群占用：预检查就拦住" 1 "已被 clickhouse-cluster/ck 使用" with VIP=10.0.0.100 'run precheck'
 expect "不支持的 CPU 架构" 1 "不支持的 CPU 架构: riscv64" with FAKE_ARCH=riscv64 'run precheck'
+expect "端口被占着：说出占用者是谁" 1 "端口 3306 已被占用（占用者：nginx）" with FAKE_BUSY=3306 'run precheck'
+mkdir -p "$DATA_ROOT"; : >"$DATA_ROOT/other.db"
+expect "数据目录里有别的东西、又没有这套部署的实例目录：拦住" 1 "数据目录 $DATA_ROOT 里已经有别的东西（other.db），不是这套部署放的" run precheck
+rm -f "$DATA_ROOT/other.db"; mkdir -p "$DATA_ROOT/3306"; : >"$DATA_ROOT/3306/my.cnf"
+expect "数据目录里只有按端口命名的实例目录（之前装过）：放行" 0 "预检查通过" run precheck
 
 echo "== 系统准备：保留端口 =="
 base_env
