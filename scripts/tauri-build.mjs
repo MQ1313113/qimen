@@ -8,7 +8,7 @@
 // 给装机窗口摆图标，每打一次包（每次 npm run release）桌面上就会弹一次「Qimen / Applications」窗口。
 // 这里改成只打 .app（顺带生成自动更新的 .app.tar.gz + .sig），dmg 自己用 hdiutil 包（不弹窗）。
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -34,6 +34,13 @@ const npx = win ? "npx.cmd" : "npx";
 const targetIdx = args.indexOf("--target");
 const target = targetIdx >= 0 ? args[targetIdx + 1] : null;
 const macUniversal = process.platform === "darwin" && target === "universal-apple-darwin";
+
+// 让 Spotlight 别收录构建目录：里面的 Qimen.app 会被「应用程序」列表当成另一个 Qimen 列出来
+if (macUniversal) {
+  const targetDir = path.join(root, "src-tauri/target");
+  mkdirSync(targetDir, { recursive: true });
+  writeFileSync(path.join(targetDir, ".metadata_never_index"), "");
+}
 
 const buildArgs = ["tauri", "build", ...args, ...(macUniversal ? ["--bundles", "app"] : [])];
 const r = spawnSync(npx, buildArgs, { stdio: "inherit", env, shell: win });
@@ -70,3 +77,13 @@ rmSync(dmg, { force: true });
 step("hdiutil", ["create", "-volname", product, "-srcfolder", stage, "-ov", "-format", "UDZO", dmg]);
 rmSync(stage, { recursive: true, force: true });
 console.log(`dmg 已生成：${dmg}`);
+
+// 构建目录里的 Qimen.app 用完就删：macOS 的「应用程序」列表会把 Spotlight 找到的 .app 都列进去，
+// 留着它就会和装好的 /Applications/Qimen.app 并排出现一个「Qimen (vX.Y.Z)」重复项。
+// 自动更新用的是 Qimen.app.tar.gz（tauri 已经打好），dmg 里也有一份，发布用不到这个目录。
+spawnSync(
+  "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister",
+  ["-u", app],
+  { stdio: "ignore" },
+);
+rmSync(app, { recursive: true, force: true });
