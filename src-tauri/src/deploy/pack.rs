@@ -2404,6 +2404,11 @@ label = "多机集群"
                         "DISK_MOUNT_POINT" => "/data",
                         "OFFLINE_PKGS" => "/tmp/pkgs.tar.gz",
                         "SSH_PUBKEY" => "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIexample me@laptop",
+                        // 服务器准备：用户管理（锁定 / 解锁 / 删除 / sudo 免密）
+                        "TARGET_USER" => "deploy",
+                        "NEW_USER" => "deploy",
+                        "NEW_USER_GROUPS" => "sudo docker",
+                        "CLEAN_ITEMS" => "journal pkgcache docker",
                         _ => "emqx/emqx:5.8.9",
                     };
                     with.insert(p.key.clone(), sample.into());

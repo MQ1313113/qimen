@@ -958,12 +958,113 @@ script = "remote/agent.sh"
 args = ["python"]
 timeout = 1200
 
+[[step]]
+id = "status"
+label = "查看系统状态"
+action = "run"
+script = "remote/agent.sh"
+args = ["status"]
+timeout = 120
+
+[[step]]
+id = "thp-off"
+label = "关闭透明大页（THP）"
+action = "run"
+script = "remote/agent.sh"
+args = ["thp-off"]
+timeout = 60
+
+[[step]]
+id = "thp-on"
+label = "打开透明大页（THP）"
+action = "run"
+script = "remote/agent.sh"
+args = ["thp-on"]
+timeout = 60
+
+[[step]]
+id = "cleanup"
+label = "清理"
+action = "run"
+script = "remote/agent.sh"
+args = ["cleanup"]
+timeout = 600
+
+[[step]]
+id = "user-add"
+label = "新建用户"
+action = "run"
+script = "remote/agent.sh"
+args = ["user-add"]
+timeout = 120
+
+[[step]]
+id = "user-sudo"
+label = "设置 sudo 免密"
+action = "run"
+script = "remote/agent.sh"
+args = ["user-sudo"]
+timeout = 60
+
+[[step]]
+id = "user-lock"
+label = "锁定用户"
+action = "run"
+script = "remote/agent.sh"
+args = ["user-lock"]
+timeout = 60
+
+[[step]]
+id = "user-unlock"
+label = "解锁用户"
+action = "run"
+script = "remote/agent.sh"
+args = ["user-unlock"]
+timeout = 60
+
+[[step]]
+id = "user-del"
+label = "删除用户"
+action = "run"
+script = "remote/agent.sh"
+args = ["user-del"]
+timeout = 120
+
+[[step]]
+id = "reboot"
+label = "重启服务器"
+action = "run"
+script = "remote/agent.sh"
+args = ["reboot"]
+timeout = 60
+
+[[step]]
+id = "poweroff"
+label = "关机"
+action = "run"
+script = "remote/agent.sh"
+args = ["poweroff"]
+timeout = 60
+
 [[command]]
 id = "check"
 label = "检查环境"
 group = "先看一眼"
 steps = ["check"]
-hint = "只看不改：系统、能不能上网和离线软件源、常用工具、Docker（含 daemon.json）、防火墙（含限来源的规则）、SSH、Qimen 写过的系统设置、网络"
+hint = "只看不改：系统、资源（内存、磁盘、要不要重启）、正在监听的端口、能不能上网和离线软件源、常用工具、Docker（含 daemon.json）、防火墙（含限来源的规则）、SSH、Qimen 写过的系统设置、网络"
+
+[[command]]
+id = "status"
+label = "系统状态"
+group = "先看一眼"
+steps = ["status"]
+hint = "只看不改：CPU、内存、负载、磁盘用量、占空间最大的目录、正在监听的端口和占着它们的程序（要 root 才看得到程序名）；要不要重启"
+[[command.param]]
+key = "STATUS_PORT"
+label = "单独看某个端口"
+type = "string"
+pattern = "[0-9]{1,5}"
+hint = "可以不填。填了只看这一个端口是谁占着（1～65535），如 3306；不填就列出所有正在监听的端口"
 
 [[command]]
 id = "disk-list"
@@ -1062,6 +1163,51 @@ uses = ["HOSTS_EXTRA"]
 hint = "把参数里的「IP 名字…」写进 /etc/hosts 里 Qimen 自己的那一段，整段替换，不碰别人写的行"
 
 [[command]]
+id = "thp-off"
+label = "关闭透明大页（THP）"
+group = "系统基础"
+steps = ["thp-off"]
+hint = "透明大页（THP）对 MySQL、ClickHouse 这类数据库不好，推荐关掉。现在关掉，并且装一个开机自动关闭的 systemd 单元（qimen-thp-off.service），重启后也还是关着的"
+
+[[command]]
+id = "thp-on"
+label = "打开透明大页（THP）"
+group = "系统基础"
+steps = ["thp-on"]
+after = "thp-off"
+pair = "reverse"
+hint = "恢复内核默认（always），并删掉 Qimen 加的开机自动关闭单元"
+
+[[command]]
+id = "cleanup"
+label = "清理"
+group = "系统基础"
+steps = ["cleanup"]
+danger = true
+confirm = "会按勾选的项目清理：\n· 系统日志：调小日志上限（改 /etc/systemd/journald.conf，先备份），并立刻删掉超出的旧日志——旧日志删了就没了\n· 软件包缓存：删掉已经下载的安装包，下次装软件要重新下载\n· Docker：删掉停掉的容器、没用的网络、悬空镜像和构建缓存（勾了「连没用到的镜像一起删」才会删没在用的镜像；数据卷永远不动）\n\n确认继续？"
+[[command.param]]
+key = "CLEAN_ITEMS"
+label = "清理什么"
+type = "multi"
+required = true
+options = ["journal", "pkgcache", "docker"]
+optionLabels = ["系统日志：设上限并删掉超出的旧日志", "软件包缓存（已经下载的安装包）", "Docker 的垃圾（停掉的容器、不用的镜像和缓存）"]
+hint = "可以勾多项。数据卷、数据库的数据永远不会动"
+[[command.param]]
+key = "JOURNAL_MAX"
+label = "日志最多留多少"
+type = "string"
+default = "500M"
+pattern = "[0-9]+[KMGTPkmg]?"
+hint = "只对「系统日志」这一项有用。写成 500M、2G 这样（journald 的 SystemMaxUse）。设好之后会立刻删掉超出的旧日志"
+[[command.param]]
+key = "DOCKER_PRUNE_ALL"
+label = "Docker 连没用到的镜像一起删"
+type = "bool"
+default = "false"
+hint = "只对「Docker」这一项有用。勾上 = 所有没在用的镜像都删掉（要用时得重新拉）；不勾 = 只删悬空镜像和构建缓存。数据卷永远不动"
+
+[[command]]
 id = "selinux-stop"
 label = "停止 SELinux"
 group = "系统基础"
@@ -1076,6 +1222,23 @@ group = "系统基础"
 steps = ["selinux-disable"]
 danger = true
 confirm = "会把 SELinux 永久设为禁用（/etc/selinux/config 里改成 SELINUX=disabled，这次开机先切到宽容模式，重启后彻底关闭）。关闭后系统的强制访问控制不再生效，应用出问题时也少了一层隔离。确认继续？"
+
+[[command]]
+id = "reboot"
+label = "重启服务器"
+group = "系统基础"
+steps = ["reboot"]
+danger = true
+confirm = "会让这台服务器重启：Qimen 的连接马上断开，一般要一两分钟才能重新连上。正在跑的服务会中断（装好的服务大多会开机自己起来）。确认继续？"
+hint = "2 秒后真的重启（先把这句话送回来，连接才断）。重启完等一会儿再重新连接这台服务器"
+
+[[command]]
+id = "shutdown"
+label = "关机"
+group = "系统基础"
+steps = ["poweroff"]
+danger = true
+confirm = "会让这台服务器关机：Qimen 的连接马上断开。关机之后要手动（或者去云控制台）开机才能再连上。确认继续？"
 
 [[command]]
 id = "disk-mount"
@@ -1450,6 +1613,114 @@ required = true
 hint = "至少 6 位（系统自己的密码策略更严的话以系统为准，不通过会原样报出来）。这个部署里的每台服务器都会改成它"
 
 [[command]]
+id = "user-add"
+label = "新建用户"
+group = "SSH 和账号"
+steps = ["user-add"]
+danger = true
+confirm = "会在这台服务器上新建一个用户（主目录 /home/用户名，登录 shell /bin/bash）。\n· 勾了「不用密码就能 sudo」= 给这个账号 root 权限\n· 只勾了「管理员组」= 可以用 sudo（要输密码）\n· 都没勾 = 普通账号\n已经有同名用户时不会动。确认继续？"
+hint = "建好之后：用「下发 SSH 公钥」给它放公钥（用私钥登录），或者在这里设登录密码。新账号默认可以用密码 SSH 登录——要禁止的话用「禁止密码登录」"
+[[command.param]]
+key = "NEW_USER"
+label = "用户名"
+type = "string"
+required = true
+pattern = "[a-z_][a-z0-9_-]{0,31}"
+hint = "小写字母或 _ 开头，如 deploy、app"
+[[command.param]]
+key = "NEW_USER_PASSWORD"
+label = "登录密码"
+type = "password"
+hint = "可以不填（先不设密码，只能用私钥登录）。填的话至少 6 位；系统自己的密码策略更严时以系统为准。不保存"
+[[command.param]]
+key = "NEW_USER_GROUPS"
+label = "加入哪些组"
+type = "multi"
+options = ["sudo", "docker"]
+optionLabels = ["管理员组（sudo / wheel，可以用 sudo）", "docker 组（不用 sudo 就能用 Docker）"]
+hint = "都可以不勾。CentOS 系加进 wheel 组、Ubuntu 加进 sudo 组；「docker 组」要服务器上已经有 Docker"
+[[command.param]]
+key = "NEW_USER_NOPASSWD"
+label = "不用密码就能 sudo"
+type = "bool"
+default = "false"
+hint = "写 /etc/sudoers.d/90-qimen-用户名（先过 visudo 检查）。勾上等于给这个账号 root 权限，不用再勾「管理员组」"
+
+[[command]]
+id = "user-sudo"
+label = "设置 sudo 免密"
+group = "SSH 和账号"
+steps = ["user-sudo"]
+danger = true
+confirm = "会改这个账号的 sudo 免密设置（写 /etc/sudoers.d/90-qimen-用户名，或者删掉它）。\n· 免密 sudo：不用输密码就能以 root 做任何事——等于给了 root 权限\n· 去掉免密：恢复成输密码才能 sudo\n确认继续？"
+[[command.param]]
+key = "TARGET_USER"
+label = "用户"
+type = "string"
+required = true
+pattern = "[a-z_][a-z0-9_-]{0,31}"
+hint = "如 deploy"
+[[command.param]]
+key = "SUDO_MODE"
+label = "怎么设"
+type = "enum"
+default = "nopasswd"
+options = ["nopasswd", "off"]
+optionLabels = ["免密 sudo（不用输密码）", "去掉 Qimen 设的免密"]
+
+[[command]]
+id = "user-lock"
+label = "锁定用户"
+group = "SSH 和账号"
+steps = ["user-lock"]
+danger = true
+confirm = "会锁定这个用户的密码（usermod -L）：不能用密码登录、也不能用密码 sudo，用私钥登录的不受影响。root 和 Qimen 现在登录用的账号不能锁。确认继续？"
+[[command.param]]
+key = "TARGET_USER"
+label = "用户"
+type = "string"
+required = true
+pattern = "[a-z_][a-z0-9_-]{0,31}"
+hint = "如 deploy"
+
+[[command]]
+id = "user-unlock"
+label = "解锁用户"
+group = "SSH 和账号"
+steps = ["user-unlock"]
+after = "user-lock"
+pair = "reverse"
+hint = "解锁被「锁定用户」锁住的密码。没设过密码的账号要先设密码，不能直接解锁"
+[[command.param]]
+key = "TARGET_USER"
+label = "用户"
+type = "string"
+required = true
+pattern = "[a-z_][a-z0-9_-]{0,31}"
+hint = "如 deploy"
+
+[[command]]
+id = "user-del"
+label = "删除用户"
+group = "SSH 和账号"
+steps = ["user-del"]
+danger = true
+confirm = "会把这台服务器上的这个用户删掉（userdel）。\n· 勾了「同时删掉主目录」= 连 /home/用户名 一起删，里面的文件找不回来\n· root 和 Qimen 现在登录用的账号不能删\n确认继续？"
+[[command.param]]
+key = "TARGET_USER"
+label = "用户"
+type = "string"
+required = true
+pattern = "[a-z_][a-z0-9_-]{0,31}"
+hint = "如 deploy"
+[[command.param]]
+key = "DELETE_HOME"
+label = "同时删掉主目录"
+type = "bool"
+default = "true"
+hint = "勾上 = 连 /home/用户名 一起删掉，找不回来；不勾 = 只删账号，主目录留着"
+
+[[command]]
 id = "sshd"
 label = "设置 SSH 选项"
 group = "SSH 和账号"
@@ -1500,7 +1771,7 @@ hint = "点的时候填一段 bash，在每台服务器上执行"
 id = "prepare"
 label = "按顺序准备"
 hint = "从上到下一条一条做。不想做的不勾；某一条失败了会记下来，接着做后面的。勾上的每一条下面可以直接改它的设置（会记住，下次还在）。服务器不能上网的话，先单独点一次「配置离线软件源」再来"
-commands = ["check", "ip-static", "timezone", "timesync", "repo", "repo-file", "swap", "sysctl-extra", "limits", "hosts-extra", "epel", "tools", "docker", "jdk", "maven", "python", "fw-enable", "fw-open", "sshd", "custom"]
+commands = ["check", "ip-static", "timezone", "timesync", "repo", "repo-file", "swap", "sysctl-extra", "limits", "hosts-extra", "thp-off", "epel", "tools", "docker", "jdk", "maven", "python", "fw-enable", "fw-open", "sshd", "custom"]
 default = ["check", "timezone", "timesync", "tools", "docker"]
 
 # ---------------- 部署方式 ----------------

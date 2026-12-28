@@ -41,6 +41,11 @@
 #   sysctl-extra     写自定义内核参数
 #   limits           写资源上限（limits）
 #   hosts-extra      写自定义解析（/etc/hosts）
+#   status           系统状态（只看不改：CPU、内存、负载、磁盘、大目录、监听端口）
+#   thp-off / thp-on 关 / 打开透明大页（THP；关时写开机自动关闭的 systemd 单元）
+#   cleanup          清理（系统日志上限、软件包缓存、Docker 垃圾）
+#   user-add / user-sudo / user-lock / user-unlock / user-del  新建用户（可设密码、组、免密 sudo）/ 设 sudo 免密 / 锁定 / 解锁 / 删除用户
+#   reboot / poweroff  重启 / 关机（2 秒后执行）
 #
 # 会把人锁在外面的三件事（SSH 端口、防火墙、IP）各有各的保护，见各段开头的说明。
 # 整个脚本没有在真实的 Linux 服务器上跑过。
@@ -438,6 +443,164 @@ ensure_docker_running() {
   fi
 }
 
+# ---- 资源：内存、负载、磁盘、CPU、要不要重启（「检查环境」和「系统状态」共用） ----
+meminfo_kb() { awk -v k="$1:" '$1 == k { print $2; exit }' "$R/proc/meminfo" 2>/dev/null || true; }
+kb_human() {
+  local kb=${1:-0}
+  if [ "$kb" -ge 1048576 ]; then echo "$((kb / 1048576)).$(((kb % 1048576) / 104858))G"; else echo "$((kb / 1024))M"; fi
+}
+mem_line() {
+  local total avail free b c used pct swap_total swap_free
+  [ -r "$R/proc/meminfo" ] || return 1
+  total=$(meminfo_kb MemTotal)
+  is_uint "$total" && [ "$total" -gt 0 ] || return 1
+  avail=$(meminfo_kb MemAvailable)
+  if ! is_uint "$avail"; then
+    free=$(meminfo_kb MemFree); b=$(meminfo_kb Buffers); c=$(meminfo_kb Cached)
+    is_uint "$free" || free=0
+    is_uint "$b" || b=0
+    is_uint "$c" || c=0
+    avail=$((free + b + c))
+  fi
+  used=$((total - avail))
+  [ "$used" -ge 0 ] || used=0
+  pct=$((used * 100 / total))
+  swap_total=$(meminfo_kb SwapTotal); swap_free=$(meminfo_kb SwapFree)
+  is_uint "$swap_total" || swap_total=0
+  is_uint "$swap_free" || swap_free=0
+  if [ "$swap_total" -gt 0 ]; then
+    echo "内存：总 $(kb_human "$total")　已用 $(kb_human "$used")（${pct}%）　可用 $(kb_human "$avail")　swap：$(kb_human $((swap_total - swap_free))) / $(kb_human "$swap_total")"
+  else
+    echo "内存：总 $(kb_human "$total")　已用 $(kb_human "$used")（${pct}%）　可用 $(kb_human "$avail")　swap：没有"
+  fi
+}
+cpu_count() {
+  local n=""
+  if [ -r "$R/proc/cpuinfo" ]; then n=$(grep -c '^processor' "$R/proc/cpuinfo" 2>/dev/null || true); fi
+  if ! is_uint "${n:-}" || [ "${n:-0}" -lt 1 ]; then n=$(nproc 2>/dev/null || true); fi
+  if ! is_uint "${n:-}" || [ "${n:-0}" -lt 1 ]; then n=$(getconf _NPROCESSORS_ONLN 2>/dev/null || true); fi
+  if is_uint "${n:-}" && [ "$n" -ge 1 ]; then echo "$n"; fi
+}
+load_line() {
+  local l cores
+  [ -r "$R/proc/loadavg" ] || return 1
+  l=$(awk '{ print $1, $2, $3 }' "$R/proc/loadavg" 2>/dev/null) || return 1
+  [ -n "$l" ] || return 1
+  cores=$(cpu_count)
+  echo "负载：${l}${cores:+（${cores} 核）}"
+}
+uptime_text() {
+  local s d h m
+  [ -r "$R/proc/uptime" ] || return 1
+  s=$(awk '{ print int($1) }' "$R/proc/uptime" 2>/dev/null) || return 1
+  is_uint "$s" || return 1
+  d=$((s / 86400)); h=$(((s % 86400) / 3600)); m=$(((s % 3600) / 60))
+  if [ "$d" -gt 0 ]; then echo "已运行 ${d} 天 ${h} 小时 ${m} 分钟"; else echo "已运行 ${h} 小时 ${m} 分钟"; fi
+}
+# CPU 使用率：隔 0.5 秒读两次 /proc/stat 的 cpu 那一行，按两次的差算
+cpu_usage_text() {
+  local a b
+  [ -r "$R/proc/stat" ] || return 1
+  a=$(awk '/^cpu / { print $2, $3, $4, $5, $6, $7, $8, $9; exit }' "$R/proc/stat" 2>/dev/null) || return 1
+  [ -n "$a" ] || return 1
+  sleep 0.5
+  b=$(awk '/^cpu / { print $2, $3, $4, $5, $6, $7, $8, $9; exit }' "$R/proc/stat" 2>/dev/null) || return 1
+  [ -n "$b" ] || return 1
+  awk -v a="$a" -v b="$b" 'BEGIN {
+    n = split(a, x, " "); m = split(b, y, " ")
+    if (n < 8 || m < 8) { print "查不出来"; exit }
+    for (i = 1; i <= 8; i++) { d = y[i] - x[i]; if (d < 0) d = 0; tot += d; if (i == 4 || i == 5) idle += d }
+    if (tot <= 0) { print "查不出来"; exit }
+    printf "%.0f%%", (tot - idle) * 100 / tot
+  }'
+}
+# 磁盘用量（和「查看磁盘」一样的过滤：不含 tmpfs 这类）
+disk_usage_lines() {
+  local out
+  out=$(df -hT -x tmpfs -x devtmpfs -x overlay -x squashfs 2>/dev/null) || return 1
+  [ -n "$out" ] || return 1
+  printf '%s\n' "$out"
+}
+# 要不要重启：Debian / Ubuntu 看 /var/run/reboot-required；有 needs-restarting 的问它；
+# 都没有的 RHEL 系比较「现在跑的内核」和「装好的最新内核」
+reboot_reason() {
+  local out rc newest running
+  if [ -e "$R/var/run/reboot-required" ] || [ -e "$R/run/reboot-required" ]; then
+    echo "需要重启（系统装了更新：/var/run/reboot-required）"
+    return 0
+  fi
+  if command -v needs-restarting >/dev/null 2>&1; then
+    rc=0
+    out=$(needs-restarting -r 2>&1) || rc=$?
+    case "$rc" in
+      0) echo "不需要重启" ;;
+      1) echo "需要重启（有更新装上了，要重启才生效）" ;;
+      *) echo "查不出来（needs-restarting 执行出错）" ;;
+    esac
+    return 0
+  fi
+  if [ "$OS_FAMILY" = rhel ] && command -v rpm >/dev/null 2>&1; then
+    newest=$(rpm -q --qf '%{VERSION}-%{RELEASE}.%{ARCH}\n' kernel 2>/dev/null | sort -V | tail -n 1) || newest=""
+    running=$(uname -r 2>/dev/null || true)
+    if [ -n "$newest" ] && [ -n "$running" ] && [ "$newest" != "$running" ]; then
+      echo "需要重启（新内核 ${newest} 已经装上，现在跑的是 ${running}）"
+    elif [ -n "$newest" ]; then
+      echo "不需要重启"
+    else
+      echo "查不出来"
+    fi
+    return 0
+  fi
+  echo "查不出来（系统里没有判断的办法）"
+}
+# 正在监听的 TCP 端口：每行「本地地址　程序」
+listen_lines() {
+  local out
+  out=$(ss -ltnp 2>/dev/null) || return 1
+  printf '%s\n' "$out" | awk '$1 == "LISTEN"'
+}
+listen_show() {
+  local lines n
+  lines=$(listen_lines) || { note "查不出来（ss 执行不了）"; return 0; }
+  n=$(printf '%s\n' "$lines" | grep -c . || true)
+  if [ "${n:-0}" = 0 ]; then note "没有程序在监听 TCP 端口"; return 0; fi
+  printf '%s\n' "$lines" | awk '{ p = ""; for (i = 6; i <= NF; i++) p = p (p == "" ? "" : " ") $i; if (p == "") p = "（看不出是谁，要用 root 运行才看得到）"; printf "  %-22s %s\n", $4, p }'
+}
+# 某个端口现在是谁占着
+port_holder() {
+  local lines hit n
+  lines=$(listen_lines) || return 1
+  hit=$(printf '%s\n' "$lines" | awk -v p="$1" '$4 ~ ("[:.]" p "$")')
+  n=$(printf '%s\n' "$hit" | grep -c . || true)
+  if [ "${n:-0}" = 0 ]; then
+    echo "端口 $1：现在没有程序在监听"
+  else
+    echo "端口 $1：被下面的程序占着"
+    printf '%s\n' "$hit" | awk '{ p = ""; for (i = 6; i <= NF; i++) p = p (p == "" ? "" : " ") $i; if (p == "") p = "（看不出是谁，要用 root 运行才看得到）"; printf "  %-22s %s\n", $4, p }'
+  fi
+}
+# 透明大页（THP）：sysfs 里 enabled 的当前值（always / madvise / never）
+THP_DIR=$R/sys/kernel/mm/transparent_hugepage
+THP_UNIT=$R/etc/systemd/system/qimen-thp-off.service
+JOURNALD_CONF=$R/etc/systemd/journald.conf
+thp_current() {
+  local out
+  [ -r "$THP_DIR/enabled" ] || return 1
+  out=$(awk '{ if (match($0, /\[[^]]+\]/)) { print substr($0, RSTART + 1, RLENGTH - 2); exit } print $1; exit }' "$THP_DIR/enabled" 2>/dev/null) || return 1
+  [ -n "$out" ] || return 1
+  echo "$out"
+}
+thp_text() {
+  local cur
+  cur=$(thp_current) || return 1
+  case "$cur" in
+    always) echo "always（开着）" ;;
+    never) echo "never（关着）" ;;
+    madvise) echo "madvise（只在程序要求时用）" ;;
+    *) echo "$cur" ;;
+  esac
+}
+
 # ---------------------------------------------------------------- 检查（只看不改）
 do_check() {
   local t pkg have miss ports kind iface ncon="" nauto="" nics nic cidr
@@ -456,6 +619,18 @@ do_check() {
     [ "$t" -ge 0 ] || t=$((0 - t))
     if [ "$t" -gt 30 ]; then note "!! 和你这台电脑的时间差了 ${t} 秒（装集群之前最好先对时）"; fi
   fi
+
+  note ""
+  note "== 资源 =="
+  if t=$(mem_line); then note "$t"; else note "内存：查不出来（读不了 /proc/meminfo）"; fi
+  if t=$(load_line); then note "$t"; fi
+  if t=$(disk_usage_lines); then
+    note "磁盘用量："
+    printf '%s\n' "$t" | sed 's/^/  /'
+  else
+    note "磁盘用量：查不出来（df 执行不了）"
+  fi
+  note "需要重启吗：$(reboot_reason)"
 
   if [ -n "$OS_FAMILY" ]; then
     note ""
@@ -579,6 +754,13 @@ do_check() {
   if [ -d "$R/etc/nginx/qimen-certs" ] && [ -n "$(ls -A "$R/etc/nginx/qimen-certs" 2>/dev/null)" ]; then
     note "Nginx 站点证书：$(ls "$R/etc/nginx/qimen-certs" 2>/dev/null | tr '\n' ' ')"
   fi
+  if t=$(thp_text); then
+    if [ -e "$THP_UNIT" ]; then note "透明大页（THP）：${t}（开机自动关闭：qimen-thp-off.service）"; else note "透明大页（THP）：${t}"; fi
+  fi
+
+  note ""
+  note "== 正在监听的端口 =="
+  listen_show
 
   note ""
   note "== 网络 =="
@@ -620,6 +802,45 @@ EOF_NICS
     fi
   fi
   if [ -e "$STATE/ip-rolled-back" ]; then note "!! 上一次改 IP 因为没有确认，已经在 $(cat "$STATE/ip-rolled-back") 自动改回了原来的设置"; fi
+}
+
+# ---------------------------------------------------------------- 系统状态（只看不改）
+do_status() {
+  local port=${STATUS_PORT:-} t
+  if [ -n "$port" ] && ! is_port "$port"; then die "「单独看某个端口」要填 1～65535 的数字（现在是「${port}」）。没有动"; fi
+  note "== 系统 =="
+  note "主机名：$(hostname 2>/dev/null || echo 查不出来)　系统：${OS_SHOWN}"
+  note "内核：$(uname -sr 2>/dev/null || echo 查不出来)　架构：$(uname -m 2>/dev/null || echo 查不出来)"
+  if t=$(uptime_text); then note "$t"; fi
+  if t=$(load_line); then note "$t"; fi
+  if [ -r "$R/proc/stat" ]; then note "CPU 使用率：$(cpu_usage_text)"; fi
+  if t=$(mem_line); then note "$t"; else note "内存：查不出来（读不了 /proc/meminfo）"; fi
+  if t=$(thp_text); then note "透明大页（THP）：${t}"; fi
+  note "需要重启吗：$(reboot_reason)"
+
+  note ""
+  note "== 磁盘 =="
+  if t=$(disk_usage_lines); then printf '%s\n' "$t" | sed 's/^/  /'; else note "查不出来（df 执行不了）"; fi
+
+  note ""
+  note "== 占空间最大的目录（/ 下一层，要算一会儿） =="
+  # 用 awk 取前 12 行：写成 | head 的话，sort 可能因为管道断开（SIGPIPE）让整条管道算失败，结果被当成空
+  t=$(du -xk -d 1 / 2>/dev/null | sort -rn | awk 'NR <= 12') || t=""
+  if [ -n "$t" ]; then
+    printf '%s\n' "$t" | awk '{ kb = $1 + 0; if (kb >= 1048576) printf "  %.1fG\t%s\n", kb / 1048576, $2; else if (kb >= 1024) printf "  %dM\t%s\n", kb / 1024, $2; else printf "  %dK\t%s\n", kb, $2 }'
+  else
+    note "查不出来（du 执行不了或者没有权限）"
+  fi
+
+  note ""
+  if [ -n "$port" ]; then
+    note "== 端口 ${port} 是谁占着 =="
+    if ! port_holder "$port"; then note "查不出来（ss 执行不了）"; fi
+  else
+    note "== 正在监听的端口 =="
+    listen_show
+    note "（要看某个端口是谁占着：在「单独看某个端口」里填端口号再执行）"
+  fi
 }
 
 # ---------------------------------------------------------------- 软件源
@@ -1263,6 +1484,159 @@ do_passwd() {
   note "Qimen 里保存的连接密码不会跟着变：这台服务器的连接要是用密码登录这个用户的，记得去连接设置里改成新密码"
   auth=$(sshd -T -f "$SSHD_CONFIG" 2>/dev/null | awk 'tolower($1) == "passwordauthentication" { print $2 }') || auth=""
   if [ "$auth" = no ]; then note "提示：这台服务器的 SSH 不允许密码登录（只能用私钥），新密码只在控制台和 sudo 时用得上"; fi
+}
+
+# ---------------------------------------------------------------- 用户管理
+# 新建 / 锁定 / 解锁 / 删除用户，sudo 免密。几条不能破的：
+#   · root 不能锁、不能删；Qimen 现在登录用的账号（SUDO_USER）不能锁、不能删——会把自己关在外面
+#   · 解锁前看 shadow：只有「锁着、后面确实有密码」的才 usermod -U（没设过密码的账号去掉 ! 可能变成空密码）
+#   · sudo 免密写 /etc/sudoers.d/90-qimen-<用户>，先过 visudo 检查；别人的文件不碰；/etc/sudoers 没加载 sudoers.d 就不写
+SUDOERS_DIR=$R/etc/sudoers.d
+sudoers_file() { echo "$SUDOERS_DIR/90-qimen-$1"; }
+# /etc/sudoers 里有没有加载 /etc/sudoers.d（默认那行是 #includedir，Ubuntu 是 @includedir）
+sudoers_included() {
+  [ -r "$R/etc/sudoers" ] && grep -Eq '^[[:space:]]*[#@]?includedir[[:space:]]+/etc/sudoers\.d' "$R/etc/sudoers"
+}
+sudoers_set() { # $1 = 用户  $2 = on（免密 sudo）| off（去掉 Qimen 设的免密）
+  local u=$1 how=$2 f tmp
+  f=$(sudoers_file "$u")
+  if [ "$how" = on ]; then
+    sudoers_included || die "/etc/sudoers 里没有加载 /etc/sudoers.d（includedir），写进去不会生效。没有动"
+    command -v visudo >/dev/null 2>&1 || die "这台服务器上没有 visudo（没装 sudo？），不能安全地写 sudo 配置。没有动"
+    if [ -e "$f" ] && ! grep -q '^# 由 Qimen' "$f"; then die "${f#"$R"} 已经存在（不是 Qimen 写的），没有动"; fi
+    mkdir -p "$SUDOERS_DIR"
+    tmp=$f.qimen-new
+    {
+      echo "# 由 Qimen 的「服务器准备」写入：${u} 不用密码就能 sudo。去掉：点「设置 sudo 免密」选「去掉 Qimen 设的免密」"
+      echo "${u} ALL=(ALL) NOPASSWD:ALL"
+    } >"$tmp"
+    chmod 440 "$tmp"
+    if ! visudo -c -f "$tmp" >/dev/null 2>&1; then rm -f "$tmp"; die "visudo 检查没通过（写出来的 sudo 配置有问题），没有动"; fi
+    mv -f "$tmp" "$f"
+    note "已设置 sudo 免密：${u} 不用密码就能 sudo（${f#"$R"}）"
+  else
+    if [ -e "$f" ]; then
+      if grep -q '^# 由 Qimen' "$f"; then rm -f "$f"; note "已去掉 ${u} 的 sudo 免密（删掉了 ${f#"$R"}）"; else die "${f#"$R"} 不是 Qimen 写的，没有动"; fi
+    else
+      note "${u} 没有 Qimen 设的 sudo 免密，没有动"
+    fi
+  fi
+}
+user_name_ok() { case "${1:-}" in '' | [!a-z_]* | *[!a-z0-9_-]*) return 1 ;; esac; [ "${#1}" -le 32 ]; }
+# 新加的账号要是被 sshd 的 AllowUsers / AllowGroups 挡在外面，提醒一句
+user_login_hint() {
+  local u=$1 out au ag x gs ok=0
+  out=$(sshd -T -f "$SSHD_CONFIG" 2>/dev/null) || return 0
+  au=$(printf '%s\n' "$out" | awk 'tolower($1) == "allowusers" { $1 = ""; print }' | tr '\n' ' ')
+  au=$(echo $au)
+  if [ -n "$au" ] && ! has_word "$au" "$u"; then
+    note "!! 这台服务器的 SSH 用 AllowUsers 限定了能登录的账号（${au}），里面没有 ${u}：${u} 从 SSH 登不进来。要在「设置 SSH 选项」的自定义选项里把 ${u} 加进 AllowUsers"
+  fi
+  ag=$(printf '%s\n' "$out" | awk 'tolower($1) == "allowgroups" { $1 = ""; print }' | tr '\n' ' ')
+  ag=$(echo $ag)
+  if [ -n "$ag" ]; then
+    gs=$(id -nG "$u" 2>/dev/null) || gs=""
+    for x in $ag; do if has_word "$gs" "$x"; then ok=1; fi; done
+    if [ "$ok" != 1 ]; then note "!! 这台服务器的 SSH 用 AllowGroups 限定了能登录的组（${ag}），${u} 不在这些组里：${u} 从 SSH 登不进来"; fi
+  fi
+}
+do_user_add() {
+  local u=${NEW_USER:-} pw=${NEW_USER_PASSWORD:-} groups=${NEW_USER_GROUPS:-} nopw=${NEW_USER_NOPASSWD:-false} admin="" g
+  user_name_ok "$u" || die "用户名「${u}」不对（小写字母或 _ 开头，只能有字母、数字、_、-，最多 32 个字符）。没有动"
+  if id "$u" >/dev/null 2>&1; then die "这台服务器上已经有用户 ${u} 了。没有动（要改它的密码、组、sudo 用别的命令）"; fi
+  if [ -n "$pw" ] && [ "${#pw}" -lt 6 ]; then die "登录密码至少 6 位（系统自己的密码策略更严的话以系统为准）。没有动"; fi
+  # 勾的组先都确认存在，再建用户（免得建了用户却加不进组）
+  for g in $groups; do
+    case "$g" in
+      sudo)
+        # 管理员组：CentOS 系是 wheel，Ubuntu / Debian 是 sudo，哪个存在用哪个
+        if getent group wheel >/dev/null 2>&1; then admin=wheel
+        elif getent group sudo >/dev/null 2>&1; then admin=sudo
+        else die "这台服务器上没有管理员组（wheel / sudo），加不了「管理员组」。没有动"; fi ;;
+      docker)
+        getent group docker >/dev/null 2>&1 || die "这台服务器上还没有 docker 组（还没装 Docker，或者 Docker 没建这个组）。没有动：先装 Docker，或者不勾「docker 组」" ;;
+      *) die "不认识的组「${g}」（只能是 sudo / docker）。没有动" ;;
+    esac
+  done
+  if is_yes "$nopw"; then
+    sudoers_included || die "/etc/sudoers 里没有加载 /etc/sudoers.d（includedir），免密 sudo 写了不会生效。没有动"
+    command -v visudo >/dev/null 2>&1 || die "这台服务器上没有 visudo（没装 sudo？），不能安全地写 sudo 配置。没有动"
+  fi
+  # 免密 sudo 的配置先写、先过 visudo：不过就还什么都没动
+  if is_yes "$nopw"; then sudoers_set "$u" on; fi
+  if ! useradd -m -s /bin/bash "$u"; then
+    if is_yes "$nopw"; then rm -f "$(sudoers_file "$u")"; fi
+    die "新建用户失败（useradd）。没有动"
+  fi
+  note "已新建用户 ${u}（主目录 /home/${u}，登录 shell /bin/bash）"
+  if [ -n "$pw" ]; then
+    printf '%s:%s\n' "$u" "$pw" | chpasswd || die "用户 ${u} 已经建好，但设密码失败（密码太简单被系统拒绝了？）。请点「修改登录密码」重设"
+    note "登录密码已经设好"
+  else
+    note "没有设密码：这个账号现在不能用密码登录。可以用「下发 SSH 公钥」给它放公钥（用私钥登录），或者点「修改登录密码」设一个"
+  fi
+  for g in $groups; do
+    case "$g" in
+      sudo)
+        usermod -aG "$admin" "$u" || die "用户 ${u} 已经建好，但加不进管理员组 ${admin}"
+        note "已加入管理员组 ${admin}（重新登录后生效）" ;;
+      docker)
+        usermod -aG docker "$u" || die "用户 ${u} 已经建好，但加不进 docker 组"
+        note "已加入 docker 组（重新登录后生效）" ;;
+    esac
+  done
+  user_login_hint "$u"
+}
+do_user_lock() {
+  local u=${TARGET_USER:-} me=${SUDO_USER:-}
+  user_name_ok "$u" || die "用户名「${u}」不对。没有动"
+  id "$u" >/dev/null 2>&1 || die "这台服务器上没有用户 ${u}。没有动"
+  [ "$u" != root ] || die "root 不能锁定（锁了可能连控制台都进不去）。没有动"
+  if [ -n "$me" ] && [ "$u" = "$me" ]; then die "${u} 是 Qimen 现在登录用的账号，锁定它可能把自己关在外面。没有动"; fi
+  usermod -L "$u" || die "锁定用户 ${u} 失败（usermod -L）"
+  note "已锁定用户 ${u} 的密码：不能用密码登录、也不能用密码 sudo（用私钥登录的不受影响）"
+  note "要恢复请点「解锁用户」"
+}
+do_user_unlock() {
+  local u=${TARGET_USER:-} f rest
+  user_name_ok "$u" || die "用户名「${u}」不对。没有动"
+  id "$u" >/dev/null 2>&1 || die "这台服务器上没有用户 ${u}。没有动"
+  # 只有「锁着、后面确实有密码」的才解锁：usermod -U 会把开头的 ! 去掉，
+  # 没设过密码的账号（shadow 里是 ! 或 !!）去掉之后可能变成空密码
+  f=$(getent shadow "$u" 2>/dev/null | cut -d: -f2) || f=""
+  case "$f" in
+    '') die "查不出用户 ${u} 的密码状态（getent shadow 查不到）。没有动" ;;
+    '!'*)
+      rest=${f#!}
+      case "$rest" in
+        '' | '!'* | '*'*) die "账号 ${u} 没有设过密码（密码是锁着的，后面没有密码），没有可以解锁的密码。先用「修改登录密码」给它设一个。没有动" ;;
+      esac ;;
+    *) note "用户 ${u} 现在没有被锁定，没有要解锁的"; return 0 ;;
+  esac
+  usermod -U "$u" || die "解锁用户 ${u} 失败（usermod -U）"
+  note "已解锁用户 ${u} 的密码"
+}
+do_user_del() {
+  local u=${TARGET_USER:-} me=${SUDO_USER:-} rmhome=${DELETE_HOME:-true} out rc=0 f
+  user_name_ok "$u" || die "用户名「${u}」不对。没有动"
+  id "$u" >/dev/null 2>&1 || die "这台服务器上没有用户 ${u}。没有动"
+  [ "$u" != root ] || die "root 不能删除。没有动"
+  if [ -n "$me" ] && [ "$u" = "$me" ]; then die "${u} 是 Qimen 现在登录用的账号，删了 Qimen 就再也进不来了。没有动"; fi
+  if is_yes "$rmhome"; then out=$(userdel -r "$u" 2>&1) || rc=$?; else out=$(userdel "$u" 2>&1) || rc=$?; fi
+  if [ "$rc" != 0 ]; then die "删除用户 ${u} 失败（退出码 ${rc}）：${out:-没有说明}。还有这个账号的程序在运行时先停掉再试"; fi
+  f=$(sudoers_file "$u")
+  if [ -e "$f" ] && grep -q '^# 由 Qimen' "$f"; then rm -f "$f"; fi
+  if is_yes "$rmhome"; then note "已删除用户 ${u}，连同主目录 /home/${u}"; else note "已删除用户 ${u}（主目录 /home/${u} 留着）"; fi
+}
+do_user_sudo() {
+  local u=${TARGET_USER:-} mode=${SUDO_MODE:-nopasswd}
+  user_name_ok "$u" || die "用户名「${u}」不对。没有动"
+  id "$u" >/dev/null 2>&1 || die "这台服务器上没有用户 ${u}。没有动"
+  case "$mode" in
+    nopasswd) sudoers_set "$u" on ;;
+    off) sudoers_set "$u" off ;;
+    *) die "「怎么设」只能是 nopasswd（免密）或 off（去掉），现在是「${mode}」。没有动" ;;
+  esac
 }
 
 # ---------------------------------------------------------------- 固定 IP
@@ -2128,6 +2502,33 @@ do_custom() {
   note "自定义脚本执行完毕"
 }
 
+# ---------------------------------------------------------------- 重启 / 关机
+# 2 秒后才真的做：这次执行的输出和「已安排」先送回去，SSH 通道正常关闭；
+# 子进程用 setsid 脱离会话（没有 setsid 用 nohup），连接断开不会把它带走。
+do_power() {
+  local kind=$1 word cmd
+  case "$kind" in
+    reboot)
+      word="重启"
+      if command -v systemctl >/dev/null 2>&1; then cmd="systemctl reboot"; else cmd="shutdown -r now"; fi ;;
+    poweroff)
+      word="关机"
+      if command -v systemctl >/dev/null 2>&1; then cmd="systemctl poweroff"; else cmd="shutdown -h now"; fi ;;
+    *) die "do_power：不认识的「${kind}」" ;;
+  esac
+  if command -v setsid >/dev/null 2>&1; then
+    setsid sh -c "sleep 2; ${cmd}" </dev/null >/dev/null 2>&1 &
+  else
+    nohup sh -c "sleep 2; ${cmd}" </dev/null >/dev/null 2>&1 &
+  fi
+  note "已安排${word}：2 秒后这台服务器会${word}，Qimen 的连接会断开"
+  if [ "$kind" = reboot ]; then
+    note "重启一般要一两分钟：等一会儿再重新连接这台服务器"
+  else
+    note "关机之后要手动（或者去云控制台）开机才能再用"
+  fi
+}
+
 # ---------------------------------------------------------------- 自定义软件源文件
 # 用户给一个源文件，放到 sources.list.d / yum.repos.d 下并刷新索引；刷不动就改回去。
 do_repo_file() {
@@ -2665,6 +3066,137 @@ do_hosts_extra() {
   cat "$f.qimen-base" >"$f"
   rm -f "$f.qimen-base" "$new"
   if [ -n "${HOSTS_EXTRA:-}" ]; then note "自定义解析已写进 /etc/hosts"; else note "自定义 hosts 已清空"; fi
+}
+
+# ---------------------------------------------------------------- 透明大页（THP）
+# 关：现在关（sysfs 写 never）+ 开机自动关（systemd 单元 qimen-thp-off.service）。
+# 开：恢复内核默认（always），删掉 Qimen 加的那个单元。
+do_thp() {
+  local mode=$1 cur
+  if [ ! -d "$THP_DIR" ]; then
+    note "这台服务器的内核没有透明大页（/sys/kernel/mm/transparent_hugepage 不存在），不用动"
+    return 0
+  fi
+  if [ "$mode" = off ]; then
+    if [ -w "$THP_DIR/enabled" ]; then echo never >"$THP_DIR/enabled" 2>/dev/null || true; fi
+    if [ -w "$THP_DIR/defrag" ]; then echo never >"$THP_DIR/defrag" 2>/dev/null || true; fi
+    cur=$(thp_current || true)
+    if [ "$cur" != never ]; then die "没关掉：现在还是 ${cur:-查不出来}（内核可能不允许运行时改）。开机自动关闭也没有写"; fi
+    if command -v systemctl >/dev/null 2>&1; then
+      mkdir -p "$(dirname "$THP_UNIT")"
+      cat >"$THP_UNIT" <<'EOF_THP'
+# 由 Qimen 的「服务器准备」写入：开机时关掉透明大页（THP）。要去掉请点「打开透明大页（THP）」
+[Unit]
+Description=Disable transparent hugepage (written by Qimen)
+After=sysinit.target local-fs.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'echo never > /sys/kernel/mm/transparent_hugepage/enabled; echo never > /sys/kernel/mm/transparent_hugepage/defrag'
+
+[Install]
+WantedBy=multi-user.target
+EOF_THP
+      chmod 644 "$THP_UNIT"
+      systemctl daemon-reload || die "systemctl daemon-reload 失败，开机自动关闭没有装上（这次已经关了）"
+      systemctl enable qimen-thp-off.service >/dev/null 2>&1 || die "设不了开机启动（systemctl enable 失败）：开机后不会自动关。这次已经关了"
+      note "透明大页已关闭（现在），并且开机自动关（qimen-thp-off.service）"
+    else
+      note "透明大页已关闭（现在）。这台服务器没有 systemctl，开机自动关没有装：重启后会恢复"
+    fi
+  elif [ "$mode" = on ]; then
+    if [ -w "$THP_DIR/enabled" ]; then echo always >"$THP_DIR/enabled" 2>/dev/null || true; fi
+    if [ -w "$THP_DIR/defrag" ]; then echo always >"$THP_DIR/defrag" 2>/dev/null || true; fi
+    if [ -e "$THP_UNIT" ]; then
+      if command -v systemctl >/dev/null 2>&1; then
+        systemctl disable qimen-thp-off.service >/dev/null 2>&1 || true
+        systemctl stop qimen-thp-off.service >/dev/null 2>&1 || true
+        systemctl daemon-reload >/dev/null 2>&1 || true
+      fi
+      rm -f "$THP_UNIT"
+      note "透明大页已打开（恢复内核默认 always），开机自动关闭的单元已经删掉"
+    else
+      note "透明大页已打开（恢复内核默认 always）"
+    fi
+  else
+    die "do_thp：不认识的方式「${mode}」"
+  fi
+}
+
+# ---------------------------------------------------------------- 清理
+# 按勾选的项目做：系统日志上限（journald）、软件包缓存、Docker 的垃圾。数据卷永远不动。
+do_cleanup() {
+  local items=${CLEAN_ITEMS:-} item max=${JOURNAL_MAX:-500M} out n t
+  [ -n "$items" ] || die "没有勾要清理的项目。没有动"
+  # 先把勾的项目和写法都校验一遍，有一项不对就什么都不动
+  for item in $items; do
+    case "$item" in
+      journal)
+        case "$max" in '' | *[!0-9KMGTPkmg]*) die "「日志最多留多少」写法不对（写成 500M、2G 这样）：${max}。没有动" ;; esac
+        case "$max" in [0-9]*) ;; *) die "「日志最多留多少」要以数字开头（如 500M）：${max}。没有动" ;; esac ;;
+      pkgcache | docker) ;;
+      *) die "不认识的清理项目「${item}」（只能是 journal / pkgcache / docker）。没有动" ;;
+    esac
+  done
+  for item in $items; do
+    case "$item" in
+      journal)
+        if ! command -v journalctl >/dev/null 2>&1; then
+          note "这台服务器上没有 journalctl（不是 systemd 的日志），跳过系统日志"
+          continue
+        fi
+        if [ -f "$JOURNALD_CONF" ]; then
+          state_dir
+          cp -p "$JOURNALD_CONF" "$STATE/journald.conf.$(stamp)"
+          if grep -Eq '^[[:space:]]*#?[[:space:]]*SystemMaxUse=' "$JOURNALD_CONF"; then
+            awk -v v="SystemMaxUse=$max" 'BEGIN { done = 0 } !done && /^[[:space:]]*#?[[:space:]]*SystemMaxUse=/ { print v; done = 1; next } { print }' "$JOURNALD_CONF" >"$JOURNALD_CONF.qimen-new"
+          else
+            awk -v v="SystemMaxUse=$max" 'BEGIN { done = 0 } !done && /^[[:space:]]*\[Journal\]/ { print; print v; done = 1; next } { print }' "$JOURNALD_CONF" >"$JOURNALD_CONF.qimen-new"
+          fi
+          if ! grep -qx "SystemMaxUse=$max" "$JOURNALD_CONF.qimen-new" 2>/dev/null; then rm -f "$JOURNALD_CONF.qimen-new"; die "没找到可以放 SystemMaxUse 的地方（/etc/systemd/journald.conf 的写法不认识），没有改"; fi
+          cat "$JOURNALD_CONF.qimen-new" >"$JOURNALD_CONF"
+          rm -f "$JOURNALD_CONF.qimen-new"
+        else
+          mkdir -p "$(dirname "$JOURNALD_CONF")"
+          printf '[Journal]\nSystemMaxUse=%s\n' "$max" >"$JOURNALD_CONF"
+        fi
+        note "已设置系统日志上限：${max}（/etc/systemd/journald.conf 的 SystemMaxUse）"
+        if command -v systemctl >/dev/null 2>&1 && systemctl is-active -q systemd-journald 2>/dev/null; then
+          systemctl restart systemd-journald || note "!! systemd-journald 重启失败：新上限要等它下次启动才生效"
+        fi
+        out=$(journalctl --vacuum-size="$max" 2>&1) || out=""
+        n=$(printf '%s\n' "$out" | grep -c 'Deleted' || true)
+        if [ "${n:-0}" -gt 0 ]; then note "已删掉超出的旧日志（${n} 个文件）"; else note "旧日志没有超出上限，没有要删的"; fi
+        ;;
+      pkgcache)
+        if [ -z "$OS_FAMILY" ]; then
+          note "不认识这个系统，软件包缓存没有清"
+        else
+          if [ "$OS_FAMILY" = debian ]; then apt-get clean || die "清软件包缓存失败（apt-get clean）"
+          else "$(pkg_mgr)" clean all || die "清软件包缓存失败（$(pkg_mgr) clean all）"; fi
+          note "软件包缓存已清掉（下次装软件要重新下载）"
+        fi
+        ;;
+      docker)
+        if ! command -v docker >/dev/null 2>&1; then
+          note "这台服务器上没有 Docker，跳过 Docker 清理"
+        elif ! systemctl is-active -q docker 2>/dev/null; then
+          note "Docker 没在运行，跳过 Docker 清理"
+        else
+          if is_yes "${DOCKER_PRUNE_ALL:-false}"; then
+            out=$(docker system prune -af 2>&1) || die "Docker 清理失败：${out}"
+            note "已清理 Docker：停掉的容器、没用的网络、没在用的镜像和构建缓存（数据卷没有动）"
+          else
+            out=$(docker system prune -f 2>&1) || die "Docker 清理失败：${out}"
+            note "已清理 Docker：停掉的容器、没用的网络、悬空镜像和构建缓存（数据卷和没在用的镜像没有动）"
+          fi
+          t=$(printf '%s\n' "$out" | awk -F': ' '/Total reclaimed space/ { print $2 }' | tail -n 1) || t=""
+          if [ -n "$t" ]; then note "腾出来：${t}"; fi
+        fi
+        ;;
+    esac
+  done
 }
 
 # ---------------------------------------------------------------- 离线：Docker 静态包、系统光盘当软件源、离线软件包
@@ -3552,5 +4084,16 @@ case "$ACTION" in
   sysctl-extra) do_sysctl_extra ;;
   limits) do_limits ;;
   hosts-extra) do_hosts_extra ;;
+  status) do_status ;;
+  thp-off) do_thp off ;;
+  thp-on) do_thp on ;;
+  cleanup) do_cleanup ;;
+  user-add) do_user_add ;;
+  user-sudo) do_user_sudo ;;
+  user-lock) do_user_lock ;;
+  user-unlock) do_user_unlock ;;
+  user-del) do_user_del ;;
+  reboot) do_power reboot ;;
+  poweroff) do_power poweroff ;;
   *) die "agent.sh：不认识的动作「${ACTION}」" ;;
 esac

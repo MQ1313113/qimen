@@ -93,7 +93,7 @@ EOF2
 mk ss <<'EOF2'
 #!/bin/bash
 echo "State Recv-Q Send-Q Local Address:Port Peer Address:Port"
-while read -r who p; do [ -n "$p" ] && echo "LISTEN 0 128 0.0.0.0:$p 0.0.0.0:*"; done <"$FAKE/listen"
+while read -r who p; do [ -n "$p" ] && echo "LISTEN 0 128 0.0.0.0:$p 0.0.0.0:* users:((\"$who\",pid=1000,fd=3))"; done <"$FAKE/listen"
 exit 0
 EOF2
 mk firewall-cmd <<'EOF2'
@@ -194,13 +194,28 @@ EOF2
 done
 }
 pkg_fakes
-for m in dpkg rpm; do
-  mk $m <<'EOF2'
+mk dpkg <<'EOF2'
 #!/bin/bash
-echo "$(basename "$0") $*" >>"$CALLS"
+echo "dpkg $*" >>"$CALLS"
 grep -qxF -- "$2" "$FAKE/pkgs" 2>/dev/null
 EOF2
-done
+mk rpm <<'EOF2'
+#!/bin/bash
+echo "rpm $*" >>"$CALLS"
+# rpm -q --qf '<格式>' kernel → $FAKE/kernels 里装好的内核（每行一个）
+if [ "$1" = -q ] && [ "$2" = --qf ]; then
+  [ -s "$FAKE/kernels" ] || exit 1
+  cat "$FAKE/kernels"
+  exit 0
+fi
+grep -qxF -- "$2" "$FAKE/pkgs" 2>/dev/null
+EOF2
+# uname：设了 $FAKE/uname-r 时 -r 输出它（测「内核换了要重启」）；其余照真的
+mk uname <<'EOF2'
+#!/bin/bash
+if [ "$1" = -r ] && [ -s "$FAKE/uname-r" ]; then cat "$FAKE/uname-r"; exit 0; fi
+exec /usr/bin/uname "$@"
+EOF2
 mk nginx <<'EOF2'
 #!/bin/bash
 echo "nginx $*" >>"$CALLS"
@@ -223,6 +238,10 @@ case "$1 ${2:-}" in
       *Swarm*) echo "${FAKE_SWARM:-inactive}" ;;
       *RegistryConfig.Mirrors*) echo "${FAKE_MIRRORS:-}" ;;
     esac ;;
+  "system prune")
+    echo "Deleted Containers:"
+    echo "some-container"
+    echo "Total reclaimed space: ${FAKE_DOCKER_RECLAIMED:-1.2GB}" ;;
 esac
 exit 0
 EOF2
@@ -330,7 +349,9 @@ echo dd >"$FAKE/made-by"
 EOF2
 mk du <<'EOF2'
 #!/bin/bash
-# 只被 swap 用到：du -m <文件> → 大小（MB）
+# du -m <文件> → 大小（MB）：swap 用
+# du … -d 1 / → $FAKE/du 里准备好的几行（系统状态用）
+for a in "$@"; do case "$a" in -d | --max-depth*) cat "$FAKE/du" 2>/dev/null; exit 0 ;; esac; done
 for last; do :; done
 sz=$(wc -c <"$last" 2>/dev/null || echo 0)
 echo "$(( (sz + 1048575) / 1048576 ))	$last"
@@ -378,11 +399,68 @@ mk usermod <<'EOF2'
 #!/bin/bash
 echo "usermod $*" >>"$CALLS"
 [ -z "${FAKE_USERMOD_FAIL:-}" ] || exit 1
-# usermod -aG docker deploy
 u=${!#}
-[ "$1" = -aG ] && [ "$2" = docker ] || exit 1
 grep -qxF -- "$u" "$FAKE/users" || exit 1
-echo docker >"$FAKE/groups-$u"
+case "$1" in
+  -aG)
+    old=$(cat "$FAKE/groups-$u" 2>/dev/null)
+    for g in $(echo "$2" | tr ',' ' '); do
+      case " $old " in *" $g "*) ;; *) old="$old $g" ;; esac
+    done
+    echo $old >"$FAKE/groups-$u" ;;
+  -L)
+    awk -F: -v OFS=: -v u="$u" '$1 == u { if ($2 !~ /^!/) $2 = "!" $2 } { print }' "$FAKE/shadow" >"$FAKE/shadow.new"; mv -f "$FAKE/shadow.new" "$FAKE/shadow" ;;
+  -U)
+    awk -F: -v OFS=: -v u="$u" '$1 == u { if ($2 ~ /^!/) $2 = substr($2, 2) } { print }' "$FAKE/shadow" >"$FAKE/shadow.new"; mv -f "$FAKE/shadow.new" "$FAKE/shadow" ;;
+  *) exit 1 ;;
+esac
+exit 0
+EOF2
+# useradd / userdel / visudo / journalctl：用户管理和清理用的
+mk useradd <<'EOF2'
+#!/bin/bash
+echo "useradd $*" >>"$CALLS"
+u=${!#}
+[ -z "${FAKE_USERADD_FAIL:-}" ] || { echo "useradd: cannot create user" >&2; exit 1; }
+grep -qxF -- "$u" "$FAKE/users" 2>/dev/null && { echo "useradd: user '$u' already exists" >&2; exit 1; }
+echo "$u" >>"$FAKE/users"
+echo "$u:x:1001:1001::/home/$u:/bin/bash" >>"$FAKE/passwd"
+echo "$u:!:19000:0:99999:7:::" >>"$FAKE/shadow"
+mkdir -p "$QIMEN_TEST_ROOT/home/$u"
+EOF2
+mk userdel <<'EOF2'
+#!/bin/bash
+echo "userdel $*" >>"$CALLS"
+rmh=0
+[ "$1" = -r ] && { rmh=1; shift; }
+u=$1
+[ -z "${FAKE_USERDEL_FAIL:-}" ] || { echo "userdel: user $u is currently used by process 1234" >&2; exit 1; }
+grep -qxF -- "$u" "$FAKE/users" 2>/dev/null || { echo "userdel: user '$u' does not exist" >&2; exit 6; }
+grep -vxF -- "$u" "$FAKE/users" >"$FAKE/users.new"; mv -f "$FAKE/users.new" "$FAKE/users"
+grep -v "^$u:" "$FAKE/passwd" >"$FAKE/passwd.new" 2>/dev/null; mv -f "$FAKE/passwd.new" "$FAKE/passwd"
+grep -v "^$u:" "$FAKE/shadow" >"$FAKE/shadow.new" 2>/dev/null; mv -f "$FAKE/shadow.new" "$FAKE/shadow"
+[ "$rmh" = 1 ] && rm -rf "$QIMEN_TEST_ROOT/home/$u"
+exit 0
+EOF2
+mk visudo <<'EOF2'
+#!/bin/bash
+echo "visudo $*" >>"$CALLS"
+[ -z "${FAKE_VISUDO_FAIL:-}" ] || exit 1
+f=${!#}
+grep -q BROKEN "$f" 2>/dev/null && { echo "$f: syntax error" >&2; exit 1; }
+exit 0
+EOF2
+mk journalctl <<'EOF2'
+#!/bin/bash
+echo "journalctl $*" >>"$CALLS"
+case "$1" in
+  --vacuum-size=*)
+    if [ "${FAKE_JOURNAL_DELETED:-1}" != 0 ]; then
+      echo "Deleted archived journal /var/log/journal/abc/system.journal (8.0M)."
+      echo "Deleted archived journal /var/log/journal/abc/user-1000.journal (4.0M)."
+    fi ;;
+esac
+exit 0
 EOF2
 export PATH="$BIN:$PATH"
 
@@ -410,6 +488,8 @@ fresh() {
   unset SSH_PERMIT_ROOT_LOGIN SSH_MAX_AUTH_TRIES SSH_LOGIN_GRACE_TIME SSH_CLIENT_ALIVE_INTERVAL SSH_CLIENT_ALIVE_COUNT_MAX SSH_ALLOW_TCP_FORWARDING SSH_EXTRA SWAP_SIZE SYSCTL_EXTRA LIMITS_NOFILE LIMITS_NPROC HOSTS_EXTRA CUSTOM_SCRIPT SSH_PUBKEYS
   unset IP_MODE IP_DHCP_TRIES JDK_VERSION JDK_PKG MAVEN_PKG MAVEN_URL MAVEN_MIRROR_URL MAVEN_MIRROR_OF MAVEN_LOCAL_REPO PYTHON_VERSION PYTHON_LINK PIP_INDEX_URL FAKE_CURL_TGZ OFFLINE OFFLINE_ISO OFFLINE_ISO_PATH OFFLINE_ISO_NOVERIFY OFFLINE_PKGS DOCKER_PKG COMPOSE_BIN FAKE_LOCAL_FAIL
   unset FAKE_DOCKER_ROOT FAKE_MIRRORS FAKE_USERMOD_FAIL FAKE_SYSCTL_FAIL FAKE_MKSWAP_FAIL FAKE_CURL_FAIL FAKE_SWARM FAKE_NGINX_VER FAKE_XFS
+  unset STATUS_PORT CLEAN_ITEMS JOURNAL_MAX DOCKER_PRUNE_ALL NEW_USER NEW_USER_PASSWORD NEW_USER_GROUPS NEW_USER_NOPASSWD SUDO_MODE DELETE_HOME
+  unset FAKE_USERADD_FAIL FAKE_USERDEL_FAIL FAKE_JOURNAL_DELETED FAKE_DOCKER_RECLAIMED FAKE_VISUDO_FAIL SUDO_USER
 }
 ST="$R/var/lib/qimen/server"
 
@@ -418,7 +498,7 @@ check "安装 Docker 的函数和 Redis 包里的一字不差" /bin/bash -c '
   want=$(awk "/^install_docker\\(\\) \\{/{on=1} /^if ! command -v docker/{on=0} on" "$1/../redis/remote/prepare.sh")
   got=$(awk "/^install_docker\\(\\) \\{/{on=1} /^# ======== 原样部分结束/{on=0} on" "$2")
   [ -n "$want" ] && [ "$want" = "$got" ]' _ "$ROOT/src-tauri/packs/server" "$AGENT"
-for a in check repo tools docker fw-open fw-enable ssh-port-add ssh-port-drop passwd ip-static ip-confirm jdk maven python hostname timezone timesync ssh-key ssh-password-off root-login disk-list disk-mount disk-umount disk-choices disk-mounted offline-repo offline-repo-off offline-pkgs custom repo-file fw-list fw-close sshd swap sysctl-extra limits hosts-extra; do
+for a in check repo tools docker fw-open fw-enable ssh-port-add ssh-port-drop passwd ip-static ip-confirm jdk maven python hostname timezone timesync ssh-key ssh-password-off root-login disk-list disk-mount disk-umount disk-choices disk-mounted offline-repo offline-repo-off offline-pkgs custom repo-file fw-list fw-close sshd swap sysctl-extra limits hosts-extra status thp-off thp-on cleanup user-add user-sudo user-lock user-unlock user-del reboot poweroff; do
   grep -q "^args = \\[\"$a\"\\]\$" "$PACK/pack.toml" && grep -q "^  $a) " "$AGENT" || bad "动作 ${a} 在清单和脚本里对不上"
 done
 ok "清单里的每个动作脚本都认"
@@ -431,7 +511,7 @@ fresh rocky; export TOOLS="nano htop"; echo nano >"$FAKE/pkgs"; export QIMEN_NOD
 expect "Rocky：列出系统、工具、SSH 端口、网络" 0 "Rocky Linux 9.4" check
 check "已装和没装的工具分开列" /bin/bash -c 'printf "%s" "$1" | grep -q "已装： nano" && printf "%s" "$1" | grep -q "没装： htop"' _ "$OUT"
 check "SSH 端口、网卡地址、网关、DNS（跳过 127.0.0.53）" /bin/bash -c 'printf "%s" "$1" | grep -q "SSH 端口：22" && printf "%s" "$1" | grep -q "地址：10.0.0.50/24　网关：10.0.0.1" && printf "%s" "$1" | grep -q "DNS：223.5.5.5 114.114.114.114"' _ "$OUT"
-check "检查不改任何东西" /bin/bash -c '! grep -Eq "install|modify|--add-port|allow|reload|restart|enable" "$1"' _ "$CALLS"
+check "检查不改任何东西" /bin/bash -c '! grep -Ev "needs-restarting" "$1" | grep -Eq "install|modify|--add-port|allow|reload|restart|enable"' _ "$CALLS"
 fresh weird
 expect "不认识的系统：照样能看，说明哪些做不了" 0 "不认识这个系统" check
 FAKE_SSHD_FAIL=1 expect "查不出 SSH 端口时如实说，不当成 22" 0 "查不出 SSH 端口" check
@@ -829,7 +909,11 @@ echo "groupadd $*" >>"$CALLS"
 EOF2
 mk getent <<'EOF2'
 #!/bin/bash
-[ "$1" = passwd ] && grep "^$2:" "$FAKE/passwd"
+case "$1" in
+  passwd) grep "^$2:" "$FAKE/passwd" ;;
+  shadow) grep "^$2:" "$FAKE/shadow" ;;
+  group) grep -qxF -- "$2" "$FAKE/group-names" 2>/dev/null || exit 2 ;;
+esac
 EOF2
 mk chown <<'EOF2'
 #!/bin/bash
@@ -1460,7 +1544,8 @@ awk -v m="$1" '$2 != m' "$M" >"$M.new"; mv "$M.new" "$M"
 EOF2
 mk df <<'EOF2'
 #!/bin/bash
-echo "Filesystem Size Used Avail Use% Mounted on"
+echo "Filesystem Type Size Used Avail Use% Mounted on"
+cat "$FAKE/df" 2>/dev/null
 EOF2
 FSTAB="$R/etc/fstab"; MOUNTS="$R/proc/mounts"
 disk_fresh() {
@@ -2000,6 +2085,248 @@ cp "$TMP/myca/leaf.key" "$R/var/lib/qimen/server/upload/ipcert/ca-key/other.key"
 IPCERT_CA_CERT=ca.crt IPCERT_CA_KEY=other.key IPCERT_IPS=10.0.0.50 expect "CA 证书和私钥不是一对：拒绝" 1 "不是一对" ipcert
 unset IPCERT_IPS IPCERT_EXTRA IPCERT_DAYS IPCERT_CA_CERT IPCERT_CA_KEY IPCERT_NEW_CA
 fi
+
+echo "== 系统状态（只看不改） =="
+fresh ubuntu
+mkdir -p "$R/proc" "$R/sys/kernel/mm/transparent_hugepage"
+printf 'MemTotal:        8000000 kB\nMemAvailable:    4000000 kB\nSwapTotal:       0 kB\nSwapFree:        0 kB\n' >"$R/proc/meminfo"
+printf '0.50 0.30 0.10 1/200 1234\n' >"$R/proc/loadavg"
+printf '90061.00 100.00\n' >"$R/proc/uptime"
+printf 'processor\t: 0\nprocessor\t: 1\n' >"$R/proc/cpuinfo"
+printf 'cpu  100 0 100 800 0 0 0 0\ncpu0 50 0 50 400 0 0 0 0\n' >"$R/proc/stat"
+printf '[always] madvise never\n' >"$R/sys/kernel/mm/transparent_hugepage/enabled"
+printf 'always [madvise] never\n' >"$R/sys/kernel/mm/transparent_hugepage/defrag"
+cat >"$FAKE/df" <<'EOF3'
+/dev/sda1 ext4 100G 40G 60G 40% /
+EOF3
+cat >"$FAKE/du" <<'EOF3'
+2097152	/var
+1048576	/home
+512	/opt
+EOF3
+printf 'sshd 22\nnginx 80\njava 3306\n' >"$FAKE/listen"
+: >"$CALLS"
+expect "系统状态：系统、磁盘、占空间最大的目录、监听的端口" 0 "== 系统 ==" status
+check "运行了多久、负载、内存、CPU、THP、要不要重启" /bin/bash -c 'printf "%s" "$1" | grep -q "已运行 1 天 1 小时 1 分钟" && printf "%s" "$1" | grep -q "负载：0.50 0.30 0.10（2 核）" && printf "%s" "$1" | grep -q "内存：总 7.6G　已用 3.8G（50%）　可用 3.8G　swap：没有" && printf "%s" "$1" | grep -q "CPU 使用率：查不出来" && printf "%s" "$1" | grep -q "透明大页（THP）：always（开着）" && printf "%s" "$1" | grep -q "需要重启吗：查不出来（系统里没有判断的办法）"' _ "$OUT"
+check "磁盘用量、大目录（G / M / K）、监听的端口和程序" /bin/bash -c 'printf "%s" "$1" | grep -q "/dev/sda1 ext4 100G 40G 60G 40% /" && printf "%s" "$1" | grep -q "2.0G.*/var" && printf "%s" "$1" | grep -q "1.0G.*/home" && printf "%s" "$1" | grep -q "512K.*/opt" && printf "%s" "$1" | grep -q "0.0.0.0:3306.*java" && printf "%s" "$1" | grep -q "0.0.0.0:80.*nginx"' _ "$OUT"
+check "系统状态不改任何东西" /bin/bash -c '! grep -Eq "install|modify|--add-port|allow|reload|restart|enable" "$1"' _ "$CALLS"
+STATUS_PORT=3306 expect "只看某个端口：谁占着" 0 "端口 3306：被下面的程序占着" status
+check "列出了占着端口的程序" /bin/bash -c 'printf "%s" "$1" | grep -q "== 端口 3306 是谁占着 ==" && printf "%s" "$1" | grep -q "0.0.0.0:3306.*java"' _ "$OUT"
+STATUS_PORT=9999 expect "只看某个端口：没人听" 0 "端口 9999：现在没有程序在监听" status
+STATUS_PORT=abc expect "端口不是数字：拒绝" 1 "要填 1～65535 的数字" status
+STATUS_PORT=70000 expect "端口超出范围：拒绝" 1 "要填 1～65535 的数字" status
+fresh ubuntu
+expect "没有 /proc 时如实说查不出来" 0 "内存：查不出来（读不了 /proc/meminfo）" status
+fresh ubuntu; mkdir -p "$R/var/run"; : >"$R/var/run/reboot-required"
+expect "有 reboot-required 标记：说要重启" 0 "需要重启（系统装了更新：/var/run/reboot-required）" status
+rm -f "$R/var/run/reboot-required"
+mk needs-restarting <<'EOF2'
+#!/bin/bash
+exit "${FAKE_NEEDS_RESTART_RC:-0}"
+EOF2
+FAKE_NEEDS_RESTART_RC=0 expect "needs-restarting 说不用重启" 0 "需要重启吗：不需要重启" status
+FAKE_NEEDS_RESTART_RC=1 expect "needs-restarting 说需要重启" 0 "需要重启（有更新装上了" status
+FAKE_NEEDS_RESTART_RC=2 expect "needs-restarting 出错：说查不出来" 0 "查不出来（needs-restarting 执行出错）" status
+rm -f "$BIN/needs-restarting"
+fresh rocky; mkdir -p "$R/proc"
+printf '5.14.0-427.13.1.el9_4.x86_64\n5.14.0-427.20.1.el9_4.x86_64\n' >"$FAKE/kernels"
+echo 5.14.0-427.13.1.el9_4.x86_64 >"$FAKE/uname-r"
+expect "Rocky：装了新内核、还在跑旧的 → 要重启" 0 "新内核 5.14.0-427.20.1.el9_4.x86_64 已经装上" status
+echo 5.14.0-427.20.1.el9_4.x86_64 >"$FAKE/uname-r"
+expect "Rocky：跑的就是最新内核 → 不用重启" 0 "需要重启吗：不需要重启" status
+rm -f "$FAKE/kernels"
+expect "Rocky：查不到内核版本 → 查不出来" 0 "需要重启吗：查不出来" status
+
+echo "== 关闭 / 打开透明大页（THP） =="
+fresh ubuntu; THPD="$R/sys/kernel/mm/transparent_hugepage"; mkdir -p "$THPD"
+printf '[always] madvise never\n' >"$THPD/enabled"; printf 'always [madvise] never\n' >"$THPD/defrag"
+expect "关闭 THP：现在关掉，并装开机自动关的单元" 0 "透明大页已关闭（现在）" thp-off
+check "sysfs 写成了 never，并设了开机启动、重新加载了 systemd" /bin/bash -c '[ "$(cat "$1/enabled")" = never ] && [ "$(cat "$1/defrag")" = never ] && grep -q "systemctl enable qimen-thp-off.service" "$2" && grep -q "systemctl daemon-reload" "$2"' _ "$THPD" "$CALLS"
+check "systemd 单元里开机执行的就是关 THP 的两句" /bin/bash -c 'grep -q "ExecStart=/bin/sh -c" "$1" && grep -q "echo never > /sys/kernel/mm/transparent_hugepage/enabled" "$1"' _ "$R/etc/systemd/system/qimen-thp-off.service"
+expect "再关一次：照样成功" 0 "开机自动关" thp-off
+expect "检查环境里能看到 THP 的状态和开机单元" 0 "透明大页（THP）：never（关着）（开机自动关闭：qimen-thp-off.service）" check
+expect "打开 THP：恢复 always、删掉单元" 0 "透明大页已打开（恢复内核默认 always），开机自动关闭的单元已经删掉" thp-on
+check "enabled 是 always，单元文件删掉了，而且 disable 了" /bin/bash -c '[ "$(cat "$1/enabled")" = always ] && [ ! -e "$2" ] && grep -q "systemctl disable qimen-thp-off.service" "$3"' _ "$THPD" "$R/etc/systemd/system/qimen-thp-off.service" "$CALLS"
+expect "没有 Qimen 的单元时再打开：说一声" 0 "透明大页已打开（恢复内核默认 always）" thp-on
+fresh ubuntu; THPD="$R/sys/kernel/mm/transparent_hugepage"; mkdir -p "$THPD"
+printf '[always] madvise never\n' >"$THPD/enabled"; chmod 444 "$THPD/enabled"
+expect "内核不让改（写不进去）：报没关掉，不写开机单元" 1 "没关掉：现在还是 always" thp-off
+check "没有写开机单元" test ! -e "$R/etc/systemd/system/qimen-thp-off.service"
+chmod 644 "$THPD/enabled"
+fresh ubuntu
+expect "内核没有透明大页：不用动" 0 "没有透明大页" thp-off
+check "没有写开机单元" test ! -e "$R/etc/systemd/system/qimen-thp-off.service"
+
+echo "== 清理 =="
+clean_fresh() {
+  fresh ubuntu
+  mkdir -p "$R/etc/systemd"
+  printf '[Journal]\n#SystemMaxUse=\n#Storage=auto\n' >"$R/etc/systemd/journald.conf"
+  echo systemd-journald >>"$FAKE/active"
+  printf 'sshd 22\n' >"$FAKE/listen"
+  unset CLEAN_ITEMS JOURNAL_MAX DOCKER_PRUNE_ALL
+}
+clean_fresh
+CLEAN_ITEMS="" expect "没勾项目：拒绝" 1 "没有勾要清理的项目" cleanup
+CLEAN_ITEMS=bogus expect "不认识的项目：拒绝" 1 "不认识的清理项目" cleanup
+CLEAN_ITEMS=journal JOURNAL_MAX=abc expect "日志上限写法不对：拒绝" 1 "写法不对" cleanup
+CLEAN_ITEMS=journal JOURNAL_MAX=-5M expect "日志上限写法不对（带负号）：拒绝" 1 "写法不对" cleanup
+CLEAN_ITEMS="pkgcache bogus" expect "有一项不认识：整条不动" 1 "不认识" cleanup
+check "这几种都没动手（没清缓存、没删日志）" /bin/bash -c '! grep -q "apt-get clean" "$1" && ! grep -q "vacuum" "$1"' _ "$CALLS"
+check "journald.conf 没有动" grep -qx "#SystemMaxUse=" "$R/etc/systemd/journald.conf"
+CLEAN_ITEMS=journal expect "清系统日志：设上限 + 删超出的旧日志" 0 "已删掉超出的旧日志（2 个文件）" cleanup
+check "journald.conf：SystemMaxUse=500M 换掉了注释行，别的行不动，只有一行" /bin/bash -c 'grep -qx "SystemMaxUse=500M" "$1" && grep -qx "\[Journal\]" "$1" && grep -qx "#Storage=auto" "$1" && [ "$(grep -c SystemMaxUse "$1")" = 1 ]' _ "$R/etc/systemd/journald.conf"
+check "改之前留了备份" /bin/bash -c 'ls "$1"/journald.conf.20* >/dev/null 2>&1' _ "$ST"
+check "重启了 systemd-journald，并按上限删旧日志" /bin/bash -c 'grep -q "systemctl restart systemd-journald" "$1" && grep -q "journalctl --vacuum-size=500M" "$1"' _ "$CALLS"
+CLEAN_ITEMS=journal JOURNAL_MAX=1G expect "再清一次：换上限（JOURNAL_MAX=1G）" 0 "已设置系统日志上限：1G" cleanup
+check "还是只有一行 SystemMaxUse，值是 1G" /bin/bash -c '[ "$(grep -c SystemMaxUse "$1")" = 1 ] && grep -qx "SystemMaxUse=1G" "$1"' _ "$R/etc/systemd/journald.conf"
+printf '[Journal]\nStorage=auto\n' >"$R/etc/systemd/journald.conf"
+CLEAN_ITEMS=journal expect "原来没有 SystemMaxUse：加在 [Journal] 下面" 0 "已设置系统日志上限：500M" cleanup
+check "加在 [Journal] 下面，别的行不动" /bin/bash -c 'grep -qx "SystemMaxUse=500M" "$1" && grep -qx "Storage=auto" "$1"' _ "$R/etc/systemd/journald.conf"
+rm -f "$R/etc/systemd/journald.conf"
+CLEAN_ITEMS=journal expect "没有配置文件：新建一份" 0 "已设置系统日志上限：500M" cleanup
+check "新建的是 [Journal] + SystemMaxUse" /bin/bash -c 'grep -qx "\[Journal\]" "$1" && grep -qx "SystemMaxUse=500M" "$1"' _ "$R/etc/systemd/journald.conf"
+printf 'foo=bar\n' >"$R/etc/systemd/journald.conf"; cp "$R/etc/systemd/journald.conf" "$TMP/journald.bad"
+CLEAN_ITEMS=journal expect "配置文件写法不认识：拒绝，文件不动" 1 "没找到可以放 SystemMaxUse 的地方" cleanup
+check "文件没动，也没留下临时文件" /bin/bash -c 'cmp -s "$1" "$2" && [ ! -e "$1.qimen-new" ]' _ "$R/etc/systemd/journald.conf" "$TMP/journald.bad"
+clean_fresh
+CLEAN_ITEMS=journal FAKE_JOURNAL_DELETED=0 expect "旧日志没超上限：说一声" 0 "旧日志没有超出上限，没有要删的" cleanup
+clean_fresh; grep -vx systemd-journald "$FAKE/active" >"$FAKE/active.new"; mv -f "$FAKE/active.new" "$FAKE/active"
+CLEAN_ITEMS=journal expect "journald 没在运行：不重启它" 0 "已设置系统日志上限" cleanup
+check "没有重启 systemd-journald" hasnt "$CALLS" "restart systemd-journald"
+clean_fresh
+mv "$BIN/journalctl" "$BIN/journalctl.off"
+CLEAN_ITEMS=journal expect "没有 journalctl：跳过系统日志" 0 "这台服务器上没有 journalctl" cleanup
+mv "$BIN/journalctl.off" "$BIN/journalctl"
+clean_fresh
+CLEAN_ITEMS=pkgcache expect "清软件包缓存（Ubuntu：apt-get clean）" 0 "软件包缓存已清掉" cleanup
+check "调了 apt-get clean" has "$CALLS" "apt-get clean"
+fresh rocky; printf 'sshd 22\n' >"$FAKE/listen"
+CLEAN_ITEMS=pkgcache expect "清软件包缓存（Rocky：dnf clean all）" 0 "软件包缓存已清掉" cleanup
+check "调了 dnf clean all" has "$CALLS" "dnf clean all"
+fresh weird; printf 'sshd 22\n' >"$FAKE/listen"
+CLEAN_ITEMS=pkgcache expect "不认识的系统：跳过软件包缓存" 0 "软件包缓存没有清" cleanup
+clean_fresh; echo docker >>"$FAKE/active"
+CLEAN_ITEMS=docker expect "清 Docker：只删悬空的（-f），说腾出来多少" 0 "腾出来：1.2GB" cleanup
+check "调的是 docker system prune -f" /bin/bash -c 'grep -qx "docker system prune -f" "$1"' _ "$CALLS"
+: >"$CALLS"
+CLEAN_ITEMS=docker DOCKER_PRUNE_ALL=true expect "勾了没用到的镜像也删（-af）" 0 "已清理 Docker" cleanup
+check "调的是 docker system prune -af" /bin/bash -c 'grep -qx "docker system prune -af" "$1"' _ "$CALLS"
+clean_fresh
+CLEAN_ITEMS=docker expect "Docker 没在运行：跳过" 0 "Docker 没在运行，跳过 Docker 清理" cleanup
+check "没有调 docker" hasnt "$CALLS" "docker system prune"
+mv "$BIN/docker" "$BIN/docker.off"
+CLEAN_ITEMS=docker PATH="$NODOCKER" expect "没装 Docker：跳过" 0 "这台服务器上没有 Docker，跳过 Docker 清理" cleanup
+mv "$BIN/docker.off" "$BIN/docker"
+clean_fresh; echo docker >>"$FAKE/active"
+CLEAN_ITEMS="journal pkgcache docker" expect "三项一起清：每项都做" 0 "已清理 Docker" cleanup
+check "日志、缓存、Docker 三项都做了" /bin/bash -c 'grep -q "journalctl --vacuum-size=500M" "$1" && grep -q "apt-get clean" "$1" && grep -q "docker system prune -f" "$1"' _ "$CALLS"
+
+echo "== 用户管理 =="
+user_fresh() {
+  fresh "$1"; more_env
+  printf 'root:*:19000:0:99999:7:::\ndeploy:$6$abc:19000:0:99999:7:::\n' >"$FAKE/shadow"
+  printf 'wheel\ndocker\nsudo\n' >"$FAKE/group-names"
+  printf '# sudoers\nroot ALL=(ALL) ALL\n#includedir /etc/sudoers.d\n' >"$R/etc/sudoers"
+  mkdir -p "$R/etc/sudoers.d"
+}
+user_fresh rocky
+NEW_USER=app NEW_USER_PASSWORD='Secret123' NEW_USER_GROUPS='sudo docker' expect "新建用户：设密码、加管理员组和 docker 组" 0 "已新建用户 app" user-add
+check "用户建出来了，密码经标准输入设上（不在命令行上）" /bin/bash -c 'grep -qx app "$1" && [ "$(cat "$2")" = "app:Secret123" ] && grep -qx "useradd -m -s /bin/bash app" "$3"' _ "$FAKE/users" "$FAKE/chpasswd.stdin" "$CALLS"
+check "加进了 wheel（Rocky 的管理员组）和 docker 组" /bin/bash -c '[ "$(cat "$1")" = "wheel docker" ]' _ "$FAKE/groups-app"
+check "主目录建了；没勾免密 sudo 就没写 sudoers" /bin/bash -c '[ -d "$1/home/app" ] && [ ! -e "$2/90-qimen-app" ]' _ "$R" "$R/etc/sudoers.d"
+NEW_USER=app expect "同名用户已经有：拒绝" 1 "已经有用户 app" user-add
+NEW_USER=Bad expect "用户名带大写：拒绝" 1 "不对" user-add
+NEW_USER='a b' expect "用户名带空格：拒绝" 1 "不对" user-add
+NEW_USER=pwtest NEW_USER_PASSWORD=12345 expect "密码太短：拒绝" 1 "至少 6 位" user-add
+check "密码太短时没有建用户" hasnt "$FAKE/users" pwtest
+NEW_USER=d1 NEW_USER_GROUPS=bogus expect "不认识的组：拒绝" 1 "不认识的组" user-add
+check "不认识的组时没有建用户" hasnt "$FAKE/users" d1
+printf 'wheel\nsudo\n' >"$FAKE/group-names"
+NEW_USER=d2 NEW_USER_GROUPS=docker expect "还没有 docker 组：拒绝" 1 "还没有 docker 组" user-add
+check "没有 docker 组时没有建用户" hasnt "$FAKE/users" d2
+user_fresh ubuntu; printf 'sudo\ndocker\n' >"$FAKE/group-names"
+NEW_USER=ops NEW_USER_GROUPS=sudo expect "Ubuntu：加进 sudo 组（没有 wheel）" 0 "已加入管理员组 sudo" user-add
+check "groups-ops 是 sudo" /bin/bash -c '[ "$(cat "$1")" = "sudo" ]' _ "$FAKE/groups-ops"
+user_fresh rocky
+NEW_USER=ci NEW_USER_NOPASSWD=true expect "新建用户 + 免密 sudo：写好 sudoers.d、不设密码" 0 "已设置 sudo 免密：ci" user-add
+check "sudoers 文件内容对、权限 440、开头是 Qimen 的标记" /bin/bash -c 'grep -qx "ci ALL=(ALL) NOPASSWD:ALL" "$1" && grep -q "^# 由 Qimen" "$1" && ls -l "$1" | grep -q "^-r--r-----"' _ "$R/etc/sudoers.d/90-qimen-ci"
+check "没勾密码：没有调用 chpasswd，并说了没设密码" /bin/bash -c '! grep -q chpasswd "$1" && printf "%s" "$2" | grep -q "没有设密码"' _ "$CALLS" "$OUT"
+user_fresh rocky
+NEW_USER=ci2 NEW_USER_NOPASSWD=true FAKE_VISUDO_FAIL=1 expect "visudo 不过：什么都不动" 1 "visudo 检查没通过" user-add
+check "用户没建、sudoers 没留下（也没有临时文件）" /bin/bash -c '! grep -qx ci2 "$1" && [ ! -e "$2/90-qimen-ci2" ] && [ ! -e "$2/90-qimen-ci2.qimen-new" ]' _ "$FAKE/users" "$R/etc/sudoers.d"
+user_fresh rocky; printf '# sudoers\nroot ALL=(ALL) ALL\n' >"$R/etc/sudoers"
+NEW_USER=ci3 NEW_USER_NOPASSWD=true expect "sudoers 没加载 sudoers.d：拒绝" 1 "没有加载 /etc/sudoers.d" user-add
+check "用户没建" hasnt "$FAKE/users" ci3
+user_fresh rocky
+NEW_USER=bad1 NEW_USER_NOPASSWD=true FAKE_USERADD_FAIL=1 expect "useradd 失败：刚才写的免密 sudo 文件也删掉" 1 "新建用户失败" user-add
+check "sudoers 文件没有留下" test ! -e "$R/etc/sudoers.d/90-qimen-bad1"
+user_fresh rocky; printf 'AllowUsers root\n' >>"$R/etc/ssh/sshd_config"
+NEW_USER=app expect "新账号不在 sshd 的 AllowUsers 里：提醒一句" 0 "AllowUsers" user-add
+user_fresh rocky
+: >"$CALLS"
+TARGET_USER=deploy SUDO_MODE=nopasswd expect "设置 sudo 免密" 0 "已设置 sudo 免密：deploy" user-sudo
+check "文件内容对" has "$R/etc/sudoers.d/90-qimen-deploy" "deploy ALL=(ALL) NOPASSWD:ALL"
+TARGET_USER=deploy SUDO_MODE=off expect "去掉 Qimen 设的免密" 0 "已去掉 deploy 的 sudo 免密" user-sudo
+check "文件删掉了" test ! -e "$R/etc/sudoers.d/90-qimen-deploy"
+TARGET_USER=deploy SUDO_MODE=off expect "本来就没有：说一声" 0 "没有 Qimen 设的 sudo 免密" user-sudo
+printf 'deploy ALL=(ALL) ALL\n' >"$R/etc/sudoers.d/90-qimen-deploy"
+TARGET_USER=deploy SUDO_MODE=nopasswd expect "同名文件不是 Qimen 写的：不覆盖" 1 "不是 Qimen 写的" user-sudo
+TARGET_USER=deploy SUDO_MODE=off expect "不是 Qimen 写的：也不删" 1 "不是 Qimen 写的" user-sudo
+check "别人的文件原样留着" /bin/bash -c '[ "$(cat "$1")" = "deploy ALL=(ALL) ALL" ]' _ "$R/etc/sudoers.d/90-qimen-deploy"
+TARGET_USER=nobody SUDO_MODE=nopasswd expect "没有这个用户：拒绝" 1 "没有用户 nobody" user-sudo
+TARGET_USER=deploy SUDO_MODE=bogus expect "不认识的模式：拒绝" 1 "只能是 nopasswd" user-sudo
+user_fresh rocky; printf '# sudoers\nroot ALL=(ALL) ALL\n' >"$R/etc/sudoers"
+TARGET_USER=deploy SUDO_MODE=nopasswd expect "sudoers 没加载 sudoers.d：拒绝" 1 "没有加载 /etc/sudoers.d" user-sudo
+user_fresh rocky
+TARGET_USER=deploy expect "锁定用户：shadow 里密码前面加 !" 0 "已锁定用户 deploy" user-lock
+check "shadow 里 deploy 的密码锁上了" /bin/bash -c 'grep -qF "deploy:!\$6\$abc:" "$1"' _ "$FAKE/shadow"
+TARGET_USER=root expect "root 不能锁定" 1 "root 不能锁定" user-lock
+SUDO_USER=deploy TARGET_USER=deploy expect "Qimen 现在登录用的账号不能锁" 1 "Qimen 现在登录用的账号" user-lock
+TARGET_USER=nobody expect "没有这个用户：拒绝" 1 "没有用户 nobody" user-lock
+TARGET_USER=A expect "用户名不对：拒绝" 1 "不对" user-lock
+TARGET_USER=deploy expect "解锁被锁的用户" 0 "已解锁用户 deploy" user-unlock
+check "shadow 恢复成没有 ! 的" /bin/bash -c 'grep -qF "deploy:\$6\$abc:" "$1" && ! grep -qF "deploy:!\$6\$abc:" "$1"' _ "$FAKE/shadow"
+: >"$CALLS"
+TARGET_USER=deploy expect "没被锁：没有要解锁的" 0 "现在没有被锁定，没有要解锁的" user-unlock
+check "没有调 usermod -U" hasnt "$CALLS" "usermod -U"
+printf 'root:*:19000:0:99999:7:::\ndeploy:$6$abc:19000:0:99999:7:::\nnewbie:!:19000:0:99999:7:::\nlock2:!!:19000:0:99999:7:::\nlock3:!*:19000:0:99999:7:::\n' >"$FAKE/shadow"
+printf 'root\ndeploy\nnewbie\nlock2\nlock3\nghost\n' >"$FAKE/users"
+TARGET_USER=newbie expect "没设过密码（!）：不能直接解锁（会变成空密码）" 1 "没有设过密码" user-unlock
+TARGET_USER=lock2 expect "锁着但后面没密码（!!）：不能解锁" 1 "没有设过密码" user-unlock
+TARGET_USER=lock3 expect "锁着的是 *：不能解锁" 1 "没有设过密码" user-unlock
+check "这几种都没调 usermod -U，shadow 原样" /bin/bash -c '! grep -q "usermod -U" "$1" && grep -qF "newbie:!:" "$2" && grep -qF "lock2:!!:" "$2"' _ "$CALLS" "$FAKE/shadow"
+TARGET_USER=ghost expect "查不出密码状态（shadow 里没有）：拒绝" 1 "查不出用户 ghost 的密码状态" user-unlock
+user_fresh rocky
+: >"$CALLS"
+TARGET_USER=deploy expect "删除用户：连主目录一起删" 0 "已删除用户 deploy，连同主目录 /home/deploy" user-del
+check "用户没了、主目录没了、调的是 userdel -r" /bin/bash -c '! grep -qx deploy "$1" && [ ! -e "$2/home/deploy" ] && grep -qx "userdel -r deploy" "$3"' _ "$FAKE/users" "$R" "$CALLS"
+echo app >>"$FAKE/users"; echo 'app:x:1001:1001::/home/app:/bin/bash' >>"$FAKE/passwd"; mkdir -p "$R/home/app"
+: >"$CALLS"
+TARGET_USER=app DELETE_HOME=false expect "不勾「同时删掉主目录」：userdel，主目录留着" 0 "主目录 /home/app 留着" user-del
+check "调的是 userdel app（没有 -r），主目录还在" /bin/bash -c 'grep -qx "userdel app" "$1" && [ -d "$2/home/app" ]' _ "$CALLS" "$R"
+TARGET_USER=root expect "root 不能删" 1 "root 不能删除" user-del
+echo bob >>"$FAKE/users"
+SUDO_USER=bob TARGET_USER=bob expect "Qimen 现在登录用的账号不能删" 1 "Qimen 就再也进不来了" user-del
+FAKE_USERDEL_FAIL=1 TARGET_USER=bob expect "删除失败：把原因带出来" 1 "删除用户 bob 失败（退出码 1）" user-del
+check "失败原因里有 userdel 的原话" /bin/bash -c 'printf "%s" "$1" | grep -q "currently used by process"' _ "$OUT"
+printf '# 由 Qimen 的「服务器准备」写入：bob\nbob ALL=(ALL) NOPASSWD:ALL\n' >"$R/etc/sudoers.d/90-qimen-bob"
+TARGET_USER=bob expect "删用户时连 Qimen 写的 sudo 免密一起删" 0 "已删除用户 bob" user-del
+check "sudoers 文件删掉了" test ! -e "$R/etc/sudoers.d/90-qimen-bob"
+echo bob >>"$FAKE/users"; printf 'bob ALL=(ALL) ALL\n' >"$R/etc/sudoers.d/90-qimen-bob"
+TARGET_USER=bob expect "别人写的 sudoers 文件不动" 0 "已删除用户 bob" user-del
+check "别人的文件还在" test -e "$R/etc/sudoers.d/90-qimen-bob"
+
+echo "== 重启 / 关机 =="
+fresh ubuntu
+: >"$CALLS"
+expect "重启：先说清楚，2 秒后执行" 0 "已安排重启：2 秒后这台服务器会重启" reboot
+n=0; while [ "$n" -lt 20 ] && ! grep -q "systemctl reboot" "$CALLS"; do sleep 0.5; n=$((n + 1)); done
+check "过一会儿真的调了 systemctl reboot" has "$CALLS" "systemctl reboot"
+: >"$CALLS"
+expect "关机：先说清楚，2 秒后执行" 0 "已安排关机：2 秒后这台服务器会关机" poweroff
+n=0; while [ "$n" -lt 20 ] && ! grep -q "systemctl poweroff" "$CALLS"; do sleep 0.5; n=$((n + 1)); done
+check "过一会儿真的调了 systemctl poweroff" has "$CALLS" "systemctl poweroff"
 
 echo
 if [ "$failn" -eq 0 ]; then
