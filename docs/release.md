@@ -147,4 +147,4 @@ xattr -dr com.apple.quarantine /Applications/Qimen.app
 - **更新源地址是在打包时编进程序里的**：改了 `npm run update:repo` 之后要重新打包才生效。
 - 启动时自动检查只有「检查」，不会自己下载安装（设置页「版本与更新」里可以关掉自动检查）。
 - 包里的 `latest.json` 找不到（404）、网络不通、签名不对各有中文提示，不会装错东西。
-- 读不到 GitHub 的网络环境（国内偶尔）会在检查更新时报「连不上更新服务器」，不影响软件其它功能。
+- 国内直连 GitHub 经常超时：检查更新和下载更新包时，除了直连，还会同时试几个 GitHub 加速镜像（`src-tauri/src/updater.rs` 的 `MIRRORS`：`ghproxy.net`、`gh-proxy.com`、`gh-proxy.org`，前缀式，把 GitHub 地址原样接在后面），谁先正常回应就用谁；下载到一半断了会换下一个源、用 Range 接着下。镜像只是搬运，更新包仍然按程序里的公钥验签，签名里的版本号也要和清单一致。镜像都连不上时才会报「连接更新服务器超时 / 连不上更新服务器」。
