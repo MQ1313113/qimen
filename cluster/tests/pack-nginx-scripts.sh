@@ -194,6 +194,18 @@ expect "ip_hash 不能带备用后端" 1 "不能有备用" agent validate LB_MET
 expect "后端写成 http://…/ 也认（去掉协议）" 0 "反向代理到 2 台后端" agent validate BACKENDS="http://10.0.0.21:8080/
 # 注释行
 backend.internal:9000 3"
+expect "后端地址填成这台服务器自己的 HTTP 端口：拒绝（转发给自己会死循环）" 1 "转发给自己" agent validate BACKENDS="10.0.0.11:80"
+expect "后端地址填 localhost 的 HTTP 端口：拒绝" 1 "转发给自己" agent validate BACKENDS="localhost:80"
+expect "后端地址填 127.0.0.1 的 HTTP 端口：拒绝" 1 "转发给自己" agent validate BACKENDS="http://127.0.0.1:80/"
+expect "后端地址填 [::1] 的 HTTP 端口：拒绝" 1 "转发给自己" agent validate BACKENDS="[::1]:80"
+expect "后端地址没写端口（默认 80）指向自己：拒绝" 1 "转发给自己" agent validate BACKENDS="10.0.0.11"
+expect "后端地址填同一集群另一台节点的 80 端口：也拒绝" 1 "转发给自己" agent validate QIMEN_NODES="10.0.0.11 22 web
+10.0.0.12 22 web" BACKENDS="10.0.0.12:80"
+expect "后端地址是自己的地址、别的端口：可以" 0 "反向代理到 1 台后端" agent validate BACKENDS="10.0.0.11:8080"
+expect "后端地址是别的机器的 80 端口：可以" 0 "反向代理到 1 台后端" agent validate BACKENDS="10.0.0.21:80"
+expect "后端地址指向自己的 443，但没开 HTTPS：可以" 0 "反向代理到 1 台后端" agent validate BACKENDS="10.0.0.11:443"
+expect "后端地址指向自己的 HTTPS 端口（开了 HTTPS）：拒绝" 1 "转发给自己" agent validate TLS_CERT=a.pem TLS_KEY=b.pem BACKENDS="10.0.0.11:443"
+expect "本机探测回 400：提醒里说清原因" 0 "回的是 400" agent apply FAKE_CURL=400
 expect "选了证书没选私钥" 1 "要一起选" agent validate TLS_CERT=a.pem
 expect "HTTP 和 HTTPS 同一个端口" 1 "不能用同一个端口" agent validate TLS_CERT=a.pem TLS_KEY=b.pem HTTPS_PORT=80
 expect "域名里有分号：拒绝（会把配置截断）" 1 "不能放进 Nginx 配置" agent validate SERVER_NAMES="a.com;b"
@@ -357,6 +369,12 @@ expect "部署目录里有别的东西、又没有这套部署的痕迹：检查
 check "安装也拦：什么都不改" bash -c "[ ! -e '$B/sites' ]"
 echo x >"$B/nginx.conf"
 expect "部署目录里有这套部署的配置（之前装过）：放行" 0 "检查通过" agent check
+fresh; mkdir -p "$B/state"; echo x >"$B/other.txt"
+expect "卸载后剩下的 state 加上别人的文件：只把别人的列出来（state 不算）" 1 "部署目录 $B 里已经有别的东西（other.txt），不是这套部署放的" agent check
+fresh; mkdir -p "$B/state"; echo x >"$B/state/.lock"
+expect "只有卸载后剩下的 state（这套部署自己的）：放行" 0 "检查通过" agent check
+fresh; mkdir -p "$B/html/old-site"; echo x >"$B/html/old-site/index.html"
+expect "只有没勾删除留下的 html/<站点>：放行" 0 "检查通过" agent check
 fresh
 expect "别的容器占着端口（docker-proxy 映射的）：说出是哪个容器" 1 "端口 80 已经被别的程序占着（容器 other-web）" env FAKE_SS='LISTEN 0 511 0.0.0.0:80 0.0.0.0:* users:(("docker-proxy",pid=777,fd=4))' FAKE_PS_PORTS='other-web 0.0.0.0:80->80/tcp' bash -c "$(declare -f agent); agent check"
 expect "机器上还有别的容器在跑：只提醒" 0 "这台服务器上还有别的容器在运行：other-web（不影响安装，只是提醒）" env FAKE_PS_NAMES=other-web bash -c "$(declare -f agent); agent check"
@@ -389,7 +407,20 @@ echo "<p>b</p>" >"$B/html/b/index.html"
 expect "卸载 b（不删网站文件）：最后一个，Nginx 容器一起移除" 0 "Nginx 容器已移除" agent uninstall SITE_NAME=b BACKENDS=""
 check "容器没了" test ! -f "$STATE/container"
 check "网站文件留着" test -f "$B/html/b/index.html"
+expect "卸载之后再检查（准备重新安装）：通过，不会被自己的残留拦住" 0 "检查通过" agent check
+check "state 收掉了（不留空壳）" test ! -e "$B/state"
 expect "再卸载一次：不报错" 0 "" agent uninstall SITE_NAME=b
+fresh; agent apply >/dev/null 2>&1
+expect "反向代理站点：卸载（勾了删除）" 0 "已卸载" agent uninstall PURGE=true
+check "卸载后部署目录里什么都不剩（state 也收掉了）" bash -c "[ -z \"\$(ls -A '$B')\" ]"
+expect "卸载后再安装：检查通过" 0 "检查通过" agent check
+expect "卸载后再安装：装得上" 0 "已生效" agent apply
+mkdir -p "$TMP/flockbin"; printf '#!/bin/bash\nexit 0\n' >"$TMP/flockbin/flock"; chmod +x "$TMP/flockbin/flock"
+fresh; env PATH="$TMP/flockbin:$PATH" bash -c "$(declare -f agent); agent apply PURGE=true" >/dev/null 2>&1
+check "有 flock 的机器：装完留下 state/.lock" test -f "$B/state/.lock"
+expect "有 flock 的机器：卸载最后一个站点，state 连同 .lock 一起收掉" 0 "已卸载" env PATH="$TMP/flockbin:$PATH" bash -c "$(declare -f agent); agent uninstall PURGE=true"
+check "state 没了" test ! -e "$B/state"
+expect "有 flock 的机器：卸载后再检查也通过" 0 "检查通过" env PATH="$TMP/flockbin:$PATH" bash -c "$(declare -f agent); agent check"
 fresh; agent apply BACKENDS="" >/dev/null 2>&1; mkdir -p "$B/conf.d"; echo "server { listen 81; }" >"$B/conf.d/mine.conf"
 expect "最后一个站点，但 conf.d 里有自己写的配置：Nginx 留着" 0 "你自己写的配置" agent uninstall BACKENDS="" PURGE=true
 check "容器还在" test -f "$STATE/container"
@@ -416,10 +447,23 @@ check "现在是 v1，上一版是 v2（可以再换回来）" bash -c "[ \"\$(c
 mkdir -p "$UP/package"; echo nope >"$UP/package/bad.zip"
 expect "坏的压缩包：拒绝，网站不动" 1 "解不开" agent publish BACKENDS="" PACKAGE=bad.zip
 check "网站还是 v1" bash -c "[ \"\$(cat '$B/html/site/index.html')\" = v1 ] && [ ! -e '$B/html/site.qimen-new' ]"
-expect "反向代理（只填了后端）。发布前检查：拒绝并说怎么改" 1 "接口路径" agent publish-check
-expect "反向代理（只填了后端）。发布：也拒绝" 1 "反向代理" agent publish PACKAGE=web.zip
+mkdir -p "$TMP/pkg3" "$UP/package"; echo v3 >"$TMP/pkg3/index.html"; (cd "$TMP/pkg3" && zip -q "$UP/package/web.zip" index.html)
+expect "反向代理（只填了后端）。发布前检查：可以发布，说清先找文件、找不到的转给后端" 0 "找不到的转给后端" agent publish-check
+expect "反向代理（只填了后端）。发布：换上了" 0 "网站文件已换成 web.zip" agent publish PACKAGE=web.zip
+check "网站目录里是新的文件" bash -c "[ \"\$(cat '$B/html/site/index.html')\" = v3 ]"
 expect "跳转站点。发布前检查：拒绝并说怎么改" 1 "清空「跳转到」" agent publish-check BACKENDS="" REDIRECT_URL="https://new.example.com"
 expect "静态网站 + 接口转发：也算静态网站，可以发布" 0 "可以发布网站文件" agent publish-check API_PATH=/api
+fresh
+expect "反向代理站点：安装" 0 "已生效" agent apply
+check "没发布过网站文件：网站目录不建、不放占位页（请求都转给后端）" test ! -e "$B/html/site"
+has "$SITE" 'location @qimen_backend {' && ok "命名 location 里转给后端（保留原路径）" || bad "命名 location 没写"
+has "$SITE" 'try_files $uri @qimen_backend;' && ok "网站目录里有这个文件就直接发，找不到的转给后端" || bad "location / 的 try_files 不对"
+has "$SITE" 'try_files /index.html /index.htm @qimen_backend;' && ok "首页：优先 index.html / index.htm，没有就转给后端" || bad "首页的 try_files 不对"
+grep -A3 'location @qimen_backend {' "$SITE" | grep -q 'proxy_pass http://qimen_site;' && ok "转给后端的 proxy_pass 还是原来的 upstream" || bad "命名 location 里没有 proxy_pass"
+mkdir -p "$UP/package"; (cd "$TMP/pkg3" && zip -q "$UP/package/web.zip" index.html)
+expect "反向代理：发布网站文件（不改配置也直接生效）" 0 "网站文件已换成 web.zip" agent publish PACKAGE=web.zip
+check "文件在网站目录里" bash -c "[ \"\$(cat '$B/html/site/index.html')\" = v3 ]"
+expect "卸载（不删网站文件）：反向代理站点也说网站文件留着" 0 "网站文件留着" agent uninstall
 fresh; agent apply BACKENDS="" >/dev/null 2>&1
 expect "没发布过：换回上一版说清楚" 1 "没有上一版" agent rollback-files
 

@@ -99,6 +99,28 @@ backends() {
   done
 }
 
+# 后端地址是不是这台服务器自己对外提供网站的端口：是的话 Nginx 把请求转给自己，来回转发、请求头越加越大，
+# 浏览器打开就是 400 Request Header Or Cookie Too Large
+self_web_backend() { # $1=地址（不带端口） $2=端口
+  local h=$1 p=$2 x i
+  h=${h#[}
+  h=${h%]}
+  if [ "$p" = "$HTTP_PORT" ]; then :
+  elif [ "$TLS" = 1 ] && [ "$p" = "$HTTPS_PORT" ]; then :
+  else return 1; fi
+  case "$h" in localhost | localhost.* | 127.* | ::1 | 0.0.0.0 | ::) return 0 ;; esac
+  for x in "${QIMEN_NODE_HOST:-}" "${QIMEN_PUBLIC_HOST:-}"; do
+    if [ -n "$x" ] && [ "$h" = "$x" ]; then return 0; fi
+  done
+  i=0
+  while [ "$i" -lt "$NODE_COUNT" ]; do
+    x=${N_HOST[$i]}
+    if [ -n "$x" ] && [ "$h" = "$x" ]; then return 0; fi
+    i=$((i + 1))
+  done
+  return 1
+}
+
 api_path() {
   local p=${API_PATH:-}
   [ -n "$p" ] || return 0
@@ -112,7 +134,7 @@ site_root() {
 
 # 站点是哪种，按填了什么来定（没有「站点类型」这一项了）：
 #   填了「跳转到」                          → redirect
-#   填了「后端地址」、「接口路径」留空        → proxy（整个网站转给后端）
+#   填了「后端地址」、「接口路径」留空        → proxy（整个网站转给后端；网站目录里发布了文件的话，有文件的路径直接发文件）
 #   别的情况（有后端 + 接口路径，或者没有后端）→ static（网页文件由 Nginx 自己发；有接口路径时那个路径转给后端）
 has_backends() { [ -n "$(backends 2>/dev/null || true)" ]; }
 site_mode() {
@@ -121,10 +143,9 @@ site_mode() {
   else echo static
   fi
 }
-# 不是静态网站时说清楚为什么、怎么改
+# 用不上网站文件时说清楚为什么、怎么改
 not_static_reason() {
   case "$1" in
-    proxy) echo "这个站点现在是反向代理（填了「后端地址」，「接口路径」留空），整个网站都转给后端，没有网站文件可发布。要发布前端打包的文件：在「编辑部署」里填上「接口路径」（如 /api，只把接口转给后端），或者清空「后端地址」只放静态网页，保存后再点「更新配置」" ;;
     redirect) echo "这个站点现在是跳转（填了「跳转到」），用不上网站文件。要发布前端打包的文件：在「编辑部署」里清空「跳转到」，保存后再点「更新配置」" ;;
     *) echo "这个站点现在用不上网站文件" ;;
   esac
@@ -164,6 +185,25 @@ check_params() {
     if [ "${LB_METHOD:-round_robin}" = ip_hash ] && backends 2>/dev/null | awk '$3 == 1 {f = 1} END {exit !f}'; then
       bad "分配方式是「同一个 IP 固定到同一台」时不能有备用（backup）后端（Nginx 不支持这两样一起用）"
     fi
+    local bh bp b
+    while read -r b _ _; do
+      [ -n "$b" ] || continue
+      case "$b" in
+        *\]:*) bh=${b%:*}; bp=${b##*:} ;;
+        \[*\]) bh=$b; bp="" ;;
+        *:*) bh=${b%:*}; bp=${b##*:} ;;
+        *) bh=$b; bp="" ;;
+      esac
+      if [ -z "$bp" ]; then
+        bp=80
+        if is_yes "${BACKEND_HTTPS:-false}"; then bp=443; fi
+      fi
+      if self_web_backend "$bh" "$bp"; then
+        bad "后端地址「${b}」填的是这台服务器自己对外提供网站的端口（${bp}）：Nginx 会把请求转发给自己，来回转发、请求头越来越大，浏览器打开就是 400 Request Header Or Cookie Too Large。要放前端静态文件就把「后端地址」清空；接口在别的机器上就填那台的 地址:端口"
+      fi
+    done <<EOF_BACKENDS
+$(backends 2>/dev/null || true)
+EOF_BACKENDS
   fi
   case "${LB_METHOD:-round_robin}" in round_robin | least_conn | ip_hash) ;; *) bad "分配方式只能是 round_robin / least_conn / ip_hash" ;; esac
   if [ -n "${AUTH_USER:-}" ] && [ -z "${AUTH_PASSWORD:-}" ]; then bad "填了访问账号，密码不能是空的"; fi
@@ -498,7 +538,19 @@ EOF
 content_block() {
   local root api url status=301
   case "$(site_mode)" in
-    proxy) proxy_location / 0 ;;
+    proxy)
+      # 整个网站反向代理；「发布网站文件」放进去的文件直接由 Nginx 发（有这个文件的路径发文件，找不到的转给后端）。
+      # 没发布过时网站目录不存在 / 是空的，所有请求照样转给后端。
+      root=$(site_root)
+      proxy_location "@qimen_backend" 0
+      echo "    root $root;"
+      echo "    location = / {"
+      echo "        try_files /index.html /index.htm @qimen_backend;"
+      echo "    }"
+      echo "    location / {"
+      echo "        try_files \$uri @qimen_backend;"
+      echo "    }"
+      ;;
     static)
       root=$(site_root)
       api=$(api_path)
@@ -640,9 +692,11 @@ EOF
 write_mounts() {
   local root
   rm -f "$B/state/$S.mounts"
-  [ "$(site_mode)" = static ] || return 0
+  [ "$(site_mode)" != redirect ] || return 0
   root=$(site_root)
   case "$root/" in "$B/"?*) ;; *) echo "$root" >"$B/state/$S.mounts" ;; esac
+  # 反向代理站点的网站目录：没发布过文件时不建、也不放占位页（不然会把请求都挡在后端前面）
+  [ "$(site_mode)" = static ] || return 0
   if [ ! -d "$root" ]; then
     mkdir -p "$root"
     chmod 755 "$root"
@@ -725,16 +779,22 @@ check_dir_conflict() {
 }
 
 # 部署目录 $B 里有没有不是这套部署放的东西（目标机器可能不是新机器）。
-# 有这套部署的痕迹（nginx.conf / docker-compose.yml / sites）就是之前装过：接着用
+# 有这套部署的痕迹（nginx.conf / docker-compose.yml / sites）就是之前装过：接着用。
+# 卸载之后还会剩下这套部署自己的目录（state、没勾删除的 html/<站点> 等），这些不算「别的东西」——
+# 不然「卸载后再安装」会被自己的残留拦住。
 check_dir_foreign() {
-  local dir=$1 e foreign=""
+  local dir=$1 e foreign="" n=0
   [ -d "$dir" ] || return 0
   if [ -e "$dir/nginx.conf" ] || [ -e "$dir/docker-compose.yml" ] || [ -d "$dir/sites" ]; then return 0; fi
   while IFS= read -r e; do
     [ -n "$e" ] || continue
-    case "$e" in lost+found) ;; *) foreign="${foreign:+$foreign }$e" ;; esac
+    case "$e" in
+      lost+found|state|html|site-extra|certs|auth|conf.d|.upload|.keepalived) continue ;; # 这套部署自己会建的
+    esac
+    n=$((n + 1))
+    if [ "$n" -le 5 ]; then foreign="${foreign:+$foreign }$e"; fi
   done <<EOF
-$(ls -A "$dir" 2>/dev/null | head -n 5 || true)
+$(ls -A "$dir" 2>/dev/null || true)
 EOF
   if [ -n "$foreign" ]; then
     die "部署目录 ${dir} 里已经有别的东西（${foreign}），不是这套部署放的。请换一个部署目录，或者先把里面的东西移走"
@@ -875,6 +935,7 @@ do_apply() {
     code=$(curl -sk -o /dev/null -m 5 -w '%{http_code}' --resolve "$host:$port:127.0.0.1" "$scheme://$host:$port/" 2>/dev/null) || code=""
     case "$code" in
       '' | 000) warn "在本机访问 ${scheme}://${host}:${port}/ 没有回应" ;;
+      400) warn "在本机访问 ${scheme}://${host}:${port}/ 回的是 400：请求被 Nginx 拒了（看看 $B/conf.d 里自己写的配置，或者请求头限制设得太小）" ;;
       502 | 504) warn "在本机访问 ${scheme}://${host}:${port}/ 回的是 ${code}：Nginx 好的，后端连不上或没回应（后端起来了吗？防火墙放行了吗？）" ;;
       *) log "在本机访问 ${scheme}://${host}:${port}/ → ${code}" ;;
     esac
@@ -1078,9 +1139,14 @@ do_uninstall() {
       log "网站目录 ${root} 是自己指定的，没有删"
     fi
   else
-    if [ "$(site_mode)" = static ] && [ -d "$root" ]; then log "网站文件留着：${root}"; fi
+    if [ "$(site_mode)" != redirect ] && [ -d "$root" ]; then log "网站文件留着：${root}"; fi
   fi
   rmdir "$B/html" "$B/site-extra" "$B/certs" "$B/auth" "$B/sites" "$B/conf.d" "$B/.upload" "$B/.keepalived" 2>/dev/null || true
+  # Nginx 也移除了、state 里只剩 .lock（有 flock 的机器）：一并收掉，卸载之后不留空壳
+  if [ "$left" = 0 ] && [ "$own" = 0 ] && [ -z "$(ls -A "$B/state" 2>/dev/null | grep -vFx -e '.lock' -e 'compose.applied')" ]; then
+    rm -f "$B/state/.lock" "$B/state/compose.applied"
+    rmdir "$B/state" 2>/dev/null || true
+  fi
   log "站点「${S}」已卸载"
 }
 
@@ -1102,21 +1168,25 @@ extract_to() { # extract_to 压缩包 目录
   esac
 }
 
-# 发布之前先看一眼这个站点用不用得上网站文件（before 上传压缩包，不是静态网站就不白传）
+# 发布之前先看一眼这个站点用不用得上网站文件（before 上传压缩包，跳转站点就不白传）
 do_publish_check() {
   check_params
   if [ "$errs" -gt 0 ]; then echo "参数有 ${errs} 处问题" >&2; exit 1; fi
   local mode
   mode=$(site_mode)
-  [ "$mode" = static ] || die "$(not_static_reason "$mode")"
-  log "站点「${S}」是静态网站（$(site_root)），可以发布网站文件"
+  [ "$mode" != redirect ] || die "$(not_static_reason "$mode")"
+  if [ "$mode" = proxy ]; then
+    log "站点「${S}」是反向代理，也可以发布网站文件（放在 $(site_root)）：有文件的路径发文件，找不到的转给后端"
+  else
+    log "站点「${S}」是静态网站（$(site_root)），可以发布网站文件"
+  fi
 }
 
 do_publish() {
   need_root
   local mode
   mode=$(site_mode)
-  [ "$mode" = static ] || die "$(not_static_reason "$mode")"
+  [ "$mode" != redirect ] || die "$(not_static_reason "$mode")"
   [ -n "${PACKAGE:-}" ] || die "没有选网站文件压缩包"
   case "$PACKAGE" in */* | .*) die "压缩包的文件名不对：${PACKAGE}" ;; esac
   local f="$B/.upload/$S/package/$PACKAGE" root new top
