@@ -160,16 +160,17 @@ test("SFTP 拖入系统文件：拖到面板上传到当前目录，拖到文件
   expect(m.transfers.filter((t) => t.direction === "upload").map((t) => t.remote)).toEqual(["/home/u/a.txt", "/home/u/app/b.txt"]);
 });
 
-test("目标已存在时默认是「覆盖」不是「续传」；选过的会记住；被跳过的文件不显示成「完成」", async ({ page }) => {
+test("目标已存在时默认是「自动改名」，没有「覆盖」这一项；以前存过「覆盖」的也变成自动改名；选过的会记住；被跳过的文件不显示成「完成」", async ({ page }) => {
   const sel = page.getByLabel("已存在时");
-  // 续传只比文件大小：把改过的文件再传一次，会被跳过或者接坏，所以不能是默认
-  await expect(sel).toHaveValue("overwrite");
-  await expect(sel.locator("option")).toHaveText(["覆盖", "续传（只比文件大小）", "跳过", "自动改名"]);
+  // 覆盖会把服务器上的原文件换掉（用户：「这个动作很危险」）：默认自动改名，并且不给覆盖这个选项
+  await expect(sel).toHaveValue("rename");
+  await expect(sel.locator("option")).toHaveText(["自动改名", "跳过", "续传（只比文件大小）"]);
   await page.getByRole("button", { name: /上传文件…/ }).click();
   const queue = page.getByLabel("传输队列");
   await expect(queue).toContainText("完成");
   await expect(queue.locator("[data-transfer-skipped]")).toHaveCount(0);
-  expect((await mock(page)).transfers.at(-1)).toMatchObject({ direction: "upload", onExists: "overwrite" });
+  expect((await mock(page)).transfers.at(-1)).toMatchObject({ direction: "upload", onExists: "rename" });
+  expect((await mock(page)).transfers.some((x) => x.onExists === "overwrite")).toBe(false);
 
   // 改成续传：记住这个选择
   await sel.selectOption("resume");
@@ -590,4 +591,20 @@ test("传文件夹：有几个没传成时别的照传，说清是哪几个、�
   await expect(fine).toContainText("完成");
   await expect(fine.locator("[data-transfer-note]")).toHaveText("2 个链接指向的东西不存在，跳过了：x、y");
   await expect(fine.getByRole("button", { name: /^重试 / })).toHaveCount(0);
+});
+
+test("以前记住的「已存在：覆盖」不再生效，打开就是「自动改名」，上传也不会带覆盖", async ({ page }) => {
+  await page.evaluate(() => localStorage.setItem("qimen.sftp.onExists", "overwrite"));
+  await page.reload();
+  await page.getByPlaceholder("快速连接：user@host:port").fill("files.local");
+  await page.keyboard.press("Enter");
+  await page.getByRole("button", { name: "接受并保存" }).click();
+  await expect(page.getByText("已连接", { exact: true }).first()).toBeVisible();
+  // 刷新前文件面板是开着的：刷新后可能还开着，没开才点
+  const sel = page.getByLabel("已存在时");
+  if (!(await sel.isVisible())) await page.getByRole("button", { name: "显示文件面板（SFTP）" }).first().click();
+  await expect(sel).toHaveValue("rename");
+  await page.getByRole("button", { name: /上传文件…/ }).click();
+  await expect(page.getByLabel("传输队列")).toContainText("完成");
+  expect((await mock(page)).transfers.at(-1)).toMatchObject({ direction: "upload", onExists: "rename" });
 });

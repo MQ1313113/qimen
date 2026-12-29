@@ -27,15 +27,21 @@ const menuCls = "min-w-[160px] rounded-md border border-line bg-bg p-1 text-[12p
 const itemCls =
   "flex cursor-default items-center gap-2 rounded px-2 py-1 outline-none data-[highlighted]:bg-accent data-[highlighted]:text-white";
 
+// 2026-12-29 用户要求：目标已存在时默认「自动改名」，**不再提供「覆盖」**（传错一个文件就把服务器上的原文件换掉了，太危险）。
+// 要换掉服务器上的文件：先在列表里删掉 / 改名旧的，再上传。
+// 续传只比文件大小：目标比源小就从断的地方接着传，一样大或更大就跳过。
+// 文件内容改过的时候用它，要么被跳过（没传上去）、要么新文件的后半截接在旧文件后面（传坏了）
 const ON_EXISTS: { value: OnExists; label: string }[] = [
-  { value: "overwrite", label: "覆盖" },
-  // 续传只比文件大小：目标比源小就从断的地方接着传，一样大或更大就跳过。
-  // 文件内容改过的时候用它，要么被跳过（没传上去）、要么新文件的后半截接在旧文件后面（传坏了）
-  { value: "resume", label: "续传（只比文件大小）" },
-  { value: "skip", label: "跳过" },
   { value: "rename", label: "自动改名" },
+  { value: "skip", label: "跳过" },
+  { value: "resume", label: "续传（只比文件大小）" },
 ];
 const ON_EXISTS_KEY = "qimen.sftp.onExists";
+/** 读记住的选择：以前存过「覆盖」的（或者认不出来的）一律当成「自动改名」 */
+const loadOnExists = (): OnExists => {
+  const v = localStorage.getItem(ON_EXISTS_KEY);
+  return v === "skip" || v === "resume" || v === "rename" ? v : "rename";
+};
 const COLS_KEY = "qimen.sftp.cols";
 const SORT_KEY = "qimen.sftp.sort";
 
@@ -162,8 +168,8 @@ export function SftpPanel({ sessionId, connected, shellCwd, onClose }: SftpPanel
   useEffect(() => {
     showHiddenRef.current = showHidden;
   }, [showHidden]);
-  // 没选过时默认「覆盖」。原来默认是「续传」：把改过的文件再传一次，会被悄悄跳过，或者接成一个坏文件
-  const [onExists, setOnExists] = useState<OnExists>(() => (localStorage.getItem(ON_EXISTS_KEY) as OnExists) || "overwrite");
+  // 没选过时默认「自动改名」：不会动服务器上已有的文件。没有「覆盖」这一项（见 ON_EXISTS 上面的说明）
+  const [onExists, setOnExists] = useState<OnExists>(loadOnExists);
   const [dialog, setDialog] = useState<Dialog | null>(null);
   /** 有文件从系统拖到面板上方；dropDir 是落点目录（悬停某个文件夹行时是那个文件夹） */
   const [dropActive, setDropActive] = useState(false);
@@ -810,7 +816,7 @@ export function SftpPanel({ sessionId, connected, shellCwd, onClose }: SftpPanel
           {hiddenCount > 0 && `（另有 ${hiddenCount} 个隐藏的）`}
         </span>
         <span className="flex-1" />
-        <span title={"上传 / 下载时，目标位置已经有同名文件怎么办。\n续传只比文件大小：目标比源文件小就从断的地方接着传，一样大或更大就跳过——只适合接着传上次没传完的大文件，文件内容改过的时候不要用。"}>已存在：</span>
+        <span title={"上传 / 下载时，目标位置已经有同名文件怎么办。\n自动改名：另存成「名字 (1).扩展名」，原来的文件不动。\n不提供「覆盖」：要换掉已有的文件，先把它删掉或改名，再传。\n续传只比文件大小：目标比源文件小就从断的地方接着传，一样大或更大就跳过——只适合接着传上次没传完的大文件，文件内容改过的时候不要用。"}>已存在：</span>
         <select
           className="h-5 rounded border border-line bg-bg px-1 text-[11px] outline-none"
           value={onExists}
@@ -1038,7 +1044,7 @@ function TransferList({ items, onCancel, onRemove, onClear, onRetry }: { items: 
                     </span>
                   ) : t.filesSkipped ? (
                     // 有文件因为目标已存在没有传：不能和真的传完了显示成一个样
-                    <span className="text-amber-700" data-transfer-skipped title="目标位置已经有同名的文件，按「已存在」的设置没有传。要重新传的话，把下面的「已存在」改成「覆盖」再传一次">
+                    <span className="text-amber-700" data-transfer-skipped title="目标位置已经有同名的文件，按「已存在」的设置没有传。要传的话，把下面的「已存在」改成「自动改名」再传一次；要换掉旧文件，先把它删掉或改名">
                       {t.filesDone ? `完成，跳过 ${t.filesSkipped} 个已存在的` : t.filesSkipped > 1 ? `没有传：${t.filesSkipped} 个都已存在` : "没有传：目标已存在"}
                     </span>
                   ) : (
