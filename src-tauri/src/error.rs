@@ -60,6 +60,10 @@ pub enum AppError {
     /// 检查 / 下载 / 安装新版本时出的错（话已经是给用户看的中文）
     #[error("{0}")]
     Update(String),
+
+    /// git 命令失败 / 被拒绝（话已经整理成给用户看的中文）
+    #[error("{0}")]
+    Git(String),
 }
 
 impl AppError {
@@ -82,6 +86,7 @@ impl AppError {
             AppError::NeedsConfirm(_) => "needs_confirm",
             AppError::NotStarted(_) => "not_started",
             AppError::Update(_) => "update",
+            AppError::Git(_) => "git",
         }
     }
 }

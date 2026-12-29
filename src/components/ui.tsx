@@ -138,6 +138,8 @@ export function Button(props: {
   title?: string;
   /** 正在做（提交中）：显示转圈、不能重复点，按钮上的字照旧（测试按字找得到） */
   loading?: boolean;
+  /** 给测试定位用的 data-* 属性（会原样放到 <button> 上） */
+  [key: `data-${string}`]: string | undefined;
 }) {
   const v = props.variant ?? "default";
   const cls =
@@ -156,6 +158,7 @@ export function Button(props: {
       aria-busy={props.loading || undefined}
       onClick={props.onClick}
       title={props.title}
+      {...Object.fromEntries(Object.entries(props).filter(([k]) => k.startsWith("data-")))}
       className={`inline-flex h-7 shrink-0 items-center justify-center gap-1 rounded px-3 text-[12px] whitespace-nowrap disabled:opacity-50 ${cls}`}
     >
       {props.loading && <Loader2 size={12} className="animate-spin" aria-hidden />}

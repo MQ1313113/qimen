@@ -1,5 +1,5 @@
 import * as Dialog from "@radix-ui/react-dialog";
-import { Cpu, Gauge, LayoutGrid, Plus, RefreshCw, Rocket, Server, Settings } from "lucide-react";
+import { Cpu, Gauge, GitBranch, LayoutGrid, Plus, RefreshCw, Rocket, Server, Settings } from "lucide-react";
 import { useMemo, useRef, useState, type ReactNode } from "react";
 
 import { KindIcon, openerOfActive } from "../../components/ui";
@@ -19,6 +19,7 @@ const WORKSPACES: { id: Workspace; label: string; keywords: string; icon: ReactN
   { id: "deploy", label: "部署", keywords: "deploy", icon: <Rocket size={14} /> },
   { id: "flash", label: "烧录", keywords: "flash mcu esp", icon: <Cpu size={14} /> },
   { id: "stress", label: "压测", keywords: "stress load test", icon: <Gauge size={14} /> },
+  { id: "git", label: "Git", keywords: "git repo commit branch 仓库 提交 分支", icon: <GitBranch size={14} /> },
   { id: "tools", label: "工具箱", keywords: "tools toolbox", icon: <LayoutGrid size={14} /> },
 ];
 

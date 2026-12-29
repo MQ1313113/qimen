@@ -1611,3 +1611,193 @@ export const updateApi = {
   install: (events: Channel<UpdateEvent>) => invoke<void>("update_install", { events }),
   restart: () => invoke<void>("app_restart"),
 };
+
+// ---------- Git 管理（src-tauri/src/git/） ----------
+
+export interface GitRepo {
+  id: string;
+  path: string;
+  name: string;
+  pinned: boolean;
+  openedAt: number;
+}
+export interface GitSummary {
+  id: string;
+  branch: string | null;
+  detached: boolean;
+  head: string | null;
+  upstream: string | null;
+  ahead: number;
+  behind: number;
+  changes: number;
+  conflicts: number;
+  operation: string | null;
+  error: string | null;
+}
+export interface GitFileChange {
+  path: string;
+  orig: string | null;
+  /** 暂存区：null = 没暂存；M / A / D / R / C / T / U */
+  staged: string | null;
+  /** 工作区：null = 和暂存区一样；? = 没跟踪 */
+  worktree: string | null;
+  conflict: boolean;
+  untracked: boolean;
+}
+export interface GitStatus {
+  files: GitFileChange[];
+  branch: string | null;
+  detached: boolean;
+  head: string | null;
+  upstream: string | null;
+  ahead: number;
+  behind: number;
+  root: string;
+  operation: string | null;
+}
+export interface GitDiffLine {
+  kind: " " | "+" | "-";
+  text: string;
+  oldNo: number | null;
+  newNo: number | null;
+}
+export interface GitHunk {
+  header: string;
+  oldStart: number;
+  oldCount: number;
+  newStart: number;
+  newCount: number;
+  lines: GitDiffLine[];
+}
+export interface GitDiff {
+  header: string;
+  hunks: GitHunk[];
+  binary: boolean;
+  empty: boolean;
+  added: number;
+  deleted: number;
+  status: string;
+  newFile: boolean;
+}
+export interface GitCommit {
+  hash: string;
+  short: string;
+  author: string;
+  authorEmail: string;
+  authorTime: number;
+  committer: string;
+  committerTime: number;
+  parents: string[];
+  refs: string[];
+  subject: string;
+  body: string;
+}
+export interface GitCommitFile {
+  path: string;
+  orig: string | null;
+  status: string;
+  added: number | null;
+  deleted: number | null;
+}
+export type GitCommitDetail = GitCommit & { files: GitCommitFile[] };
+export interface GitRef {
+  full: string;
+  short: string;
+  hash: string;
+  shortHash: string;
+  upstream: string | null;
+  ahead: number;
+  behind: number;
+  gone: boolean;
+  time: number;
+  subject: string;
+  current: boolean;
+}
+export interface GitTag {
+  name: string;
+  hash: string;
+  time: number;
+  subject: string;
+}
+export interface GitBranches {
+  local: GitRef[];
+  remote: GitRef[];
+  tags: GitTag[];
+}
+export interface GitStash {
+  index: number;
+  hash: string;
+  message: string;
+  time: number;
+  branch: string | null;
+}
+export interface GitRemote {
+  name: string;
+  url: string;
+  pushUrl: string | null;
+}
+export interface GitIdentity {
+  name: string | null;
+  email: string | null;
+}
+export interface GitSyncOpts {
+  remote?: string | null;
+  branch?: string | null;
+  setUpstream?: boolean;
+  force?: boolean;
+  tags?: boolean;
+  prune?: boolean;
+  merge?: boolean;
+  rebase?: boolean;
+  all?: boolean;
+}
+
+export const gitApi = {
+  version: () => invoke<string>("git_version"),
+  repos: () => invoke<GitRepo[]>("git_repos"),
+  add: (path: string) => invoke<GitRepo>("git_repo_add", { path }),
+  update: (id: string, patch: { name?: string; pinned?: boolean; touch?: boolean }) => invoke<GitRepo>("git_repo_update", { id, name: patch.name ?? null, pinned: patch.pinned ?? null, touch: patch.touch ?? null }),
+  remove: (id: string) => invoke<void>("git_repo_remove", { id }),
+  scan: (path: string) => invoke<string[]>("git_scan", { path }),
+  summaries: () => invoke<GitSummary[]>("git_summaries"),
+  status: (id: string) => invoke<GitStatus>("git_status", { id }),
+  diff: (id: string, path: string, staged: boolean, untracked: boolean) => invoke<GitDiff>("git_diff", { id, path, staged, untracked }),
+  stage: (id: string, paths: string[]) => invoke<void>("git_stage", { id, paths }),
+  unstage: (id: string, paths: string[]) => invoke<void>("git_unstage", { id, paths }),
+  discard: (id: string, paths: string[]) => invoke<void>("git_discard", { id, paths }),
+  /** 拼一段（几段）改动的补丁：补丁由后端照当前的 diff 拼 */
+  makePatch: (id: string, path: string, staged: boolean, untracked: boolean, hunks: number[]) => invoke<string>("git_make_patch", { id, path, staged, untracked, hunks }),
+  applyPatch: (id: string, patch: string, mode: "stage" | "unstage" | "discard") => invoke<void>("git_apply_patch", { id, patch, mode }),
+  commit: (id: string, message: string, amend: boolean, all: boolean) => invoke<string>("git_commit", { id, message, amend, all }),
+  lastMessage: (id: string) => invoke<string>("git_last_message", { id }),
+  log: (id: string, opts: { rev?: string | null; skip?: number; limit?: number; search?: string | null; path?: string | null }) =>
+    invoke<GitCommit[]>("git_log", { id, rev: opts.rev ?? null, skip: opts.skip ?? 0, limit: opts.limit ?? 100, search: opts.search ?? null, path: opts.path ?? null }),
+  show: (id: string, hash: string) => invoke<GitCommitDetail>("git_show", { id, hash }),
+  commitDiff: (id: string, hash: string, path: string) => invoke<GitDiff>("git_commit_diff", { id, hash, path }),
+  branches: (id: string) => invoke<GitBranches>("git_branches", { id }),
+  checkout: (id: string, target: string, create?: string | null) => invoke<void>("git_checkout", { id, target, create: create ?? null }),
+  branchCreate: (id: string, name: string, from: string | null, checkout: boolean) => invoke<void>("git_branch_create", { id, name, from, checkout }),
+  branchRename: (id: string, from: string, to: string) => invoke<void>("git_branch_rename", { id, from, to }),
+  branchDelete: (id: string, name: string, force: boolean) => invoke<void>("git_branch_delete", { id, name, force }),
+  merge: (id: string, branch: string) => invoke<string>("git_merge", { id, branch }),
+  operation: (id: string, action: "abort" | "continue" | "skip") => invoke<void>("git_operation", { id, action }),
+  tagCreate: (id: string, name: string, target: string | null, message: string | null) => invoke<void>("git_tag_create", { id, name, target, message }),
+  tagDelete: (id: string, name: string) => invoke<void>("git_tag_delete", { id, name }),
+  stashes: (id: string) => invoke<GitStash[]>("git_stashes", { id }),
+  stashSave: (id: string, message: string | null, untracked: boolean) => invoke<void>("git_stash_save", { id, message, untracked }),
+  stashAction: (id: string, index: number, action: "apply" | "pop" | "drop") => invoke<void>("git_stash_action", { id, index, action }),
+  reset: (id: string, target: string, mode: "soft" | "mixed" | "hard") => invoke<void>("git_reset", { id, target, mode }),
+  revert: (id: string, hash: string) => invoke<string>("git_revert", { id, hash }),
+  cherryPick: (id: string, hash: string) => invoke<string>("git_cherry_pick", { id, hash }),
+  remotes: (id: string) => invoke<GitRemote[]>("git_remotes", { id }),
+  remoteSet: (id: string, name: string, url: string, add: boolean) => invoke<void>("git_remote_set", { id, name, url, add }),
+  remoteRemove: (id: string, name: string) => invoke<void>("git_remote_remove", { id, name }),
+  /** 拉取 / 推送 / 抓取：跑完才返回 git 的原话；job 用来取消 */
+  sync: (id: string, job: string, action: "fetch" | "pull" | "push", opts: GitSyncOpts) => invoke<string>("git_sync", { id, job, action, opts }),
+  clone: (job: string, url: string, dir: string) => invoke<GitRepo>("git_clone", { job, url, dir }),
+  init: (dir: string) => invoke<GitRepo>("git_init", { dir }),
+  cancel: (job: string) => invoke<void>("git_cancel", { job }),
+  identity: (id: string) => invoke<GitIdentity>("git_identity", { id }),
+  identitySet: (id: string, name: string, email: string, global: boolean) => invoke<void>("git_identity_set", { id, name, email, global }),
+  ignoreAdd: (id: string, pattern: string) => invoke<void>("git_ignore_add", { id, pattern }),
+};

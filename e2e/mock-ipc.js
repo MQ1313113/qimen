@@ -228,6 +228,139 @@
   const persist = () => localStorage.setItem(DB_KEY, JSON.stringify({ groups: db.groups, connections: db.connections, secrets: db.secrets, n, deployProjects: db.connections.some((c) => c.deployProject) ? db.deployProjects : undefined }));
   const err = (code, message) => Promise.reject({ code, message });
 
+  // ---- Git（工具 › Git）：内存里的仓库，行为和 src-tauri/src/git 对齐 ----
+  // db.git 在第一次调 git_* 时才建；测试可以提前设 db.gitDemoFiles / db.gitScan / db.gitNoGit 等开关
+  const gitDb = () => {
+    if (!db.git) db.git = { repos: [], reposSeq: 0, seq: 100, data: {}, syncs: [], commits: [], cancelled: [], ignored: [], cloned: [], inited: [], ops: [] };
+    return db.git;
+  };
+  const gitTs = () => Math.floor(Date.now() / 1000);
+  const gitHex = (k) => k.toString(16).padStart(40, "0");
+  const gitNext = (g) => (g.seq = (g.seq ?? 100) + 1);
+  const gitDefaultDiff = (path, untracked) =>
+    untracked
+      ? {
+          header: `diff --git a/${path} b/${path}\nnew file mode 100644`,
+          hunks: [{ header: "@@ -0,0 +1,2 @@", oldStart: 0, oldCount: 0, newStart: 1, newCount: 2, lines: [{ kind: "+", text: `// ${path}`, oldNo: null, newNo: 1 }, { kind: "+", text: "export {};", oldNo: null, newNo: 2 }] }],
+          binary: false,
+          empty: false,
+          added: 2,
+          deleted: 0,
+          status: "A",
+          newFile: true,
+        }
+      : {
+          header: `diff --git a/${path} b/${path}`,
+          hunks: [
+            {
+              header: "@@ -1,2 +1,3 @@",
+              oldStart: 1,
+              oldCount: 2,
+              newStart: 1,
+              newCount: 3,
+              lines: [
+                { kind: " ", text: 'import { useState } from "react";', oldNo: 1, newNo: 1 },
+                { kind: "-", text: "const before = 1;", oldNo: 2, newNo: null },
+                { kind: "+", text: "const after = 2;", oldNo: null, newNo: 2 },
+                { kind: "+", text: "export default after;", oldNo: null, newNo: 3 },
+              ],
+            },
+          ],
+          binary: false,
+          empty: false,
+          added: 2,
+          deleted: 1,
+          status: "M",
+          newFile: false,
+        };
+  const gitCommit = (g, repo, subject, extra = {}) => {
+    const ts = gitTs();
+    const hash = gitHex(gitNext(g));
+    const [title, ...rest] = String(subject).split("\n");
+    const c = {
+      hash,
+      short: hash.slice(0, 7),
+      author: repo.identity.name ?? "Zhang San",
+      authorEmail: repo.identity.email ?? "zhangsan@example.com",
+      authorTime: ts,
+      committer: repo.identity.name ?? "Zhang San",
+      committerTime: ts,
+      parents: repo.head ? [repo.head] : [],
+      refs: [`HEAD -> ${repo.branch}`],
+      subject: title,
+      body: rest.join("\n").trim(),
+      files: [],
+      diffs: {},
+      ...extra,
+    };
+    repo.commits.unshift(c);
+    repo.head = hash;
+    return c;
+  };
+  const gitDemoRepo = (g, path, name) => {
+    const repo = {
+      id: `git-${++g.reposSeq}`,
+      path,
+      name: name ?? path.split("/").filter(Boolean).pop() ?? "repo",
+      pinned: false,
+      openedAt: gitTs(),
+      branch: "main",
+      detached: false,
+      head: null,
+      upstream: "origin/main",
+      ahead: db.gitAhead ?? 1,
+      behind: db.gitBehind ?? 0,
+      operation: null,
+      files: [],
+      branches: [],
+      tags: [],
+      commits: [],
+      stashes: [],
+      remotes: db.gitNoRemotes ? [] : [{ name: "origin", url: "git@github.com:user/demo.git", pushUrl: null }],
+      identity: { ...(db.gitGlobalIdentity ?? { name: "Zhang San", email: "zhangsan@example.com" }) },
+      error: null,
+    };
+    gitCommit(g, repo, "初始提交");
+    gitCommit(g, repo, "加登录页", { files: [{ path: "src/login.ts", orig: null, status: "A", added: 12, deleted: null }] });
+    gitCommit(g, repo, "修一个空指针\n\n顺便把日志补上", { files: [{ path: "src/app.ts", orig: null, status: "M", added: 2, deleted: 1 }] });
+    repo.commits[repo.commits.length - 1].refs = ["origin/main", "tag: v0.1.0"];
+    repo.branches = [{ full: "refs/heads/main", short: "main", hash: repo.head, shortHash: repo.head.slice(0, 7), upstream: "origin/main", ahead: repo.ahead, behind: repo.behind, gone: false, time: gitTs(), subject: repo.commits[0].subject, current: true }];
+    repo.tags = db.gitNoTags ? [] : [{ name: "v0.1.0", hash: repo.commits[2].hash, time: gitTs() - 3600, subject: repo.commits[2].subject }];
+    repo.files = (
+      db.gitDemoFiles ?? [
+        { path: "src/app.ts", orig: null, staged: "M", worktree: null, conflict: false, untracked: false },
+        { path: "src/login.ts", orig: null, staged: null, worktree: "M", conflict: false, untracked: false },
+        { path: "README.md", orig: null, staged: null, worktree: "?", conflict: false, untracked: true },
+      ]
+    ).map((f) => ({ ...f }));
+    g.repos.push({ id: repo.id, path: repo.path, name: repo.name, pinned: false, openedAt: repo.openedAt });
+    g.data[repo.id] = repo;
+    return repo;
+  };
+  const gitRepoOf = (id) => {
+    const g = gitDb();
+    const repo = g.data[id];
+    if (!repo) return null;
+    return repo;
+  };
+  const gitSummary = (g, r) => {
+    const repo = g.data[r.id];
+    if (!repo) return { id: r.id, branch: null, detached: false, head: null, upstream: null, ahead: 0, behind: 0, changes: 0, conflicts: 0, operation: null, error: "找不到这个仓库的文件夹" };
+    return {
+      id: r.id,
+      branch: repo.detached ? null : repo.branch,
+      detached: repo.detached,
+      head: repo.head,
+      upstream: repo.upstream,
+      ahead: repo.ahead,
+      behind: repo.behind,
+      changes: repo.files.length,
+      conflicts: repo.files.filter((f) => f.conflict).length,
+      operation: repo.operation,
+      error: repo.error ?? null,
+    };
+  };
+
   const autoStatus = () => {
     db.autoStatusCalls = (db.autoStatusCalls ?? 0) + 1;
     const a = db.autoBackup ?? { enabled: false, dir: "", intervalHours: 24, keep: 30, password: null, lastCheckedAt: null, lastAt: null, lastFile: null, lastError: null, lastNote: null, files: [] };
@@ -2377,6 +2510,397 @@
     },
 
     // ---- 插件 ----
+    // ---- Git（工具 › Git） ----
+    git_version: () => (db.gitNoGit ? err("git", "没有找到 git 命令。请先安装 Git，并确认 git 在 PATH 里") : "git version 2.47.0"),
+    git_repos: () => {
+      const g = gitDb();
+      return [...g.repos].sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.openedAt - a.openedAt);
+    },
+    git_repo_add: ({ path }) => {
+      const g = gitDb();
+      if (db.gitAddFail) return err("git", db.gitAddFail);
+      if (/not-a-repo/.test(path)) return err("invalid", `这个文件夹不是 Git 仓库（没有 .git 文件夹）：${path}`);
+      const existing = g.repos.find((r) => r.path === path);
+      if (existing) return existing;
+      const repo = gitDemoRepo(g, path);
+      return g.repos.find((r) => r.id === repo.id);
+    },
+    git_repo_update: ({ id, name, pinned, touch }) => {
+      const g = gitDb();
+      const r = g.repos.find((x) => x.id === id);
+      if (!r) return err("git", "这个仓库不在列表里了");
+      if (name != null) r.name = name;
+      if (pinned != null) r.pinned = pinned;
+      if (touch) r.openedAt = gitTs();
+      return r;
+    },
+    git_repo_remove: ({ id }) => {
+      const g = gitDb();
+      g.repos = g.repos.filter((r) => r.id !== id);
+      delete g.data[id];
+    },
+    git_scan: ({ path }) => {
+      if (db.gitScan) return db.gitScan;
+      return [`${path}/one`, `${path}/two`];
+    },
+    git_summaries: () => {
+      const g = gitDb();
+      return g.repos.map((r) => gitSummary(g, r));
+    },
+    git_status: ({ id }) => {
+      const repo = gitRepoOf(id);
+      if (!repo) return err("git", "仓库不在了：点刷新看看");
+      return {
+        files: repo.files.map((f) => ({ ...f })),
+        branch: repo.detached ? null : repo.branch,
+        detached: repo.detached,
+        head: repo.head,
+        upstream: repo.upstream,
+        ahead: repo.ahead,
+        behind: repo.behind,
+        root: repo.path,
+        operation: repo.operation,
+      };
+    },
+    git_diff: ({ id, path, staged, untracked }) => {
+      const repo = gitRepoOf(id);
+      if (!repo) return err("git", "仓库不在了");
+      const f = repo.files.find((x) => x.path === path);
+      const side = staged ? "staged" : untracked ? "untracked" : "work";
+      if (f?.diffs?.[side]) return f.diffs[side];
+      return gitDefaultDiff(path, untracked);
+    },
+    git_stage: ({ id, paths }) => {
+      const repo = gitRepoOf(id);
+      if (!repo) return err("git", "仓库不在了");
+      for (const p of paths) {
+        const f = repo.files.find((x) => x.path === p);
+        if (!f) continue;
+        if (f.conflict) {
+          f.conflict = false;
+          f.staged = "M";
+          f.worktree = null;
+        } else if (f.untracked) {
+          f.staged = "A";
+          f.untracked = false;
+          f.worktree = null;
+        } else if (f.worktree) {
+          f.staged = f.staged && f.staged !== f.worktree ? f.staged : f.worktree === "?" ? "A" : f.worktree;
+          f.worktree = null;
+        }
+      }
+    },
+    git_unstage: ({ id, paths }) => {
+      const repo = gitRepoOf(id);
+      if (!repo) return err("git", "仓库不在了");
+      for (const p of paths) {
+        const f = repo.files.find((x) => x.path === p);
+        if (!f || !f.staged) continue;
+        if (f.staged === "A") {
+          f.worktree = "?";
+          f.untracked = true;
+        } else {
+          f.worktree = f.worktree ?? "M";
+        }
+        f.staged = null;
+      }
+    },
+    git_discard: ({ id, paths }) => {
+      const repo = gitRepoOf(id);
+      if (!repo) return err("git", "仓库不在了");
+      repo.files = repo.files.filter((f) => !paths.includes(f.path));
+    },
+    git_make_patch: ({ id, path, staged, untracked, hunks }) => {
+      if (untracked) return err("git", "没跟踪的文件不能按片段处理");
+      return `# qimen patch ${path} staged=${staged} hunks=${hunks.join(",")}`;
+    },
+    git_apply_patch: ({ id, patch, mode }) => {
+      const repo = gitRepoOf(id);
+      if (!repo) return err("git", "仓库不在了");
+      if (db.gitPatchFail) return err("git", db.gitPatchFail);
+      const m = /^# qimen patch (.+?) staged=.* hunks=(.*)$/.exec(patch);
+      if (mode === "discard" && m) {
+        repo.files = repo.files.filter((f) => f.path !== m[1]);
+      }
+    },
+    git_commit: ({ id, message, amend, all }) => {
+      const repo = gitRepoOf(id);
+      if (!repo) return err("git", "仓库不在了");
+      const staged = repo.files.filter((f) => f.staged && !f.conflict);
+      if (staged.length === 0 && !amend && !all) return err("git", "没有要提交的东西（先暂存改动）");
+      if (repo.files.some((f) => f.conflict)) return err("git", "还有冲突没解决");
+      gitDb().commits.push({ id, message, amend, all });
+      let c;
+      if (amend && repo.commits.length > 0) {
+        const old = repo.commits.shift();
+        c = gitCommit(gitDb(), { ...repo, head: old.parents[0] ?? null, branch: repo.branch, identity: repo.identity }, message || old.subject);
+      } else {
+        c = gitCommit(gitDb(), repo, message);
+      }
+      repo.files = repo.files.filter((f) => !f.staged).map((f) => (f.worktree ? { ...f, staged: null } : f));
+      return c.hash;
+    },
+    git_last_message: ({ id }) => {
+      const repo = gitRepoOf(id);
+      if (!repo) return err("git", "仓库不在了");
+      return repo.commits[0]?.subject ?? "";
+    },
+    git_log: ({ id, rev, skip, limit, search, path }) => {
+      const repo = gitRepoOf(id);
+      if (!repo) return err("git", "仓库不在了");
+      let list = repo.commits;
+      if (search) {
+        const q = search.toLowerCase();
+        list = list.filter((c) => c.subject.toLowerCase().includes(q) || c.body.toLowerCase().includes(q));
+      }
+      if (path) list = list.filter((c) => (c.files ?? []).some((f) => f.path === path));
+      return list.slice(skip ?? 0, (skip ?? 0) + (limit ?? 100)).map((c) => ({ ...c }));
+    },
+    git_show: ({ id, hash }) => {
+      const repo = gitRepoOf(id);
+      if (!repo) return err("git", "仓库不在了");
+      const c = repo.commits.find((x) => x.hash === hash || x.short === hash);
+      if (!c) return err("git", "找不到这次提交");
+      return { ...c, files: c.files ?? [] };
+    },
+    git_commit_diff: ({ id, hash, path }) => {
+      const repo = gitRepoOf(id);
+      if (!repo) return err("git", "仓库不在了");
+      const c = repo.commits.find((x) => x.hash === hash || x.short === hash);
+      if (c?.diffs?.[path]) return c.diffs[path];
+      return gitDefaultDiff(path, false);
+    },
+    git_branches: ({ id }) => {
+      const repo = gitRepoOf(id);
+      if (!repo) return err("git", "仓库不在了");
+      const local = repo.branches.map((b) => ({ ...b, current: b.short === repo.branch && !repo.detached }));
+      const remote = db.gitRemoteBranches ?? (repo.remotes.length ? [{ full: "refs/remotes/origin/feat", short: "origin/feat", hash: repo.commits[1]?.hash ?? repo.head, shortHash: (repo.commits[1]?.hash ?? repo.head).slice(0, 7), upstream: null, ahead: 0, behind: 0, gone: false, time: gitTs() - 7200, subject: "加登录页", current: false }] : []);
+      return { local, remote, tags: repo.tags.map((t) => ({ ...t })) };
+    },
+    git_checkout: ({ id, target, create }) => {
+      const repo = gitRepoOf(id);
+      if (!repo) return err("git", "仓库不在了");
+      gitDb().ops.push({ id, op: "checkout", target, create });
+      let short = target;
+      if (target.startsWith("origin/")) {
+        short = target.slice("origin/".length);
+      }
+      if (create || !repo.branches.some((b) => b.short === short)) {
+        repo.branches.push({ full: `refs/heads/${short}`, short, hash: repo.head, shortHash: (repo.head ?? "").slice(0, 7), upstream: target.startsWith("origin/") ? target : null, ahead: 0, behind: 0, gone: false, time: gitTs(), subject: repo.commits[0]?.subject ?? "", current: false });
+      }
+      if (target.startsWith("origin/")) repo.upstream = target;
+      repo.branch = short;
+      repo.detached = false;
+    },
+    git_branch_create: ({ id, name, from, checkout }) => {
+      const repo = gitRepoOf(id);
+      if (!repo) return err("git", "仓库不在了");
+      if (repo.branches.some((b) => b.short === name)) return err("git", `分支 ${name} 已经存在`);
+      gitDb().ops.push({ id, op: "branch-create", name, from });
+      repo.branches.push({ full: `refs/heads/${name}`, short: name, hash: repo.head, shortHash: (repo.head ?? "").slice(0, 7), upstream: null, ahead: 0, behind: 0, gone: false, time: gitTs(), subject: repo.commits[0]?.subject ?? "", current: false });
+      if (checkout) {
+        repo.branch = name;
+        repo.detached = false;
+      }
+    },
+    git_branch_rename: ({ id, from, to }) => {
+      const repo = gitRepoOf(id);
+      if (!repo) return err("git", "仓库不在了");
+      if (repo.branches.some((b) => b.short === to)) return err("git", `分支 ${to} 已经存在`);
+      const b = repo.branches.find((x) => x.short === from);
+      if (!b) return err("git", "找不到这个分支");
+      b.short = to;
+      b.full = `refs/heads/${to}`;
+      if (repo.branch === from) repo.branch = to;
+    },
+    git_branch_delete: ({ id, name, force }) => {
+      const repo = gitRepoOf(id);
+      if (!repo) return err("git", "仓库不在了");
+      if ((db.gitUnmerged ?? []).includes(name) && !force) return err("git", `分支 ${name} 还没有合并到别的分支。要删掉的话需要强制删除`);
+      repo.branches = repo.branches.filter((b) => b.short !== name);
+    },
+    git_merge: ({ id, branch }) => {
+      const repo = gitRepoOf(id);
+      if (!repo) return err("git", "仓库不在了");
+      if (db.gitMergeConflict) {
+        repo.operation = "merge";
+        if (!repo.files.some((f) => f.conflict)) repo.files.unshift({ path: "src/conflict.ts", orig: null, staged: null, worktree: "U", conflict: true, untracked: false });
+        return err("git", "合并有冲突：在「更改」里改好冲突文件、点「标记为已解决」，再点「完成合并」");
+      }
+      if (db.gitMergeFail) return err("git", db.gitMergeFail);
+      gitDb().ops.push({ id, op: "merge", branch });
+    },
+    git_operation: ({ id, action }) => {
+      const repo = gitRepoOf(id);
+      if (!repo) return err("git", "仓库不在了");
+      gitDb().ops.push({ id, op: "operation", action });
+      if (action === "abort") {
+        repo.operation = null;
+        repo.files = repo.files.filter((f) => !f.conflict);
+      } else if (action === "continue") {
+        if (repo.files.some((f) => f.conflict)) return err("git", "还有冲突文件没标记为已解决");
+        repo.operation = null;
+        gitCommit(gitDb(), repo, `合并 ${repo.branch ?? ""}`.trim());
+      } else if (action === "skip") {
+        repo.operation = null;
+      }
+    },
+    git_tag_create: ({ id, name, target, message }) => {
+      const repo = gitRepoOf(id);
+      if (!repo) return err("git", "仓库不在了");
+      if (repo.tags.some((t) => t.name === name)) return err("git", `标签 ${name} 已经存在`);
+      repo.tags.push({ name, hash: target ?? repo.head, time: gitTs(), subject: message ?? repo.commits[0]?.subject ?? "" });
+    },
+    git_tag_delete: ({ id, name }) => {
+      const repo = gitRepoOf(id);
+      if (!repo) return err("git", "仓库不在了");
+      repo.tags = repo.tags.filter((t) => t.name !== name);
+    },
+    git_stashes: ({ id }) => {
+      const repo = gitRepoOf(id);
+      if (!repo) return err("git", "仓库不在了");
+      return repo.stashes.map((s) => ({ ...s }));
+    },
+    git_stash_save: ({ id, message, untracked }) => {
+      const repo = gitRepoOf(id);
+      if (!repo) return err("git", "仓库不在了");
+      if (repo.files.length === 0) return err("git", "没有可以藏起来的改动");
+      const hash = gitHex(gitNext(gitDb()));
+      repo.stashes.unshift({ index: 0, hash, message: message ?? `WIP on ${repo.branch}`, time: gitTs(), branch: repo.branch, untracked });
+      repo.stashes.forEach((s, i) => (s.index = i));
+      repo.files = [];
+    },
+    git_stash_action: ({ id, index, action }) => {
+      const repo = gitRepoOf(id);
+      if (!repo) return err("git", "仓库不在了");
+      if (action === "apply" || action === "pop") {
+        repo.files = [...repo.files, { path: "src/stashed.ts", orig: null, staged: null, worktree: "M", conflict: false, untracked: false }];
+      }
+      if (action === "pop" || action === "drop") {
+        repo.stashes = repo.stashes.filter((s) => s.index !== index);
+        repo.stashes.forEach((s, i) => (s.index = i));
+      }
+    },
+    git_reset: ({ id, target, mode }) => {
+      const repo = gitRepoOf(id);
+      if (!repo) return err("git", "仓库不在了");
+      gitDb().ops.push({ id, op: "reset", target, mode });
+      const c = repo.commits.find((x) => x.hash === target || x.short === target);
+      repo.head = c?.hash ?? target;
+      if (mode === "hard") repo.files = [];
+    },
+    git_revert: ({ id, hash }) => {
+      const repo = gitRepoOf(id);
+      if (!repo) return err("git", "仓库不在了");
+      if (db.gitOpConflict) {
+        repo.operation = "revert";
+        return err("git", "撤销时有冲突");
+      }
+      gitDb().ops.push({ id, op: "revert", hash });
+      gitCommit(gitDb(), repo, `Revert "${repo.commits.find((x) => x.hash === hash)?.subject ?? hash.slice(0, 7)}"`);
+      return repo.head;
+    },
+    git_cherry_pick: ({ id, hash }) => {
+      const repo = gitRepoOf(id);
+      if (!repo) return err("git", "仓库不在了");
+      if (db.gitOpConflict) {
+        repo.operation = "cherry-pick";
+        return err("git", "拣选时有冲突");
+      }
+      gitDb().ops.push({ id, op: "cherry-pick", hash });
+      gitCommit(gitDb(), repo, repo.commits.find((x) => x.hash === hash)?.subject ?? hash.slice(0, 7));
+      return repo.head;
+    },
+    git_remotes: ({ id }) => {
+      const repo = gitRepoOf(id);
+      if (!repo) return err("git", "仓库不在了");
+      return repo.remotes.map((r) => ({ ...r }));
+    },
+    git_remote_set: ({ id, name, url, add }) => {
+      const repo = gitRepoOf(id);
+      if (!repo) return err("git", "仓库不在了");
+      const r = repo.remotes.find((x) => x.name === name);
+      if (r) {
+        if (!add) r.url = url;
+      } else {
+        repo.remotes.push({ name, url, pushUrl: null });
+      }
+      if (add && repo.remotes.length === 1 && !repo.upstream) repo.upstream = `${name}/${repo.branch}`;
+    },
+    git_remote_remove: ({ id, name }) => {
+      const repo = gitRepoOf(id);
+      if (!repo) return err("git", "仓库不在了");
+      repo.remotes = repo.remotes.filter((r) => r.name !== name);
+    },
+    git_sync: async ({ id, job, action, opts }) => {
+      const repo = gitRepoOf(id);
+      if (!repo) return err("git", "仓库不在了");
+      const g = gitDb();
+      g.syncs.push({ id, action, opts });
+      if (db.gitSyncFail) return err("git", db.gitSyncFail);
+      if (db.gitSyncHold) {
+        // 一直等着，直到 git_cancel 把 job 记下来
+        while (!g.cancelled.includes(job)) await new Promise((r) => setTimeout(r, 30));
+        return err("git", "git 被中断了（可能是超时、被取消，或者没有权限）");
+      }
+      if (action === "push") {
+        if (!repo.upstream && !opts?.setUpstream && !opts?.remote) return err("git", "当前分支还没有设置上游分支，先推送一次并设置上游");
+        if (opts?.setUpstream && opts?.remote) repo.upstream = `${opts.remote}/${opts.branch ?? repo.branch}`;
+        if (opts?.force) g.ops.push({ id, op: "force-push", opts });
+        repo.ahead = 0;
+        return `To github.com:user/demo.git\n   ${(repo.head ?? "").slice(0, 7)}..${(repo.head ?? "").slice(0, 7)}  ${opts?.branch ?? repo.branch} -> ${opts?.branch ?? repo.branch}\n`;
+      }
+      if (action === "fetch") {
+        return "From github.com:user/demo\n * [new branch]      feat       -> origin/feat\n";
+      }
+      // pull
+      if (opts?.merge) g.ops.push({ id, op: "pull-merge" });
+      if (opts?.rebase) g.ops.push({ id, op: "pull-rebase" });
+      repo.behind = 0;
+      return "Already up to date.\n";
+    },
+    git_clone: async ({ job, url, dir }) => {
+      const g = gitDb();
+      g.cloned.push({ url, dir });
+      if (db.gitCloneFail) return err("git", db.gitCloneFail);
+      const repo = gitDemoRepo(g, dir, dir.split("/").filter(Boolean).pop());
+      repo.remotes = [{ name: "origin", url, pushUrl: null }];
+      return g.repos.find((r) => r.id === repo.id);
+    },
+    git_init: ({ dir }) => {
+      const g = gitDb();
+      g.inited.push(dir);
+      if (db.gitInitFail) return err("git", db.gitInitFail);
+      const existing = g.repos.find((r) => r.path === dir);
+      if (existing) return existing;
+      const repo = gitDemoRepo(g, dir, dir.split("/").filter(Boolean).pop());
+      repo.files = [];
+      repo.commits = [];
+      repo.head = null;
+      repo.branches = [];
+      repo.upstream = null;
+      repo.ahead = 0;
+      repo.remotes = [];
+      return g.repos.find((r) => r.id === repo.id);
+    },
+    git_cancel: ({ job }) => void gitDb().cancelled.push(job),
+    git_identity: ({ id }) => {
+      const repo = gitRepoOf(id);
+      if (!repo) return err("git", "仓库不在了");
+      return { ...repo.identity };
+    },
+    git_identity_set: ({ id, name, email, global }) => {
+      const repo = gitRepoOf(id);
+      if (!repo) return err("git", "仓库不在了");
+      repo.identity = { name, email };
+      if (global) db.gitGlobalIdentity = { name, email };
+    },
+    git_ignore_add: ({ id, pattern }) => {
+      const repo = gitRepoOf(id);
+      if (!repo) return err("git", "仓库不在了");
+      if (!pattern || /[\r\n]/.test(pattern)) return err("git", "忽略规则不能为空，也不能带换行");
+      gitDb().ignored.push({ id, pattern });
+    },
     "plugin:opener|reveal_item_in_dir": ({ paths }) => void (db.revealed = paths[0]),
     "plugin:path|resolve_directory": ({ directory }) => (directory === 7 ? "/Users/test/Downloads" : "/Users/test"),
     "plugin:dialog|save": ({ options }) => `/Users/test/Downloads/${(options?.defaultPath ?? "file").split("/").pop()}`,

@@ -4,12 +4,12 @@
 // 每个分组记住上次停在哪一页（点「工具」回到上次用的那个工具）。
 // 后台在跑的事两层都看得到：二级页签上转圈；不在这个分组时，一级按钮上有个小圆点。
 // 以后加工具：在 TOOLS 里加一项，App 里加一个盖在上面的工作区。
-import { Cpu, Gauge, LayoutGrid, Loader2, Network, Rocket, Server, Wrench } from "lucide-react";
+import { Cpu, Gauge, GitBranch, LayoutGrid, Loader2, Network, Rocket, Server, Wrench } from "lucide-react";
 
 import { useDeploy } from "../../stores/deploy";
 import { useStress } from "../../stores/stress";
 
-export type Workspace = "conn" | "deploy" | "flash" | "stress" | "tools";
+export type Workspace = "conn" | "deploy" | "flash" | "stress" | "git" | "tools";
 type Group = "server" | "tool";
 
 export interface ToolInfo {
@@ -24,6 +24,7 @@ export interface ToolInfo {
 export const TOOLS: ToolInfo[] = [
   { id: "flash", label: "烧录", icon: Cpu, hint: "给 MCU 和 WIFI 模组烧录固件", detail: ["MCU：CMSIS-DAP 探针 · SWD · HC32", "WIFI 模组：乐鑫 ESP · 串口", "串口日志 · 烧录记录"] },
   { id: "stress", label: "压测", icon: Gauge, hint: "整机模拟 + MQTT 并发压测", detail: ["先整机模拟：A 板参数 + B 板行为", "再用模拟数据并发压测：N 台、统计、曲线", "云端调试"] },
+  { id: "git", label: "Git", icon: GitBranch, hint: "管理本机的 Git 仓库", detail: ["仓库列表 · 更改 / 暂存 / 提交 · 差异对比", "历史 · 分支 · 标签 · 贮藏", "拉取 / 推送 / 抓取 · 合并冲突处理"] },
 ];
 
 const SERVER_KEY = "qimen.nav.server";
@@ -43,7 +44,7 @@ export const rememberWorkspace = (w: Workspace) => {
 const lastOf = (g: Group): Workspace => {
   const v = localStorage.getItem(g === "server" ? SERVER_KEY : TOOL_KEY);
   if (g === "server") return v === "deploy" ? "deploy" : "conn";
-  return v === "stress" || v === "tools" || v === "flash" ? v : "flash";
+  return v === "stress" || v === "tools" || v === "flash" || v === "git" ? v : "flash";
 };
 
 export const workspaceTitle = (w: Workspace): string | null =>

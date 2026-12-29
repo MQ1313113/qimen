@@ -6,6 +6,7 @@ mod db;
 mod deploy;
 mod error;
 mod flash;
+mod git;
 mod importer;
 mod jdbc_bridge;
 mod logging;
@@ -64,6 +65,7 @@ pub fn run() {
             app.manage(uartlog::UartManager::new());
             app.manage(stress::StressManager::new());
             app.manage(updater::UpdaterState::new());
+            app.manage(git::GitManager::new(data_dir.join("git-repos.json")));
             // 开发版（debug）和装好的正式版用不同的数据目录（标识符 com.qimen.app.dev，见 tauri.dev.conf.json）和备份文件夹，互不干扰
             let backup_name = if cfg!(debug_assertions) { "Qimen备份-dev" } else { "Qimen备份" };
             let backup_dir = paths.document_dir().map(|d| d.join(backup_name)).unwrap_or_else(|_| data_dir.join("..").join(backup_name));
@@ -117,6 +119,50 @@ pub fn run() {
             commands::snippet_delete,
             commands::app_paths,
             updater::app_version,
+            git::git_version,
+            git::git_repos,
+            git::git_repo_add,
+            git::git_repo_update,
+            git::git_repo_remove,
+            git::git_scan,
+            git::git_summaries,
+            git::git_status,
+            git::git_diff,
+            git::git_stage,
+            git::git_unstage,
+            git::git_discard,
+            git::git_make_patch,
+            git::git_apply_patch,
+            git::git_commit,
+            git::git_last_message,
+            git::git_log,
+            git::git_show,
+            git::git_commit_diff,
+            git::git_branches,
+            git::git_checkout,
+            git::git_branch_create,
+            git::git_branch_rename,
+            git::git_branch_delete,
+            git::git_merge,
+            git::git_operation,
+            git::git_tag_create,
+            git::git_tag_delete,
+            git::git_stashes,
+            git::git_stash_save,
+            git::git_stash_action,
+            git::git_reset,
+            git::git_revert,
+            git::git_cherry_pick,
+            git::git_remotes,
+            git::git_remote_set,
+            git::git_remote_remove,
+            git::git_sync,
+            git::git_clone,
+            git::git_init,
+            git::git_cancel,
+            git::git_identity,
+            git::git_identity_set,
+            git::git_ignore_add,
             updater::update_check,
             updater::update_install,
             updater::app_restart,

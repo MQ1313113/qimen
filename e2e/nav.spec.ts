@@ -43,7 +43,7 @@ test("大菜单：两级切换、记住上次的页、工具箱、后台在跑�
   const home = page.locator("[data-tools-home]");
   await expect(home).toBeVisible();
   await expect.poll(() => title(page)).toBe("工具 — Qimen");
-  await expect(home.locator("[data-tool-card]")).toHaveCount(3);
+  await expect(home.locator("[data-tool-card]")).toHaveCount(4);
   await expect(home.locator('[data-tool-card="pending"]')).toContainText("待集成");
   await home.locator('[data-tool-card="flash"]').click();
   await expect(page.locator("[data-flash-workspace]")).toBeVisible();
