@@ -227,6 +227,10 @@ test("部署：新建（草稿 → 补齐）、参数校验、安装的进度和
   // 「连接信息」在部署页面上就有入口（原来只能从项目的右键菜单或拓扑图里进）
   await detail.getByRole("button", { name: "连接信息", exact: true }).click();
   const info = page.getByRole("dialog", { name: "「订单集群」的连接信息" });
+  // 有入口节点：主接口是入口；节点直连的 HTTP 接口收在「其它接口」里，点开才看得到
+  await expect(info.locator("[data-conn-primary]")).toHaveAttribute("data-conn-row", "HTTP 接口（入口）");
+  await expect(info.locator("[data-conn-primary]")).toContainText("http://10.0.0.13:8123");
+  await info.locator("[data-conn-more]").click();
   await expect(info.locator('[data-conn-row="HTTP 接口"]')).toContainText("http://10.0.0.11:8123");
   await info.getByText("关闭", { exact: true }).click();
   await expect(info).toBeHidden();
@@ -2286,4 +2290,70 @@ test("部署：命令只在某类站点下可用时按钮灰掉并写明原因�
   await expect(note).toHaveCount(0);
   await pub.click();
   await expect(runPanel(page)).toBeVisible();
+});
+
+test("部署：连接信息——每套先给一个「应用连这个」，重复的合并，VIP 优先、节点直连折起来，其它接口收起来", async ({ page }) => {
+  await newSshConn(page, "ci-1", "10.0.0.21", "连接信息");
+  await newSshConn(page, "ci-2", "10.0.0.22", "连接信息");
+  await newSshConn(page, "ci-3", "10.0.0.23", "连接信息");
+  await openDeploy(page);
+  const ch = (conn: string, replica: string, kid: string): NodePlan => ({ conn, roles: ["数据节点", "协调节点"], fields: { 分片号: "1", 副本号: replica, "Keeper 编号": kid } });
+  await createDeployment(page, "双节点", [ch("ci-1", "1", "1"), ch("ci-2", "2", "2")], "连接信息");
+  await createDeployment(page, "带入口", [ch("ci-1", "1", "1"), { conn: "ci-2", roles: ["入口节点"], fields: {} }], "连接信息");
+  await createDeployment(page, "单机合并", [{ conn: "ci-3", roles: ["数据节点", "协调节点", "入口节点"], fields: { 分片号: "1", 副本号: "1", "Keeper 编号": "1" } }], "连接信息");
+
+  const openTopo = async () => {
+    await page.locator('[data-project-group="连接信息"]').locator(":scope > div").first().getByRole("button", { name: "架构拓扑图" }).click();
+    const d = page.getByRole("dialog", { name: "「连接信息」的架构拓扑图" });
+    await d.getByRole("tab", { name: "连接信息" }).click();
+    return d;
+  };
+  let dlg = await openTopo();
+  const info = dlg.locator("[data-conn-info]");
+
+  // 双节点（只有数据节点）：主接口是 HTTP 接口，两台节点的地址都列出来；管理界面单独一行；没有其它接口
+  const two = info.locator('[data-conn-deploy="双节点"]');
+  const primary = two.locator("[data-conn-primary]");
+  await expect(primary).toHaveAttribute("data-conn-row", "HTTP 接口");
+  await expect(primary).toContainText("应用连这个");
+  await expect(primary.locator("[data-conn-addr]")).toHaveText([/http:\/\/10\.0\.0\.21:8123.*ci-1/, /http:\/\/10\.0\.0\.22:8123.*ci-2/]);
+  await expect(primary.locator("[data-conn-user]")).toHaveText("app");
+  await expect(two.locator('[data-conn-row="网页查询界面"]')).toContainText("管理界面");
+  await expect(two.locator("[data-conn-others]")).toHaveCount(0);
+
+  // 带入口（没有 VIP）：主接口是入口；节点直连的 HTTP 接口收在「其它接口」里，点开才看得到
+  const viaProxy = info.locator('[data-conn-deploy="带入口"]');
+  await expect(viaProxy.locator("[data-conn-primary]")).toHaveAttribute("data-conn-row", "HTTP 接口（入口）");
+  await expect(viaProxy.locator("[data-conn-primary]")).toContainText("http://10.0.0.22:8123");
+  await expect(viaProxy.locator('[data-conn-row="HTTP 接口"]')).toHaveCount(0);
+  await expect(viaProxy.locator("[data-conn-more]")).toContainText("其它接口（1 个）：HTTP 接口");
+  await viaProxy.locator("[data-conn-more]").click();
+  await expect(viaProxy.locator('[data-conn-row="HTTP 接口"]')).toContainText("http://10.0.0.21:8123");
+
+  // 单机合并：同一台机器上既是数据节点又是入口节点，「HTTP 接口」和「HTTP 接口（入口）」地址、端口、账号完全一样 → 只留一行
+  const one = info.locator('[data-conn-deploy="单机合并"]');
+  await expect(one.locator('[data-conn-row="HTTP 接口（入口）"]')).toHaveCount(0);
+  await expect(one.locator('[data-conn-row="HTTP 接口"]')).toHaveCount(1);
+  await expect(one.locator("[data-conn-primary]")).toHaveAttribute("data-conn-row", "HTTP 接口");
+  await expect(one.locator("[data-conn-others]")).toHaveCount(0);
+  await page.screenshot({ path: "e2e/shots/21b-deploy-conn-info-arranged.png" });
+  await dlg.getByRole("button", { name: "关闭" }).click();
+
+  // 给「带入口」填上 VIP：主接口显示 VIP，节点直连的地址折起来（点开才看得到）
+  await page.locator('[data-deploy-row="带入口"]').click();
+  await page.locator('[data-deployment="带入口"]').getByRole("button", { name: "编辑部署" }).click();
+  const edit = page.getByRole("dialog", { name: "编辑部署「带入口」" });
+  await edit.getByLabel("VIP 地址").fill("10.0.0.100");
+  await edit.getByRole("button", { name: "保存" }).click();
+  await expect(edit).toBeHidden();
+  dlg = await openTopo();
+  const viaVip = dlg.locator('[data-conn-deploy="带入口"]');
+  const vipPrimary = viaVip.locator("[data-conn-primary]");
+  await expect(vipPrimary.locator('[data-conn-addr="VIP"]')).toContainText("http://10.0.0.100:8123");
+  await expect(vipPrimary.locator("[data-conn-addr]")).toHaveCount(1);
+  await expect(viaVip.locator("[data-conn-direct]")).toContainText("各节点直连（1 个地址）");
+  await viaVip.locator("[data-conn-direct]").click();
+  await expect(vipPrimary.locator("[data-conn-addr]")).toHaveCount(2);
+  await expect(vipPrimary.locator("[data-conn-addr]").nth(1)).toContainText("http://10.0.0.22:8123");
+  await dlg.getByRole("button", { name: "关闭" }).click();
 });
