@@ -498,6 +498,14 @@ fn prepare_how(state: &AppState, mgr: &DeployManager, deploy_id: &str, command: 
     {
         errs.push(msg);
     }
+    // 这条命令只在某些参数取特定值时才能做（如「发布网站文件」只给静态网站）：不是就在连服务器之前拒绝，
+    // 不能先传几百 MB 文件再说用不上
+    if let Some(c) = cmd
+        && !params.is_empty()
+        && let Some(msg) = pack.unmet_requires(&c.id, &params)
+    {
+        errs.push(msg);
+    }
     // 做成之后要存下来的密码（修改账号密码）：留空就按目标密码的规则现生成一个；格式按目标密码的要求查
     let mut save = None;
     if let Some(c) = cmd

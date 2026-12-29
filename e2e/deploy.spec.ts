@@ -2206,3 +2206,84 @@ test("部署：左侧列表能拖着换位置——项目在同一级里拖、�
   await drag(headerOf("项目甲"), page.locator("[data-deploy-blank]"), "bottom");
   await expect.poll(groupNames).toEqual(["项目乙", "项目甲"]);
 });
+
+test("部署：命令只在某类站点下可用时按钮灰掉并写明原因；表单按所选类型只显示用得上的项", async ({ page }) => {
+  await newSshConn(page, "node-1", "10.0.0.11");
+  // 给演示包加一个「站点类型」（默认 proxy）、一个只在 static 时显示的参数、一条只在 static 时才能做的命令（和 Nginx 的「发布网站文件」一样）
+  await page.evaluate(async () => {
+    const ipc = (window as unknown as { __TAURI_INTERNALS__: { invoke: (cmd: string, args: unknown) => Promise<unknown> } }).__TAURI_INTERNALS__;
+    const packs = (await ipc.invoke("deploy_packs", {})) as { id: string; pack: { params: Record<string, unknown>[]; commands: Record<string, unknown>[] } }[];
+    const ck = packs.find((e) => e.id === "clickhouse")!.pack;
+    const base = { default: null, required: false, pattern: null, min: null, max: null, options: [], optionLabels: [], group: "站点", hint: null, generate: null, layouts: [], optionsFrom: null };
+    ck.params.push({ ...base, key: "SITE_TYPE", label: "站点类型", type: "enum", default: "proxy", required: true, options: ["proxy", "static"], optionLabels: ["反向代理", "静态网站"] });
+    ck.params.push({ ...base, key: "SITE_ROOT", label: "网站目录", type: "string", default: "", showWhen: { SITE_TYPE: ["static"] } });
+    ck.commands.push({
+      id: "publish",
+      label: "发布网站文件",
+      steps: ["status"],
+      hint: "静态网站用",
+      danger: false,
+      confirm: null,
+      params: [],
+      onlyWhen: { SITE_TYPE: ["static"] },
+      onlyWhenHint: "这个站点的类型不是「静态网站」，用不上网站文件。先点「编辑部署」把「站点类型」改成「静态网站」并保存",
+    });
+    (window as unknown as { __QIMEN_MOCK__: { deployPacks?: unknown } }).__QIMEN_MOCK__.deployPacks = packs;
+  });
+  await openDeploy(page);
+  await workspace(page).getByRole("button", { name: "新建部署" }).first().click();
+  const dlg = page.getByRole("dialog", { name: "新建部署" });
+  // 默认是反向代理：看得到「站点类型」，看不到「网站目录」
+  await expect(dlg.getByLabel("站点类型")).toHaveValue("proxy");
+  await expect(dlg.getByLabel("网站目录")).toHaveCount(0);
+  // 改成静态网站：「网站目录」出来了
+  await dlg.getByLabel("站点类型").selectOption("static");
+  await expect(dlg.getByLabel("网站目录")).toBeVisible();
+  // 改回反向代理再保存：建一套反向代理站点
+  await dlg.getByLabel("站点类型").selectOption("proxy");
+  await dlg.getByLabel("部署名称").fill("反向代理站");
+  await fillNodes(dlg, [{ conn: "node-1", roles: ["数据节点", "协调节点"], fields: { 分片号: "1", 副本号: "1", "Keeper 编号": "1" } }]);
+  await dlg.getByRole("button", { name: "保存" }).click();
+  await expect(dlg).toBeHidden();
+
+  const detail = page.locator('[data-deployment="反向代理站"]');
+  const pub = detail.getByRole("button", { name: "发布网站文件" });
+  // 按钮是灰的，包着它的那层（悬停提示）写着原因
+  await expect(pub).toBeDisabled();
+  await expect(pub).toHaveAttribute("data-command-blocked", "true");
+  await expect(pub.locator("..")).toHaveAttribute("title", /不是「静态网站」.*编辑部署/);
+  // 命令区下面也有一行写明为什么、该怎么办（不悬停、不点也看得到）
+  const note = detail.locator('[data-command-blocked-note="publish"]');
+  await expect(note).toBeVisible();
+  await expect(note).toContainText("「发布网站文件」现在用不了：这个站点的类型不是「静态网站」");
+  // 别的命令照常能点
+  await expect(detail.getByRole("button", { name: "状态", exact: true })).toBeEnabled();
+  // 后端也拦（模拟后端和真的后端一样）：就算绕过界面直接发起，还没开始就拒绝，原因就是那句提示
+  const refusal = await page.evaluate(async (name) => {
+    const ipc = (window as unknown as { __TAURI_INTERNALS__: { invoke: (cmd: string, args: unknown) => Promise<unknown> } }).__TAURI_INTERNALS__;
+    const list = (await ipc.invoke("deploy_list", {})) as { id: string; name: string }[];
+    const dep = list.find((x) => x.name === name)!;
+    try {
+      await ipc.invoke("deploy_run", { request: { deployId: dep.id, runId: "run-x", command: "publish", params: {}, force: false, confirmed: false } });
+      return null;
+    } catch (e) {
+      return e as { code?: string; message?: string };
+    }
+  }, "反向代理站");
+  expect(refusal?.code).toBe("not_started");
+  expect(refusal?.message).toContain("不是「静态网站」");
+
+  // 把站点类型改成静态网站并保存：按钮能点了
+  await detail.getByRole("button", { name: "编辑部署" }).click();
+  const edit = page.getByRole("dialog", { name: /编辑部署/ });
+  await expect(edit.getByLabel("网站目录")).toHaveCount(0);
+  await edit.getByLabel("站点类型").selectOption("static");
+  await expect(edit.getByLabel("网站目录")).toBeVisible();
+  await edit.getByRole("button", { name: "保存" }).click();
+  await expect(edit).toBeHidden();
+  await expect(pub).toBeEnabled();
+  await expect(pub).not.toHaveAttribute("data-command-blocked", "true");
+  await expect(note).toHaveCount(0);
+  await pub.click();
+  await expect(runPanel(page)).toBeVisible();
+});

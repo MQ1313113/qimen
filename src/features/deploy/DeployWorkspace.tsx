@@ -649,6 +649,8 @@ function DeploymentDetail({ deployment: d, entry, onEdit }: { deployment: Deploy
     return "confirm";
   };
   const click = (cmd: DeployCommand) => {
+    const blocked = pack ? blockedReason(pack, d, cmd) : null;
+    if (blocked) return setRefusal({ label: cmd.label, message: blocked });
     if (cmd.params.length > 0 || (pack && settingsOf(pack, d, cmd).length > 0)) return setAsking(cmd);
     void launch(cmd, {}, { force: false, confirmed: false }).then((r) => {
       if (typeof r === "object") setRefusal({ label: cmd.label, message: r.refused });
@@ -799,8 +801,11 @@ function DeploymentDetail({ deployment: d, entry, onEdit }: { deployment: Deploy
               <div key={g.group ?? ""} className="flex flex-wrap items-center gap-2" data-command-group={g.group ?? undefined}>
                 {g.group && <span className="w-[76px] shrink-0 text-[11px] text-muted">{g.group}</span>}
                 {g.items.map((family) => {
-                  const buttons = family.map((c, i) => (
-                    <span key={c.id} data-tip className="inline-flex items-center gap-1" title={c.hint ?? c.confirm ?? undefined}>
+                  const buttons = family.map((c, i) => {
+                    // 这条命令现在做不了（清单里写了 onlyWhen，比如「发布网站文件」只给静态网站）：按钮灰掉、说明为什么
+                    const blocked = blockedReason(pack, d, c);
+                    return (
+                    <span key={c.id} data-tip className="inline-flex items-center gap-1" title={blocked ?? c.hint ?? c.confirm ?? undefined}>
                       {/* 两个按钮是什么关系：先后两步画「›」，反过来做的画「⇄」（原来一律是「›」，「挂载 › 卸载」读起来像先后两步） */}
                       {i > 0 &&
                         (c.pair === "reverse" ? (
@@ -815,13 +820,15 @@ function DeploymentDetail({ deployment: d, entry, onEdit }: { deployment: Deploy
                       <Button
                         // 危险的命令是红字红边框：一排里常有好几条，都涂成实心红反而看不出轻重；实心红留给确认框里的「继续」
                         variant={c.danger ? "danger-outline" : c.id === commands[0]?.id && (pack.plans ?? []).length === 0 ? "primary" : "default"}
-                        disabled={running || !problems || problems.length > 0}
+                        disabled={running || !problems || problems.length > 0 || !!blocked}
+                        data-command-blocked={blocked ? "true" : undefined}
                         onClick={() => click(c)}
                       >
                         {c.label}
                       </Button>
                     </span>
-                  ));
+                    );
+                  });
                   // 一件事的几个按钮（做 → 下一步 / 反过来做）框在一起，不和别的事混着摆
                   return family.length > 1 ? (
                     <span key={family[0].id} className="inline-flex items-center gap-1 rounded-md border border-line/70 bg-hover/40 p-0.5" role="group" aria-label={family[0].label} data-command-family={family[0].id}>
@@ -833,6 +840,15 @@ function DeploymentDetail({ deployment: d, entry, onEdit }: { deployment: Deploy
                 })}
               </div>
             ))}
+            {/* 现在用不了的命令（onlyWhen 不满足）：按钮是灰的，这里写明为什么、该怎么办 */}
+            {commands.map((c) => {
+              const why = blockedReason(pack, d, c);
+              return why ? (
+                <div key={c.id} className="flex items-start gap-1 text-[11px] text-muted" data-command-blocked-note={c.id}>
+                  <span className="selectable">「{c.label}」现在用不了：{why}</span>
+                </div>
+              ) : null;
+            })}
           </div>
         )}
         {secretParams.length > 0 && (
@@ -1501,6 +1517,23 @@ function shownValue(pack: DeployPack, d: Deployment, key: string): string {
   return deployParamValue(pack.params.find((x) => x.key === key), d.params, key);
 }
 
+/** 这条命令现在能不能做：清单里写了 onlyWhen（如「发布网站文件」只给静态网站），不是那几个值时返回原因（空 = 能做） */
+function blockedReason(pack: DeployPack, d: Deployment, cmd: DeployCommand): string | null {
+  for (const [key, allowed] of Object.entries(cmd.onlyWhen ?? {})) {
+    const cur = shownValue(pack, d, key);
+    if (allowed.includes(cur)) continue;
+    if (cmd.onlyWhenHint) return cmd.onlyWhenHint;
+    const p = pack.params.find((x) => x.key === key);
+    const name = (v: string) => {
+      const i = p?.type === "enum" ? p.options.indexOf(v) : -1;
+      return (i >= 0 && p?.optionLabels?.[i]) || v;
+    };
+    const want = allowed.map((v) => `「${name(v)}」`).join("或");
+    return `「${p?.label ?? key}」${cur ? `现在是「${name(cur)}」` : "还没有填"}，这条命令只在${want}时能用`;
+  }
+  return null;
+}
+
 /** 「至少要填一项」的设置填了没有（没有这种要求的命令算填了） */
 function needsMet(cmd: DeployCommand | undefined, values: Record<string, string>): boolean {
   return !cmd?.needs?.length || cmd.needs.some((k) => values[k]?.trim());
@@ -1557,7 +1590,7 @@ function CommandDialog({ deployment: d, pack, command, onClose, onRun }: { deplo
       >
         {command.hint && <Hint text={command.hint} className="mb-3 [&_span]:text-[12px]" />}
         {error && <FormError>{error}</FormError>}
-        {command.params.map((p) => (
+        {command.params.filter((p) => Object.entries(p.showWhen ?? {}).every(([k, allowed]) => allowed.includes(k in values ? values[k] : (shared[k] ?? shownValue(pack, d, k))))).map((p) => (
           <Field key={p.key} label={p.label} group={p.type === "multi"} hint={p.type === "bool" ? undefined : (p.hint ?? undefined)}>
             {p.optionsFrom ? (
               <RemoteParamInput deployId={deployId} command={command.id} param={p} value={values[p.key] ?? ""} onChange={(v) => setValues((s) => ({ ...s, [p.key]: v }))} />

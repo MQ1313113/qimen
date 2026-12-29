@@ -587,7 +587,16 @@ export function DeployEditor({ editing, packs, defaultProject, onClose, onSaved 
                 各条命令自己的设置（共 {perCommand.size} 项）不在这里：点那条命令时会摆出来让你填，填过的会记住。
               </div>
             )}
-            {grouped(pack.params.filter((p) => !perCommand.has(p.key) && !(layout && p.key in layout.params) && (p.layouts.length === 0 || p.layouts.includes(layoutId)))).map(({ group, items }) => (
+            {grouped(
+              pack.params.filter(
+                (p) =>
+                  !perCommand.has(p.key) &&
+                  !(layout && p.key in layout.params) &&
+                  (p.layouts.length === 0 || p.layouts.includes(layoutId)) &&
+                  // 只在别的参数取特定值时用得着的（showWhen）：值照样保存
+                  Object.entries(p.showWhen ?? {}).every(([k, allowed]) => allowed.includes(params[k] ?? "")),
+              ),
+            ).map(({ group, items }) => (
               <section key={group}>
                 <h3 className="mt-4 mb-2 font-semibold">{group}</h3>
                 <div className="grid grid-cols-2 gap-x-6">

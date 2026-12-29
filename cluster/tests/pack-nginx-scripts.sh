@@ -139,7 +139,7 @@ fresh() {
 agent() {
   local act=$1; shift
   env QIMEN_ALLOW_NONROOT=1 QIMEN_WAIT_SECS=0 QIMEN_NODE_HOST=10.0.0.11 QIMEN_NODES="10.0.0.11 22 web" QIMEN_NODE_ROLES=web \
-    SITE_NAME=site SITE_TYPE=proxy BACKENDS="10.0.0.21:8080" LB_METHOD=round_robin HTTP_PORT=80 HTTPS_PORT=443 BASE_DIR="$B" \
+    SITE_NAME=site BACKENDS="10.0.0.21:8080" LB_METHOD=round_robin HTTP_PORT=80 HTTPS_PORT=443 BASE_DIR="$B" \
     NGINX_IMAGE=nginx:1.30-alpine MEM_LIMIT_MB=512 WORKER_CONNECTIONS=10240 TZ_NAME=Asia/Shanghai MAX_FAILS=3 FAIL_TIMEOUT=30 \
     PROXY_TIMEOUT=60 MAX_BODY_MB=100 GZIP=true WEBSOCKET=true PASS_HOST=true FORCE_HTTPS=true HTTP2=true \
     TLS_PROTOCOLS="TLSv1.2 TLSv1.3" AUTH_PASSWORD=Secret123 RATE_LIMIT=0 \
@@ -178,7 +178,14 @@ ports_of() { ( eval "$(awk '/^PRODUCT=""/{f=1} /^while \[ \$# -gt 0 \]/{exit} f'
 
 echo "== 校验参数 =="
 fresh
-expect "反向代理没写后端：拒绝" 1 "至少写一行" agent validate BACKENDS=""
+expect "只填后端地址、接口路径留空：整个网站反向代理" 0 "反向代理到 1 台后端" agent validate
+expect "后端地址 + 接口路径：静态网站，接口转给后端" 0 "静态网站" agent validate API_PATH=/api
+expect "后端地址 + 接口路径：说清接口转给几台" 0 "/api/ 转给 2 台后端" agent validate API_PATH=/api BACKENDS="10.0.0.21:8080
+10.0.0.22:8080"
+expect "后端地址留空：静态网站" 0 "静态网站" agent validate BACKENDS=""
+expect "接口路径写 /：拒绝（整个网站转给后端应该把接口路径留空）" 1 "不能只写 /" agent validate API_PATH=/
+expect "接口路径里连着两个 /：拒绝" 1 "不能连着写两个 /" agent validate API_PATH=/a//b
+expect "只有注释、没有真的后端：当作静态网站" 0 "静态网站" agent validate BACKENDS="# 还没填"
 expect "后端地址带路径：拒绝并说清" 1 "不能带路径" agent validate BACKENDS="10.0.0.21:8080/api"
 expect "后端端口超范围" 1 "1～65535" agent validate BACKENDS="10.0.0.21:99999"
 expect "后端后面跟了不认识的词" 1 "不认识" agent validate BACKENDS="10.0.0.21:8080 fast"
@@ -190,9 +197,12 @@ backend.internal:9000 3"
 expect "选了证书没选私钥" 1 "要一起选" agent validate TLS_CERT=a.pem
 expect "HTTP 和 HTTPS 同一个端口" 1 "不能用同一个端口" agent validate TLS_CERT=a.pem TLS_KEY=b.pem HTTPS_PORT=80
 expect "域名里有分号：拒绝（会把配置截断）" 1 "不能放进 Nginx 配置" agent validate SERVER_NAMES="a.com;b"
-expect "跳转没填地址" 1 "跳转到" agent validate SITE_TYPE=redirect
-expect "静态网站的目录是系统目录：拒绝" 1 "网站目录" agent validate SITE_TYPE=static SITE_ROOT=/etc/nginx
-expect "填了接口路径却没写后端" 1 "接口转给谁" agent validate SITE_TYPE=static API_PATH=/api BACKENDS=""
+expect "跳转（清空了后端）：可以" 0 "跳转到 https://new.example.com" agent validate BACKENDS="" REDIRECT_URL="https://new.example.com"
+expect "跳转和后端地址一起填：拒绝" 1 "不能再填「后端地址」" agent validate REDIRECT_URL="https://new.example.com"
+expect "跳转和接口路径一起填：拒绝" 1 "不能再填「接口路径」" agent validate BACKENDS="" API_PATH=/api REDIRECT_URL="https://new.example.com"
+expect "跳转和网站目录一起填：拒绝" 1 "用不上「网站目录」" agent validate BACKENDS="" SITE_ROOT="$B/www" REDIRECT_URL="https://new.example.com"
+expect "静态网站的目录是系统目录：拒绝" 1 "网站目录" agent validate SITE_ROOT=/etc/nginx
+expect "填了接口路径却没写后端" 1 "接口转给谁" agent validate API_PATH=/api BACKENDS=""
 expect "VIP 只有一台：拒绝" 1 "至少要两台" agent validate VIP=10.0.0.100 VIP_IFACE=eth0
 expect "VIP 没填网卡" 1 "VIP 网卡" agent validate VIP=10.0.0.100 QIMEN_NODES="10.0.0.11 22 web
 10.0.0.12 22 web"
@@ -283,19 +293,22 @@ check "不再 listen ssl" hasnt "$SITE" "ssl"
 
 echo "== 静态网站 / 跳转 =="
 fresh
-expect "静态网站（单页应用）+ 接口转发（去掉前缀）" 0 "已生效" agent apply SITE_TYPE=static SPA=true API_PATH=/api API_STRIP=true BACKENDS="10.0.0.21:8080"
+expect "静态网站（单页应用）+ 接口转发（去掉前缀）" 0 "已生效" agent apply SPA=true API_PATH=/api API_STRIP=true BACKENDS="10.0.0.21:8080"
+check "接口转发时也有 upstream（同样负载均衡）" bash -c "grep -q 'upstream qimen_site {' '$SITE' && grep -q 'server 10.0.0.21:8080 max_fails' '$SITE'"
+check "访问日志 / 静态文件：根目录还是网站目录" has "$SITE" "root $B/html/site;"
 check "默认网站目录 + 占位页" bash -c "grep -q 'root $B/html/site;' '$SITE' && [ -f '$B/html/site/index.html' ]"
 check "单页应用：找不到的都给 index.html" has "$SITE" 'try_files $uri $uri/ /index.html;'
 check "/api/ 转给后端、去掉前缀" bash -c "grep -q 'location /api/ {' '$SITE' && grep -q 'proxy_pass http://qimen_site/;' '$SITE'"
 fresh; mkdir -p "$TMP/www/shop"; echo hi >"$TMP/www/shop/index.html"
-expect "自己指定的网站目录：挂进容器" 0 "已生效" agent apply SITE_TYPE=static SITE_ROOT="$TMP/www/shop" BACKENDS=""
+expect "只填网站目录、不填后端：纯静态网站" 0 "已生效" agent apply SITE_ROOT="$TMP/www/shop" BACKENDS=""
 check "compose 里挂了它（只读）" grep -q -- "- $TMP/www/shop:$TMP/www/shop:ro,z" "$B/docker-compose.yml"
+check "纯静态网站没有 upstream" hasnt "$SITE" "upstream"
 check "nginx -t 的临时容器也挂了它" grep -q "mounts=\[.*$TMP/www/shop:$TMP/www/shop:ro,z" "$CALLS"
 check "原来的网页没被占位页盖掉" bash -c "[ \"\$(cat '$TMP/www/shop/index.html')\" = hi ]"
 check "不是单页应用：=404" has "$SITE" 'try_files $uri $uri/ =404;'
 expect "改成反向代理：不再挂那个目录" 0 "重建容器" agent apply
 check "compose 里没有它了" hasnt "$B/docker-compose.yml" "$TMP/www/shop"
-expect "跳转（保留路径、临时）" 0 "已生效" agent apply SITE_TYPE=redirect REDIRECT_URL="https://new.example.com/" REDIRECT_PERMANENT=false
+expect "跳转（保留路径、临时）" 0 "已生效" agent apply BACKENDS="" REDIRECT_URL="https://new.example.com/" REDIRECT_PERMANENT=false
 check "return 302 带路径" has "$SITE" 'return 302 https://new.example.com$request_uri;'
 check "跳转站点不生成 upstream" hasnt "$SITE" "upstream"
 
@@ -362,7 +375,7 @@ expect "列出站点、证书到期天数" 0 "证书还有" agent status
 expect "证书快到期要提醒（30 天以内）" 0 "该换了" agent status
 
 echo "== 停用 / 卸载 =="
-fresh; agent apply SITE_NAME=a >/dev/null 2>&1; agent apply SITE_NAME=b SITE_TYPE=static BACKENDS="" >/dev/null 2>&1; : >"$CALLS"
+fresh; agent apply SITE_NAME=a >/dev/null 2>&1; agent apply SITE_NAME=b BACKENDS="" >/dev/null 2>&1; : >"$CALLS"
 expect "停用 a" 0 "已停用" agent disable SITE_NAME=a
 check "a 的配置挪开了、b 还在" bash -c "[ ! -e '$B/sites/a.conf' ] && [ -f '$B/state/a.conf.disabled' ] && [ -f '$B/sites/b.conf' ]"
 check "重新加载了" grep -q RELOAD "$CALLS"
@@ -373,37 +386,41 @@ check "a 还在" test -f "$B/sites/a.conf"
 expect "卸载 a：b 还在，Nginx 照常" 0 "还有 1 个别的站点" agent uninstall SITE_NAME=a
 check "a 的东西都没了" bash -c "[ ! -e '$B/sites/a.conf' ] && [ -f '$STATE/container' ]"
 echo "<p>b</p>" >"$B/html/b/index.html"
-expect "卸载 b（不删网站文件）：最后一个，Nginx 容器一起移除" 0 "Nginx 容器已移除" agent uninstall SITE_NAME=b SITE_TYPE=static
+expect "卸载 b（不删网站文件）：最后一个，Nginx 容器一起移除" 0 "Nginx 容器已移除" agent uninstall SITE_NAME=b BACKENDS=""
 check "容器没了" test ! -f "$STATE/container"
 check "网站文件留着" test -f "$B/html/b/index.html"
 expect "再卸载一次：不报错" 0 "" agent uninstall SITE_NAME=b
-fresh; agent apply SITE_TYPE=static BACKENDS="" >/dev/null 2>&1; mkdir -p "$B/conf.d"; echo "server { listen 81; }" >"$B/conf.d/mine.conf"
-expect "最后一个站点，但 conf.d 里有自己写的配置：Nginx 留着" 0 "你自己写的配置" agent uninstall SITE_TYPE=static PURGE=true
+fresh; agent apply BACKENDS="" >/dev/null 2>&1; mkdir -p "$B/conf.d"; echo "server { listen 81; }" >"$B/conf.d/mine.conf"
+expect "最后一个站点，但 conf.d 里有自己写的配置：Nginx 留着" 0 "你自己写的配置" agent uninstall BACKENDS="" PURGE=true
 check "容器还在" test -f "$STATE/container"
 check "勾了删除：默认网站目录删了" test ! -e "$B/html/site"
 check "自己写的配置没动" test -f "$B/conf.d/mine.conf"
-fresh; mkdir -p "$TMP/www/keep"; echo x >"$TMP/www/keep/index.html"; agent apply SITE_TYPE=static SITE_ROOT="$TMP/www/keep" BACKENDS="" >/dev/null 2>&1
-expect "自己指定的网站目录：勾了删除也不删" 0 "是自己指定的，没有删" agent uninstall SITE_TYPE=static SITE_ROOT="$TMP/www/keep" PURGE=true
+fresh; mkdir -p "$TMP/www/keep"; echo x >"$TMP/www/keep/index.html"; agent apply SITE_ROOT="$TMP/www/keep" BACKENDS="" >/dev/null 2>&1
+expect "自己指定的网站目录：勾了删除也不删" 0 "是自己指定的，没有删" agent uninstall SITE_ROOT="$TMP/www/keep" BACKENDS="" PURGE=true
 check "还在" test -f "$TMP/www/keep/index.html"
 
 echo "== 发布网站文件 / 换回上一版 =="
-fresh; agent apply SITE_TYPE=static BACKENDS="" >/dev/null 2>&1
+fresh; agent apply BACKENDS="" >/dev/null 2>&1
 mkdir -p "$TMP/pkg/dist/assets" "$UP/package"; echo v1 >"$TMP/pkg/dist/index.html"; echo js >"$TMP/pkg/dist/assets/app.js"
 (cd "$TMP/pkg" && zip -qr "$UP/package/web.zip" dist)
-expect "发布 zip（里面是一个 dist 文件夹）" 0 "网站文件已换成 web.zip" agent publish SITE_TYPE=static PACKAGE=web.zip
+expect "发布前检查：静态网站，可以发布" 0 "可以发布网站文件" agent publish-check BACKENDS=""
+expect "发布 zip（里面是一个 dist 文件夹）" 0 "网站文件已换成 web.zip" agent publish BACKENDS="" PACKAGE=web.zip
 check "用的是 dist 里面的" bash -c "[ \"\$(cat '$B/html/site/index.html')\" = v1 ] && [ -f '$B/html/site/assets/app.js' ]"
 check "上一版（占位页）留着" test -f "$B/html/site.prev/index.html"
 check "传上来的包删了" test ! -e "$UP/package"
 mkdir -p "$TMP/pkg2" "$UP/package"; echo v2 >"$TMP/pkg2/index.html"; tar -czf "$UP/package/web.tar.gz" -C "$TMP/pkg2" .
-expect "发布 tar.gz（直接是文件）" 0 "已换成" agent publish SITE_TYPE=static PACKAGE=web.tar.gz
+expect "发布 tar.gz（直接是文件）" 0 "已换成" agent publish BACKENDS="" PACKAGE=web.tar.gz
 check "现在是 v2，上一版是 v1" bash -c "[ \"\$(cat '$B/html/site/index.html')\" = v2 ] && [ \"\$(cat '$B/html/site.prev/index.html')\" = v1 ]"
 expect "换回上一版" 0 "已换回上一版" agent rollback-files
 check "现在是 v1，上一版是 v2（可以再换回来）" bash -c "[ \"\$(cat '$B/html/site/index.html')\" = v1 ] && [ \"\$(cat '$B/html/site.prev/index.html')\" = v2 ]"
 mkdir -p "$UP/package"; echo nope >"$UP/package/bad.zip"
-expect "坏的压缩包：拒绝，网站不动" 1 "解不开" agent publish SITE_TYPE=static PACKAGE=bad.zip
+expect "坏的压缩包：拒绝，网站不动" 1 "解不开" agent publish BACKENDS="" PACKAGE=bad.zip
 check "网站还是 v1" bash -c "[ \"\$(cat '$B/html/site/index.html')\" = v1 ] && [ ! -e '$B/html/site.qimen-new' ]"
-expect "不是静态网站：拒绝" 1 "不是「静态网站」" agent publish PACKAGE=web.zip
-fresh; agent apply SITE_TYPE=static BACKENDS="" >/dev/null 2>&1
+expect "反向代理（只填了后端）。发布前检查：拒绝并说怎么改" 1 "接口路径" agent publish-check
+expect "反向代理（只填了后端）。发布：也拒绝" 1 "反向代理" agent publish PACKAGE=web.zip
+expect "跳转站点。发布前检查：拒绝并说怎么改" 1 "清空「跳转到」" agent publish-check BACKENDS="" REDIRECT_URL="https://new.example.com"
+expect "静态网站 + 接口转发：也算静态网站，可以发布" 0 "可以发布网站文件" agent publish-check API_PATH=/api
+fresh; agent apply BACKENDS="" >/dev/null 2>&1
 expect "没发布过：换回上一版说清楚" 1 "没有上一版" agent rollback-files
 
 echo "== VIP =="

@@ -250,6 +250,10 @@ pub struct Param {
     /// 只在这些部署方式下用得着（表单里别的方式不显示）；空 = 都用
     #[serde(default)]
     pub layouts: Vec<String>,
+    /// 只在别的参数取这几个值时才用得着（表单里不显示，值照样保存、照样交给节点脚本）。
+    /// 如 Nginx 的「跳转到」只在 `SITE_TYPE = ["redirect"]` 时显示。只能引用全局的 enum / bool 参数
+    #[serde(default)]
+    pub show_when: BTreeMap<String, Vec<String>>,
     /// 可选的值到服务器上去问：写一个步骤的 id（`action = "run"`），界面打开这条命令的参数框时
     /// 在第一台目标服务器上执行它，标准输出每行「值<TAB>给人看的说明」就是一个选项。只能用在命令自己的 string 参数上
     #[serde(default)]
@@ -472,6 +476,13 @@ pub struct Command {
     /// （MySQL 的单节点是 Docker 里的一个实例，没有「切换主节点」这些集群的命令）
     #[serde(default)]
     pub layouts: Vec<String>,
+    /// 只在全局参数取这几个值时才能执行（如「发布网站文件」只给静态网站）：别的值时界面上按钮是灰的、写明原因，
+    /// 后端在连任何服务器、传任何文件之前就拒绝（不执行）。只能引用全局的 enum / bool 参数
+    #[serde(default)]
+    pub only_when: BTreeMap<String, Vec<String>>,
+    /// 不满足 onlyWhen 时告诉用户该怎么办（不写就自动拼一句「「站点类型」现在是…，只在…时能用」）
+    #[serde(default)]
+    pub only_when_hint: Option<String>,
     /// 这条命令自己的参数（如升级的镜像）
     #[serde(default, rename(deserialize = "param"))]
     pub params: Vec<Param>,
@@ -592,6 +603,25 @@ fn check_generate(spec: &str) -> bool {
     match spec.split_once(':') {
         Some((kind, n)) => matches!(kind, "password" | "hex" | "alnum" | "b64url") && n.parse::<usize>().is_ok_and(|n| (4..=128).contains(&n)),
         None => false,
+    }
+}
+
+/// 校验一条「某个参数取这几个值」的规则（参数的 showWhen / 命令的 showWhen）：
+/// 引用的参数要在 `pool` 里、不能是密码或文件类型，值要是那个参数能取的值
+fn check_cond(pool: &[Param], key: &str, values: &[String], at: &str, errs: &mut Vec<String>) {
+    match pool.iter().find(|p| p.key == key) {
+        None => errs.push(format!("{at}：引用了不存在的参数 {key}")),
+        Some(p) if matches!(p.kind, ParamKind::Password | ParamKind::File) => errs.push(format!("{at}：不能引用密码或文件类型的参数 {key}")),
+        Some(p) => {
+            if values.is_empty() {
+                errs.push(format!("{at}：里的「{key}」没有写可以取哪些值"));
+            }
+            for v in values {
+                if let Err(e) = check_value(p, v) {
+                    errs.push(format!("{at}：里的「{key}」不能取「{v}」（{e}）"));
+                }
+            }
+        }
     }
 }
 
@@ -1121,6 +1151,15 @@ impl Pack {
 
         let mut keys = HashSet::new();
         check_params(&self.params, &mut keys, "", &mut errs);
+        for p in &self.params {
+            for (k, values) in &p.show_when {
+                if k == &p.key {
+                    errs.push(format!("参数 {}：showWhen 不能引用自己", p.key));
+                } else {
+                    check_cond(&self.params, k, values, &format!("参数 {} 的 showWhen", p.key), &mut errs);
+                }
+            }
+        }
         let global_keys = keys.clone();
         let secrets = self.secret_keys();
         let files = self.file_keys();
@@ -1363,9 +1402,27 @@ impl Pack {
             if !c.layouts.iter().all(|l| matches!(l.as_str(), "single" | "local" | LAYOUT_CLUSTER)) {
                 errs.push(format!("{at}：layouts 里只能写 single / local / cluster"));
             }
+            // 只在全局参数取这几个值时才能执行
+            for (gk, values) in &c.only_when {
+                check_cond(&self.params, gk, values, &format!("{at} 的 onlyWhen"), &mut errs);
+            }
+            if c.only_when_hint.as_deref().is_some_and(|h| h.trim().is_empty()) {
+                errs.push(format!("{at}：onlyWhenHint 不能是空的"));
+            }
             // 命令自己的参数不能和全局参数重名；不同命令之间可以重名
             let mut k = global_keys.clone();
             check_params(&c.params, &mut k, &format!("{at} 的"), &mut errs);
+            // 命令自己的参数也能写 showWhen：可以引用全局参数，也可以引用这条命令自己的参数
+            let pool: Vec<Param> = self.params.iter().chain(c.params.iter()).cloned().collect();
+            for p in &c.params {
+                for (gk, values) in &p.show_when {
+                    if gk == &p.key {
+                        errs.push(format!("{at} 的参数 {}：showWhen 不能引用自己", p.key));
+                    } else {
+                        check_cond(&pool, gk, values, &format!("{at} 的参数 {} 的 showWhen", p.key), &mut errs);
+                    }
+                }
+            }
             // 做完之后的提醒：要指到一条存在的、别的命令上
             if let Some(f) = &c.follow_up {
                 match f.command.as_deref() {
@@ -1550,6 +1607,34 @@ impl Pack {
         }
         let labels: Vec<String> = c.needs.iter().map(|k| format!("「{}」", self.params.iter().find(|p| &p.key == k).map_or(k.as_str(), |p| p.label.as_str()))).collect();
         Some(format!("「{}」还没有填设置：{}{}。没有执行", c.label, labels.join("、"), if labels.len() > 1 { "至少要填一项" } else { "不能为空" }))
+    }
+
+    /// 这条命令要求的参数取值（`onlyWhen`）对不对得上：对不上时返回给用户看的话（连服务器之前就用它拦下）
+    pub fn unmet_requires(&self, command: &str, params: &[(String, String)]) -> Option<String> {
+        let c = self.command(command)?;
+        if c.only_when.is_empty() {
+            return None;
+        }
+        let val_of = |k: &str| params.iter().find(|(pk, _)| pk == k).map(|(_, v)| v.as_str()).unwrap_or("");
+        let name = |p: &Param, v: &str| match p.kind {
+            ParamKind::Enum => p.option_labels.get(p.options.iter().position(|o| o == v).unwrap_or(usize::MAX)).filter(|s| !s.is_empty()).cloned().unwrap_or_else(|| v.to_string()),
+            _ => v.to_string(),
+        };
+        for (k, allowed) in &c.only_when {
+            let cur = val_of(k);
+            if allowed.iter().any(|v| v == cur) {
+                continue;
+            }
+            if let Some(h) = &c.only_when_hint {
+                return Some(h.clone());
+            }
+            let p = self.params.iter().find(|p| &p.key == k).or_else(|| c.params.iter().find(|p| &p.key == k));
+            let label = p.map_or(k.as_str(), |p| p.label.as_str());
+            let want = allowed.iter().map(|v| format!("「{}」", p.map_or(v.clone(), |p| name(p, v)))).collect::<Vec<_>>().join("或");
+            let now = if cur.is_empty() { "还没有填".to_string() } else { format!("现在是「{}」", p.map_or(cur.to_string(), |p| name(p, cur))) };
+            return Some(format!("「{label}」{now}，这条命令只在{want}时能用"));
+        }
+        None
     }
 
     /// 把用户填的值整理成最终的参数表（补默认值、逐个校验）。`command` 给出时连同它自己的参数一起。
@@ -2244,6 +2329,127 @@ default = ["plain"]
         broken.dir = pack.dir.clone();
         let errs = broken.problems();
         assert!(errs.iter().any(|e| e.contains("layouts 里只能写 single / local / cluster")), "{errs:?}");
+    }
+
+    /// 命令只在某个参数取特定值时才能做（Nginx 的「发布网站文件」只给静态网站）：别的值时不连接服务器就拒绝
+    #[test]
+    fn commands_can_depend_on_another_params_value() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = r#"
+[pack]
+id = "c"
+name = "c"
+version = "0"
+
+[[param]]
+key = "KIND"
+label = "类型"
+type = "enum"
+options = ["a", "b"]
+optionLabels = ["甲", "乙"]
+default = "a"
+
+[[param]]
+key = "A_ONLY"
+label = "只有甲用"
+type = "string"
+showWhen = { KIND = ["a"] }
+
+[[param]]
+key = "PW"
+label = "密码"
+type = "password"
+
+[[role]]
+id = "web"
+label = "节点"
+min = 1
+
+[[step]]
+id = "go"
+label = "做"
+action = "run"
+script = "remote/agent.sh"
+args = ["go"]
+
+[[command]]
+id = "plain"
+label = "普通"
+steps = ["go"]
+
+[[command]]
+id = "only-b"
+label = "只有乙能做"
+steps = ["go"]
+onlyWhen = { KIND = ["b"] }
+onlyWhenHint = "先把类型改成乙，保存后再点"
+
+[[command]]
+id = "auto"
+label = "只有乙能做（自动说明）"
+steps = ["go"]
+onlyWhen = { KIND = ["b"] }
+"#;
+        std::fs::create_dir_all(dir.path().join("remote")).unwrap();
+        std::fs::write(dir.path().join("remote/agent.sh"), "#!/bin/sh\n").unwrap();
+        std::fs::write(dir.path().join("pack.toml"), text).unwrap();
+        let pack = Pack::load(dir.path()).unwrap();
+        assert_eq!(pack.params.iter().find(|p| p.key == "A_ONLY").unwrap().show_when, BTreeMap::from([("KIND".to_string(), vec!["a".to_string()])]));
+        // 界面拿到的字段名
+        let json = serde_json::to_value(&pack).unwrap();
+        assert_eq!(json["commands"][1]["onlyWhen"], serde_json::json!({ "KIND": ["b"] }));
+        assert_eq!(json["commands"][1]["onlyWhenHint"], "先把类型改成乙，保存后再点");
+        assert_eq!(json["params"][1]["showWhen"], serde_json::json!({ "KIND": ["a"] }));
+        // 对得上就能做；对不上用 onlyWhenHint，没写就自动拼一句（用选项的中文名）
+        let p = |kind: &str| vec![("KIND".to_string(), kind.to_string())];
+        assert_eq!(pack.unmet_requires("plain", &p("a")), None);
+        assert_eq!(pack.unmet_requires("only-b", &p("b")), None);
+        assert_eq!(pack.unmet_requires("only-b", &p("a")).unwrap(), "先把类型改成乙，保存后再点");
+        assert_eq!(pack.unmet_requires("auto", &p("a")).unwrap(), "「类型」现在是「甲」，这条命令只在「乙」时能用");
+        assert_eq!(pack.unmet_requires("auto", &[]).unwrap(), "「类型」还没有填，这条命令只在「乙」时能用");
+        // 写错了要报出来
+        let errs = |from: &str, to: &str| -> String {
+            let bad = text.replacen(from, to, 1);
+            assert_ne!(bad, text, "没有找到要替换的 {from}");
+            let mut p: Pack = toml::from_str(&bad).unwrap();
+            p.dir = pack.dir.clone();
+            p.problems().join("\n")
+        };
+        assert!(errs("onlyWhen = { KIND = [\"b\"] }\nonlyWhenHint", "onlyWhen = { NOPE = [\"b\"] }\nonlyWhenHint").contains("引用了不存在的参数 NOPE"));
+        assert!(errs("onlyWhen = { KIND = [\"b\"] }\nonlyWhenHint", "onlyWhen = { KIND = [\"c\"] }\nonlyWhenHint").contains("不能取「c」"));
+        assert!(errs("onlyWhen = { KIND = [\"b\"] }\nonlyWhenHint", "onlyWhen = { PW = [\"b\"] }\nonlyWhenHint").contains("不能引用密码或文件类型的参数 PW"));
+        assert!(errs("onlyWhen = { KIND = [\"b\"] }\nonlyWhenHint", "onlyWhen = { KIND = [] }\nonlyWhenHint").contains("没有写可以取哪些值"));
+        assert!(errs("onlyWhenHint = \"先把类型改成乙，保存后再点\"", "onlyWhenHint = \" \"").contains("onlyWhenHint 不能是空的"));
+        assert!(errs("showWhen = { KIND = [\"a\"] }", "showWhen = { PW = [\"a\"] }").contains("不能引用密码或文件类型的参数 PW"));
+        assert!(errs("showWhen = { KIND = [\"a\"] }", "showWhen = { A_ONLY = [\"x\"] }").contains("showWhen 不能引用自己"));
+    }
+
+    /// Nginx：没有「站点类型」这一项（按填了什么推断）；「发布网站文件」在上传压缩包之前先跑 publish-check 拦下反向代理 / 跳转
+    #[test]
+    fn nginx_has_no_site_type_and_publish_checks_before_uploading() {
+        let pack = Pack::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("packs/nginx")).unwrap();
+        // 没有「站点类型」这一项了：是哪种按填了什么来定（脚本里的 site_mode），所以参数都不按类型藏
+        assert!(pack.params.iter().all(|p| p.key != "SITE_TYPE"));
+        assert!(pack.params.iter().all(|p| p.show_when.is_empty()), "nginx 的参数不该再有 showWhen");
+        for key in ["BACKENDS", "API_PATH", "SITE_ROOT", "REDIRECT_URL", "LB_METHOD"] {
+            assert!(pack.params.iter().any(|p| p.key == key), "少了参数 {key}");
+        }
+        // 负载均衡那几项和「接口路径」挨在一起（反向代理 / 静态网站 + 接口转发都用同一组）
+        let keys: Vec<&str> = pack.params.iter().map(|p| p.key.as_str()).collect();
+        let at = |k: &str| keys.iter().position(|x| *x == k).unwrap();
+        assert!(at("BACKENDS") < at("API_PATH") && at("API_PATH") < at("BACKENDS") + 3);
+        // 发布网站文件：不再用 onlyWhen（浏览器 / 引擎不知道是哪种），改成上传压缩包之前先跑一次 publish-check
+        let publish = pack.command("publish").unwrap();
+        assert!(publish.only_when.is_empty());
+        assert_eq!(publish.steps.first().map(String::as_str), Some("publish-check"));
+        let check = pack.steps.iter().find(|s| s.id == "publish-check").unwrap();
+        assert_eq!(check.args, ["publish-check"]);
+        assert!(check.single, "只在一台上确认一次");
+        let steps: Vec<&str> = pack.steps.iter().map(|x| x.id.as_str()).collect();
+        let step_at = |k: &str| steps.iter().position(|x| *x == k).unwrap();
+        assert!(step_at("publish-check") < step_at("package-upload"), "预检要在上传压缩包之前");
+        // VIP 只在多机集群下出现
+        assert_eq!(pack.params.iter().find(|p| p.key == "VIP").unwrap().layouts, ["cluster"]);
     }
 
     #[test]

@@ -1,6 +1,7 @@
 # Nginx 网站 / 反向代理 / 负载均衡（Docker 部署）
 #
-# 一个部署 = 一个站点（一个入口）：一组域名 + 端口 + 「反向代理到后端 / 静态网站 / 跳转」+ 可选的 HTTPS 证书。
+# 一个部署 = 一个站点（一个入口）：一组域名 + 端口 + 填了什么就是什么（只填「后端地址」= 整个网站反向代理；
+# 再填了「接口路径」= 网页文件自己发、那个路径转给后端；填了「跳转到」= 跳转；都不填 = 只放静态网页）+ 可选的 HTTPS 证书。
 # 同一台服务器上的所有站点共用一个 Nginx 容器（qimen-nginx，网络用 host），每个部署只往里放自己那个站点的配置：
 # 这样几个站点可以同时用 80 / 443（按域名区分）。服务器上的布局（部署目录默认 /opt/qimen-nginx，容器里是同一个路径）：
 #   nginx.conf            Qimen 生成的主配置（会被重写，不要改）
@@ -41,16 +42,6 @@ pattern = "([A-Za-z0-9*][A-Za-z0-9.*-]*( +[A-Za-z0-9*][A-Za-z0-9.*-]*)*)?"
 hint = "访问这个站点用的域名，多个用空格隔开，如 example.com www.example.com（可以写 *.example.com）。留空 = 不按域名区分：这个端口上只有它一个站点时用"
 
 [[param]]
-key = "SITE_TYPE"
-label = "站点类型"
-group = "站点"
-type = "enum"
-options = ["proxy", "static", "redirect"]
-optionLabels = ["反向代理（转发到后端服务，可以多台做负载均衡）", "静态网站（前端打包出来的文件）", "跳转到别的地址"]
-default = "proxy"
-required = true
-
-[[param]]
 key = "HTTP_PORT"
 label = "HTTP 端口"
 group = "站点"
@@ -76,7 +67,24 @@ label = "后端地址"
 group = "反向代理 / 负载均衡"
 type = "text"
 default = ""
-hint = "一行一个「地址:端口」，如 10.0.0.21:8080。写好几行就是负载均衡。行后面可以加权重（10.0.0.21:8080 3 = 分到 3 倍的请求）或 backup（备用：别的都不通时才用）。站点类型是「反向代理」时必填；「静态网站」填了它再配「接口路径」，就是前端 + 后端接口"
+hint = "一行一个「地址:端口」，如 10.0.0.21:8080。写好几行就是负载均衡（后面那些「分配方式」「连续失败」对它生效）。行后面可以加权重（10.0.0.21:8080 3 = 分到 3 倍的请求）或 backup（备用：别的都不通时才用）。\n只填了它、「接口路径」留空 = 整个网站都转给这些后端（反向代理，不读网站目录）；\n还填了「接口路径」= 网页文件由 Nginx 自己发（放在「网站目录」里），只有那个路径开头的请求转给后端；\n什么都不填 = 只放静态网页"
+
+[[param]]
+key = "API_PATH"
+label = "接口路径"
+group = "反向代理 / 负载均衡"
+type = "string"
+default = ""
+pattern = "(/[A-Za-z0-9._~/-]*)?"
+hint = "只把以这个路径开头的请求转给上面的「后端地址」，如 /api/；别的路径由 Nginx 发「网站目录」里的网页文件。留空 = 整个网站都转给后端（反向代理）；「后端地址」也留空 = 纯静态网站"
+
+[[param]]
+key = "API_STRIP"
+label = "转给后端时去掉接口路径"
+group = "反向代理 / 负载均衡"
+type = "bool"
+default = "false"
+hint = "勾上：/api/user 转过去是 /user；不勾：原样 /api/user"
 
 [[param]]
 key = "LB_METHOD"
@@ -116,23 +124,6 @@ default = "false"
 hint = "后端服务自己只收 HTTPS 时勾上（不校验后端的证书）"
 
 [[param]]
-key = "API_PATH"
-label = "接口路径（静态网站用）"
-group = "反向代理 / 负载均衡"
-type = "string"
-default = ""
-pattern = "(/[A-Za-z0-9._~/-]*)?"
-hint = "站点类型是「静态网站」时：以这个路径开头的请求转给上面的后端，如 /api/。留空 = 不转"
-
-[[param]]
-key = "API_STRIP"
-label = "转给后端时去掉接口路径"
-group = "反向代理 / 负载均衡"
-type = "bool"
-default = "false"
-hint = "勾上：/api/user 转过去是 /user；不勾：原样 /api/user"
-
-[[param]]
 key = "PASS_HOST"
 label = "把访问的域名原样带给后端"
 group = "反向代理 / 负载均衡"
@@ -158,38 +149,40 @@ min = 1
 max = 86400
 hint = "后端有慢接口（导出报表）时调大；WebSocket 长连接也按这个时间断开空闲连接"
 
-# ---------------- 静态网站 / 跳转 ----------------
+# ---------------- 静态网站 ----------------
 
 [[param]]
 key = "SITE_ROOT"
 label = "网站目录"
-group = "静态网站 / 跳转"
+group = "静态网站"
 type = "string"
 default = ""
 pattern = "(/[A-Za-z0-9_./-]+)?"
-hint = "服务器上放网页文件的目录。留空 = <部署目录>/html/<站点名字>（「发布网站文件」就往这里放）"
+hint = "服务器上放网页文件的目录。留空 = <部署目录>/html/<站点名字>（「发布网站文件」就往这里放）。填了「后端地址」又没填「接口路径」（整个网站反向代理）时用不上它"
 
 [[param]]
 key = "SPA"
 label = "单页应用（Vue / React 打包的前端）"
-group = "静态网站 / 跳转"
+group = "静态网站"
 type = "bool"
 default = "false"
 hint = "找不到的路径都返回 index.html，前端路由刷新页面才不会 404"
 
+# ---------------- 跳转 ----------------
+
 [[param]]
 key = "REDIRECT_URL"
 label = "跳转到"
-group = "静态网站 / 跳转"
+group = "跳转"
 type = "string"
 default = ""
 pattern = "(https?://[A-Za-z0-9._~:/?#@!&'()*+,;=%-]+)?"
-hint = "站点类型是「跳转」时必填，如 https://www.example.com"
+hint = "填了就整个站点跳转到这个地址，如 https://www.example.com（这时不用「后端地址」和「网站目录」；要反向代理或静态网站就把它清空）"
 
 [[param]]
 key = "REDIRECT_KEEP_PATH"
 label = "跳转时带上原来的路径"
-group = "静态网站 / 跳转"
+group = "跳转"
 type = "bool"
 default = "true"
 hint = "勾上：/a/b?x=1 跳到 <跳转到>/a/b?x=1；不勾：一律跳到「跳转到」那个地址"
@@ -197,7 +190,7 @@ hint = "勾上：/a/b?x=1 跳到 <跳转到>/a/b?x=1；不勾：一律跳到「�
 [[param]]
 key = "REDIRECT_PERMANENT"
 label = "永久跳转（301）"
-group = "静态网站 / 跳转"
+group = "跳转"
 type = "bool"
 default = "true"
 hint = "不勾 = 临时跳转（302）。永久跳转会被浏览器记住，以后改了跳转地址老用户可能还去旧的"
@@ -424,6 +417,7 @@ key = "VIP"
 label = "VIP 地址"
 group = "VIP"
 type = "string"
+layouts = ["cluster"]
 default = ""
 pattern = "(([0-9]{1,3}\\.){3}[0-9]{1,3})?"
 hint = "多台服务器时用：填一个同网段没人用的 IP，它在这几台之间漂移，域名解析到它，坏一台不用改。留空 = 不用。同一组服务器上只要一个部署填 VIP（别的站点也走这个地址）"
@@ -433,6 +427,7 @@ key = "VIP_IFACE"
 label = "VIP 网卡"
 group = "VIP"
 type = "string"
+layouts = ["cluster"]
 default = ""
 pattern = "[A-Za-z0-9_.:@-]*"
 hint = "如 eth0、ens192；每台服务器上都要有这个网卡名"
@@ -442,6 +437,7 @@ key = "VIP_ROUTER_ID"
 label = "VRRP 编号"
 group = "VIP"
 type = "int"
+layouts = ["cluster"]
 default = "63"
 min = 1
 max = 255
@@ -452,6 +448,7 @@ key = "VRRP_PASS"
 label = "VRRP 通告口令"
 group = "VIP"
 type = "password"
+layouts = ["cluster"]
 generate = "alnum:8"
 pattern = "[A-Za-z0-9_]{1,8}"
 hint = "最多 8 位，自动生成即可"
@@ -622,6 +619,15 @@ args = ["status"]
 timeout = 300
 
 [[step]]
+id = "publish-check"
+label = "确认这个站点是静态网站（不是就不传压缩包）"
+single = true
+action = "run"
+script = "remote/agent.sh"
+args = ["publish-check"]
+timeout = 60
+
+[[step]]
 id = "package-upload"
 label = "上传网站文件"
 action = "upload"
@@ -696,8 +702,8 @@ hint = "你在服务器上手动改了配置（conf.d/ 下自己的文件）之�
 [[command]]
 id = "publish"
 label = "发布网站文件"
-steps = ["package-upload", "publish"]
-hint = "静态网站用：选前端打包好的压缩包（.zip / .tar.gz / .tgz / .tar），传到每台服务器解开、整个换上去；上一版留着，可以「换回上一版」"
+steps = ["publish-check", "package-upload", "publish"]
+hint = "静态网站用：选前端打包好的压缩包（.zip / .tar.gz / .tgz / .tar），传到每台服务器解开、整个换上去；上一版留着，可以「换回上一版」。现在是反向代理（填了后端地址、接口路径留空）或跳转的话，第一步就会拦住、不传文件"
 [[command.param]]
 key = "PACKAGE"
 label = "网站文件压缩包"

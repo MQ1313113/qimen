@@ -7,6 +7,7 @@
 #   agent.sh vip-render      生成 keepalived 的配置（交给 vip.sh install 放好）
 #   agent.sh reload          你手动改了配置之后：nginx -t 通过才重新加载
 #   agent.sh status          只读：容器、版本、配置检查、站点、证书到期、本机访问一下
+#   agent.sh publish-check   只读：这个站点是不是静态网站（是不是用得上网站文件）
 #   agent.sh publish         把传上来的网站压缩包解开、整个换上去（上一版留着）
 #   agent.sh rollback-files  网站文件换回上一版
 #   agent.sh restart         重建 Nginx 容器
@@ -109,6 +110,26 @@ site_root() {
   if [ -n "${SITE_ROOT:-}" ]; then echo "${SITE_ROOT%/}"; else echo "$B/html/$S"; fi
 }
 
+# 站点是哪种，按填了什么来定（没有「站点类型」这一项了）：
+#   填了「跳转到」                          → redirect
+#   填了「后端地址」、「接口路径」留空        → proxy（整个网站转给后端）
+#   别的情况（有后端 + 接口路径，或者没有后端）→ static（网页文件由 Nginx 自己发；有接口路径时那个路径转给后端）
+has_backends() { [ -n "$(backends 2>/dev/null || true)" ]; }
+site_mode() {
+  if [ -n "${REDIRECT_URL:-}" ]; then echo redirect
+  elif has_backends && [ -z "${API_PATH:-}" ]; then echo proxy
+  else echo static
+  fi
+}
+# 不是静态网站时说清楚为什么、怎么改
+not_static_reason() {
+  case "$1" in
+    proxy) echo "这个站点现在是反向代理（填了「后端地址」，「接口路径」留空），整个网站都转给后端，没有网站文件可发布。要发布前端打包的文件：在「编辑部署」里填上「接口路径」（如 /api，只把接口转给后端），或者清空「后端地址」只放静态网页，保存后再点「更新配置」" ;;
+    redirect) echo "这个站点现在是跳转（填了「跳转到」），用不上网站文件。要发布前端打包的文件：在「编辑部署」里清空「跳转到」，保存后再点「更新配置」" ;;
+    *) echo "这个站点现在用不上网站文件" ;;
+  esac
+}
+
 check_params() {
   case "$S" in '' | *[!a-z0-9_-]* | [_-]*) bad "站点名字只能用小写字母、数字、_ 和 -，以字母或数字开头（现在是「${S}」）" ;; esac
   safe_dir "$B" || bad "部署目录「${B}」不对：要是至少两层的绝对路径（如 /opt/qimen-nginx），不能是系统目录"
@@ -120,21 +141,23 @@ check_params() {
   elif [ -n "${TLS_KEY:-}" ]; then
     bad "选了私钥却没有选证书：证书和私钥要一起选"
   fi
-  case "${SITE_TYPE:-proxy}" in
-    proxy)
-      [ -n "$(backends 2>/dev/null || true)" ] || bad "站点类型是「反向代理」，要在「后端地址」里至少写一行（如 10.0.0.21:8080）"
-      ;;
-    static)
-      if [ -n "${SITE_ROOT:-}" ]; then
-        safe_dir "${SITE_ROOT%/}" || bad "网站目录「${SITE_ROOT}」不对：要是至少两层的绝对路径，不能是系统目录"
-      fi
-      if [ -n "${API_PATH:-}" ] && [ -z "$(backends 2>/dev/null || true)" ]; then bad "填了「接口路径」，就要在「后端地址」里写接口转给谁"; fi
-      ;;
-    redirect)
-      [ -n "${REDIRECT_URL:-}" ] || bad "站点类型是「跳转」，要填「跳转到」（如 https://www.example.com）"
-      ;;
-    *) bad "站点类型只能是 proxy / static / redirect" ;;
-  esac
+  if [ -n "${REDIRECT_URL:-}" ]; then
+    # 跳转：整个站点跳走，不再用后端和网站文件（填了会互相矛盾，直接说明）
+    if [ -n "${BACKENDS:-}" ]; then bad "填了「跳转到」就不能再填「后端地址」：跳转和反向代理只能选一样（要反向代理就把「跳转到」清空）"; fi
+    if [ -n "${API_PATH:-}" ]; then bad "填了「跳转到」就不能再填「接口路径」（要反向代理就把「跳转到」清空）"; fi
+    if [ -n "${SITE_ROOT:-}" ] || is_yes "${SPA:-false}"; then bad "填了「跳转到」就用不上「网站目录」「单页应用」：要静态网站就把「跳转到」清空"; fi
+  else
+    if [ -n "${SITE_ROOT:-}" ]; then
+      safe_dir "${SITE_ROOT%/}" || bad "网站目录「${SITE_ROOT}」不对：要是至少两层的绝对路径，不能是系统目录"
+    fi
+    if [ -n "${API_PATH:-}" ]; then
+      case "${API_PATH}" in
+        /) bad "「接口路径」不能只写 /：整个网站都转给后端的话，把「接口路径」留空（填了后端地址、接口路径留空 = 整个网站反向代理）；只转某个路径就写 /api 这样" ;;
+        *//*) bad "「接口路径」里不能连着写两个 /（现在是「${API_PATH}」）" ;;
+      esac
+      [ -n "$(backends 2>/dev/null || true)" ] || bad "填了「接口路径」，就要在「后端地址」里写接口转给谁"
+    fi
+  fi
   local out
   if [ -n "${BACKENDS:-}" ]; then
     if ! out=$(backends 2>&1 >/dev/null); then bad "后端地址有问题：${out}"; elif [ -n "$out" ]; then bad "后端地址有问题：${out}"; fi
@@ -474,7 +497,7 @@ EOF
 
 content_block() {
   local root api url status=301
-  case "${SITE_TYPE:-proxy}" in
+  case "$(site_mode)" in
     proxy) proxy_location / 0 ;;
     static)
       root=$(site_root)
@@ -501,7 +524,7 @@ render_site() {
   {
     echo "# 由 Qimen 生成：Nginx 站点「${S}」。会被「更新配置」重写，不要改；要加东西用参数里的「追加到站点里的配置」"
     echo "# 或者在 $B/conf.d/ 下自己写 .conf 文件"
-    if [ -n "${BACKENDS:-}" ] && [ "${SITE_TYPE:-proxy}" != redirect ]; then
+    if has_backends && [ "$(site_mode)" != redirect ]; then
       echo "upstream qimen_$S {"
       case "${LB_METHOD:-round_robin}" in
         least_conn) echo "    least_conn;" ;;
@@ -617,7 +640,7 @@ EOF
 write_mounts() {
   local root
   rm -f "$B/state/$S.mounts"
-  [ "${SITE_TYPE:-proxy}" = static ] || return 0
+  [ "$(site_mode)" = static ] || return 0
   root=$(site_root)
   case "$root/" in "$B/"?*) ;; *) echo "$root" >"$B/state/$S.mounts" ;; esac
   if [ ! -d "$root" ]; then
@@ -755,9 +778,11 @@ do_validate() {
   fi
   if [ "$errs" -gt 0 ]; then echo "参数有 ${errs} 处问题，没有执行任何操作" >&2; exit 1; fi
   local what
-  case "${SITE_TYPE:-proxy}" in
+  case "$(site_mode)" in
     proxy) what="反向代理到 $(backends | wc -l | tr -d ' ') 台后端" ;;
-    static) what="静态网站 $(site_root)" ;;
+    static)
+      if [ -n "${API_PATH:-}" ]; then what="静态网站 $(site_root)，$(api_path) 转给 $(backends | wc -l | tr -d ' ') 台后端"; else what="静态网站 $(site_root)"; fi
+      ;;
     redirect) what="跳转到 ${REDIRECT_URL}" ;;
   esac
   echo "校验通过：站点「${S}」，${what}；$# 台服务器$([ "$TLS" = 1 ] && echo "，HTTPS")"
@@ -1053,7 +1078,7 @@ do_uninstall() {
       log "网站目录 ${root} 是自己指定的，没有删"
     fi
   else
-    if [ "${SITE_TYPE:-proxy}" = static ] && [ -d "$root" ]; then log "网站文件留着：${root}"; fi
+    if [ "$(site_mode)" = static ] && [ -d "$root" ]; then log "网站文件留着：${root}"; fi
   fi
   rmdir "$B/html" "$B/site-extra" "$B/certs" "$B/auth" "$B/sites" "$B/conf.d" "$B/.upload" "$B/.keepalived" 2>/dev/null || true
   log "站点「${S}」已卸载"
@@ -1077,9 +1102,21 @@ extract_to() { # extract_to 压缩包 目录
   esac
 }
 
+# 发布之前先看一眼这个站点用不用得上网站文件（before 上传压缩包，不是静态网站就不白传）
+do_publish_check() {
+  check_params
+  if [ "$errs" -gt 0 ]; then echo "参数有 ${errs} 处问题" >&2; exit 1; fi
+  local mode
+  mode=$(site_mode)
+  [ "$mode" = static ] || die "$(not_static_reason "$mode")"
+  log "站点「${S}」是静态网站（$(site_root)），可以发布网站文件"
+}
+
 do_publish() {
   need_root
-  [ "${SITE_TYPE:-proxy}" = static ] || die "这个站点的类型不是「静态网站」，用不上网站文件"
+  local mode
+  mode=$(site_mode)
+  [ "$mode" = static ] || die "$(not_static_reason "$mode")"
   [ -n "${PACKAGE:-}" ] || die "没有选网站文件压缩包"
   case "$PACKAGE" in */* | .*) die "压缩包的文件名不对：${PACKAGE}" ;; esac
   local f="$B/.upload/$S/package/$PACKAGE" root new top
@@ -1133,6 +1170,7 @@ case "$ACTION" in
   vip-render) do_vip_render ;;
   reload) do_reload ;;
   status) do_status ;;
+  publish-check) do_publish_check ;;
   publish) do_publish ;;
   rollback-files) do_rollback_files ;;
   restart) do_restart ;;

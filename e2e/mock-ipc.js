@@ -2094,6 +2094,10 @@
       // 这条命令要的设置一项都没填：不执行
       const valueOf = (k) => d.params[k] ?? pack.params.find((p) => p.key === k)?.default ?? "";
       if (cmd.needs?.length && !cmd.needs.some((k) => valueOf(k))) problems.push(`「${cmd.label}」还没有填设置。没有执行`);
+      // 只在某个参数取特定值时才能做（Nginx 的「发布网站文件」只给静态网站）：还没连服务器就拒绝，不会先传文件
+      for (const [k, allowed] of Object.entries(cmd.onlyWhen ?? {})) {
+        if (!allowed.includes(valueOf(k))) problems.push(cmd.onlyWhenHint ?? `「${pack.params.find((p) => p.key === k)?.label ?? k}」不符合这条命令的要求。没有执行`);
+      }
       // 命令自己的参数的格式（测试包里只有「新镜像」这类有 pattern 的）
       for (const p of cmd.params) {
         const v = req.params[p.key] ?? "";

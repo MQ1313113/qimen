@@ -1000,6 +1000,8 @@ export interface DeployParam {
   generate: string | null;
   /** 只在这些部署方式下用得着（别的方式下表单里不显示）；空 = 都用 */
   layouts: string[];
+  /** 只在别的参数取这几个值时显示（showWhen）；值照样保存 */
+  showWhen?: Record<string, string[]>;
   /** 可选的值到服务器上去问（只有命令自己的参数会有）：界面用 `deployApi.paramOptions` 取 */
   optionsFrom?: string | null;
   /** 作废的旧默认值：部署里存的正好是其中一个时，当作没填、用现在的默认值 */
@@ -1070,6 +1072,10 @@ export interface DeployCommand {
   needs?: string[];
   /** 只在这几种部署方式下有这条命令（不写 = 都有） */
   layouts?: string[];
+  /** 只在全局参数取这几个值时才能执行（如「发布网站文件」只给静态网站）：别的值时按钮是灰的、写明原因，后端也不执行 */
+  onlyWhen?: Record<string, string[]>;
+  /** 不满足 onlyWhen 时告诉用户该怎么办 */
+  onlyWhenHint?: string | null;
   /** 「修改账号密码」这类命令：服务里改成了之后，后端把新密码（命令的参数 `param`）存成部署的密码 `to[<参数 by 的值>]` */
   saves?: { param: string; by: string; to: Record<string, string>; after?: string | null } | null;
   params: DeployParam[];
