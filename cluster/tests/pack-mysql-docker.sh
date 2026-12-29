@@ -89,6 +89,12 @@ case "$1" in
       if [ -n "${FAKE_APP_LOGIN_BAD:-}" ]; then
         echo "ERROR 1045 (28000): Access denied for user '$user'@'127.0.0.1' (using password: YES)" >&2; exit 1
       fi
+      if [ "$user" = "${CLUSTER_ADMIN_USER:-clusteradmin}" ] && [ -f "$STATE/adminpw" ]; then
+        if [ -n "${FAKE_ADMIN_LOGIN_BAD:-}" ] || [ "${MYSQL_PWD:-}" != "$(cat "$STATE/adminpw")" ]; then
+          echo "ERROR 1045 (28000): Access denied for user '$user'@'127.0.0.1' (using password: YES)" >&2; exit 1
+        fi
+        echo 1; exit 0
+      fi
       if [ ! -f "$STATE/app-user" ] || [ "$user" != "$(cat "$STATE/app-user")" ] || { [ -f "$STATE/apppw" ] && [ "${MYSQL_PWD:-}" != "$(cat "$STATE/apppw")" ]; }; then
         echo "ERROR 1045 (28000): Access denied for user '$user'@'127.0.0.1' (using password: YES)" >&2; exit 1
       fi
@@ -125,6 +131,7 @@ case "$1" in
     # 记下这次发的改账号 / 建账号语句（改密码的用例要看）
     if grep -q -e '^ALTER USER' -e '^CREATE USER' -e '^DROP USER' "$STATE/sql"; then cp "$STATE/sql" "$STATE/sql-passwd"; fi
     if grep -q 'CREATE DATABASE IF NOT EXISTS' "$STATE/sql"; then cp "$STATE/sql" "$STATE/sql-accounts"; fi
+    if grep -q 'GRANT ALL PRIVILEGES ON \*\.\*' "$STATE/sql"; then cp "$STATE/sql" "$STATE/sql-admin"; fi
     # 改账号密码（SQL 一条一行，密码已经过了清单校验：没有引号）
     case "$(cat "$STATE/sql")" in
       *"ALTER USER 'root'@'localhost' IDENTIFIED BY"*)
@@ -134,23 +141,41 @@ case "$1" in
         : >"$STATE/alter-done"; exit 0 ;;
       *"SELECT COUNT(*) FROM mysql.user WHERE user"*)
         u=$(sed -n "s/^SELECT COUNT(\*) FROM mysql.user WHERE user = '\([^']*\)' AND host = .*/\1/p" "$STATE/sql" | head -1)
+        if [ "$u" = "${CLUSTER_ADMIN_USER:-clusteradmin}" ]; then
+          if [ -f "$STATE/adminpw" ]; then echo 1; else echo 0; fi; exit 0
+        fi
         if [ -f "$STATE/app-user" ] && [ "$u" = "$(cat "$STATE/app-user")" ]; then echo 1; else echo 0; fi; exit 0 ;;
       *"authentication_string"*)
+        u=$(sed -n "s/^SELECT COALESCE(authentication_string, '') FROM mysql.user WHERE user = '\([^']*\)' AND host = .*/\1/p" "$STATE/sql" | head -1)
+        if [ "$u" = "${CLUSTER_ADMIN_USER:-clusteradmin}" ]; then
+          if [ -f "$STATE/adminpw" ]; then echo "hash-$(cat "$STATE/adminpw")"; fi; exit 0
+        fi
         if [ -f "$STATE/apppw" ]; then echo "hash-$(cat "$STATE/apppw")"; fi; exit 0 ;;
       *"CREATE USER"*)
         [ -z "${FAKE_CREATE_USER_FAIL:-}" ] || { echo "ERROR 1396 (HY000): Operation CREATE USER failed" >&2; exit 1; }
-        sed -n "s/^CREATE USER '\([^']*\)'@.*/\1/p" "$STATE/sql" | head -1 >"$STATE/app-user"
-        sed -n "s/^CREATE USER '[^']*'@'[^']*' IDENTIFIED BY '\(.*\)';$/\1/p" "$STATE/sql" | head -1 >"$STATE/apppw"
-        : >"$STATE/alter-done"
+        u=$(sed -n -e "s/^CREATE USER '\([^']*\)'@.*/\1/p" -e "s/^CREATE USER IF NOT EXISTS '\([^']*\)'@.*/\1/p" "$STATE/sql" | head -1)
+        pw=$(sed -n -e "s/^CREATE USER '[^']*'@'[^']*' IDENTIFIED BY '\(.*\)';$/\1/p" -e "s/^CREATE USER IF NOT EXISTS '[^']*'@'[^']*' IDENTIFIED BY '\(.*\)';$/\1/p" "$STATE/sql" | head -1)
         if grep -q "^ALTER USER '[^']*'@'[^']*' IDENTIFIED BY" "$STATE/sql"; then
-          sed -n "s/^ALTER USER '[^']*'@'[^']*' IDENTIFIED BY '\(.*\)';$/\1/p" "$STATE/sql" | head -1 >"$STATE/apppw"
+          pw=$(sed -n "s/^ALTER USER '[^']*'@'[^']*' IDENTIFIED BY '\(.*\)';$/\1/p" "$STATE/sql" | head -1)
         fi
+        if [ "$u" = "${CLUSTER_ADMIN_USER:-clusteradmin}" ]; then echo "$pw" >"$STATE/adminpw"; exit 0; fi
+        echo "$u" >"$STATE/app-user"
+        echo "$pw" >"$STATE/apppw"
+        : >"$STATE/alter-done"
         exit 0 ;;
       *"ALTER USER '"*" IDENTIFIED BY"*)
+        u=$(sed -n "s/^ALTER USER '\([^']*\)'@.*/\1/p" "$STATE/sql" | head -1)
+        if [ "$u" = "${CLUSTER_ADMIN_USER:-clusteradmin}" ]; then
+          [ -z "${FAKE_ADMIN_ALTER_FAIL:-}" ] || { echo "ERROR 1396 (HY000): Operation ALTER USER failed" >&2; exit 1; }
+          sed -n "s/^ALTER USER '[^']*'@'[^']*' IDENTIFIED BY '\(.*\)';$/\1/p" "$STATE/sql" | head -1 >"$STATE/adminpw"
+          : >"$STATE/alter-done"; exit 0
+        fi
         [ -z "${FAKE_APP_ALTER_FAIL:-}" ] || { echo "ERROR 1396 (HY000): Operation ALTER USER failed" >&2; exit 1; }
         sed -n "s/^ALTER USER '[^']*'@'[^']*' IDENTIFIED BY '\(.*\)';$/\1/p" "$STATE/sql" | head -1 >"$STATE/apppw"
         : >"$STATE/alter-done"; exit 0 ;;
       *"DROP USER"*)
+        u=$(sed -n "s/^DROP USER '\([^']*\)'@.*/\1/p" "$STATE/sql" | head -1)
+        if [ "$u" = "${CLUSTER_ADMIN_USER:-clusteradmin}" ]; then rm -f "$STATE/adminpw"; exit 0; fi
         rm -f "$STATE/app-user" "$STATE/apppw"; exit 0 ;;
     esac
     exit 0 ;;
@@ -174,9 +199,10 @@ cp "$BIN/ss" "$BIN/chown" "$BIN/sleep" "$NOD/"
 chmod +x "$BIN"/* "$NOD"/*
 export PATH="$BIN:/usr/bin:/bin:/usr/sbin:/sbin"
 
-PW=Root_pw_12345; APW=App_pw_67890
+PW=Root_pw_12345; APW=App_pw_67890; ADMPW=Admin_pw_24680
 base_env() {
   export MYSQL_IMAGE=mysql:8.4 MYSQL_PORT=3306 DATA_ROOT="$TMP/node/data/mysql" ROOT_PASSWORD=$PW
+  export CLUSTER_ADMIN_USER=clusteradmin CLUSTER_ADMIN_PASSWORD=$ADMPW ADMIN_HOST=%
   export APP_USER="" APP_DB="" APP_PASSWORD=$APW APP_HOST=%
   export LOWER_CASE_TABLE_NAMES=0 DEFAULT_TIME_ZONE=+08:00 CHARACTER_SET=utf8mb4 COLLATION=utf8mb4_0900_ai_ci TRANSACTION_ISOLATION=READ-COMMITTED BINLOG_EXPIRE_DAYS=7
   export INSTANCE_MEM_MB="" MEM_LIMIT_MB="" DISK_TYPE="" MAX_CONNECTIONS="" MYCNF_EXTRA="" FIREWALL_ACTION=open IMAGE_TAR="" PURGE=false
@@ -184,12 +210,14 @@ base_env() {
   unset FAKE_SMOKE_WRITE_FAIL FAKE_SMOKE_WRONG FAKE_SMOKE_DROP_FAIL
   unset FAKE_SS FAKE_FW FAKE_LOGS FAKE_RESTARTS FAKE_HEALTH_AFTER_UP FAKE_PULL_FAIL FAKE_DOCKER_DOWN FAKE_NO_COMPOSE FAKE_UP_FAIL FAKE_DOWN_KEEPS
   unset FAKE_STATS_FAIL FAKE_ROOT_ALTER_FAIL FAKE_ROOT_ALTER_LIES FAKE_LOGIN_FAIL_AFTER_ALTER FAKE_CREATE_USER_FAIL FAKE_APP_ALTER_FAIL FAKE_APP_LOGIN_BAD
+  unset FAKE_ADMIN_ALTER_FAIL FAKE_ADMIN_LOGIN_BAD
   unset NEW_PASSWORD ACCOUNT FAKE_PS_NAMES FAKE_WORKDIR
 }
 reset() { rm -rf "$TMP/node" "$STATE"; mkdir -p "$STATE"; : >"$STATE/images"; : >"$CALLS"; rm -f "$STATE/workdir"; }
 # 装好、能登录的状态：容器健康、root 密码是参数里的；业务账号在不在按最后的参数
 up_ready() { run render >/dev/null 2>&1; run up >/dev/null 2>&1; echo "$PW" >"$STATE/realpw"; : >"$CALLS"; }
 with_app() { echo app >"$STATE/app-user"; echo "$APW" >"$STATE/apppw"; }
+with_admin() { echo "$ADMPW" >"$STATE/adminpw"; }
 run() { bash "$PACK/remote/docker.sh" "$@" </dev/null; }
 with() { ( for kv in "${@:1:$#-1}"; do export "$kv"; done; eval "${@: -1}" ); }
 D="$TMP/node/data/mysql/docker-3306"; export D
@@ -204,6 +232,11 @@ expect "没装 Docker：指到「服务器准备」" 1 "先在「服务器准备
 expect "Docker 没在运行" 1 "Docker 没有在运行" with FAKE_DOCKER_DOWN=1 'run check'
 expect "没有 Compose 插件" 1 "没有 Compose 插件" with FAKE_NO_COMPOSE=1 'run check'
 expect "没有 root 密码" 1 "缺少 root 密码" with ROOT_PASSWORD= 'run check'
+expect "没有管理账号密码" 1 "缺少管理账号密码" with CLUSTER_ADMIN_PASSWORD= 'run check'
+expect "管理账号和业务账号同名：拦住" 1 "不能同名" with APP_USER=clusteradmin APP_DB=shop 'run check'
+expect "管理账号里有引号" 1 "管理账号 只能含字母、数字和下划线" with "CLUSTER_ADMIN_USER=a'b" 'run check'
+expect "管理账号密码里有引号" 1 "管理账号密码 里有不能用的字符" with "CLUSTER_ADMIN_PASSWORD=a'b" 'run check'
+expect "管理账号允许的来源写法不对" 1 "「管理账号允许的来源」写法不对" with "ADMIN_HOST=1.2.3.4 or" 'run check'
 expect "填了业务账号没填业务库" 1 "填了业务账号就要填业务库" with APP_USER=app 'run check'
 expect "业务账号里有引号" 1 "业务账号 只能含字母、数字和下划线" with "APP_USER=a'b" APP_DB=x 'run check'
 expect "密码里有引号（会拼进 SQL）" 1 "业务账号密码 里有不能用的字符" with "APP_PASSWORD=a'b" 'run check'
@@ -299,14 +332,20 @@ expect "容器退出了" 1 "启动后退出了" with FAKE_HEALTH_AFTER_UP=exited
 
 echo "== 业务库和账号 =="
 base_env; reset; run render >/dev/null 2>&1; run up >/dev/null 2>&1; : >"$CALLS"
-expect "没填业务账号：只核对能登录" 0 "没有填业务账号" run accounts
-[ ! -e "$STATE/sql-accounts" ] && ok "没有去建账号" || bad "没填业务账号还是建了"
+out=$(run accounts 2>&1); rc=$?
+check "没填业务账号：照样建管理账号，并说明没建业务账号" [ $rc = 0 ]
+printf '%s' "$out" | grep -q "没有填业务账号" && printf '%s' "$out" | grep -q "管理账号 clusteradmin（来源 %，能建库、管理所有库）已就绪" && ok "输出里说清了管理账号和业务账号" || bad "输出不对：$out"
+[ ! -e "$STATE/sql-accounts" ] && ok "没有去建业务库和业务账号" || bad "没填业务账号还是建了业务账号"
+grep -qF "CREATE USER IF NOT EXISTS 'clusteradmin'@'%' IDENTIFIED BY '$ADMPW';" "$STATE/sql-admin" && grep -qF "ALTER USER 'clusteradmin'@'%' IDENTIFIED BY '$ADMPW';" "$STATE/sql-admin" && grep -qF "GRANT ALL PRIVILEGES ON *.* TO 'clusteradmin'@'%' WITH GRANT OPTION;" "$STATE/sql-admin" && ok "SQL：建管理账号（已有就把密码对齐）、授全部权限、允许建库" || bad "建管理账号的 SQL 不对：$(cat "$STATE/sql-admin" 2>/dev/null)"
+printf '%s' "$out" | grep -qF -e "$ADMPW" -e "$PW" && bad "输出里有管理账号密码" || ok "输出里没有管理账号密码"
+grep -qF -e "$ADMPW" -e "$PW" "$CALLS" && bad "管理账号密码出现在 docker 的命令行上" || ok "管理账号密码不在任何命令行上"
 out=$(with APP_USER=app APP_DB=shop 'run accounts' 2>&1); rc=$?
 check "建业务库和账号" [ $rc = 0 ]
 printf '%s' "$out" | grep -qF -e "$PW" -e "$APW" && bad "输出里有密码" || ok "输出里没有密码"
 grep -qF -e "$PW" -e "$APW" "$CALLS" && bad "密码出现在 docker 的命令行上" || ok "密码不在任何命令行上"
 check "root 密码经环境变量传进容器" grep -q "PWENV=已传入" "$CALLS"
 grep -q 'CREATE DATABASE IF NOT EXISTS `shop`;' "$STATE/sql-accounts" && grep -qF "CREATE USER IF NOT EXISTS 'app'@'%' IDENTIFIED BY '$APW';" "$STATE/sql-accounts" && grep -qF "ALTER USER 'app'@'%' IDENTIFIED BY '$APW';" "$STATE/sql-accounts" && grep -qF 'GRANT ALL PRIVILEGES ON `shop`.* TO '"'app'@'%';" "$STATE/sql-accounts" && ok "SQL：建库、建账号（已有就把密码对齐）、只授这个库" || bad "建账号的 SQL 不对"
+grep -qF "GRANT ALL PRIVILEGES ON *.* TO 'clusteradmin'@'%' WITH GRANT OPTION;" "$STATE/sql-admin" && grep -q 'CREATE DATABASE IF NOT EXISTS `shop`;' "$STATE/sql-accounts" && ok "填了业务账号：管理账号和业务账号都建了" || bad "填了业务账号时管理账号没建"
 echo other_pw >"$STATE/realpw"
 expect "数据是以前留下的、root 密码对不上：说清原因和两条出路" 1 "当时的 root 密码和现在的不一样" with APP_USER=app APP_DB=shop 'run accounts'
 rm -f "$STATE/realpw"
@@ -322,6 +361,7 @@ expect "容器不在" 0 "容器 mysql-3306 不存在" run status
 expect "连接信息：没有业务账号时说怎么加" 0 "再点一次「安装」" run access
 out=$(with APP_USER=app APP_DB=shop 'run access' 2>&1)
 printf '%s' "$out" | grep -q "10.0.0.11 端口 3306" && printf '%s' "$out" | grep -q "app → 库 shop" && ok "连接信息：地址、端口、业务账号" || bad "连接信息不对"
+printf '%s' "$out" | grep -q "管理账号                     clusteradmin（来源 %，能建库、管理所有库；别的电脑用它连" && ok "连接信息里有管理账号（别的电脑用它连）" || bad "连接信息里没有管理账号"
 printf '%s' "$out" | grep -qF -e "$PW" -e "$APW" && bad "连接信息里有密码" || ok "连接信息里没有密码"
 
 echo "== 冒烟测试 =="
@@ -433,7 +473,38 @@ base_env; reset; up_ready
 expect "没有拿到新密码：不改" 1 "没有拿到新密码" with ACCOUNT=root NEW_PASSWORD= 'run passwd'
 expect "新密码里有引号（会拼进 SQL）：不改" 1 "不能用的字符" with ACCOUNT=root "NEW_PASSWORD=a'b12345" 'run passwd'
 expect "新密码太短：不改" 1 "至少 6 位" with ACCOUNT=root NEW_PASSWORD=abc 'run passwd'
-expect "不认识的账号" 1 "不认识的账号" with ACCOUNT=admin NEW_PASSWORD=$NEWPW 'run passwd'
+expect "不认识的账号" 1 "不认识的账号" with ACCOUNT=nobody NEW_PASSWORD=$NEWPW 'run passwd'
+
+echo "== 修改账号密码（单节点）：管理账号 =="
+base_env; reset; up_ready; with_app; with_admin
+out=$(with ACCOUNT=admin NEW_PASSWORD=$NEWPW 'run passwd' 2>&1); rc=$?
+check "改管理账号：成功" [ $rc = 0 ]
+printf '%s' "$out" | grep -q "管理账号 clusteradmin 的密码已改，并用新密码登进去验证过（能建库、管理所有库，来源 %）" && ok "说清改了什么、验证过" || bad "改管理账号的输出不对：$(printf '%s' "$out" | tail -3)"
+[ "$(cat "$STATE/adminpw")" = "$NEWPW" ] && ok "管理账号运行中的密码是新的" || bad "管理账号密码没改"
+[ "$(cat "$STATE/apppw")" = "$APW" ] && ok "业务账号的密码没动" || bad "改管理账号时业务账号被改了"
+grep -qF "ALTER USER 'clusteradmin'@'%' IDENTIFIED BY '$NEWPW';" "$STATE/sql-passwd" && ok "SQL：ALTER USER 'clusteradmin'@'%'" || bad "改管理账号的 SQL 不对：$(cat "$STATE/sql-passwd")"
+grep -q 'GRANT' "$STATE/sql-passwd" && bad "账号已经在了还去重复授权" || ok "账号已经在了：不重复授权"
+grep -q "USER=clusteradmin" "$CALLS" && ok "验证时用管理账号真登了一次" || bad "没有用管理账号登录验证"
+if grep -q -e "$NEWPW" -e "$ADMPW" "$CALLS"; then bad "密码出现在命令行上"; else ok "新旧密码都不在命令行上"; fi
+printf '%s' "$out" | grep -qF -e "$NEWPW" -e "$ADMPW" && bad "输出里有密码" || ok "输出里没有密码"
+base_env; reset; up_ready
+out=$(with ACCOUNT=admin NEW_PASSWORD=$NEWPW 'run passwd' 2>&1)
+grep -qF "CREATE USER 'clusteradmin'@'%' IDENTIFIED BY '$NEWPW';" "$STATE/sql-passwd" && grep -qF "GRANT ALL PRIVILEGES ON *.* TO 'clusteradmin'@'%' WITH GRANT OPTION;" "$STATE/sql-passwd" && ok "管理账号不存在：新建并授全部权限（能建库）" || bad "新建管理账号的 SQL 不对：$(cat "$STATE/sql-passwd")"
+printf '%s' "$out" | grep -q "管理账号 clusteradmin 原来还不存在，已经新建" && ok "说清是新建的" || bad "没有说清新建：$out"
+base_env; reset; up_ready
+expect "管理账号不存在（没有业务账号的部署）：新建成功" 0 "管理账号 clusteradmin 原来还不存在，已经新建" with ACCOUNT=admin NEW_PASSWORD=$NEWPW 'run passwd'
+base_env; reset; up_ready; with_admin
+expect "管理账号允许的来源不包括本机：核对密码字段确实变了" 0 "只允许从 10.0.0.% 连过来，在本机试不了登录" with ACCOUNT=admin ADMIN_HOST=10.0.0.% NEW_PASSWORD=$NEWPW 'run passwd'
+[ "$(cat "$STATE/adminpw")" = "$NEWPW" ] && ok "密码确实改了" || bad "密码没改"
+base_env; reset; up_ready; with_admin
+expect "改管理账号失败：如实报错，密码没变" 1 "原来的密码没变" with FAKE_ADMIN_ALTER_FAIL=1 ACCOUNT=admin NEW_PASSWORD=$NEWPW 'run passwd'
+[ "$(cat "$STATE/adminpw")" = "$ADMPW" ] && ok "失败时密码还是原来的" || bad "失败时密码被改了"
+base_env; reset; up_ready; with_admin
+expect "改完验证不过：把原来的密码改回去" 1 "已经改回原来的密码" with FAKE_ADMIN_LOGIN_BAD=1 ACCOUNT=admin NEW_PASSWORD=$NEWPW 'run passwd'
+[ "$(cat "$STATE/adminpw")" = "$ADMPW" ] && ok "确实改回去了" || bad "没有改回去：$(cat "$STATE/adminpw")"
+base_env; reset; up_ready
+expect "新建的管理账号验证不过：把刚建的删掉" 1 "已经删掉了刚建的账号" with FAKE_ADMIN_LOGIN_BAD=1 ACCOUNT=admin NEW_PASSWORD=$NEWPW 'run passwd'
+[ ! -e "$STATE/adminpw" ] && ok "刚建的管理账号删掉了" || bad "刚建的管理账号留下了"
 
 echo "== 重启、停止、卸载 =="
 base_env; reset
@@ -473,9 +544,11 @@ smk=$(awk '/^\[\[command\]\]/{on=0} /^id = "smoke"/{on=1} on && /^steps = /{prin
 [ "$smk" = 'steps = ["d-smoke", "smoke"]' ] && ok "冒烟测试：一条命令，单节点和集群各走各的步骤" || bad "冒烟测试的步骤不对：$smk"
 
 check "清单：有「内存上限（MB）」（默认 2048，最小 0，不限定部署方式）" /bin/bash -c 'awk "/^key = \"MEM_LIMIT_MB\"\$/ {f=1; next} f && /^\$/ {exit} f" "$1" | tr "\n" "|" | grep -q "label = \"内存上限（MB）\"|group = \"资源\"|type = \"int\"|default = \"2048\"|min = 0|"' _ "$T"
-check "清单：单节点改密码一条命令（业务账号 / root），第一步成功后保存新密码" /bin/bash -c 'b=$(awk "/^id = \"passwd\"\$/ && c++ == 1 {f=1} f && /^\\[\\[command\\]\\]/ {exit} f" "$1"); for l in "label = \"修改账号密码\"" "layouts = [\"single\"]" "steps = [\"d-passwd\"]" "danger = true" "[command.saves]" "param = \"NEW_PASSWORD\"" "by = \"ACCOUNT\"" "after = \"d-passwd\"" "app = \"APP_PASSWORD\"" "root = \"ROOT_PASSWORD\""; do printf "%s\n" "$b" | grep -qxF "$l" || { echo "缺 $l"; exit 1; }; done' _ "$T"
+check "清单：单节点改密码一条命令（业务账号 / 管理账号 / root），第一步成功后保存新密码" /bin/bash -c 'b=$(awk "/^id = \"passwd\"\$/ && c++ == 1 {f=1} f && /^\\[\\[command\\]\\]/ {exit} f" "$1"); for l in "label = \"修改账号密码\"" "layouts = [\"single\"]" "steps = [\"d-passwd\"]" "danger = true" "[command.saves]" "param = \"NEW_PASSWORD\"" "by = \"ACCOUNT\"" "after = \"d-passwd\"" "app = \"APP_PASSWORD\"" "admin = \"CLUSTER_ADMIN_PASSWORD\"" "root = \"ROOT_PASSWORD\""; do printf "%s\n" "$b" | grep -qxF "$l" || { echo "缺 $l"; exit 1; }; done' _ "$T"
 check "清单：集群改密码一条命令（业务账号 / 集群管理账号 / root），先改再各台核对" /bin/bash -c 'b=$(awk "/^id = \"passwd-cluster\"\$/ {f=1} f && /^\\[\\[command\\]\\]/ {exit} f" "$1"); for l in "label = \"修改账号密码\"" "layouts = [\"local\", \"cluster\"]" "steps = [\"passwd\", \"passwd-files\"]" "after = \"passwd\"" "app = \"APP_PASSWORD\"" "admin = \"CLUSTER_ADMIN_PASSWORD\"" "root = \"ROOT_PASSWORD\""; do printf "%s\n" "$b" | grep -qxF "$l" || { echo "缺 $l"; exit 1; }; done' _ "$T"
-check "清单：改密码那一步只给「业务账号」「root」两个选项（单节点没有集群管理账号）" /bin/bash -c 'awk "/^id = \"passwd\"\$/ && c++ == 1 {f=1} f && /^\\[\\[command\\]\\]/ {exit} f" "$1" | grep -q "^options = \\[\"app\", \"root\"\\]$"' _ "$T"
+check "清单：改密码那一步给「业务账号」「管理账号」「root」三个选项" /bin/bash -c 'awk "/^id = \"passwd\"\$/ && c++ == 1 {f=1} f && /^\\[\\[command\\]\\]/ {exit} f" "$1" | grep -q "^options = \\[\"app\", \"admin\", \"root\"\\]$"' _ "$T"
+check "清单：管理账号的三个参数在单节点下也出现（没有限定部署方式）" /bin/bash -c 'for k in CLUSTER_ADMIN_USER CLUSTER_ADMIN_PASSWORD ADMIN_HOST; do b=$(grep -A12 "^key = \"$k\"$" "$1" | sed "/^$/q"); if printf "%s\n" "$b" | grep -q "^layouts = "; then echo "$k 还限定着部署方式"; exit 1; fi; done' _ "$T"
+check "清单：单节点连接信息里有管理账号（管理连接，账号 ${CLUSTER_ADMIN_USER}，密码 CLUSTER_ADMIN_PASSWORD）" /bin/bash -c 'b=$(grep -B5 -A10 "label = \"管理连接（建库等管理操作）\"" "$1"); printf "%s" "$b" | grep -q "layouts = \[\"single\"\]" && printf "%s" "$b" | grep -qF "user = \"\${CLUSTER_ADMIN_USER}\"" && printf "%s" "$b" | grep -qF "password = \"CLUSTER_ADMIN_PASSWORD\""' _ "$T"
 for c in restart stop uninstall-legacy; do
   awk -v c="$c" '/^\[\[command\]\]/{on=0} $0 == "id = \"" c "\""{on=1} on && /^layouts = \["single"\]/{f=1} END{exit !f}' "$T" && ok "「${c}」只在单节点下有" || bad "「${c}」没有限定在单节点"
 done

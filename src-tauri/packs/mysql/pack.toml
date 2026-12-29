@@ -198,34 +198,32 @@ hint = "root 只能在服务器本机登录。留空会自动生成。自己填�
 
 [[param]]
 key = "CLUSTER_ADMIN_USER"
-layouts = ["local", "cluster"]
-label = "集群管理账号"
+label = "管理账号"
 group = "账号"
 type = "string"
 default = "clusteradmin"
 required = true
 pattern = "[A-Za-z0-9_]{1,32}"
+hint = "能建库、管理所有库的账号（单节点：别的电脑连数据库、建库用它；集群：管理集群用）。业务系统别用它，业务系统用下面的「业务账号」"
 
 [[param]]
 key = "CLUSTER_ADMIN_PASSWORD"
-layouts = ["local", "cluster"]
-label = "集群管理账号密码"
+label = "管理账号密码"
 group = "账号"
 type = "password"
 generate = "password:24"
 pattern = "[A-Za-z0-9_@#%^*+=.,:~!-]{6,64}"
-hint = "留空会自动生成。自己填的话 6～64 位，只能含字母、数字和 _@#%^*+=.,:~!-。集群装好后改这里不会同步到数据库"
+hint = "留空会自动生成。自己填的话 6～64 位，只能含字母、数字和 _@#%^*+=.,:~!-。装好后改这里不会同步到数据库，要改请用「修改账号密码」"
 
 [[param]]
 key = "ADMIN_HOST"
-layouts = ["local", "cluster"]
 label = "管理账号允许的来源"
 group = "账号"
 type = "string"
 default = "%"
 required = true
 pattern = "[A-Za-z0-9.%_:-]+"
-hint = "建议收紧到内网段，如 10.0.0.%"
+hint = "别的电脑要从哪里连过来（% = 任意来源）。建议收紧到内网段，如 10.0.0.%"
 
 [[param]]
 key = "ROUTER_USER"
@@ -896,7 +894,7 @@ timeout = 900
 [[step]]
 id = "d-accounts"
 layouts = ["single"]
-label = "创建业务库和账号"
+label = "创建管理账号、业务库和账号"
 action = "run"
 script = "remote/docker.sh"
 args = ["accounts"]
@@ -1021,7 +1019,7 @@ layouts = ["single"]
 steps = ["d-passwd"]
 danger = true
 confirm = "会把 MySQL 的密码换成新的（不重启，正在用的连接不断开）。改完之后：业务系统里配的密码要跟着改，不然它重连时连不上；root 只能在这台服务器本机登录。确认继续？"
-hint = "单节点能改的是业务账号和 root。留空 = 自动生成一个强密码，改完在部署页面上点「复制」取用。改完立刻用新密码登一次验证，不对就把原来的改回去。在「编辑部署」里把业务账号名改了之后（账号还不存在）点这里：会按原来的权限新建这个账号，旧名字的账号不删（要删得在数据库里手工 DROP USER）"
+hint = "单节点能改的是业务账号、管理账号和 root。留空 = 自动生成一个强密码，改完在部署页面上点「复制」取用。改完立刻用新密码登一次验证，不对就把原来的改回去。在「编辑部署」里把业务账号名改了之后（账号还不存在）点这里：会按原来的权限新建这个账号，旧名字的账号不删（要删得在数据库里手工 DROP USER）"
 
 [command.saves]
 param = "NEW_PASSWORD"
@@ -1030,14 +1028,15 @@ after = "d-passwd"
 
 [command.saves.to]
 app = "APP_PASSWORD"
+admin = "CLUSTER_ADMIN_PASSWORD"
 root = "ROOT_PASSWORD"
 
 [[command.param]]
 key = "ACCOUNT"
 label = "改谁的密码"
 type = "enum"
-options = ["app", "root"]
-optionLabels = ["连接账号 ${APP_USER}（业务系统连数据库用）", "root（管理用，只能在服务器本机登录）"]
+options = ["app", "admin", "root"]
+optionLabels = ["连接账号 ${APP_USER}（业务系统连数据库用）", "管理账号 ${CLUSTER_ADMIN_USER}（建库、管理用，别的电脑用它连）", "root（管理用，只能在服务器本机登录）"]
 default = "app"
 required = true
 
@@ -1296,7 +1295,18 @@ scheme = "mysql"
 port = "${MYSQL_PORT}"
 user = "${APP_USER}"
 password = "APP_PASSWORD"
-note = "应用直连。业务账号没填时还没有给应用用的账号（root 只能在服务器本机登录）：在参数里填「业务账号」「业务库」再点一次「安装」"
+note = "应用直连。业务账号没填时还没有给应用用的账号：在参数里填「业务账号」「业务库」再点一次「安装」。别的电脑要连过来建库、管理，用下面的「管理连接」"
+
+[[endpoint]]
+label = "管理连接（建库等管理操作）"
+kind = "console"
+on = ["db"]
+layouts = ["single"]
+scheme = "mysql"
+port = "${MYSQL_PORT}"
+user = "${CLUSTER_ADMIN_USER}"
+password = "CLUSTER_ADMIN_PASSWORD"
+note = "别的电脑用这个账号连（来源由「管理账号允许的来源」决定，默认任意来源）：能建库、管理所有库。业务系统别用它"
 
 [[endpoint]]
 label = "读写（始终到主节点）"
