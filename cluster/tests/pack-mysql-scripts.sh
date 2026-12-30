@@ -78,14 +78,14 @@ PWS="Root_pw_12345 Adm1n:~:2024 Router_pw_123 App_pw_12345"
 base_env() {
   export CLUSTER_NAME=prod_cluster INSTALL_MODE=online MYSQL_VERSION=8.4.6 MYSQL_MIRROR=https://cdn.mysql.com/Downloads
   export OPT_DIR="$TMP/node/opt/mysql" BASE_DIR="$TMP/node/usr/local/mysql" DATA_ROOT="$TMP/node/data/mysql" ROUTER_DIR="$TMP/node/data/mysqlrouter"
-  export ROOT_PASSWORD=Root_pw_12345 CLUSTER_ADMIN_USER=clusteradmin CLUSTER_ADMIN_PASSWORD='Adm1n:~:2024' ADMIN_HOST=% ROUTER_USER=mysqlrouter ROUTER_PASSWORD=Router_pw_123
+  export ROOT_PASSWORD=Root_pw_12345 ROOT_HOST=% CLUSTER_ADMIN_USER=clusteradmin CLUSTER_ADMIN_PASSWORD='Adm1n:~:2024' ADMIN_HOST=% ROUTER_USER=mysqlrouter ROUTER_PASSWORD=Router_pw_123
   export VRRP_PASSWORD=Vrrp1234 APP_DB="" APP_USER="" APP_PASSWORD=App_pw_12345 APP_HOST=% VIP="" VIP_IFACE="" VIP_PREFIX="" VRRP_ROUTER_ID=53
   export LOWER_CASE_TABLE_NAMES=0 DEFAULT_TIME_ZONE=+08:00 CHARACTER_SET=utf8mb4 COLLATION=utf8mb4_0900_ai_ci TRANSACTION_ISOLATION=READ-COMMITTED BINLOG_EXPIRE_DAYS=7
   export INSTANCE_MEM_MB="" MEM_LIMIT_MB="" DISK_TYPE="" MAX_CONNECTIONS="" ROUTER_MAX_CONNECTIONS=20000 MYCNF_EXTRA="" MGR_CONSISTENCY=BEFORE_ON_PRIMARY_FAILOVER MGR_EXPEL_TIMEOUT=5 MGR_AUTO_REJOIN_TRIES=3
   export OS_TUNE=false FIREWALL_ACTION=skip SELINUX_ACTION=skip ALLOW_SMALL_CLUSTER=false
   export QIMEN_NODES="$THREE" QIMEN_ASSUME_CPU=16 QIMEN_ASSUME_MEM_MB=65536 QIMEN_NOW; QIMEN_NOW=$(date +%s)
   unset TLS_CERT TLS_KEY TLS_CA FAKE_RELOAD_FAIL FAKE_TLS_UNKNOWN FAKE_ROUTER_DEAD
-  unset TARGET FORCE PURGE FAKE_BUSY FAKE_DL_FAIL FAKE_DL_GARBAGE FAKE_ARCH FAKE_SH_RC QIMEN_ALLOW_NONROOT QIMEN_JS_ONLY
+  unset TARGET FORCE PURGE FAKE_BUSY FAKE_DL_FAIL FAKE_DL_GARBAGE FAKE_ARCH FAKE_SH_RC QIMEN_ALLOW_NONROOT QIMEN_JS_ONLY FAKE_NATIVE_OFF
   rm -rf "$TMP/node" "$TMP/roots" "$FAKE_STATE"; mkdir -p "$FAKE_STATE"; : >"$FAKE_LOG"
   as $H1
 }
@@ -244,6 +244,11 @@ no_secret_in "$FAKE_LOG" && ok "密码没有出现在命令行上" || bad "密�
 [ "$(cat "$FAKE_STATE/job.perm")" = 600 ] && ok "脚本文件（里面有密码）权限是 600" || bad "脚本文件权限是 $(cat "$FAKE_STATE/job.perm")"
 [ ! -e "$(cat "$FAKE_STATE/job.dir")" ] && ok "执行完临时目录已删掉（脚本不留在服务器上）" || bad "临时目录没有删掉"
 grep -q 'nodes: \[{host: "10.0.0.11", port: 3306}, {host: "10.0.0.12", port: 3306}, {host: "10.0.0.13", port: 3306}\]' "$FAKE_STATE/job.js" && grep -q 'dba.createCluster' "$FAKE_STATE/job.js" && ok "脚本里是这个部署的实例列表" || bad "脚本内容不对"
+grep -qF "ALTER USER 'root'@'localhost' \" + authBy + \" '$ROOT_PASSWORD'" "$FAKE_STATE/job.js" && grep -q "if (\"%\" !== \"localhost\")" "$FAKE_STATE/job.js" && grep -q "CREATE USER IF NOT EXISTS 'root'@'%' \" + authBy" "$FAKE_STATE/job.js" && grep -q 'mysql_native_password' "$FAKE_STATE/job.js" && ok "脚本里：root 允许从 % 登录，插件可用时用 mysql_native_password" || bad "脚本里没有 root 的远程登录 / 老认证方式"
+expect "root 只能本机登录（ROOT_HOST=localhost）：脚本里不建 root@'%'" 0 "" with ROOT_HOST=localhost 'run init'
+grep -q "'root'@'%'" "$FAKE_STATE/job.js" && bad "ROOT_HOST=localhost 时不该有 root@'%'" || ok "ROOT_HOST=localhost：脚本里只有 root@localhost"
+expect "收紧到内网段：脚本里是这个网段" 0 "" with ROOT_HOST=10.0.0.% 'run init'
+grep -q "if (\"10.0.0.%\" !== \"localhost\")" "$FAKE_STATE/job.js" && grep -q "CREATE USER IF NOT EXISTS 'root'@'10.0.0.%'" "$FAKE_STATE/job.js" && ok "ROOT_HOST=10.0.0.% 进了脚本" || bad "ROOT_HOST 没有进脚本"
 expect "MySQL Shell 失败：如实失败" 1 "集群初始化失败" with FAKE_SH_RC=1 'run init'
 [ ! -e "$(cat "$FAKE_STATE/job.dir")" ] && ok "失败时临时目录也删掉了" || bad "失败时临时目录留下了"
 expect "偶数个实例：建完提醒凑成奇数" 0 "建议再加一个实例凑成奇数" with "QIMEN_NODES=$H1 22 db 3306,3307
@@ -328,6 +333,8 @@ expect "连接信息：没有 Router" 0 "<主节点> 端口 6446" with "QIMEN_NO
 $H2 22 db -
 $H3 22 db -" 'run access'
 expect "连接信息：有业务账号时带上" 0 "业务账号                     shop → 库 shop_db" with APP_USER=shop APP_DB=shop_db 'run access'
+expect "连接信息：root 默认别的电脑也能连" 0 "root                         来源 %（别的电脑也能用 root 连；密码在 Qimen 的部署页面上复制）" run access
+expect "连接信息：root 收紧到本机" 0 "root                         只能在本机登录" with ROOT_HOST=localhost 'run access'
 run access >"$TMP/access.txt" 2>&1; no_secret_in "$TMP/access.txt" && ok "连接信息里不带任何密码" || bad "连接信息里出现了密码"
 
 echo "== 重新计算配置 =="
@@ -396,7 +403,7 @@ fi
 # -e 里带的 SQL
 for a in "$@"; do case "$a" in SELECT*|ALTER*|CREATE*|DROP*) sql=$a ;; esac; done
 # 记的是「命令行上有什么」：从标准输入送进来的 SQL 里的密码不算在命令行上（记的时候遮掉）；写在 -e 里的原样记
-echo "mysql[$who] $* :: $(printf '%s' "$sql" | head -1 | sed "s/IDENTIFIED BY '[^']*'/IDENTIFIED BY '<stdin>'/")" >>"$FAKE_LOG"
+echo "mysql[$who] $* :: $(printf '%s' "$sql" | head -1 | sed -e "s/IDENTIFIED WITH mysql_native_password BY '[^']*'/IDENTIFIED WITH mysql_native_password BY '<stdin>'/" -e "s/IDENTIFIED BY '[^']*'/IDENTIFIED BY '<stdin>'/")" >>"$FAKE_LOG"
 printf '%s\n' "$sql" >>"$FAKE_STATE/sql-smoke"
 # 有密码状态时（改密码的用例）：和真 MySQL 一样核对登录
 if [ -f "$FAKE_STATE/rootpw" ]; then
@@ -413,23 +420,28 @@ if [ -f "$FAKE_STATE/rootpw" ]; then
   fi
 fi
 case "$sql" in
+  *"information_schema.PLUGINS"*)
+    if [ -n "${FAKE_NATIVE_OFF:-}" ]; then echo 0; else echo 1; fi; exit 0 ;;
   *"SELECT COUNT(*) FROM mysql.user WHERE user"*)
     u=$(printf '%s' "$sql" | sed -n "s/^SELECT COUNT(\*) FROM mysql.user WHERE user = '\([^']*\)'.*/\1/p" | head -1)
     if [ -f "$FAKE_STATE/acct-$u" ]; then echo 1; else echo 0; fi; exit 0 ;;
   *authentication_string*)
     u=$(printf '%s' "$sql" | sed -n "s/^SELECT COALESCE(authentication_string, '') FROM mysql.user WHERE user = '\([^']*\)'.*/\1/p" | head -1)
     [ -f "$FAKE_STATE/acct-$u" ] && echo "hash-$(cat "$FAKE_STATE/acct-$u")"; exit 0 ;;
-  *"ALTER USER 'root'@'localhost' IDENTIFIED BY"*)
-    printf '%s\n' "$sql" | sed -n "s/^ALTER USER 'root'@'localhost' IDENTIFIED BY '\(.*\)';$/\1/p" | head -1 | tr -d '\n' >"$FAKE_STATE/rootpw"
+  *"ALTER USER 'root'@'localhost' IDENTIFIED"*)
+    printf '%s\n' "$sql" | sed -n "s/^ALTER USER 'root'@'localhost' IDENTIFIED.* BY '\(.*\)';$/\1/p" | head -1 | tr -d '\n' >"$FAKE_STATE/rootpw"
+    printf '%s\n' "$sql" | grep -q 'IDENTIFIED WITH mysql_native_password BY' && : >"$FAKE_STATE/auth-native"
+    printf '%s\n' "$sql" | sed -n "s/^ALTER USER 'root'@'\([^']*\)'.*/\1/p" >>"$FAKE_STATE/root-hosts"
+    printf '%s\n' "$sql" | grep -q "^GRANT ALL PRIVILEGES ON \*\.\* TO 'root'@'" && : >"$FAKE_STATE/root-grant"
     : >"$FAKE_STATE/alter-done"; exit 0 ;;
   *"CREATE USER"*)
     [ -z "${FAKE_CREATE_FAIL:-}" ] || { echo "ERROR 1396 (HY000): Operation CREATE USER failed" >&2; exit 1; }
-    u=$(printf '%s' "$sql" | sed -n "s/^CREATE USER '\([^']*\)'@.*/\1/p" | head -1)
-    p=$(printf '%s' "$sql" | sed -n "s/^CREATE USER '[^']*'@'[^']*' IDENTIFIED BY '\(.*\)';$/\1/p" | head -1)
+    u=$(printf '%s' "$sql" | sed -E -n "s/^CREATE USER (IF NOT EXISTS )?'([^']*)'@.*/\2/p" | head -1)
+    p=$(printf '%s' "$sql" | sed -n "s/^CREATE USER .* BY '\([^']*\)';$/\1/p" | head -1)
     printf '%s' "$p" >"$FAKE_STATE/acct-$u"; : >"$FAKE_STATE/alter-done"; exit 0 ;;
-  *"ALTER USER '"*" IDENTIFIED BY"*)
+  *"ALTER USER '"*" BY"*)
     u=$(printf '%s' "$sql" | sed -n "s/^ALTER USER '\([^']*\)'@.*/\1/p" | head -1)
-    p=$(printf '%s' "$sql" | sed -n "s/^ALTER USER '[^']*'@'[^']*' IDENTIFIED BY '\(.*\)';$/\1/p" | head -1)
+    p=$(printf '%s' "$sql" | sed -n "s/^ALTER USER .* BY '\([^']*\)';$/\1/p" | head -1)
     [ -f "$FAKE_STATE/acct-$u" ] || { echo "ERROR 1396 (HY000): Operation ALTER USER failed" >&2; exit 1; }
     printf '%s' "$p" >"$FAKE_STATE/acct-$u"; : >"$FAKE_STATE/alter-done"; exit 0 ;;
   *"DROP USER"*)
@@ -531,6 +543,9 @@ pw_env
 out=$(with ACCOUNT=root NEW_PASSWORD=$NROOT 'run passwd' 2>&1); rc=$?
 check "root：在主节点上改" [ $rc = 0 ]
 printf '%s' "$out" | grep -q "root 的密码已改（主节点 10.0.0.11:3306）" && ok "说清在主节点上改的、验证过" || bad "输出不对：$(printf '%s' "$out" | tail -2)"
+grep -qF "ALTER USER 'root'@'localhost' IDENTIFIED WITH mysql_native_password BY '$NROOT';" "$FAKE_STATE/sql-smoke" && grep -qF "ALTER USER 'root'@'%' IDENTIFIED WITH mysql_native_password BY '$NROOT';" "$FAKE_STATE/sql-smoke" && grep -qF "GRANT ALL PRIVILEGES ON *.* TO 'root'@'%' WITH GRANT OPTION;" "$FAKE_STATE/sql-smoke" && ok "root：本机和 % 一起改，用 mysql_native_password，% 授予全部权限" || bad "root 改密码的 SQL 不对：$(grep 'root' "$FAKE_STATE/sql-smoke" | head -5)"
+[ -f "$FAKE_STATE/auth-native" ] && ok "记录：用的是 mysql_native_password" || bad "没有用 mysql_native_password"
+printf '%s' "$out" | grep -q "root@'%'（别的电脑用 root 连的）也一起改成新密码了" && ok "说清别的来源的 root 也改了" || bad "输出没提 root@'%'"
 [ "$(cat "$FAKE_STATE/rootpw")" = "$NROOT" ] && ok "运行中的 root 密码是新的" || bad "root 密码没改"
 C1="$FAKE_ROOT/root/.mysql-cluster/3306.cnf"
 [ "$(perm "$C1")" = 600 ] && grep -qF "password = \"$NROOT\"" "$C1" && ok "本机的 root 登录配置换成了新密码（600）" || bad "root 登录配置没有更新：$(cat "$C1" 2>/dev/null)"
@@ -543,6 +558,16 @@ expect "不是主节点的服务器：跳过，什么都不改" 0 "本机的实�
 # 主节点先改完、复制已经把新密码带到这台（这台的登录配置还是旧密码）：不能因此整条命令失败
 echo "$NROOT" >"$FAKE_STATE/rootpw"
 expect "复制先到了（本机登录配置还是旧密码）：认出已经改完，跳过" 0 "已经是新的了" with ACCOUNT=root NEW_PASSWORD=$NROOT 'run passwd'
+pw_env
+out=$(with ROOT_HOST=localhost ACCOUNT=root NEW_PASSWORD=$NROOT 'run passwd' 2>&1); rc=$?
+check "root 只允许本机（ROOT_HOST=localhost）：只改 root@localhost" [ $rc = 0 ]
+grep -qF "ALTER USER 'root'@'localhost' IDENTIFIED WITH mysql_native_password BY '$NROOT';" "$FAKE_STATE/sql-smoke" && ! grep -q "root'@'%" "$FAKE_STATE/sql-smoke" && ok "没有动 root@'%'" || bad "ROOT_HOST=localhost 时不该改 root@'%'"
+printf '%s' "$out" | grep -q "别的电脑用 root 连的" && bad "ROOT_HOST=localhost 时不该说改了 root@'%'" || ok "没提 root@'%'"
+pw_env
+out=$(with FAKE_NATIVE_OFF=1 ACCOUNT=root NEW_PASSWORD=$NROOT 'run passwd' 2>&1); rc=$?
+check "插件没开：退回默认认证方式" [ $rc = 0 ]
+grep -qF "ALTER USER 'root'@'localhost' IDENTIFIED BY '$NROOT';" "$FAKE_STATE/sql-smoke" && ! grep -q 'IDENTIFIED WITH mysql_native_password' "$FAKE_STATE/sql-smoke" && ok "SQL 里是 IDENTIFIED BY（没有用 native）" || bad "插件没开时的 SQL 不对"
+printf '%s' "$out" | grep -q "allowPublicKeyRetrieval=true" && ok "提醒连接串要加 allowPublicKeyRetrieval=true" || bad "没有提醒 allowPublicKeyRetrieval"
 pw_env; as $H2; mkdir -p "$FAKE_ROOT/root/.mysql-cluster"; ( umask 077; printf '[client]\nuser = root\npassword = "%s"\n' "$ROOT_PASSWORD" >"$FAKE_ROOT/root/.mysql-cluster/3306.cnf" ); echo "Someone_else_9" >"$FAKE_STATE/rootpw"
 expect "本机的 root 密码既不是保存的也不是新的：如实失败" 1 "连不上本机的实例 3306" with ACCOUNT=root NEW_PASSWORD=$NROOT 'run passwd'
 pw_env; as $H2; mkdir -p "$FAKE_ROOT/root/.mysql-cluster"; ( umask 077; printf '[client]\nuser = root\npassword = "%s"\n' "$ROOT_PASSWORD" >"$FAKE_ROOT/root/.mysql-cluster/3306.cnf" ); echo "$NROOT" >"$FAKE_STATE/acct-app"
@@ -552,14 +577,17 @@ as $H1
 pw_env
 expect "业务账号：改密码并验证" 0 "app账号 app@'%' 的密码已改" with ACCOUNT=app NEW_PASSWORD=$NROOT 'run passwd'
 [ "$(cat "$FAKE_STATE/acct-app")" = "$NROOT" ] && ok "业务账号运行中的密码是新的" || bad "业务账号密码没改"
+grep -qF "ALTER USER 'app'@'%' IDENTIFIED WITH mysql_native_password BY '$NROOT';" "$FAKE_STATE/sql-smoke" && ok "业务账号改用 mysql_native_password（老驱动不用加 allowPublicKeyRetrieval）" || bad "业务账号改密码没有用 native：$(grep 'app' "$FAKE_STATE/sql-smoke" | head -2)"
 grep -qF "$NROOT" "$FAKE_LOG" && bad "业务账号的新密码出现在 mysql 的命令行上" || ok "业务账号的新密码不在命令行上（SQL 从标准输入送）"
 pw_env
 expect "集群管理账号：改密码并验证" 0 "admin账号 clusteradmin@'%' 的密码已改" with ACCOUNT=admin NEW_PASSWORD=$NROOT 'run passwd'
 [ "$(cat "$FAKE_STATE/acct-clusteradmin")" = "$NROOT" ] && ok "集群管理账号运行中的密码是新的" || bad "管理账号密码没改"
+grep -qF "ALTER USER 'clusteradmin'@'%' IDENTIFIED WITH mysql_native_password BY '$NROOT';" "$FAKE_STATE/sql-smoke" && ok "集群管理账号也改用 mysql_native_password" || bad "管理账号改密码没有用 native"
 pw_env; export APP_USER=shop2
 out=$(with APP_USER=shop2 ACCOUNT=app NEW_PASSWORD=$NROOT 'run passwd' 2>&1); rc=$?
 check "改了账号名（新名字的账号不存在）：新建它" [ $rc = 0 ]
 [ "$(cat "$FAKE_STATE/acct-shop2" 2>/dev/null)" = "$NROOT" ] && ok "新名字的账号建好、密码是新的" || bad "新账号没建"
+grep -qF "CREATE USER 'shop2'@'%' IDENTIFIED WITH mysql_native_password BY '$NROOT';" "$FAKE_STATE/sql-smoke" && ok "新建的账号也是 mysql_native_password" || bad "新建账号没有用 native：$(grep 'shop2' "$FAKE_STATE/sql-smoke" | head -2)"
 printf '%s' "$out" | grep -q "原来还不存在（部署里改过账号名？）" && ok "说清是新建的、旧账号没删" || bad "没有说清旧账号的事"
 [ "$(cat "$FAKE_STATE/acct-app")" = "$APP_PASSWORD" ] && ok "旧名字的账号没动" || bad "旧账号被改了"
 pw_env

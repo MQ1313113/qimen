@@ -17,7 +17,7 @@ if [ "$(id -u)" != 0 ] && [ -z "${QIMEN_ALLOW_NONROOT:-}" ]; then die "需要 ro
 
 : "${MYSQL_IMAGE:=mysql:8.4}" "${MYSQL_PORT:=3306}" "${DATA_ROOT:=/data/mysql}" "${ROOT_PASSWORD:=}"
 : "${APP_USER:=}" "${APP_DB:=}" "${APP_PASSWORD:=}" "${APP_HOST:=%}"
-: "${CLUSTER_ADMIN_USER:=clusteradmin}" "${CLUSTER_ADMIN_PASSWORD:=}" "${ADMIN_HOST:=%}"
+: "${CLUSTER_ADMIN_USER:=clusteradmin}" "${CLUSTER_ADMIN_PASSWORD:=}" "${ADMIN_HOST:=%}" "${ROOT_HOST:=%}"
 : "${LOWER_CASE_TABLE_NAMES:=0}" "${DEFAULT_TIME_ZONE:=}" "${CHARACTER_SET:=utf8mb4}" "${COLLATION:=utf8mb4_0900_ai_ci}"
 : "${TRANSACTION_ISOLATION:=READ-COMMITTED}" "${BINLOG_EXPIRE_DAYS:=7}" "${INSTANCE_MEM_MB:=}" "${MEM_LIMIT_MB:=}" "${DISK_TYPE:=}" "${MAX_CONNECTIONS:=}"
 : "${MYCNF_EXTRA:=}" "${FIREWALL_ACTION:=open}" "${IMAGE_TAR:=}" "${PURGE:=false}" "${QIMEN_NODE_HOST:=}"
@@ -43,6 +43,7 @@ safe_password "业务账号密码" "$APP_PASSWORD"
 safe_word "管理账号" "$CLUSTER_ADMIN_USER"
 case "$ADMIN_HOST" in '' | *[!A-Za-z0-9.%_:-]*) die "「管理账号允许的来源」写法不对：${ADMIN_HOST}" ;; esac
 safe_password "管理账号密码" "$CLUSTER_ADMIN_PASSWORD"
+case "$ROOT_HOST" in '' | *[!A-Za-z0-9.%_:-]*) die "「root 允许的来源」写法不对：${ROOT_HOST}" ;; esac
 if [ -n "$APP_USER" ] && [ "$APP_USER" = "$CLUSTER_ADMIN_USER" ]; then die "「管理账号」和「业务账号」不能同名（都是 ${APP_USER}）"; fi
 if [ -n "$APP_USER" ] && [ -z "$APP_DB" ]; then die "填了业务账号就要填业务库"; fi
 if [ -z "$APP_USER" ] && [ -n "$APP_DB" ]; then die "填了业务库就要填业务账号"; fi
@@ -194,6 +195,9 @@ character_set_server = $CHARACTER_SET
 collation_server = $COLLATION
 lower_case_table_names = $LOWER_CASE_TABLE_NAMES
 transaction_isolation = $TRANSACTION_ISOLATION
+# 打开老的认证方式 mysql_native_password：老驱动（如 Connector/J 用 useSSL=false）不用 allowPublicKeyRetrieval 也能连。
+# 8.4 默认关着、8.0 本来就有；loose- 前缀让不认这一项的版本（9.x 已删掉这个插件）只打警告、照常启动
+loose-mysql_native_password = ON
 EOF
   if [ -n "$DEFAULT_TIME_ZONE" ]; then echo "default_time_zone = '$DEFAULT_TIME_ZONE'"; fi
   cat <<EOF
@@ -234,7 +238,7 @@ EOF
   cat <<EOF
     environment:
       MYSQL_ROOT_PASSWORD_FILE: /run/qimen/root-password
-      MYSQL_ROOT_HOST: localhost
+      MYSQL_ROOT_HOST: "$ROOT_HOST"
     volumes:
       - ./conf:/etc/mysql/conf.d:ro
       - ./secrets:/run/qimen:ro
@@ -383,10 +387,38 @@ act_up() {
   [ -f "$D/docker-compose.yml" ] || die "还没有生成配置（${D}/docker-compose.yml 不在）"
   local first=1
   if [ -n "$(ls -A "$D/data" 2>/dev/null)" ]; then first=0; fi
-  ( cd "$D" && docker compose up -d ) || die "启动容器失败（docker compose up）"
+  if [ "$first" = 0 ] && [ -e "$D/.restart-needed" ] && container_exists; then
+    log "配置改过（${D}/.restart-needed）：重建容器让新配置生效，数据不动"
+    ( cd "$D" && docker compose up -d --force-recreate ) || die "重建容器失败（docker compose up）"
+    rm -f "$D/.restart-needed"
+  else
+    ( cd "$D" && docker compose up -d ) || die "启动容器失败（docker compose up）"
+  fi
   if [ "$first" = 1 ]; then log "第一次启动：正在初始化数据目录，要等一会儿..."; fi
   wait_healthy
   log "MySQL 已就绪（容器 ${C}，端口 ${MYSQL_PORT}）"
+}
+
+# 老的认证方式能不能用（插件在不在、开没开）。能用就给账号用它，老驱动不用另配公钥也连得上
+native_ok() {
+  local n
+  n=$(echo "SELECT COUNT(*) FROM information_schema.PLUGINS WHERE PLUGIN_NAME = 'mysql_native_password' AND PLUGIN_STATUS = 'ACTIVE';" | sql 2>/dev/null | tr -d '[:space:]') || n=""
+  [ "$n" = 1 ]
+}
+auth_clause() { if [ "${NATIVE:-0}" = 1 ]; then echo "IDENTIFIED WITH mysql_native_password BY"; else echo "IDENTIFIED BY"; fi; }
+# 上次建在哪个来源上：来源改窄了，把上次那个宽的删掉（只删 Qimen 自己建过的那一个）
+forget_old_host() { # forget_old_host <账号> <新来源> <记录文件>
+  local u=$1 h=$2 f=$3 prev=""
+  [ -f "$f" ] && prev=$(tr -d '[:space:]' <"$f")
+  case "$prev" in '' | *[!A-Za-z0-9.%_:-]*) prev="" ;; esac
+  if [ -n "$prev" ] && [ "$prev" != "$h" ] && [ "$prev" != localhost ]; then
+    if echo "DROP USER IF EXISTS '$u'@'$prev';" | sql >/dev/null 2>&1; then
+      log "来源从 ${prev} 改成了 ${h}：已删掉原来的 ${u}@'${prev}'"
+    else
+      log "来源从 ${prev} 改成了 ${h}，但原来的 ${u}@'${prev}' 没删掉，请手工执行：DROP USER '${u}'@'${prev}';"
+    fi
+  fi
+  printf '%s\n' "$h" >"$f" 2>/dev/null || true
 }
 
 act_accounts() {
@@ -401,22 +433,50 @@ act_accounts() {
   fi
   log "MySQL 版本 ${out}"
   [ -n "$CLUSTER_ADMIN_PASSWORD" ] || die "缺少管理账号密码"
+  local au
+  NATIVE=0
+  if native_ok; then
+    NATIVE=1
+    log "账号用 mysql_native_password 认证：老驱动（useSSL=false）不用另加 allowPublicKeyRetrieval 也能连"
+  elif [ -e "$D/.restart-needed" ]; then
+    log "提醒：配置改过、还没重启，老的认证方式还没打开；点「重启」后再点一次「安装」，账号才会换成老驱动也能直接连的方式"
+  else
+    log "提醒：这个版本的 MySQL 用不了老的认证方式 mysql_native_password，账号按默认方式（caching_sha2_password）建；不走 SSL 的 JDBC 连接串要加 allowPublicKeyRetrieval=true"
+  fi
+  au=$(auth_clause)
+  # root：本机的 root@localhost 照旧在；另建 root@<来源>（默认 % = 任何电脑），权限和本机的一样
+  sql <<EOF || die "设置 root 失败"
+ALTER USER 'root'@'localhost' $au '$ROOT_PASSWORD';
+EOF
+  if [ "$ROOT_HOST" != localhost ]; then
+    sql <<EOF || die "创建允许别的电脑登录的 root（来源 ${ROOT_HOST}）失败"
+CREATE USER IF NOT EXISTS 'root'@'$ROOT_HOST' $au '$ROOT_PASSWORD';
+ALTER USER 'root'@'$ROOT_HOST' $au '$ROOT_PASSWORD';
+GRANT ALL PRIVILEGES ON *.* TO 'root'@'$ROOT_HOST' WITH GRANT OPTION;
+EOF
+    log "root 允许从 ${ROOT_HOST} 登录（和本机 root 同一个密码）"
+  else
+    log "root 只能在服务器本机登录（「root 允许的来源」填的是 localhost）"
+  fi
+  forget_old_host root "$ROOT_HOST" "$D/.root-host"
   # 管理账号：和集群一样拥有全部权限（能建库、管理所有库），默认允许任意来源；每次安装都把密码同步成部署里保存的
   sql <<EOF || die "创建管理账号失败"
-CREATE USER IF NOT EXISTS '$CLUSTER_ADMIN_USER'@'$ADMIN_HOST' IDENTIFIED BY '$CLUSTER_ADMIN_PASSWORD';
-ALTER USER '$CLUSTER_ADMIN_USER'@'$ADMIN_HOST' IDENTIFIED BY '$CLUSTER_ADMIN_PASSWORD';
+CREATE USER IF NOT EXISTS '$CLUSTER_ADMIN_USER'@'$ADMIN_HOST' $au '$CLUSTER_ADMIN_PASSWORD';
+ALTER USER '$CLUSTER_ADMIN_USER'@'$ADMIN_HOST' $au '$CLUSTER_ADMIN_PASSWORD';
 GRANT ALL PRIVILEGES ON *.* TO '$CLUSTER_ADMIN_USER'@'$ADMIN_HOST' WITH GRANT OPTION;
 EOF
   log "管理账号 ${CLUSTER_ADMIN_USER}（来源 ${ADMIN_HOST}，能建库、管理所有库）已就绪，密码和这个部署里保存的一致"
+  forget_old_host "$CLUSTER_ADMIN_USER" "$ADMIN_HOST" "$D/.admin-host"
   if [ -z "$APP_USER" ]; then log "没有填业务账号：不创建业务库和业务账号"; return 0; fi
   [ -n "$APP_PASSWORD" ] || die "缺少业务账号密码"
   sql <<EOF || die "创建业务库和账号失败"
 CREATE DATABASE IF NOT EXISTS \`$APP_DB\`;
-CREATE USER IF NOT EXISTS '$APP_USER'@'$APP_HOST' IDENTIFIED BY '$APP_PASSWORD';
-ALTER USER '$APP_USER'@'$APP_HOST' IDENTIFIED BY '$APP_PASSWORD';
+CREATE USER IF NOT EXISTS '$APP_USER'@'$APP_HOST' $au '$APP_PASSWORD';
+ALTER USER '$APP_USER'@'$APP_HOST' $au '$APP_PASSWORD';
 GRANT ALL PRIVILEGES ON \`$APP_DB\`.* TO '$APP_USER'@'$APP_HOST';
 EOF
   log "业务库 ${APP_DB}、业务账号 ${APP_USER}（来源 ${APP_HOST}）已就绪，密码和这个部署里保存的一致"
+  forget_old_host "$APP_USER" "$APP_HOST" "$D/.app-host"
 }
 
 act_status() {
@@ -455,8 +515,10 @@ EOF
     echo "  业务账号                     还没有（在部署的参数里填「业务账号」「业务库」，再点一次「安装」）"
   fi
   echo "  管理账号                     ${CLUSTER_ADMIN_USER}（来源 ${ADMIN_HOST}，能建库、管理所有库；别的电脑用它连，密码在部署页面上复制）"
+  local ROOT_ACCESS_NOTE="来源 ${ROOT_HOST}（别的电脑也能用 root 连；密码在部署页面上复制）"
+  if [ "$ROOT_HOST" = localhost ]; then ROOT_ACCESS_NOTE="只能在这台服务器上登录（密码在部署页面上复制）：docker exec -it ${C} mysql -uroot -p"; fi
   cat <<EOF
-  root                         只能在这台服务器上登录（密码在部署页面上复制）：docker exec -it ${C} mysql -uroot -p
+  root                         ${ROOT_ACCESS_NOTE:-只能在这台服务器上登录（密码在部署页面上复制）：docker exec -it ${C} mysql -uroot -p}
   数据和配置                   ${D}
 EOF
 }
@@ -527,19 +589,28 @@ act_passwd() {
     esac
   fi
 
+  NATIVE=0; if native_ok; then NATIVE=1; fi
+  local au; au=$(auth_clause)
   if [ "$ACCOUNT" = root ]; then
     old=$ROOT_PASSWORD
-    if ! out=$(printf "ALTER USER 'root'@'localhost' IDENTIFIED BY '%s';\n" "$new" | sql 2>&1); then
+    # root@localhost 和 root@<来源>（如果有）用同一个密码，一起改
+    local rh="" rsql
+    if [ "$ROOT_HOST" != localhost ]; then
+      out=$(echo "SELECT COUNT(*) FROM mysql.user WHERE user = 'root' AND host = '$ROOT_HOST';" | sql 2>/dev/null | tr -d '[:space:]') || out=""
+      [ "$out" = 0 ] || [ -z "$out" ] || rh=$ROOT_HOST
+    fi
+    rsql=$(printf "ALTER USER 'root'@'localhost' %s '%s';\n" "$au" "$new"; if [ -n "$rh" ]; then printf "ALTER USER 'root'@'%s' %s '%s';\n" "$rh" "$au" "$new"; fi)
+    if ! out=$(printf '%s\n' "$rsql" | sql 2>&1); then
       die "改 root 密码失败：$(printf '%s' "$out" | tail -n 2 | tr '\n' ' ')。原来的密码没变"
     fi
     if ! echo "SELECT 1;" | sql_pw "$new" >/dev/null 2>&1; then
-      if printf "ALTER USER 'root'@'localhost' IDENTIFIED BY '%s';\n" "$old" | sql_pw "$new" >/dev/null 2>&1; then
+      if { printf "ALTER USER 'root'@'localhost' %s '%s';\n" "$au" "$old"; if [ -n "$rh" ]; then printf "ALTER USER 'root'@'%s' %s '%s';\n" "$rh" "$au" "$old"; fi; } | sql_pw "$new" >/dev/null 2>&1; then
         die "改完之后用新密码登不进去，已经改回原来的密码。没有改"
       fi
       die "改完之后用新密码登不进去，也没能改回去：在服务器上 docker exec -it ${C} mysql -uroot -p 用新密码登进去看（Qimen 里先不要改保存的密码）"
     fi
     if root_secret "$new" 2>/dev/null; then
-      log "root 的密码已改，并用新密码登进去验证过（只在服务器本机能登录）"
+      if [ -n "$rh" ]; then log "root 的密码已改，并用新密码登进去验证过（本机和来源 ${rh} 的 root 一起改了）"; else log "root 的密码已改，并用新密码登进去验证过（只在服务器本机能登录）"; fi
     else
       log "root 的密码已改，并用新密码登进去验证过。但 ${D}/secrets/root-password 没能更新（它只在第一次初始化时用，不影响已经装好的；下次点「安装」会按部署里的新密码重写）"
     fi
@@ -556,13 +627,13 @@ act_passwd() {
       before=$(echo "SELECT COALESCE(authentication_string, '') FROM mysql.user WHERE user = '$user' AND host = '$host';" | sql 2>/dev/null | tr -d '[:space:]') || before=""
     fi
     if [ "$made" = 1 ]; then
-      if ! out=$(printf "CREATE USER '%s'@'%s' IDENTIFIED BY '%s';\nGRANT ALL PRIVILEGES ON *.* TO '%s'@'%s' WITH GRANT OPTION;\n" "$user" "$host" "$new" "$user" "$host" | sql 2>&1); then
+      if ! out=$(printf "CREATE USER '%s'@'%s' $au '%s';\nGRANT ALL PRIVILEGES ON *.* TO '%s'@'%s' WITH GRANT OPTION;\n" "$user" "$host" "$new" "$user" "$host" | sql 2>&1); then
         after=$(echo "SELECT COUNT(*) FROM mysql.user WHERE user = '$user' AND host = '$host';" | sql 2>/dev/null | tr -d '[:space:]') || after=""
         if [ "$after" = 0 ]; then die "新建管理账号失败：$(printf '%s' "$out" | tail -n 2 | tr '\n' ' ')。没有改"; fi
         die "管理账号 ${user} 已经建好、密码是新的，但授权失败：$(printf '%s' "$out" | tail -n 2 | tr '\n' ' ')。用新密码登进去后手工执行：GRANT ALL PRIVILEGES ON *.* TO '${user}'@'${host}' WITH GRANT OPTION;"
       fi
     else
-      if ! out=$(printf "ALTER USER '%s'@'%s' IDENTIFIED BY '%s';\n" "$user" "$host" "$new" | sql 2>&1); then
+      if ! out=$(printf "ALTER USER '%s'@'%s' $au '%s';\n" "$user" "$host" "$new" | sql 2>&1); then
         die "改管理账号密码失败：$(printf '%s' "$out" | tail -n 2 | tr '\n' ' ')。原来的密码没变"
       fi
     fi
@@ -574,7 +645,7 @@ act_passwd() {
             printf "DROP USER '%s'@'%s';\n" "$user" "$host" | sql >/dev/null 2>&1 || true
             die "新建的管理账号用新密码登不进去，已经删掉了刚建的账号。没有改"
           fi
-          if [ -n "$old" ] && printf "ALTER USER '%s'@'%s' IDENTIFIED BY '%s';\n" "$user" "$host" "$old" | sql >/dev/null 2>&1; then
+          if [ -n "$old" ] && printf "ALTER USER '%s'@'%s' $au '%s';\n" "$user" "$host" "$old" | sql >/dev/null 2>&1; then
             die "改完之后用新密码登不进去，已经改回原来的密码。没有改"
           fi
           die "改完之后用新密码登不进去，也没能改回去：用新密码（Qimen 里还没保存，先不要关这个页面）登进去检查"
@@ -611,13 +682,13 @@ act_passwd() {
     before=$(echo "SELECT COALESCE(authentication_string, '') FROM mysql.user WHERE user = '$user' AND host = '$host';" | sql 2>/dev/null | tr -d '[:space:]') || before=""
   fi
   if [ "$made" = 1 ]; then
-    if ! out=$(printf "CREATE USER '%s'@'%s' IDENTIFIED BY '%s';\nGRANT ALL PRIVILEGES ON \`%s\`.* TO '%s'@'%s';\n" "$user" "$host" "$new" "$db" "$user" "$host" | sql 2>&1); then
+    if ! out=$(printf "CREATE USER '%s'@'%s' $au '%s';\nGRANT ALL PRIVILEGES ON \`%s\`.* TO '%s'@'%s';\n" "$user" "$host" "$new" "$db" "$user" "$host" | sql 2>&1); then
       after=$(echo "SELECT COUNT(*) FROM mysql.user WHERE user = '$user' AND host = '$host';" | sql 2>/dev/null | tr -d '[:space:]') || after=""
       if [ "$after" = 0 ]; then die "新建业务账号失败：$(printf '%s' "$out" | tail -n 2 | tr '\n' ' ')。没有改"; fi
       die "业务账号 ${user} 已经建好、密码是新的，但授权失败：$(printf '%s' "$out" | tail -n 2 | tr '\n' ' ')。用新密码登进去后手工执行：GRANT ALL PRIVILEGES ON \`${db}\`.* TO '${user}'@'${host}';"
     fi
   else
-    if ! out=$(printf "ALTER USER '%s'@'%s' IDENTIFIED BY '%s';\n" "$user" "$host" "$new" | sql 2>&1); then
+    if ! out=$(printf "ALTER USER '%s'@'%s' $au '%s';\n" "$user" "$host" "$new" | sql 2>&1); then
       die "改业务账号密码失败：$(printf '%s' "$out" | tail -n 2 | tr '\n' ' ')。原来的密码没变"
     fi
   fi
@@ -629,7 +700,7 @@ act_passwd() {
           printf "DROP USER '%s'@'%s';\n" "$user" "$host" | sql >/dev/null 2>&1 || true
           die "新建的账号用新密码登不进去，已经删掉了刚建的账号。没有改"
         fi
-        if [ -n "$old" ] && printf "ALTER USER '%s'@'%s' IDENTIFIED BY '%s';\n" "$user" "$host" "$old" | sql >/dev/null 2>&1; then
+        if [ -n "$old" ] && printf "ALTER USER '%s'@'%s' $au '%s';\n" "$user" "$host" "$old" | sql >/dev/null 2>&1; then
           die "改完之后用新密码登不进去，已经改回原来的密码。没有改"
         fi
         die "改完之后用新密码登不进去，也没能改回去：用新密码（Qimen 里还没保存，先不要关这个页面）登进去检查"

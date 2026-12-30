@@ -122,15 +122,28 @@ try {
   if (/already exists/i.test(e.message)) cluster.setupRouterAccount(routerAccount, {password: $(js_str "$ROUTER_PASSWORD"), update: true});
   else throw e;
 }
+
+// 5. root 远程登录 + 老认证方式（老驱动 useSSL=false 时不用另加 allowPublicKeyRetrieval）
+shell.connect(conn(parseAddr(cluster.status().defaultReplicaSet.primary)));
+var nativeOn = session.runSql("SELECT COUNT(*) FROM information_schema.PLUGINS WHERE PLUGIN_NAME = 'mysql_native_password' AND PLUGIN_STATUS = 'ACTIVE'").fetchOne()[0] == 1;
+var authBy = nativeOn ? "IDENTIFIED WITH mysql_native_password BY" : "IDENTIFIED BY";
+if (!nativeOn) println("提醒：还没有启用 mysql_native_password（my.cnf 里要有 loose-mysql_native_password = ON 并重启所有实例）：账号按默认方式改，不走 SSL 的 JDBC 连接串要加 allowPublicKeyRetrieval=true");
+session.runSql("ALTER USER 'root'@'localhost' " + authBy + " '$ROOT_PASSWORD'");
+if ("${ROOT_HOST:-%}" !== "localhost") {
+  session.runSql("CREATE USER IF NOT EXISTS 'root'@'${ROOT_HOST:-%}' " + authBy + " '$ROOT_PASSWORD'");
+  session.runSql("ALTER USER 'root'@'${ROOT_HOST:-%}' " + authBy + " '$ROOT_PASSWORD'");
+  session.runSql("GRANT ALL PRIVILEGES ON *.* TO 'root'@'${ROOT_HOST:-%}' WITH GRANT OPTION");
+  println("root 允许从 ${ROOT_HOST:-%} 登录（和本机 root 同一个密码）");
+}
 EOF
   if [ -n "${APP_USER:-}" ]; then
     cat <<EOF
 
-// 5. 业务库与账号（在主节点上执行，自动同步到所有成员）
+// 6. 业务库与账号（在主节点上执行，自动同步到所有成员）
 shell.connect(conn(parseAddr(cluster.status().defaultReplicaSet.primary)));
 session.runSql("CREATE DATABASE IF NOT EXISTS \`$APP_DB\` DEFAULT CHARACTER SET $CHARACTER_SET COLLATE $COLLATION");
-session.runSql("CREATE USER IF NOT EXISTS '$APP_USER'@'$APP_HOST' IDENTIFIED BY '$APP_PASSWORD'");
-session.runSql("ALTER USER '$APP_USER'@'$APP_HOST' IDENTIFIED BY '$APP_PASSWORD'");
+session.runSql("CREATE USER IF NOT EXISTS '$APP_USER'@'$APP_HOST' " + authBy + " '$APP_PASSWORD'");
+session.runSql("ALTER USER '$APP_USER'@'$APP_HOST' " + authBy + " '$APP_PASSWORD'");
 session.runSql("GRANT ALL PRIVILEGES ON \`$APP_DB\`.* TO '$APP_USER'@'$APP_HOST'");
 println("业务账号 $APP_USER@'$APP_HOST' → 库 $APP_DB 已就绪");
 cluster = dba.getCluster();

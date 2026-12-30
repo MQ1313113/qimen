@@ -128,22 +128,27 @@ case "$1" in
       exit 0
     fi
     if grep -q 'VERSION()' "$STATE/sql"; then echo "8.4.6"; exit 0; fi
+    if grep -q "PLUGIN_NAME = 'mysql_native_password'" "$STATE/sql"; then if [ -n "${FAKE_NATIVE_OFF:-}" ]; then echo 0; else echo 1; fi; exit 0; fi
     # 记下这次发的改账号 / 建账号语句（改密码的用例要看）
     if grep -q -e '^ALTER USER' -e '^CREATE USER' -e '^DROP USER' "$STATE/sql"; then cp "$STATE/sql" "$STATE/sql-passwd"; fi
     if grep -q 'CREATE DATABASE IF NOT EXISTS' "$STATE/sql"; then cp "$STATE/sql" "$STATE/sql-accounts"; fi
     if grep -q 'GRANT ALL PRIVILEGES ON \*\.\*' "$STATE/sql"; then cp "$STATE/sql" "$STATE/sql-admin"; fi
+    if grep -q "^GRANT ALL PRIVILEGES ON \*\.\* TO 'root'@" "$STATE/sql"; then cp "$STATE/sql" "$STATE/sql-root"; fi
+    if grep -q "^ALTER USER 'root'@'localhost'" "$STATE/sql"; then cp "$STATE/sql" "$STATE/sql-root-local"; fi
+    if grep -q '^DROP USER' "$STATE/sql"; then cat "$STATE/sql" >>"$STATE/sql-drop"; fi
     # 改账号密码（SQL 一条一行，密码已经过了清单校验：没有引号）
     case "$(cat "$STATE/sql")" in
-      *"ALTER USER 'root'@'localhost' IDENTIFIED BY"*)
+      *"ALTER USER 'root'@'localhost'"*)
         [ -z "${FAKE_ROOT_ALTER_FAIL:-}" ] || { echo "ERROR 1396 (HY000): Operation ALTER USER failed" >&2; exit 1; }
         if [ -n "${FAKE_ROOT_ALTER_LIES:-}" ]; then echo wrong-pw >"$STATE/realpw"
-        else sed -n "s/^ALTER USER 'root'@'localhost' IDENTIFIED BY '\(.*\)';$/\1/p" "$STATE/sql" | head -1 >"$STATE/realpw"; fi
+        else sed -n "s/^ALTER USER 'root'@'localhost' .* BY '\(.*\)';$/\1/p" "$STATE/sql" | head -1 >"$STATE/realpw"; fi
         : >"$STATE/alter-done"; exit 0 ;;
       *"SELECT COUNT(*) FROM mysql.user WHERE user"*)
         u=$(sed -n "s/^SELECT COUNT(\*) FROM mysql.user WHERE user = '\([^']*\)' AND host = .*/\1/p" "$STATE/sql" | head -1)
         if [ "$u" = "${CLUSTER_ADMIN_USER:-clusteradmin}" ]; then
           if [ -f "$STATE/adminpw" ]; then echo 1; else echo 0; fi; exit 0
         fi
+        if [ "$u" = root ]; then echo 1; exit 0; fi
         if [ -f "$STATE/app-user" ] && [ "$u" = "$(cat "$STATE/app-user")" ]; then echo 1; else echo 0; fi; exit 0 ;;
       *"authentication_string"*)
         u=$(sed -n "s/^SELECT COALESCE(authentication_string, '') FROM mysql.user WHERE user = '\([^']*\)' AND host = .*/\1/p" "$STATE/sql" | head -1)
@@ -154,24 +159,29 @@ case "$1" in
       *"CREATE USER"*)
         [ -z "${FAKE_CREATE_USER_FAIL:-}" ] || { echo "ERROR 1396 (HY000): Operation CREATE USER failed" >&2; exit 1; }
         u=$(sed -n -e "s/^CREATE USER '\([^']*\)'@.*/\1/p" -e "s/^CREATE USER IF NOT EXISTS '\([^']*\)'@.*/\1/p" "$STATE/sql" | head -1)
-        pw=$(sed -n -e "s/^CREATE USER '[^']*'@'[^']*' IDENTIFIED BY '\(.*\)';$/\1/p" -e "s/^CREATE USER IF NOT EXISTS '[^']*'@'[^']*' IDENTIFIED BY '\(.*\)';$/\1/p" "$STATE/sql" | head -1)
-        if grep -q "^ALTER USER '[^']*'@'[^']*' IDENTIFIED BY" "$STATE/sql"; then
-          pw=$(sed -n "s/^ALTER USER '[^']*'@'[^']*' IDENTIFIED BY '\(.*\)';$/\1/p" "$STATE/sql" | head -1)
+        pw=$(sed -n -e "s/^CREATE USER.* BY '\([^']*\)';$/\1/p" "$STATE/sql" | head -1)
+        if grep -q "^ALTER USER '[^']*'@'[^']*' .* BY" "$STATE/sql"; then
+          pw=$(sed -n "s/^ALTER USER '[^']*'@'[^']*' .* BY '\(.*\)';$/\1/p" "$STATE/sql" | head -1)
         fi
+        if [ "$u" = root ]; then exit 0; fi
         if [ "$u" = "${CLUSTER_ADMIN_USER:-clusteradmin}" ]; then echo "$pw" >"$STATE/adminpw"; exit 0; fi
         echo "$u" >"$STATE/app-user"
         echo "$pw" >"$STATE/apppw"
         : >"$STATE/alter-done"
         exit 0 ;;
-      *"ALTER USER '"*" IDENTIFIED BY"*)
+      *"ALTER USER '"*" BY"*)
         u=$(sed -n "s/^ALTER USER '\([^']*\)'@.*/\1/p" "$STATE/sql" | head -1)
+        if [ "$u" = root ]; then
+          sed -n "s/^ALTER USER 'root'@[^ ]* .* BY '\(.*\)';$/\1/p" "$STATE/sql" | head -1 >"$STATE/realpw"
+          : >"$STATE/alter-done"; exit 0
+        fi
         if [ "$u" = "${CLUSTER_ADMIN_USER:-clusteradmin}" ]; then
           [ -z "${FAKE_ADMIN_ALTER_FAIL:-}" ] || { echo "ERROR 1396 (HY000): Operation ALTER USER failed" >&2; exit 1; }
-          sed -n "s/^ALTER USER '[^']*'@'[^']*' IDENTIFIED BY '\(.*\)';$/\1/p" "$STATE/sql" | head -1 >"$STATE/adminpw"
+          sed -n "s/^ALTER USER '[^']*'@'[^']*' .* BY '\(.*\)';$/\1/p" "$STATE/sql" | head -1 >"$STATE/adminpw"
           : >"$STATE/alter-done"; exit 0
         fi
         [ -z "${FAKE_APP_ALTER_FAIL:-}" ] || { echo "ERROR 1396 (HY000): Operation ALTER USER failed" >&2; exit 1; }
-        sed -n "s/^ALTER USER '[^']*'@'[^']*' IDENTIFIED BY '\(.*\)';$/\1/p" "$STATE/sql" | head -1 >"$STATE/apppw"
+        sed -n "s/^ALTER USER '[^']*'@'[^']*' .* BY '\(.*\)';$/\1/p" "$STATE/sql" | head -1 >"$STATE/apppw"
         : >"$STATE/alter-done"; exit 0 ;;
       *"DROP USER"*)
         u=$(sed -n "s/^DROP USER '\([^']*\)'@.*/\1/p" "$STATE/sql" | head -1)
@@ -202,7 +212,7 @@ export PATH="$BIN:/usr/bin:/bin:/usr/sbin:/sbin"
 PW=Root_pw_12345; APW=App_pw_67890; ADMPW=Admin_pw_24680
 base_env() {
   export MYSQL_IMAGE=mysql:8.4 MYSQL_PORT=3306 DATA_ROOT="$TMP/node/data/mysql" ROOT_PASSWORD=$PW
-  export CLUSTER_ADMIN_USER=clusteradmin CLUSTER_ADMIN_PASSWORD=$ADMPW ADMIN_HOST=%
+  export CLUSTER_ADMIN_USER=clusteradmin CLUSTER_ADMIN_PASSWORD=$ADMPW ADMIN_HOST=% ROOT_HOST=%
   export APP_USER="" APP_DB="" APP_PASSWORD=$APW APP_HOST=%
   export LOWER_CASE_TABLE_NAMES=0 DEFAULT_TIME_ZONE=+08:00 CHARACTER_SET=utf8mb4 COLLATION=utf8mb4_0900_ai_ci TRANSACTION_ISOLATION=READ-COMMITTED BINLOG_EXPIRE_DAYS=7
   export INSTANCE_MEM_MB="" MEM_LIMIT_MB="" DISK_TYPE="" MAX_CONNECTIONS="" MYCNF_EXTRA="" FIREWALL_ACTION=open IMAGE_TAR="" PURGE=false
@@ -210,7 +220,7 @@ base_env() {
   unset FAKE_SMOKE_WRITE_FAIL FAKE_SMOKE_WRONG FAKE_SMOKE_DROP_FAIL
   unset FAKE_SS FAKE_FW FAKE_LOGS FAKE_RESTARTS FAKE_HEALTH_AFTER_UP FAKE_PULL_FAIL FAKE_DOCKER_DOWN FAKE_NO_COMPOSE FAKE_UP_FAIL FAKE_DOWN_KEEPS
   unset FAKE_STATS_FAIL FAKE_ROOT_ALTER_FAIL FAKE_ROOT_ALTER_LIES FAKE_LOGIN_FAIL_AFTER_ALTER FAKE_CREATE_USER_FAIL FAKE_APP_ALTER_FAIL FAKE_APP_LOGIN_BAD
-  unset FAKE_ADMIN_ALTER_FAIL FAKE_ADMIN_LOGIN_BAD
+  unset FAKE_ADMIN_ALTER_FAIL FAKE_ADMIN_LOGIN_BAD FAKE_NATIVE_OFF
   unset NEW_PASSWORD ACCOUNT FAKE_PS_NAMES FAKE_WORKDIR
 }
 reset() { rm -rf "$TMP/node" "$STATE"; mkdir -p "$STATE"; : >"$STATE/images"; : >"$CALLS"; rm -f "$STATE/workdir"; }
@@ -286,7 +296,7 @@ grep -q "^innodb_buffer_pool_size = 5120M$" "$cnf" && grep -q "^default_time_zon
 check "my.cnf 容器里的 mysql 用户读得了" [ "$(perm "$cnf")" = 644 ]
 grep -qF "$PW" "$cnf" "$D/docker-compose.yml" && bad "my.cnf 或 compose 文件里有密码" || ok "my.cnf 和 compose 文件里没有密码"
 yml="$D/docker-compose.yml"
-grep -q '^name: mysql-3306$' "$yml" && grep -q 'container_name: mysql-3306' "$yml" && grep -q 'image: "mysql:8.4"' "$yml" && grep -q 'MYSQL_ROOT_HOST: localhost' "$yml" && grep -q 'mysqladmin ping -h 127.0.0.1 -P 3306' "$yml" && ok "compose：容器名、镜像、root 只限本机、健康检查走端口" || bad "compose 文件不对"
+grep -q '^name: mysql-3306$' "$yml" && grep -q 'container_name: mysql-3306' "$yml" && grep -q 'image: "mysql:8.4"' "$yml" && grep -q 'MYSQL_ROOT_HOST: "%"' "$yml" && grep -q 'mysqladmin ping -h 127.0.0.1 -P 3306' "$yml" && ok "compose：容器名、镜像、root 默认任意来源、健康检查走端口" || bad "compose 文件不对"
 check "挂的是目录不是单个文件（换了 my.cnf 重启就生效）" grep -q -- '- ./conf:/etc/mysql/conf.d:ro' "$yml"
 if command -v ruby >/dev/null 2>&1; then ruby -ryaml -e 'YAML.load_file(ARGV[0])' "$yml" 2>/dev/null && ok "compose 文件是合法的 YAML" || bad "compose 文件不是合法的 YAML"; fi
 [ "$(cat "$D/secrets/root-password")" = "$PW" ] && [ "$(perm "$D/secrets/root-password")" = 400 ] && ok "root 密码文件：内容对、只有属主能读" || bad "root 密码文件不对"
@@ -336,7 +346,7 @@ out=$(run accounts 2>&1); rc=$?
 check "没填业务账号：照样建管理账号，并说明没建业务账号" [ $rc = 0 ]
 printf '%s' "$out" | grep -q "没有填业务账号" && printf '%s' "$out" | grep -q "管理账号 clusteradmin（来源 %，能建库、管理所有库）已就绪" && ok "输出里说清了管理账号和业务账号" || bad "输出不对：$out"
 [ ! -e "$STATE/sql-accounts" ] && ok "没有去建业务库和业务账号" || bad "没填业务账号还是建了业务账号"
-grep -qF "CREATE USER IF NOT EXISTS 'clusteradmin'@'%' IDENTIFIED BY '$ADMPW';" "$STATE/sql-admin" && grep -qF "ALTER USER 'clusteradmin'@'%' IDENTIFIED BY '$ADMPW';" "$STATE/sql-admin" && grep -qF "GRANT ALL PRIVILEGES ON *.* TO 'clusteradmin'@'%' WITH GRANT OPTION;" "$STATE/sql-admin" && ok "SQL：建管理账号（已有就把密码对齐）、授全部权限、允许建库" || bad "建管理账号的 SQL 不对：$(cat "$STATE/sql-admin" 2>/dev/null)"
+grep -qF "CREATE USER IF NOT EXISTS 'clusteradmin'@'%' IDENTIFIED WITH mysql_native_password BY '$ADMPW';" "$STATE/sql-admin" && grep -qF "ALTER USER 'clusteradmin'@'%' IDENTIFIED WITH mysql_native_password BY '$ADMPW';" "$STATE/sql-admin" && grep -qF "GRANT ALL PRIVILEGES ON *.* TO 'clusteradmin'@'%' WITH GRANT OPTION;" "$STATE/sql-admin" && ok "SQL：建管理账号（已有就把密码对齐）、授全部权限、允许建库" || bad "建管理账号的 SQL 不对：$(cat "$STATE/sql-admin" 2>/dev/null)"
 printf '%s' "$out" | grep -qF -e "$ADMPW" -e "$PW" && bad "输出里有管理账号密码" || ok "输出里没有管理账号密码"
 grep -qF -e "$ADMPW" -e "$PW" "$CALLS" && bad "管理账号密码出现在 docker 的命令行上" || ok "管理账号密码不在任何命令行上"
 out=$(with APP_USER=app APP_DB=shop 'run accounts' 2>&1); rc=$?
@@ -344,11 +354,60 @@ check "建业务库和账号" [ $rc = 0 ]
 printf '%s' "$out" | grep -qF -e "$PW" -e "$APW" && bad "输出里有密码" || ok "输出里没有密码"
 grep -qF -e "$PW" -e "$APW" "$CALLS" && bad "密码出现在 docker 的命令行上" || ok "密码不在任何命令行上"
 check "root 密码经环境变量传进容器" grep -q "PWENV=已传入" "$CALLS"
-grep -q 'CREATE DATABASE IF NOT EXISTS `shop`;' "$STATE/sql-accounts" && grep -qF "CREATE USER IF NOT EXISTS 'app'@'%' IDENTIFIED BY '$APW';" "$STATE/sql-accounts" && grep -qF "ALTER USER 'app'@'%' IDENTIFIED BY '$APW';" "$STATE/sql-accounts" && grep -qF 'GRANT ALL PRIVILEGES ON `shop`.* TO '"'app'@'%';" "$STATE/sql-accounts" && ok "SQL：建库、建账号（已有就把密码对齐）、只授这个库" || bad "建账号的 SQL 不对"
+grep -q 'CREATE DATABASE IF NOT EXISTS `shop`;' "$STATE/sql-accounts" && grep -qF "CREATE USER IF NOT EXISTS 'app'@'%' IDENTIFIED WITH mysql_native_password BY '$APW';" "$STATE/sql-accounts" && grep -qF "ALTER USER 'app'@'%' IDENTIFIED WITH mysql_native_password BY '$APW';" "$STATE/sql-accounts" && grep -qF 'GRANT ALL PRIVILEGES ON `shop`.* TO '"'app'@'%';" "$STATE/sql-accounts" && ok "SQL：建库、建账号（已有就把密码对齐）、只授这个库" || bad "建账号的 SQL 不对"
 grep -qF "GRANT ALL PRIVILEGES ON *.* TO 'clusteradmin'@'%' WITH GRANT OPTION;" "$STATE/sql-admin" && grep -q 'CREATE DATABASE IF NOT EXISTS `shop`;' "$STATE/sql-accounts" && ok "填了业务账号：管理账号和业务账号都建了" || bad "填了业务账号时管理账号没建"
 echo other_pw >"$STATE/realpw"
 expect "数据是以前留下的、root 密码对不上：说清原因和两条出路" 1 "当时的 root 密码和现在的不一样" with APP_USER=app APP_DB=shop 'run accounts'
 rm -f "$STATE/realpw"
+
+echo "== root 允许远程、老认证方式 =="
+base_env; reset; up_ready; rm -f "$STATE/sql-root" "$STATE/sql-drop"
+out=$(with APP_USER=app APP_DB=shop 'run accounts' 2>&1); rc=$?
+check "默认：root 也对别的电脑开放，账号用 mysql_native_password" [ $rc = 0 ]
+printf '%s' "$out" | grep -q "账号用 mysql_native_password 认证" && ok "说清账号用的是老认证方式（老驱动不用另配）" || bad "没有说明认证方式：$out"
+printf '%s' "$out" | grep -q "root 允许从 % 登录（和本机 root 同一个密码）" && ok "说清 root 允许从 % 登录" || bad "没有说 root 放开了：$out"
+grep -qF "ALTER USER 'root'@'localhost' IDENTIFIED WITH mysql_native_password BY '$PW';" "$STATE/sql-root-local" && ok "SQL：本机 root 也换成老认证方式" || bad "本机 root 的 SQL 不对：$(cat "$STATE/sql-root-local" 2>/dev/null)"
+grep -qF "CREATE USER IF NOT EXISTS 'root'@'%' IDENTIFIED WITH mysql_native_password BY '$PW';" "$STATE/sql-root" && grep -qF "ALTER USER 'root'@'%' IDENTIFIED WITH mysql_native_password BY '$PW';" "$STATE/sql-root" && grep -qF "GRANT ALL PRIVILEGES ON *.* TO 'root'@'%' WITH GRANT OPTION;" "$STATE/sql-root" && ok "SQL：建 root@'%'（和老 root 同密码、同权限）" || bad "root@'%' 的 SQL 不对：$(cat "$STATE/sql-root" 2>/dev/null)"
+printf '%s' "$out" | grep -qF "$PW" && bad "输出里有 root 密码" || ok "输出里没有密码"
+[ "$(cat "$D/.root-host" 2>/dev/null)" = % ] && [ "$(cat "$D/.admin-host" 2>/dev/null)" = % ] && ok "记下了 root 和管理账号上次建在哪个来源上" || bad "来源没记下来"
+out=$(with APP_USER=app APP_DB=shop 'run access' 2>&1)
+printf '%s' "$out" | grep -q "root                         来源 %（别的电脑也能用 root 连" && ok "连接信息：root 写着来源 %（别的电脑也能连）" || bad "连接信息里的 root 不对：$out"
+base_env; reset; up_ready; rm -f "$STATE/sql-root"
+out=$(with ROOT_HOST=localhost 'run accounts' 2>&1); rc=$?
+check "root 允许的来源填 localhost：只能在服务器本机登录" [ $rc = 0 ]
+printf '%s' "$out" | grep -q "root 只能在服务器本机登录" && ok "说清 root 只限本机" || bad "没有说清：$out"
+[ ! -e "$STATE/sql-root" ] && ok "没有去建 root@'%'" || bad "填了 localhost 还是建了 root@'%'"
+with ROOT_HOST=localhost 'run render' >/dev/null 2>&1
+grep -q 'MYSQL_ROOT_HOST: "localhost"' "$D/docker-compose.yml" && ok "compose：MYSQL_ROOT_HOST 跟着填的来源" || bad "compose 里 MYSQL_ROOT_HOST 不对"
+printf '%s' "$(with ROOT_HOST=localhost 'run access' 2>&1)" | grep -q "root                         只能在这台服务器上登录" && ok "连接信息：root 只能在这台服务器上登录" || bad "连接信息里 root 没写本机"
+base_env; reset
+expect "root 允许的来源写法不对：拦住" 1 "「root 允许的来源」写法不对" with "ROOT_HOST=1.2.3.4 or" 'run check'
+expect "compose 里的 root 来源跟着参数走" 0 "" with ROOT_HOST=10.0.0.% 'run render'
+grep -q 'MYSQL_ROOT_HOST: "10.0.0.%"' "$D/docker-compose.yml" && ok "ROOT_HOST=10.0.0.%：compose 里也是它" || bad "compose 里的 root 来源不对"
+# 老认证方式用不了（老版本 / 没重启还没打开）：退回默认方式并说清
+base_env; reset; up_ready; rm -f "$STATE/sql-root"
+out=$(with FAKE_NATIVE_OFF=1 'run accounts' 2>&1); rc=$?
+check "插件用不了：账号照旧按默认方式建，不失败" [ $rc = 0 ]
+printf '%s' "$out" | grep -q "这个版本的 MySQL 用不了老的认证方式 mysql_native_password" && printf '%s' "$out" | grep -q "allowPublicKeyRetrieval=true" && ok "说清原因和老驱动的解决办法" || bad "没有说清：$out"
+grep -q "IDENTIFIED WITH mysql_native_password" "$STATE/sql-admin" "$STATE/sql-root" && bad "插件用不了还是发了 WITH mysql_native_password" || ok "SQL 里没有 WITH mysql_native_password"
+grep -qF "ALTER USER 'clusteradmin'@'%' IDENTIFIED BY '$ADMPW';" "$STATE/sql-admin" && ok "按默认方式（IDENTIFIED BY）建账号" || bad "SQL 不对"
+: >"$D/.restart-needed"
+out=$(with FAKE_NATIVE_OFF=1 'run accounts' 2>&1)
+printf '%s' "$out" | grep -q "配置改过、还没重启，老的认证方式还没打开" && ok "配置改过没重启：提醒点重启后再点安装" || bad "没提醒：$out"
+# 来源改窄：把上次建的宽的删掉
+base_env; reset; up_ready; rm -f "$STATE/sql-drop"
+with APP_USER=app APP_DB=shop 'run accounts' >/dev/null 2>&1
+out=$(with ROOT_HOST=10.0.0.% ADMIN_HOST=10.0.0.% APP_USER=app APP_DB=shop APP_HOST=10.0.0.% 'run accounts' 2>&1)
+printf '%s' "$out" | grep -q "来源从 % 改成了 10.0.0.%：已删掉原来的 clusteradmin@'%'" && ok "管理账号来源改窄：删掉上次建的 clusteradmin@'%'" || bad "没有删旧的：$out"
+grep -qF "DROP USER IF EXISTS 'clusteradmin'@'%';" "$STATE/sql-drop" && grep -qF "DROP USER IF EXISTS 'root'@'%';" "$STATE/sql-drop" && grep -qF "DROP USER IF EXISTS 'app'@'%';" "$STATE/sql-drop" && ok "SQL：三个账号上次建的宽来源都删了" || bad "删旧来源的 SQL 不对：$(cat "$STATE/sql-drop" 2>/dev/null)"
+[ "$(cat "$D/.root-host")" = 10.0.0.% ] && [ "$(cat "$D/.admin-host")" = 10.0.0.% ] && [ "$(cat "$D/.app-host")" = 10.0.0.% ] && ok "记下了新的来源" || bad "来源没记对"
+# 配置改过（要重启）时再点安装：自动重建容器让新 my.cnf 生效
+base_env; reset; up_ready; : >"$D/.restart-needed"; : >"$CALLS"
+out=$(run up 2>&1); rc=$?
+check "有「要重启」的标记时再点安装：自动重建容器" [ $rc = 0 ]
+printf '%s' "$out" | grep -q "配置改过" && grep -q "compose up -d --force-recreate" "$CALLS" && [ ! -e "$D/.restart-needed" ] && ok "重建了容器、标记清了" || bad "没有重建：$(cat "$CALLS")"
+: >"$CALLS"; out=$(run up 2>&1)
+grep -q "force-recreate" "$CALLS" && bad "没有标记时不该重建" || ok "没有标记：照常 up，不重建"
 
 echo "== 状态、连接信息 =="
 expect "运行中：版本和连接数" 0 "8.4.6" run status
@@ -419,16 +478,16 @@ out=$(run passwd 2>&1); rc=$?
 check "改业务账号：成功" [ $rc = 0 ]
 printf '%s' "$out" | grep -q "业务账号 app 的密码已改，并用新密码登进去验证过" && ok "说清改了什么、验证过" || bad "改密码的输出不对：$(printf '%s' "$out" | tail -3)"
 [ "$(cat "$STATE/apppw")" = "$NEWPW" ] && ok "业务账号运行中的密码是新的" || bad "业务账号密码没改"
-grep -qF "ALTER USER 'app'@'%' IDENTIFIED BY '$NEWPW';" "$STATE/sql-passwd" && ok "SQL：ALTER USER（已有的账号只改密码）" || bad "改业务账号的 SQL 不对"
+grep -qF "ALTER USER 'app'@'%' IDENTIFIED WITH mysql_native_password BY '$NEWPW';" "$STATE/sql-passwd" && ok "SQL：ALTER USER（已有的账号只改密码）" || bad "改业务账号的 SQL 不对"
 grep -q 'GRANT' "$STATE/sql-passwd" && bad "账号已经在了还去重复授权" || ok "账号已经在了：不重复授权"
-[ "$(cat "$STATE/sql-passwd")" = "ALTER USER 'app'@'%' IDENTIFIED BY '$NEWPW';" ] && ok "一次只发一条改密码的语句" || bad "发的语句不止一条"
+[ "$(cat "$STATE/sql-passwd")" = "ALTER USER 'app'@'%' IDENTIFIED WITH mysql_native_password BY '$NEWPW';" ] && ok "一次只发一条改密码的语句" || bad "发的语句不止一条"
 grep -q "USER=app" "$CALLS" && ok "验证时用业务账号真登了一次" || bad "没有用业务账号登录验证"
 if grep -q -e "$NEWPW" -e "$APW" "$CALLS"; then bad "密码出现在命令行上"; else ok "新旧密码都不在命令行上（SQL 走标准输入、密码经环境变量）"; fi
 printf '%s' "$out" | grep -qF -e "$NEWPW" -e "$APW" && bad "输出里有密码" || ok "输出里没有密码"
 # 部署里改了账号名（旧名字的账号还在，新名字的还不存在）：按原来的权限新建
 base_env; reset; up_ready; with_app
 out=$(with APP_USER=shop2 APP_DB=shop ACCOUNT=app NEW_PASSWORD=$NEWPW 'run passwd' 2>&1)
-grep -qF "CREATE USER 'shop2'@'%' IDENTIFIED BY '$NEWPW';" "$STATE/sql-passwd" && grep -qF 'GRANT ALL PRIVILEGES ON `shop`.* TO '"'shop2'@'%';" "$STATE/sql-passwd" && ok "新名字的账号不存在：建它并授同一个库的权限" || bad "新建账号的 SQL 不对：$(cat "$STATE/sql-passwd")"
+grep -qF "CREATE USER 'shop2'@'%' IDENTIFIED WITH mysql_native_password BY '$NEWPW';" "$STATE/sql-passwd" && grep -qF 'GRANT ALL PRIVILEGES ON `shop`.* TO '"'shop2'@'%';" "$STATE/sql-passwd" && ok "新名字的账号不存在：建它并授同一个库的权限" || bad "新建账号的 SQL 不对：$(cat "$STATE/sql-passwd")"
 [ "$(cat "$STATE/app-user")" = shop2 ] && ok "新账号建好了" || bad "新账号没建"
 printf '%s' "$out" | grep -q "原来还不存在（部署里改过账号名？）" && ok "说清新账号是新建的、旧账号没删" || bad "没有说清旧账号的事"
 base_env; reset; up_ready; with_app
@@ -454,7 +513,7 @@ check "改 root：成功" [ $rc = 0 ]
 [ "$(cat "$STATE/realpw")" = "$NEWPW" ] && ok "root 运行中的密码是新的" || bad "root 密码没改"
 [ "$(cat "$D/secrets/root-password")" = "$NEWPW" ] && [ "$(perm "$D/secrets/root-password")" = 400 ] && ok "root 密码文件也换成了新的（还是 400、属主 999）" || bad "root 密码文件不对"
 grep -q "SELECT 1;" "$STATE/sql" && grep -q "USER=root" "$CALLS" && ok "改完用新密码登进去验证过" || bad "没有验证"
-grep -qF "ALTER USER 'root'@'localhost' IDENTIFIED BY '$NEWPW';" "$STATE/sql-passwd" && ok "SQL：ALTER USER 'root'@'localhost'" || bad "改 root 的 SQL 不对"
+grep -qF "ALTER USER 'root'@'localhost' IDENTIFIED WITH mysql_native_password BY '$NEWPW';" "$STATE/sql-passwd" && grep -qF "ALTER USER 'root'@'%' IDENTIFIED WITH mysql_native_password BY '$NEWPW';" "$STATE/sql-passwd" && ok "SQL：ALTER USER root@localhost 和 root@'%' 一起改" || bad "改 root 的 SQL 不对：$(cat "$STATE/sql-passwd")"
 if grep -q -e "$NEWPW" -e "$PW" "$CALLS"; then bad "密码出现在命令行上"; else ok "新旧密码都不在命令行上"; fi
 base_env; reset; up_ready
 expect "改 root 失败：如实报错，密码没变" 1 "原来的密码没变" with FAKE_ROOT_ALTER_FAIL=1 ACCOUNT=root NEW_PASSWORD=$NEWPW 'run passwd'
@@ -482,14 +541,14 @@ check "改管理账号：成功" [ $rc = 0 ]
 printf '%s' "$out" | grep -q "管理账号 clusteradmin 的密码已改，并用新密码登进去验证过（能建库、管理所有库，来源 %）" && ok "说清改了什么、验证过" || bad "改管理账号的输出不对：$(printf '%s' "$out" | tail -3)"
 [ "$(cat "$STATE/adminpw")" = "$NEWPW" ] && ok "管理账号运行中的密码是新的" || bad "管理账号密码没改"
 [ "$(cat "$STATE/apppw")" = "$APW" ] && ok "业务账号的密码没动" || bad "改管理账号时业务账号被改了"
-grep -qF "ALTER USER 'clusteradmin'@'%' IDENTIFIED BY '$NEWPW';" "$STATE/sql-passwd" && ok "SQL：ALTER USER 'clusteradmin'@'%'" || bad "改管理账号的 SQL 不对：$(cat "$STATE/sql-passwd")"
+grep -qF "ALTER USER 'clusteradmin'@'%' IDENTIFIED WITH mysql_native_password BY '$NEWPW';" "$STATE/sql-passwd" && ok "SQL：ALTER USER 'clusteradmin'@'%'" || bad "改管理账号的 SQL 不对：$(cat "$STATE/sql-passwd")"
 grep -q 'GRANT' "$STATE/sql-passwd" && bad "账号已经在了还去重复授权" || ok "账号已经在了：不重复授权"
 grep -q "USER=clusteradmin" "$CALLS" && ok "验证时用管理账号真登了一次" || bad "没有用管理账号登录验证"
 if grep -q -e "$NEWPW" -e "$ADMPW" "$CALLS"; then bad "密码出现在命令行上"; else ok "新旧密码都不在命令行上"; fi
 printf '%s' "$out" | grep -qF -e "$NEWPW" -e "$ADMPW" && bad "输出里有密码" || ok "输出里没有密码"
 base_env; reset; up_ready
 out=$(with ACCOUNT=admin NEW_PASSWORD=$NEWPW 'run passwd' 2>&1)
-grep -qF "CREATE USER 'clusteradmin'@'%' IDENTIFIED BY '$NEWPW';" "$STATE/sql-passwd" && grep -qF "GRANT ALL PRIVILEGES ON *.* TO 'clusteradmin'@'%' WITH GRANT OPTION;" "$STATE/sql-passwd" && ok "管理账号不存在：新建并授全部权限（能建库）" || bad "新建管理账号的 SQL 不对：$(cat "$STATE/sql-passwd")"
+grep -qF "CREATE USER 'clusteradmin'@'%' IDENTIFIED WITH mysql_native_password BY '$NEWPW';" "$STATE/sql-passwd" && grep -qF "GRANT ALL PRIVILEGES ON *.* TO 'clusteradmin'@'%' WITH GRANT OPTION;" "$STATE/sql-passwd" && ok "管理账号不存在：新建并授全部权限（能建库）" || bad "新建管理账号的 SQL 不对：$(cat "$STATE/sql-passwd")"
 printf '%s' "$out" | grep -q "管理账号 clusteradmin 原来还不存在，已经新建" && ok "说清是新建的" || bad "没有说清新建：$out"
 base_env; reset; up_ready
 expect "管理账号不存在（没有业务账号的部署）：新建成功" 0 "管理账号 clusteradmin 原来还不存在，已经新建" with ACCOUNT=admin NEW_PASSWORD=$NEWPW 'run passwd'

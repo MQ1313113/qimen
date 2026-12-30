@@ -2,7 +2,7 @@
 # 在每台主机上以 root 执行：选了 TLS 证书时，处理这台主机上各实例的「加密端口」。
 #
 #   tls-ports.sh check   只读：加密端口有没有被别的程序占着（本集群自己的实例在跑时不算）
-#   tls-ports.sh open    把加密端口加进保留端口；防火墙在运行时放行（只对集群主机和「允许访问的客户端网段」）
+#   tls-ports.sh open    把加密端口加进保留端口；防火墙在运行时放行（「允许访问的客户端网段」留空 = 所有来源，填了 = 只对集群主机和这些网段）
 #
 # 没选证书时两种用法都什么也不做。
 # 为什么单独一个脚本：prepare.sh / check-node.sh 的主体是从原来的脚本原样搬过来的（有测试逐字节守着），不往里加东西。
@@ -72,12 +72,16 @@ if is_yes "${OS_TUNE:-true}"; then
   if sysctl -q -e -p "$f"; then echo "加密端口已加进保留端口：${tls_ports}"; else echo "警告：保留端口没能生效，请人工检查 ${f}"; fi
 fi
 
-# 防火墙：和数据端口同一个规矩——对集群主机和「允许访问的客户端网段」开放
+# 防火墙：和数据端口同一个规矩——「允许访问的客户端网段」留空 = 所有来源；填了 = 只对集群主机和这些网段
 if is_yes "${FIREWALL_MANAGE:-true}"; then
-  sources=$(printf '%s\n' "${QIMEN_NODES:-}" | awk 'NF { printf "%s ", $1 }')
-  sources="$sources${ALLOW_CIDR:-}"
+  sources=""
+  if [ -n "${ALLOW_CIDR:-}" ]; then
+    sources=$(printf '%s\n' "${QIMEN_NODES:-}" | awk 'NF { printf "%s ", $1 }')
+    sources="$sources$ALLOW_CIDR"
+  fi
   if systemctl is-active -q firewalld 2>/dev/null; then
     for p in $tls_ports; do
+      if [ -z "$sources" ]; then firewall-cmd -q --permanent --add-port="$p/tcp" || true; fi
       for src in $sources; do
         firewall-cmd -q --permanent --add-rich-rule="rule family=ipv4 source address=$src port port=$p protocol=tcp accept" || true
       done
@@ -86,6 +90,7 @@ if is_yes "${FIREWALL_MANAGE:-true}"; then
     echo "firewalld 已放行加密端口：${tls_ports}"
   elif command -v ufw >/dev/null 2>&1 && ufw status | grep -q 'Status: active'; then
     for p in $tls_ports; do
+      if [ -z "$sources" ]; then ufw allow "$p/tcp" >/dev/null; fi
       for src in $sources; do ufw allow from "$src" to any port "$p" proto tcp >/dev/null; done
     done
     echo "ufw 已放行加密端口：${tls_ports}"

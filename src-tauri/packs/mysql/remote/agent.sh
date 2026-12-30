@@ -592,6 +592,9 @@ lower_case_table_names = $LOWER_CASE_TABLE_NAMES
 transaction_isolation = $TRANSACTION_ISOLATION
 skip_name_resolve = ON
 local_infile = OFF
+# 老驱动（mysql-connector-j 8.0.x 且 useSSL=false）连 caching_sha2_password 会报 Public Key Retrieval is not allowed；
+# 8.4 默认关掉了 mysql_native_password，这里打开（9.x 不认这个选项时 loose- 只警告）
+loose-mysql_native_password = ON
 default_storage_engine = InnoDB
 # 组复制只支持 InnoDB
 disabled_storage_engines = "MyISAM,BLACKHOLE,FEDERATED,ARCHIVE,MEMORY"
@@ -840,8 +843,9 @@ setup_instance() {
 }
 
 secure_instance() {
-  local port=$1 sock ro
+  local port=$1 sock ro rh au
   sock=$(inst_sock "$port")
+  rh=${ROOT_HOST:-%}
   if mysql_root "$port" -e "SELECT 1" >/dev/null 2>&1; then
     :
   elif "$BASE_DIR/bin/mysql" --no-defaults -S "$sock" -uroot --skip-password -e "SELECT 1" >/dev/null 2>&1; then
@@ -861,15 +865,37 @@ EOF
     log_info "实例 $port 已是集群成员或为只读，跳过账号初始化"
     return 0
   fi
+  # 老驱动（mysql-connector-j 8.0.x 且 useSSL=false）连 caching_sha2_password 会报 Public Key Retrieval is not allowed；
+  # my.cnf 里打开了 mysql_native_password（loose-mysql_native_password = ON 并已重启）时账号就用它，不然按默认方式
+  au="IDENTIFIED BY"
+  if [ "$(mysql_root "$port" -e "SELECT COUNT(*) FROM information_schema.PLUGINS WHERE PLUGIN_NAME = 'mysql_native_password' AND PLUGIN_STATUS = 'ACTIVE';" 2>/dev/null | tr -d '[:space:]')" = 1 ]; then
+    au="IDENTIFIED WITH mysql_native_password BY"
+  else
+    log_warn "实例 $port 还没有启用 mysql_native_password（my.cnf 里要有 loose-mysql_native_password = ON 并重启）：账号按默认方式建，不走 SSL 的 JDBC 连接串要加 allowPublicKeyRetrieval=true"
+  fi
   # sql_log_bin=0：不产生 GTID，避免加入集群时被判为"多余事务"
   mysql_root "$port" <<EOF || die "创建集群管理账号失败"
 SET SESSION sql_log_bin = 0;
-CREATE USER IF NOT EXISTS '$CLUSTER_ADMIN_USER'@'$ADMIN_HOST' IDENTIFIED BY '$CLUSTER_ADMIN_PASSWORD';
-ALTER USER '$CLUSTER_ADMIN_USER'@'$ADMIN_HOST' IDENTIFIED BY '$CLUSTER_ADMIN_PASSWORD';
+ALTER USER 'root'@'localhost' $au '$ROOT_PASSWORD';
+CREATE USER IF NOT EXISTS '$CLUSTER_ADMIN_USER'@'$ADMIN_HOST' $au '$CLUSTER_ADMIN_PASSWORD';
+ALTER USER '$CLUSTER_ADMIN_USER'@'$ADMIN_HOST' $au '$CLUSTER_ADMIN_PASSWORD';
 GRANT ALL PRIVILEGES ON *.* TO '$CLUSTER_ADMIN_USER'@'$ADMIN_HOST' WITH GRANT OPTION;
 SET SESSION sql_log_bin = 1;
 EOF
-  log_ok "实例 $port 账号初始化完成（root 仅限本机；集群管理账号 $CLUSTER_ADMIN_USER@'$ADMIN_HOST'）"
+  if [ "$rh" != localhost ]; then
+    mysql_root "$port" <<EOF || die "设置 root 的远程登录失败"
+SET SESSION sql_log_bin = 0;
+CREATE USER IF NOT EXISTS 'root'@'$rh' $au '$ROOT_PASSWORD';
+ALTER USER 'root'@'$rh' $au '$ROOT_PASSWORD';
+GRANT ALL PRIVILEGES ON *.* TO 'root'@'$rh' WITH GRANT OPTION;
+SET SESSION sql_log_bin = 1;
+EOF
+  fi
+  if [ "$rh" = localhost ]; then
+    log_ok "实例 $port 账号初始化完成（root 只能在本机登录；集群管理账号 $CLUSTER_ADMIN_USER@'$ADMIN_HOST'）"
+  else
+    log_ok "实例 $port 账号初始化完成（root 本机和 $rh 都能登录；集群管理账号 $CLUSTER_ADMIN_USER@'$ADMIN_HOST'）"
+  fi
 }
 
 stop_instance() {
@@ -1206,7 +1232,7 @@ set_defaults() {
   : "${SSH_USER:=root}" "${SSH_PORT:=22}"
   : "${INSTALL_MODE:=auto}" "${MYSQL_VERSION:=8.4.6}" "${MYSQL_MIRROR:=https://cdn.mysql.com/Downloads}"
   : "${OPT_DIR:=/opt/mysql}" "${BASE_DIR:=/usr/local/mysql}" "${DATA_ROOT:=/data/mysql}" "${ROUTER_DIR:=/data/mysqlrouter}"
-  : "${CLUSTER_ADMIN_USER:=clusteradmin}" "${ADMIN_HOST:=%}" "${ROUTER_USER:=mysqlrouter}" "${APP_HOST:=%}"
+  : "${CLUSTER_ADMIN_USER:=clusteradmin}" "${ADMIN_HOST:=%}" "${ROUTER_USER:=mysqlrouter}" "${APP_HOST:=%}" "${ROOT_HOST:=%}"
   : "${LOWER_CASE_TABLE_NAMES:=0}" "${CHARACTER_SET:=utf8mb4}" "${COLLATION:=utf8mb4_0900_ai_ci}"
   : "${TRANSACTION_ISOLATION:=READ-COMMITTED}" "${BINLOG_EXPIRE_DAYS:=7}" "${ROUTER_MAX_CONNECTIONS:=20000}"
   : "${MGR_CONSISTENCY:=BEFORE_ON_PRIMARY_FAILOVER}" "${MGR_EXPEL_TIMEOUT:=5}" "${MGR_AUTO_REJOIN_TRIES:=3}"
@@ -1529,15 +1555,28 @@ try {
   if (/already exists/i.test(e.message)) cluster.setupRouterAccount(routerAccount, {password: $(js_str "$ROUTER_PASSWORD"), update: true});
   else throw e;
 }
+
+// 5. root 远程登录 + 老认证方式（老驱动 useSSL=false 时不用另加 allowPublicKeyRetrieval）
+shell.connect(conn(parseAddr(cluster.status().defaultReplicaSet.primary)));
+var nativeOn = session.runSql("SELECT COUNT(*) FROM information_schema.PLUGINS WHERE PLUGIN_NAME = 'mysql_native_password' AND PLUGIN_STATUS = 'ACTIVE'").fetchOne()[0] == 1;
+var authBy = nativeOn ? "IDENTIFIED WITH mysql_native_password BY" : "IDENTIFIED BY";
+if (!nativeOn) println("提醒：还没有启用 mysql_native_password（my.cnf 里要有 loose-mysql_native_password = ON 并重启所有实例）：账号按默认方式改，不走 SSL 的 JDBC 连接串要加 allowPublicKeyRetrieval=true");
+session.runSql("ALTER USER 'root'@'localhost' " + authBy + " '$ROOT_PASSWORD'");
+if ("${ROOT_HOST:-%}" !== "localhost") {
+  session.runSql("CREATE USER IF NOT EXISTS 'root'@'${ROOT_HOST:-%}' " + authBy + " '$ROOT_PASSWORD'");
+  session.runSql("ALTER USER 'root'@'${ROOT_HOST:-%}' " + authBy + " '$ROOT_PASSWORD'");
+  session.runSql("GRANT ALL PRIVILEGES ON *.* TO 'root'@'${ROOT_HOST:-%}' WITH GRANT OPTION");
+  println("root 允许从 ${ROOT_HOST:-%} 登录（和本机 root 同一个密码）");
+}
 EOF
   if [ -n "${APP_USER:-}" ]; then
     cat <<EOF
 
-// 5. 业务库与账号（在主节点上执行，自动同步到所有成员）
+// 6. 业务库与账号（在主节点上执行，自动同步到所有成员）
 shell.connect(conn(parseAddr(cluster.status().defaultReplicaSet.primary)));
 session.runSql("CREATE DATABASE IF NOT EXISTS \`$APP_DB\` DEFAULT CHARACTER SET $CHARACTER_SET COLLATE $COLLATION");
-session.runSql("CREATE USER IF NOT EXISTS '$APP_USER'@'$APP_HOST' IDENTIFIED BY '$APP_PASSWORD'");
-session.runSql("ALTER USER '$APP_USER'@'$APP_HOST' IDENTIFIED BY '$APP_PASSWORD'");
+session.runSql("CREATE USER IF NOT EXISTS '$APP_USER'@'$APP_HOST' " + authBy + " '$APP_PASSWORD'");
+session.runSql("ALTER USER '$APP_USER'@'$APP_HOST' " + authBy + " '$APP_PASSWORD'");
 session.runSql("GRANT ALL PRIVILEGES ON \`$APP_DB\`.* TO '$APP_USER'@'$APP_HOST'");
 println("业务账号 $APP_USER@'$APP_HOST' → 库 $APP_DB 已就绪");
 cluster = dba.getCluster();
@@ -1990,7 +2029,11 @@ act_access() {
   集群管理账号                 ${CLUSTER_ADMIN_USER}（密码在 Qimen 的部署页面上复制）
 EOF
   if [ -n "$APP_USER" ]; then echo "  业务账号                     $APP_USER → 库 $APP_DB"; fi
-  echo "  节点本机登录                 mysql-<端口>（如 mysql-3306，root 免密）"
+  if [ "${ROOT_HOST:-%}" = localhost ]; then
+    echo "  root                         只能在本机登录（mysql-<端口>，如 mysql-3306，免密；密码在 Qimen 的部署页面上复制）"
+  else
+    echo "  root                         来源 ${ROOT_HOST:-%}（别的电脑也能用 root 连；密码在 Qimen 的部署页面上复制）"
+  fi
 }
 
 act_switchover() {
@@ -2217,7 +2260,7 @@ act_preview() {
 }
 
 # ---- 修改账号密码（「修改账号密码」命令的集群部分）----
-# ACCOUNT：app（业务账号）/ admin（集群管理账号）/ root（每个实例的 root，只能在服务器本机登录）。
+# ACCOUNT：app（业务账号）/ admin（集群管理账号）/ root（每个实例的 root，本机和「root 允许的来源」共用一个密码）。
 # 改动只在主节点上做（组复制把用户表的改动带到所有实例）；没有主节点就不改。
 # 密码不上命令行：主节点上用本机 socket 的 root 执行 SQL，验证时用临时配置文件（600）。
 # 改完立刻验证：账号允许的来源包括本机就用新密码真登一次；否则核对密码字段确实变了。
@@ -2270,10 +2313,17 @@ pw_members() { # 组复制的成员表；MYSQL_ROOT 用的是第一个实例
   local port=$1
   mysql_root "$port" -e "SELECT MEMBER_HOST, MEMBER_PORT, MEMBER_STATE, MEMBER_ROLE FROM performance_schema.replication_group_members ORDER BY MEMBER_HOST, MEMBER_PORT;" 2>&1 | tr -d '\r'
 }
+# 账号用的认证子句：插件可用（my.cnf 里 loose-mysql_native_password = ON 并已重启）时用 mysql_native_password，
+# 老驱动（mysql-connector-j 8.0.x 且 useSSL=false）不用另加 allowPublicKeyRetrieval
+auth_by() { # auth_by <端口>
+  local n
+  n=$(mysql_root "$1" -e "SELECT COUNT(*) FROM information_schema.PLUGINS WHERE PLUGIN_NAME = 'mysql_native_password' AND PLUGIN_STATUS = 'ACTIVE';" 2>/dev/null | tr -d '[:space:]') || n=""
+  if [ "$n" = 1 ]; then echo "IDENTIFIED WITH mysql_native_password BY"; else echo "IDENTIFIED BY"; fi
+}
 act_passwd() {
   need_root
   [ "$IS_DB" = 1 ] || die "本机不是数据库服务器"
-  local port user host old="" logmsg="" made=0 before after out members bad primary ph pp want=0
+  local port user host old="" logmsg="" made=0 before after out members bad primary ph pp want=0 au rh root_sql rb
   case "$ACCOUNT" in app | admin | root) ;; *) die "不认识的账号：${ACCOUNT}（能改的是 app / admin / root）" ;; esac
   [ -n "$NEW_PASSWORD" ] || die "没有拿到新密码。没有改"
   is_ok_password "$NEW_PASSWORD" || die "新密码长度需 6-64，且只能包含字母数字和 _@#%^*+=.,:~!-。没有改"
@@ -2301,6 +2351,9 @@ act_passwd() {
     exit 0
   fi
 
+  au=$(auth_by "$pp")
+  if [ "$au" = "IDENTIFIED BY" ]; then log_warn "实例 ${pp} 还没有启用 mysql_native_password（my.cnf 里要有 loose-mysql_native_password = ON 并重启）：账号按默认方式改，不走 SSL 的 JDBC 连接串要加 allowPublicKeyRetrieval=true"; fi
+  rh=${ROOT_HOST:-%}
   case "$ACCOUNT" in
     app)
       [ -n "$APP_USER" ] || die "这个部署没有配置业务账号：先在「编辑部署」里填「业务账号」「业务库」，点一次「安装」，再来改密码。没有改"
@@ -2321,24 +2374,39 @@ act_passwd() {
     case "$ACCOUNT" in
       app)
         [ -n "$APP_DB" ] || die "业务账号没有对应的库（「业务库」是空的）。没有改"
-        if ! out=$(printf '%s\n' "CREATE USER '$user'@'$host' IDENTIFIED BY '$NEW_PASSWORD';" "GRANT ALL PRIVILEGES ON \`$APP_DB\`.* TO '$user'@'$host';" | mysql_root "$pp" 2>&1); then
+        if ! out=$(printf '%s\n' "CREATE USER '$user'@'$host' $au '$NEW_PASSWORD';" "GRANT ALL PRIVILEGES ON \`$APP_DB\`.* TO '$user'@'$host';" | mysql_root "$pp" 2>&1); then
           die "新建${ACCOUNT}账号失败：$(printf '%s' "$out" | tail -n 2 | tr '\n' ' ')。没有改"
         fi
         ;;
       admin)
-        if ! out=$(printf '%s\n' "CREATE USER '$user'@'$host' IDENTIFIED BY '$NEW_PASSWORD';" "GRANT ALL PRIVILEGES ON *.* TO '$user'@'$host' WITH GRANT OPTION;" | mysql_root "$pp" 2>&1); then
+        if ! out=$(printf '%s\n' "CREATE USER '$user'@'$host' $au '$NEW_PASSWORD';" "GRANT ALL PRIVILEGES ON *.* TO '$user'@'$host' WITH GRANT OPTION;" | mysql_root "$pp" 2>&1); then
           die "新建集群管理账号失败：$(printf '%s' "$out" | tail -n 2 | tr '\n' ' ')。没有改"
         fi
         ;;
       root)
-        if ! out=$(printf '%s\n' "ALTER USER 'root'@'localhost' IDENTIFIED BY '$NEW_PASSWORD';" | mysql_root "$pp" 2>&1); then
+        root_sql="ALTER USER 'root'@'localhost' $au '$NEW_PASSWORD';"
+        if [ "$rh" != localhost ]; then
+          root_sql="$root_sql
+CREATE USER IF NOT EXISTS 'root'@'$rh' $au '$NEW_PASSWORD';
+ALTER USER 'root'@'$rh' $au '$NEW_PASSWORD';
+GRANT ALL PRIVILEGES ON *.* TO 'root'@'$rh' WITH GRANT OPTION;"
+        fi
+        if ! out=$(printf '%s\n' "$root_sql" | mysql_root "$pp" 2>&1); then
           die "改 root 密码失败：$(printf '%s' "$out" | tail -n 2 | tr '\n' ' ')。原来的密码没变"
         fi
         ;;
     esac
   else
     # 带密码的 SQL 一律从标准输入送给 mysql：写在 -e 里会出现在进程列表上
-    if ! out=$(printf '%s\n' "ALTER USER '$user'@'$host' IDENTIFIED BY '$NEW_PASSWORD';" | mysql_root "$pp" 2>&1); then
+    if [ "$ACCOUNT" = root ] && [ "$rh" != localhost ]; then
+      root_sql="ALTER USER 'root'@'localhost' $au '$NEW_PASSWORD';
+CREATE USER IF NOT EXISTS 'root'@'$rh' $au '$NEW_PASSWORD';
+ALTER USER 'root'@'$rh' $au '$NEW_PASSWORD';
+GRANT ALL PRIVILEGES ON *.* TO 'root'@'$rh' WITH GRANT OPTION;"
+    else
+      root_sql="ALTER USER '$user'@'$host' $au '$NEW_PASSWORD';"
+    fi
+    if ! out=$(printf '%s\n' "$root_sql" | mysql_root "$pp" 2>&1); then
       die "改${ACCOUNT}账号密码失败：$(printf '%s' "$out" | tail -n 2 | tr '\n' ' ')。原来的密码没变"
     fi
   fi
@@ -2347,13 +2415,19 @@ act_passwd() {
   case "$ACCOUNT" in
     root)
       if ! pw_login "$pp" root "$NEW_PASSWORD" ""; then
-        if mysql_pw "$pp" "$NEW_PASSWORD" "ALTER USER 'root'@'localhost' IDENTIFIED BY '$old';" >/dev/null 2>&1; then
+        rb="ALTER USER 'root'@'localhost' $au '$old';"
+        if [ "$rh" != localhost ]; then
+          rb="$rb
+ALTER USER 'root'@'$rh' $au '$old';"
+        fi
+        if mysql_pw "$pp" "$NEW_PASSWORD" "$rb" >/dev/null 2>&1; then
           die "改完之后用新密码登不进去，已经改回原来的密码。没有改"
         fi
         die "改完之后用新密码登不进去，也没能改回去：用新密码在本机 ${BASE_DIR}/bin/mysql 登进去检查（Qimen 里先不要改保存的密码）"
       fi
       rewrite_root_cnf "$pp" "$NEW_PASSWORD"
       log_ok "root 的密码已改（主节点 ${primary}），并用新密码在本机验证过，本机的 root 登录配置已更新；别的服务器由下一步核对并更新"
+      if [ "$rh" != localhost ]; then log_info "root@'$rh'（别的电脑用 root 连的）也一起改成新密码了"; fi
       ;;
     *)
       case "$host" in
@@ -2363,7 +2437,7 @@ act_passwd() {
               mysql_root "$pp" -e "DROP USER '$user'@'$host';" >/dev/null 2>&1 || true
               die "新建的账号用新密码登不进去，已经删掉刚建的账号。没有改"
             fi
-            if [ -n "$old" ] && printf '%s\n' "ALTER USER '$user'@'$host' IDENTIFIED BY '$old';" | mysql_root "$pp" >/dev/null 2>&1; then
+            if [ -n "$old" ] && printf '%s\n' "ALTER USER '$user'@'$host' $au '$old';" | mysql_root "$pp" >/dev/null 2>&1; then
               die "改完之后用新密码登不进去，已经改回原来的密码。没有改"
             fi
             die "改完之后用新密码登不进去，也没能改回去：先不要关这个页面，用新密码登进去检查"

@@ -153,6 +153,9 @@ lower_case_table_names = $LOWER_CASE_TABLE_NAMES
 transaction_isolation = $TRANSACTION_ISOLATION
 skip_name_resolve = ON
 local_infile = OFF
+# 老驱动（mysql-connector-j 8.0.x 且 useSSL=false）连 caching_sha2_password 会报 Public Key Retrieval is not allowed；
+# 8.4 默认关掉了 mysql_native_password，这里打开（9.x 不认这个选项时 loose- 只警告）
+loose-mysql_native_password = ON
 default_storage_engine = InnoDB
 # 组复制只支持 InnoDB
 disabled_storage_engines = "MyISAM,BLACKHOLE,FEDERATED,ARCHIVE,MEMORY"

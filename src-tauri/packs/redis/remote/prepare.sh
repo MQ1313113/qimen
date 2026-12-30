@@ -422,13 +422,16 @@ fi
 
 # ---------------------------------------------------------------- 防火墙
 if [ "$FIREWALL_MANAGE" = yes ]; then
-  # 数据端口必须始终对集群主机开放：复制、槽位迁移等集群自身流量都走数据端口。
-  # ALLOW_CIDR 只在其上追加客户端来源，不能替换 CLUSTER_HOSTS，否则配了 ALLOW_CIDR 反而会把集群总线/复制掐断。
+  # 数据端口：ALLOW_CIDR 留空 = 对所有来源开放（任何电脑都能连，靠密码保护）；
+  # 填了网段 = 只对集群主机 + 这些网段开放（集群主机始终要在：复制、槽位迁移等集群自身流量都走数据端口）。
   # 总线端口（port+10000）只对集群主机开放。
-  sources_data=$CLUSTER_HOSTS
-  if [ -n "$ALLOW_CIDR" ]; then sources_data="$sources_data $ALLOW_CIDR"; fi
+  sources_data=""
+  if [ -n "$ALLOW_CIDR" ]; then sources_data="$CLUSTER_HOSTS $ALLOW_CIDR"; fi
   if systemctl is-active -q firewalld 2>/dev/null; then
     for p in $PORTS; do
+      if [ -z "$sources_data" ]; then
+        firewall-cmd -q --permanent --add-port="$p/tcp" || true
+      fi
       for src in $sources_data; do
         firewall-cmd -q --permanent --add-rich-rule="rule family=ipv4 source address=$src port port=$p protocol=tcp accept" || true
       done
@@ -437,13 +440,14 @@ if [ "$FIREWALL_MANAGE" = yes ]; then
       done
     done
     firewall-cmd -q --reload
-    echo "firewalld 规则已更新"
+    if [ -z "$sources_data" ]; then echo "firewalld 规则已更新（数据端口对所有来源开放）"; else echo "firewalld 规则已更新（数据端口只对集群主机和 ${ALLOW_CIDR} 开放）"; fi
   elif command -v ufw >/dev/null 2>&1 && ufw status | grep -q 'Status: active'; then
     for p in $PORTS; do
+      if [ -z "$sources_data" ]; then ufw allow "$p/tcp" >/dev/null; fi
       for src in $sources_data; do ufw allow from "$src" to any port "$p" proto tcp >/dev/null; done
       for src in $CLUSTER_HOSTS; do ufw allow from "$src" to any port "$((p + 10000))" proto tcp >/dev/null; done
     done
-    echo "ufw 规则已更新"
+    if [ -z "$sources_data" ]; then echo "ufw 规则已更新（数据端口对所有来源开放）"; else echo "ufw 规则已更新（数据端口只对集群主机和 ${ALLOW_CIDR} 开放）"; fi
   else
     echo "未检测到启用的 firewalld/ufw，跳过防火墙配置"
   fi

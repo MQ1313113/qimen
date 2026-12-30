@@ -165,8 +165,9 @@ setup_instance() {
 }
 
 secure_instance() {
-  local port=$1 sock ro
+  local port=$1 sock ro rh au
   sock=$(inst_sock "$port")
+  rh=${ROOT_HOST:-%}
   if mysql_root "$port" -e "SELECT 1" >/dev/null 2>&1; then
     :
   elif "$BASE_DIR/bin/mysql" --no-defaults -S "$sock" -uroot --skip-password -e "SELECT 1" >/dev/null 2>&1; then
@@ -186,15 +187,37 @@ EOF
     log_info "实例 $port 已是集群成员或为只读，跳过账号初始化"
     return 0
   fi
+  # 老驱动（mysql-connector-j 8.0.x 且 useSSL=false）连 caching_sha2_password 会报 Public Key Retrieval is not allowed；
+  # my.cnf 里打开了 mysql_native_password（loose-mysql_native_password = ON 并已重启）时账号就用它，不然按默认方式
+  au="IDENTIFIED BY"
+  if [ "$(mysql_root "$port" -e "SELECT COUNT(*) FROM information_schema.PLUGINS WHERE PLUGIN_NAME = 'mysql_native_password' AND PLUGIN_STATUS = 'ACTIVE';" 2>/dev/null | tr -d '[:space:]')" = 1 ]; then
+    au="IDENTIFIED WITH mysql_native_password BY"
+  else
+    log_warn "实例 $port 还没有启用 mysql_native_password（my.cnf 里要有 loose-mysql_native_password = ON 并重启）：账号按默认方式建，不走 SSL 的 JDBC 连接串要加 allowPublicKeyRetrieval=true"
+  fi
   # sql_log_bin=0：不产生 GTID，避免加入集群时被判为"多余事务"
   mysql_root "$port" <<EOF || die "创建集群管理账号失败"
 SET SESSION sql_log_bin = 0;
-CREATE USER IF NOT EXISTS '$CLUSTER_ADMIN_USER'@'$ADMIN_HOST' IDENTIFIED BY '$CLUSTER_ADMIN_PASSWORD';
-ALTER USER '$CLUSTER_ADMIN_USER'@'$ADMIN_HOST' IDENTIFIED BY '$CLUSTER_ADMIN_PASSWORD';
+ALTER USER 'root'@'localhost' $au '$ROOT_PASSWORD';
+CREATE USER IF NOT EXISTS '$CLUSTER_ADMIN_USER'@'$ADMIN_HOST' $au '$CLUSTER_ADMIN_PASSWORD';
+ALTER USER '$CLUSTER_ADMIN_USER'@'$ADMIN_HOST' $au '$CLUSTER_ADMIN_PASSWORD';
 GRANT ALL PRIVILEGES ON *.* TO '$CLUSTER_ADMIN_USER'@'$ADMIN_HOST' WITH GRANT OPTION;
 SET SESSION sql_log_bin = 1;
 EOF
-  log_ok "实例 $port 账号初始化完成（root 仅限本机；集群管理账号 $CLUSTER_ADMIN_USER@'$ADMIN_HOST'）"
+  if [ "$rh" != localhost ]; then
+    mysql_root "$port" <<EOF || die "设置 root 的远程登录失败"
+SET SESSION sql_log_bin = 0;
+CREATE USER IF NOT EXISTS 'root'@'$rh' $au '$ROOT_PASSWORD';
+ALTER USER 'root'@'$rh' $au '$ROOT_PASSWORD';
+GRANT ALL PRIVILEGES ON *.* TO 'root'@'$rh' WITH GRANT OPTION;
+SET SESSION sql_log_bin = 1;
+EOF
+  fi
+  if [ "$rh" = localhost ]; then
+    log_ok "实例 $port 账号初始化完成（root 只能在本机登录；集群管理账号 $CLUSTER_ADMIN_USER@'$ADMIN_HOST'）"
+  else
+    log_ok "实例 $port 账号初始化完成（root 本机和 $rh 都能登录；集群管理账号 $CLUSTER_ADMIN_USER@'$ADMIN_HOST'）"
+  fi
 }
 
 stop_instance() {
