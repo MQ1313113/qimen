@@ -37,6 +37,9 @@ impl Dialect for MssqlDialect {
         // N 前缀：中文等非 ASCII 在 varchar 列上不会变问号
         format!("N'{}'", s.replace('\'', "''"))
     }
+    fn quote_str_into(&self, s: &str, out: &mut String) {
+        crate::db::push_str_literal(out, s, "N", false);
+    }
     fn page_sql(&self, base: &str, order: Option<&Sort>, limit: usize, offset: usize) -> String {
         // OFFSET/FETCH 必须有 ORDER BY；没有排序时用 (SELECT NULL) 占位
         let order_by = match order {

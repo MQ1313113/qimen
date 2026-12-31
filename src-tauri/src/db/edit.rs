@@ -152,19 +152,30 @@ pub(super) fn is_plain_number(s: &str) -> bool {
 
 /// 值 → SQL 字面量
 pub(super) fn literal(d: &dyn Dialect, v: &J, numeric: bool) -> AppResult<String> {
-    Ok(match v {
-        J::Null => "NULL".into(),
-        J::Bool(b) if numeric => (if *b { "1" } else { "0" }).into(),
-        J::Bool(b) => d.quote_str(if *b { "true" } else { "false" }),
-        J::Number(n) => n.to_string(),
-        J::String(s) if numeric && is_plain_number(s.trim()) => s.trim().to_string(),
-        J::String(s) => d.quote_str(s),
+    let mut out = String::new();
+    write_literal(&mut out, d, v, numeric)?;
+    Ok(out)
+}
+
+/// 同 [`literal`]，直接追加到 `out`（导出写 SQL、导入拼大 SQL 时用：每个值省一次 String 分配）
+pub(super) fn write_literal(out: &mut String, d: &dyn Dialect, v: &J, numeric: bool) -> AppResult<()> {
+    match v {
+        J::Null => out.push_str("NULL"),
+        J::Bool(b) if numeric => out.push_str(if *b { "1" } else { "0" }),
+        J::Bool(b) => d.quote_str_into(if *b { "true" } else { "false" }, out),
+        J::Number(n) => {
+            use std::fmt::Write as _;
+            let _ = write!(out, "{n}");
+        }
+        J::String(s) if numeric && is_plain_number(s.trim()) => out.push_str(s.trim()),
+        J::String(s) => d.quote_str_into(s, out),
         J::Object(o) => match o.get("$hex").and_then(|h| h.as_str()) {
-            Some(h) if o.len() == 1 && h.len() % 2 == 0 && h.bytes().all(|c| c.is_ascii_hexdigit()) => d.hex_literal(h),
+            Some(h) if o.len() == 1 && h.len() % 2 == 0 && h.bytes().all(|c| c.is_ascii_hexdigit()) => out.push_str(&d.hex_literal(h)),
             _ => return Err(AppError::Invalid("这种类型的值不能在网格里直接修改，请用 SQL".into())),
         },
         J::Array(_) => return Err(AppError::Invalid("数组类型的值不能在网格里直接修改，请用 SQL".into())),
-    })
+    }
+    Ok(())
 }
 
 struct Ctx<'a> {
@@ -304,6 +315,19 @@ pub(super) async fn run_within(s: &Session, sql: &str, schema: &str, limit: Dura
             let _ = tokio::time::timeout(Duration::from_secs(10), s.driver.cancel()).await;
             let waited = if limit.as_secs() >= 3600 { format!("{} 小时", limit.as_secs() / 3600) } else { format!("{} 秒", limit.as_secs()) };
             Err(AppError::Timeout(format!("等待超过 {waited}（可能被别的事务锁住）")))
+        }
+    }
+}
+
+/// 同 [`run`]，但不再核对 / 切换当前库：调用方已经确认这条连接就在这个库里。
+/// 导入时每批一条 INSERT，批次之间一直拿着连接的写锁，没有别的语句会切换库；
+/// 而 MySQL 每条语句前问一次 `SELECT DATABASE()` 是一整个往返，在远程服务器上就是每批多等一个来回
+pub(super) async fn run_in_current(s: &Session, sql: &str) -> AppResult<super::ResultSet> {
+    match tokio::time::timeout(EDIT_TIMEOUT, s.driver.execute(sql, None, 1)).await {
+        Ok(r) => r,
+        Err(_) => {
+            let _ = tokio::time::timeout(Duration::from_secs(10), s.driver.cancel()).await;
+            Err(AppError::Timeout(format!("等待超过 {} 秒（可能被别的事务锁住）", EDIT_TIMEOUT.as_secs())))
         }
     }
 }

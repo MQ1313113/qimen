@@ -24,6 +24,9 @@ impl Dialect for SqliteDialect {
     fn quote_str(&self, s: &str) -> String {
         format!("'{}'", s.replace('\'', "''"))
     }
+    fn quote_str_into(&self, s: &str, out: &mut String) {
+        crate::db::push_str_literal(out, s, "", false);
+    }
     fn is_numeric_type(&self, type_name: &str) -> bool {
         let t = type_name.trim().to_ascii_lowercase();
         matches!(

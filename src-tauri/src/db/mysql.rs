@@ -52,6 +52,8 @@ pub struct MysqlDriver {
     thread_id: u32,
     /// 服务端版本（用来判断 MariaDB 和老版本语法）
     version_comment: String,
+    /// `SELECT VERSION()` 的原文：连上时顺便问一次，保活 / 看服务器信息时不用再问一遍
+    version: String,
     /// 这条连接上是不是有一个还没结束的事务（BEGIN / START TRANSACTION 之后还没 COMMIT / ROLLBACK）。
     /// 照经过 [`Self::execute`] 的语句记的（MySQL 没有不留痕迹的问法），拿不准时记成「有」
     in_tx: std::sync::atomic::AtomicBool,
@@ -204,17 +206,26 @@ impl MysqlDriver {
             match Conn::new(opts.clone()).await {
                 Ok(mut conn) => {
                     let thread_id = conn.id();
-                    let vc: Option<Option<String>> = conn.query_first("SELECT @@version_comment").await.map_err(map_err)?;
-                    // 问不出来（不认这个变量的兼容服务器）不耽误连接：当成没开着
-                    let mode: Option<Option<String>> = conn.query_first("SELECT @@sql_mode").await.unwrap_or(None);
+                    // 连上之后要问的几样合成一次往返（远程服务器上每多一条语句就多等一个来回）。
+                    // 问不出来（不认 @@sql_mode 之类的兼容服务器）就退回只问 @@version_comment，不耽误连接
+                    let row: Option<(Option<String>, Option<String>, Option<String>)> =
+                        conn.query_first("SELECT @@version_comment, VERSION(), @@sql_mode").await.unwrap_or(None);
+                    let (comment, version, mode) = match row {
+                        Some((c, v, m)) => (c, v, m),
+                        None => {
+                            let vc: Option<Option<String>> = conn.query_first("SELECT @@version_comment").await.map_err(map_err)?;
+                            (vc.flatten(), None, None)
+                        }
+                    };
                     return Ok(Self {
                         opts,
                         conn: AsyncMutex::new(conn),
                         thread_id,
-                        version_comment: vc.flatten().unwrap_or_default(),
+                        version_comment: comment.unwrap_or_default(),
+                        version: version.unwrap_or_default(),
                         in_tx: Default::default(),
                         autocommit_off: Default::default(),
-                        no_backslash: has_nbe(mode.flatten().as_deref()).into(),
+                        no_backslash: has_nbe(mode.as_deref()).into(),
                     });
                 }
                 Err(raw) => {
@@ -265,16 +276,17 @@ impl MysqlDriver {
     pub async fn ping(&self) -> AppResult<(String, String, Option<String>)> {
         let mut c = self.conn.lock().await;
         let (v, m, _) = c.server_version();
-        let version: Option<String> = c.query_first("SELECT VERSION()").await.map_err(map_err)?;
-        // DATABASE() 没选库时是 NULL：外层 Option 是「有没有行」，内层才是值
+        // DATABASE() 没选库时是 NULL：外层 Option 是「有没有行」，内层才是值。
+        // 版本号连上时已经问过（`SELECT VERSION()`），这里只问当前库：一次往返（保活也是它）
         let db: Option<Option<String>> = c.query_first("SELECT DATABASE()").await.map_err(map_err)?;
         let db = db.flatten();
-        let product = if self.version_comment.to_ascii_lowercase().contains("mariadb") || version.as_deref().is_some_and(|s| s.to_ascii_lowercase().contains("mariadb")) {
+        let product = if self.version_comment.to_ascii_lowercase().contains("mariadb") || self.version.to_ascii_lowercase().contains("mariadb") {
             "MariaDB"
         } else {
             "MySQL"
         };
-        Ok((product.to_string(), version.unwrap_or_else(|| format!("{v}.{m}")), db))
+        let version = if self.version.is_empty() { format!("{v}.{m}") } else { self.version.clone() };
+        Ok((product.to_string(), version, db))
     }
 
     pub async fn schemas(&self) -> AppResult<Vec<SchemaInfo>> {

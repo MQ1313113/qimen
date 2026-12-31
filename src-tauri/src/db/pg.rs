@@ -34,6 +34,9 @@ impl Dialect for PgDialect {
         // standard_conforming_strings 默认开启：只需把单引号写两遍
         format!("'{}'", s.replace('\'', "''"))
     }
+    fn quote_str_into(&self, s: &str, out: &mut String) {
+        crate::db::push_str_literal(out, s, "", false);
+    }
     fn is_numeric_type(&self, type_name: &str) -> bool {
         let t = type_name.trim().to_ascii_lowercase();
         let t = t.trim_end_matches("[]");
@@ -267,10 +270,27 @@ impl PgDriver {
         // 我们生成的 SQL（行内编辑、导入、筛选）和查询页的把关都是按这个规矩来的：服务器按另一套读的话，
         // 带反斜杠的值会被写坏，`SELECT 'a\' ' ; DROP … ; SELECT ''` 这种写法还能让一条危险的语句躲在我们以为的「字符串」里。
         // pg_dump 导出的文件开头也是这一句。不认这个参数的兼容库设不上也不影响连接
-        let _ = client.batch_execute("SET standard_conforming_strings = on").await;
-        // 产品与版本：Kingbase 的 version() 含 "KingbaseES"
-        let ver_full = scalar_text(&client, "SELECT version()").await.unwrap_or_default();
-        let server_version = scalar_text(&client, "SHOW server_version").await.unwrap_or_default();
+        // 连上要问的三样合成一条 simple query（一次往返；远程服务器上每多一条就多等一个来回）。
+        // 哪一样不认（兼容库不认这个参数 / 不认 SHOW）就退回分步做，不耽误连接
+        let rows = match client.simple_query("SET standard_conforming_strings = on; SELECT version(); SHOW server_version").await {
+            Ok(msgs) => msgs
+                .into_iter()
+                .filter_map(|m| match m {
+                    SimpleQueryMessage::Row(r) => Some(r.get(0).unwrap_or_default().to_string()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+            Err(_) => Vec::new(),
+        };
+        let (ver_full, server_version) = if rows.len() >= 2 {
+            (rows[0].clone(), rows[1].clone())
+        } else {
+            let _ = client.batch_execute("SET standard_conforming_strings = on").await;
+            // 产品与版本：Kingbase 的 version() 含 "KingbaseES"
+            let v = scalar_text(&client, "SELECT version()").await.unwrap_or_default();
+            let sv = scalar_text(&client, "SHOW server_version").await.unwrap_or_default();
+            (v, sv)
+        };
         let (product, version) = if ver_full.contains("Kingbase") || ver_full.contains("KingbaseES") {
             let v = ver_full.split_whitespace().nth(1).unwrap_or("").to_string();
             ("Kingbase".to_string(), if v.is_empty() { server_version } else { v })

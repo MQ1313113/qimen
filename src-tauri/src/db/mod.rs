@@ -187,6 +187,11 @@ pub type RowSink<'a> = &'a mut (dyn FnMut(&[Column], Vec<Vec<J>>) -> AppResult<(
 pub trait Dialect: Send + Sync {
     fn quote_ident(&self, s: &str) -> String;
     fn quote_str(&self, s: &str) -> String;
+    /// 同 [`Self::quote_str`]，直接追加到 `out`（导入拼大 SQL、导出写 SQL 时用，省掉每个值一次 String 分配）。
+    /// 各驱动都覆写成了直接往里拼
+    fn quote_str_into(&self, s: &str, out: &mut String) {
+        out.push_str(&self.quote_str(s));
+    }
     fn qualified(&self, schema: &str, table: &str) -> String {
         format!("{}.{}", self.quote_ident(schema), self.quote_ident(table))
     }
@@ -256,6 +261,34 @@ pub trait Dialect: Send + Sync {
     }
 }
 
+/// 把字符串写成 SQL 字面量、直接追加到 `out`：`prefix` 是开头引号前的字符（SQL Server 的 `N`）；
+/// `backslash` = MySQL 默认的写法（`\` 和 `'` 前面加反斜杠），否则只把 `'` 写成 `''`
+pub(crate) fn push_str_literal(out: &mut String, s: &str, prefix: &str, backslash: bool) {
+    out.reserve(s.len() + prefix.len() + 4);
+    out.push_str(prefix);
+    out.push('\'');
+    let bytes = s.as_bytes();
+    let mut start = 0;
+    for (i, &c) in bytes.iter().enumerate() {
+        if c == b'\'' {
+            out.push_str(&s[start..i]);
+            if backslash {
+                out.push('\\');
+                out.push('\'');
+            } else {
+                out.push_str("''");
+            }
+            start = i + 1;
+        } else if backslash && c == b'\\' {
+            out.push_str(&s[start..i]);
+            out.push_str("\\\\");
+            start = i + 1;
+        }
+    }
+    out.push_str(&s[start..]);
+    out.push('\'');
+}
+
 /// 反引号方言（MySQL / ClickHouse 都接受）
 pub struct BacktickDialect {
     pub numeric_prefixes: &'static [&'static str],
@@ -267,6 +300,9 @@ impl Dialect for BacktickDialect {
     }
     fn quote_str(&self, s: &str) -> String {
         format!("'{}'", s.replace('\\', "\\\\").replace('\'', "\\'"))
+    }
+    fn quote_str_into(&self, s: &str, out: &mut String) {
+        push_str_literal(out, s, "", true);
     }
     fn is_numeric_type(&self, type_name: &str) -> bool {
         let t = type_name.trim().trim_start_matches("Nullable(").to_ascii_lowercase();
@@ -289,6 +325,9 @@ impl Dialect for NoBackslashDialect {
     }
     fn quote_str(&self, s: &str) -> String {
         format!("'{}'", s.replace('\'', "''"))
+    }
+    fn quote_str_into(&self, s: &str, out: &mut String) {
+        push_str_literal(out, s, "", false);
     }
     fn is_numeric_type(&self, type_name: &str) -> bool {
         BacktickDialect { numeric_prefixes: self.numeric_prefixes }.is_numeric_type(type_name)

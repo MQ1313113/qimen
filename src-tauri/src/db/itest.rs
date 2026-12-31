@@ -1385,7 +1385,7 @@ async fn transfer_scenario(m: &DbManager, ro: &DbManager, prod: &DbManager, sche
 
     // 再导一次：主键冲突 → 整批回滚，表里还是原来那些
     let e = m.import_csv(id.clone(), sc.clone(), "dst".into(), csv.to_str().unwrap().into(), map3(), false, &never, &progress).await.unwrap_err();
-    assert!(matches!(e, AppError::Sql(ref t) if t.contains("第 1–200 行") && t.contains("已全部回滚")), "{e}");
+    assert!(matches!(e, AppError::Sql(ref t) if t.contains("第 1–1000 行") && t.contains("已全部回滚")), "{e}");
     assert_eq!(count("dst").await, 12_345);
 
     // 中途才出错（前面几批已经执行）：同样一行不留
@@ -1398,8 +1398,8 @@ async fn transfer_scenario(m: &DbManager, ro: &DbManager, prod: &DbManager, sche
     body.push_str("9,dup,1\n");
     std::fs::write(&bad, body).unwrap();
     let e = m.import_csv(id.clone(), sc.clone(), "dst".into(), bad.to_str().unwrap().into(), map3(), false, &never, &progress).await.unwrap_err();
-    assert!(matches!(e, AppError::Sql(ref t) if t.contains("第 401–451 行") && t.contains("已全部回滚")), "{e}");
-    assert_eq!(count("dst").await, 0, "前两批也应回滚");
+    assert!(matches!(e, AppError::Sql(ref t) if t.contains("第 1–451 行") && t.contains("已全部回滚")), "{e}");
+    assert_eq!(count("dst").await, 0, "这一批也应回滚");
 
     // 只导部分列、GBK 编码、分号分隔、空当 NULL
     let gbk = dir.path().join("gbk.csv");
@@ -1536,11 +1536,12 @@ async fn clickhouse_export_import_without_transactions() {
     // 没有事务：中途失败时前面的批次已经生效，报错里要说清楚有多少行
     let bad = dir.path().join("bad.csv");
     let mut body = String::from("id,name,x\n");
-    (1..=250).for_each(|i| body.push_str(&format!("{i},n,\n")));
+    // 一批 1000 行：第一排放得进去，第二排（1001–1200）里有一行不对
+    (1..=1199).for_each(|i| body.push_str(&format!("{i},n,\n")));
     body.push_str("not-a-number,n,\n");
     std::fs::write(&bad, body).unwrap();
     let e = m.import_csv(id.clone(), "tr".into(), "dst".into(), bad.to_str().unwrap().into(), o, false, &never, &progress).await.unwrap_err();
-    assert!(matches!(e, AppError::Sql(ref t) if t.contains("第 201–251 行") && t.contains("前 200 行已经导入")), "{e}");
+    assert!(matches!(e, AppError::Sql(ref t) if t.contains("第 1001–1200 行") && t.contains("前 1000 行已经导入")), "{e}");
 }
 
 // ---------------- 表设计器 ----------------

@@ -37,7 +37,9 @@ const XLSX_MAX_CELL: usize = 32_767;
 /// 导入文件大小上限（整个读进内存）
 pub const MAX_IMPORT_BYTES: u64 = 256 * 1024 * 1024;
 /// 导入时多少行拼成一条 INSERT（SQL Server 一条最多 1000 行）
-const IMPORT_BATCH: usize = 200;
+const IMPORT_BATCH: usize = 1000;
+/// 一批 INSERT 的 SQL 最多多大（字节）。行宽大时按这个提前断开：MySQL 老版本的 max_allowed_packet 默认只有 4MB
+const IMPORT_BATCH_BYTES: usize = 1024 * 1024;
 const PREVIEW_ROWS: usize = 50;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -73,35 +75,46 @@ pub struct ExportSummary {
 
 // ---------------- 写文件 ----------------
 
-fn cell_text(v: &J) -> String {
-    match v {
-        J::Null => String::new(),
-        J::String(s) => s.clone(),
-        J::Bool(b) => b.to_string(),
-        J::Number(n) => n.to_string(),
-        J::Object(o) if o.len() == 1 && o.get("$hex").is_some_and(|h| h.is_string()) => format!("0x{}", o["$hex"].as_str().unwrap_or_default()),
-        other => other.to_string(),
-    }
-}
-
 fn csv_field(s: &str, delimiter: char, out: &mut String) {
-    let needs = s.contains(delimiter) || s.contains('"') || s.contains('\n') || s.contains('\r') || s.starts_with(' ') || s.ends_with(' ');
+    let bytes = s.as_bytes();
+    let ascii_delim = delimiter.is_ascii();
+    let d = delimiter as u32 as u8;
+    let mut needs = s.starts_with(' ') || s.ends_with(' ');
+    if !needs {
+        if ascii_delim {
+            needs = bytes.iter().any(|&c| c == d || c == b'"' || c == b'\n' || c == b'\r');
+        } else {
+            needs = s.contains(delimiter) || s.contains('"') || s.contains('\n') || s.contains('\r');
+        }
+    }
     if !needs {
         out.push_str(s);
         return;
     }
+    out.reserve(s.len() + 2);
     out.push('"');
-    for ch in s.chars() {
-        if ch == '"' {
-            out.push('"');
+    let mut start = 0;
+    for (i, &c) in bytes.iter().enumerate() {
+        if c == b'"' {
+            out.push_str(&s[start..i]);
+            out.push_str("\"\"");
+            start = i + 1;
         }
-        out.push(ch);
     }
+    out.push_str(&s[start..]);
     out.push('"');
 }
 
 /// XML 文本转义；XML 1.0 不允许的控制字符直接去掉（留着 Excel 会说文件损坏）
 fn xml_escape(s: &str, out: &mut String) {
+    // 绝大多数格子都只是普通文字：先扫一遍看要不要换，不用就整段抄过去
+    let plain = !s.as_bytes().iter().any(|&c| c == b'&' || c == b'<' || c == b'>' || c == b'"' || (c < 0x20 && c != b'\t' && c != b'\n' && c != b'\r'))
+        && !s.contains('\u{FFFE}')
+        && !s.contains('\u{FFFF}');
+    if plain {
+        out.push_str(s);
+        return;
+    }
     for ch in s.chars() {
         match ch {
             '&' => out.push_str("&amp;"),
@@ -152,7 +165,8 @@ const MYSQL_FILE_TAIL: &str = "SET SQL_MODE = @QIMEN_OLD_SQL_MODE;";
 
 enum Sink {
     Csv(BufWriter<File>),
-    Sql { w: BufWriter<File>, target: String, cols: String, restore_mode: bool },
+    /// `prefix` = `INSERT INTO 表 (列…) VALUES `，每行只拼后面的括号，不再每行 format! 一遍
+    Sql { w: BufWriter<File>, prefix: String, restore_mode: bool, files: bool },
     Xlsx { zip: Box<zip::ZipWriter<BufWriter<File>>>, truncated: u64 },
 }
 
@@ -164,6 +178,10 @@ struct Writer {
     rows: u64,
     numeric: Vec<bool>,
     buf: String,
+    /// XLSX 每一列的列号（A、B…）：开始写之前算好，每格不再重算
+    letters: Vec<String>,
+    /// 临时文本（数字、JSON）
+    scratch: String,
 }
 
 const XLSX_CONTENT_TYPES: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -217,11 +235,14 @@ impl Writer {
                     writeln!(w, "\n{};\n", d.trim().trim_end_matches(';'))?;
                 }
                 let cols = columns.iter().map(|c| dialect.quote_ident(&c.name)).collect::<Vec<_>>().join(", ");
-                Sink::Sql { w, target: dialect.quote_ident(sheet), cols, restore_mode: dialect.no_backslash() }
+                let prefix = format!("INSERT INTO {} ({cols}) VALUES (", dialect.quote_ident(sheet));
+                Sink::Sql { w, prefix, restore_mode: dialect.no_backslash(), files: dialect.for_files().is_some() }
             }
             Format::Xlsx => {
                 let mut zip = zip::ZipWriter::new(w);
-                let o = zip::write::SimpleFileOptions::default();
+                // 压缩级别用最快的（1）而不是默认的 6：几十万行的表，格子拼 XML 花的时间比压缩少，
+                // 级别 6 要好几秒、级别 1 快两三倍，文件只大一点
+                let o = zip::write::SimpleFileOptions::default().compression_level(Some(1));
                 for (path, body) in [("[Content_Types].xml", XLSX_CONTENT_TYPES), ("_rels/.rels", XLSX_RELS), ("xl/_rels/workbook.xml.rels", XLSX_WORKBOOK_RELS), ("xl/styles.xml", XLSX_STYLES)] {
                     zip.start_file(path, o).map_err(io_err)?;
                     zip.write_all(body.as_bytes())?;
@@ -241,7 +262,9 @@ impl Writer {
                 // 冻结表头行
                 buf.push_str(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews><sheetData><row r="1">"#);
                 for (i, c) in columns.iter().enumerate() {
-                    buf.push_str(&format!(r#"<c r="{}1" s="1" t="inlineStr"><is><t xml:space="preserve">"#, col_letters(i)));
+                    buf.push_str(r#"<c r=""#);
+                    buf.push_str(&col_letters(i));
+                    buf.push_str(r#"1" s="1" t="inlineStr"><is><t xml:space="preserve">"#);
                     xml_escape(&c.name, &mut buf);
                     buf.push_str("</t></is></c>");
                 }
@@ -250,42 +273,71 @@ impl Writer {
                 Sink::Xlsx { zip: Box::new(zip), truncated: 0 }
             }
         };
+        let letters = (0..columns.len()).map(col_letters).collect();
         buf.clear();
-        Ok(Self { sink, part, dest: dest.to_path_buf(), rows: 0, numeric, buf })
+        Ok(Self { sink, part, dest: dest.to_path_buf(), rows: 0, numeric, buf, letters, scratch: String::new() })
     }
 
     fn row(&mut self, dialect: &dyn Dialect, row: &[J]) -> AppResult<()> {
         self.rows += 1;
-        let buf = &mut self.buf;
+        let mut buf = std::mem::take(&mut self.buf);
         buf.clear();
+        let r = self.write_row(dialect, row, &mut buf);
+        self.buf = buf;
+        r
+    }
+
+    fn write_row(&mut self, dialect: &dyn Dialect, row: &[J], buf: &mut String) -> AppResult<()> {
+        use std::fmt::Write as _;
+        let numeric = &self.numeric;
+        let scratch = &mut self.scratch;
         match &mut self.sink {
             Sink::Csv(w) => {
                 for (i, v) in row.iter().enumerate() {
                     if i > 0 {
                         buf.push(',');
                     }
-                    csv_field(&cell_text(v), ',', buf);
+                    match v {
+                        J::Null => {}
+                        J::String(s) => csv_field(s, ',', buf),
+                        J::Bool(b) => buf.push_str(if *b { "true" } else { "false" }),
+                        J::Number(n) => {
+                            let _ = write!(buf, "{n}");
+                        }
+                        J::Object(o) if o.len() == 1 && o.get("$hex").is_some_and(|h| h.is_string()) => {
+                            buf.push_str("0x");
+                            buf.push_str(o["$hex"].as_str().unwrap_or_default());
+                        }
+                        other => {
+                            scratch.clear();
+                            let _ = write!(scratch, "{other}");
+                            csv_field(scratch, ',', buf);
+                        }
+                    }
                 }
                 buf.push_str("\r\n");
                 w.write_all(buf.as_bytes())?;
             }
-            Sink::Sql { w, target, cols, .. } => {
+            Sink::Sql { w, prefix, files, .. } => {
                 // 文件里的字面量：MySQL 一律照默认的规矩写（见 MYSQL_FILE_HEAD）
-                let for_files = dialect.for_files();
-                let dialect: &dyn Dialect = match &for_files {
-                    Some(d) => d,
-                    None => dialect,
+                let files_dialect;
+                let dialect: &dyn Dialect = if *files {
+                    files_dialect = dialect.for_files();
+                    files_dialect.as_ref().map(|d| d as &dyn Dialect).unwrap_or(dialect)
+                } else {
+                    dialect
                 };
-                buf.push_str(&format!("INSERT INTO {target} ({cols}) VALUES ("));
+                buf.push_str(prefix);
                 for (i, v) in row.iter().enumerate() {
                     if i > 0 {
                         buf.push_str(", ");
                     }
-                    let numeric = self.numeric.get(i).copied().unwrap_or(false);
-                    match edit::literal(dialect, v, numeric) {
-                        Ok(l) => buf.push_str(&l),
+                    let is_num = numeric.get(i).copied().unwrap_or(false);
+                    if edit::write_literal(buf, dialect, v, is_num).is_err() {
                         // 数组 / 对象（ClickHouse）：按 JSON 文本写成字符串
-                        Err(_) => buf.push_str(&dialect.quote_str(&v.to_string())),
+                        scratch.clear();
+                        let _ = write!(scratch, "{v}");
+                        dialect.quote_str_into(scratch, buf);
                     }
                 }
                 buf.push_str(");\n");
@@ -296,24 +348,47 @@ impl Writer {
                     return Err(AppError::Invalid(format!("超过 Excel 一张表的行数上限（{XLSX_MAX_ROWS} 行数据），请改用 CSV 导出")));
                 }
                 let r = self.rows + 1;
-                buf.push_str(&format!(r#"<row r="{r}">"#));
+                buf.push_str("<row r=\"");
+                let _ = write!(buf, "{r}\">");
                 for (i, v) in row.iter().enumerate() {
                     if v.is_null() {
                         continue;
                     }
-                    let cell = format!("{}{r}", col_letters(i));
-                    if let Some(n) = xlsx_number(v, self.numeric.get(i).copied().unwrap_or(false)) {
-                        buf.push_str(&format!(r#"<c r="{cell}"><v>{n}</v></c>"#));
+                    let letter = self.letters.get(i).map(String::as_str).unwrap_or("");
+                    if let Some(n) = xlsx_number(v, numeric.get(i).copied().unwrap_or(false)) {
+                        buf.push_str("<c r=\"");
+                        buf.push_str(letter);
+                        let _ = write!(buf, "{r}\"><v>{n}</v></c>");
                     } else if let J::Bool(b) = v {
-                        buf.push_str(&format!(r#"<c r="{cell}" t="b"><v>{}</v></c>"#, u8::from(*b)));
+                        buf.push_str("<c r=\"");
+                        buf.push_str(letter);
+                        buf.push_str("\" t=\"b\"><v>");
+                        buf.push(if *b { '1' } else { '0' });
+                        buf.push_str("</v></c>");
                     } else {
-                        let mut text = cell_text(v);
-                        if text.chars().count() > XLSX_MAX_CELL {
-                            text = text.chars().take(XLSX_MAX_CELL).collect();
+                        scratch.clear();
+                        let text: &str = match v {
+                            J::String(s) => s.as_str(),
+                            J::Object(o) if o.len() == 1 && o.get("$hex").is_some_and(|h| h.is_string()) => {
+                                scratch.push_str("0x");
+                                scratch.push_str(o["$hex"].as_str().unwrap_or_default());
+                                scratch.as_str()
+                            }
+                            other => {
+                                let _ = write!(scratch, "{other}");
+                                scratch.as_str()
+                            }
+                        };
+                        buf.push_str("<c r=\"");
+                        buf.push_str(letter);
+                        let _ = write!(buf, "{r}\" t=\"inlineStr\"><is><t xml:space=\"preserve\">");
+                        if text.len() > XLSX_MAX_CELL && text.chars().count() > XLSX_MAX_CELL {
+                            let cut: String = text.chars().take(XLSX_MAX_CELL).collect();
                             *truncated += 1;
+                            xml_escape(&cut, buf);
+                        } else {
+                            xml_escape(text, buf);
                         }
-                        buf.push_str(&format!(r#"<c r="{cell}" t="inlineStr"><is><t xml:space="preserve">"#));
-                        xml_escape(&text, buf);
                         buf.push_str("</t></is></c>");
                     }
                 }
@@ -632,6 +707,98 @@ pub fn parse_csv(text: &str, delimiter: char) -> AppResult<Vec<Vec<String>>> {
 
 /// 同 [`parse_csv`]，另外给出空白行都在哪：每一项是「它后面那一行在结果里的下标」（末尾的空白行 = 结果的长度）
 fn parse_csv_lines(text: &str, delimiter: char) -> AppResult<(Vec<Vec<String>>, Vec<usize>)> {
+    if !delimiter.is_ascii() {
+        // 罕见的分隔符：退回逐字符的写法
+        return parse_csv_lines_chars(text, delimiter);
+    }
+    // 按字节扫：UTF-8 的多字节字符里不会出现 ASCII 的引号、分隔符和换行。按字段整段切片，不再一个字符一个字符地 push
+    let delim = delimiter as u8;
+    let bytes = text.as_bytes();
+    let n = bytes.len();
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    let mut blanks: Vec<usize> = Vec::new();
+    let mut row: Vec<String> = Vec::new();
+    let mut field = String::new();
+    let mut line = 1usize;
+    let mut was_quoted = false;
+    let mut i = 0usize;
+    let end_row = |row: &mut Vec<String>, field: &mut String, was_quoted: &mut bool, rows: &mut Vec<Vec<String>>, blanks: &mut Vec<usize>| {
+        row.push(std::mem::take(field));
+        let blank = row.len() == 1 && row[0].is_empty() && !*was_quoted;
+        *was_quoted = false;
+        let r = std::mem::take(row);
+        if blank {
+            blanks.push(rows.len());
+        } else {
+            rows.push(r);
+        }
+    };
+    while i < n {
+        field.clear();
+        if bytes[i] == b'"' {
+            // 引号字段：里面的 "" 是一个引号，引号里可以有分隔符和换行
+            let quote_line = line;
+            was_quoted = true;
+            let inner_start = i + 1;
+            let mut seg = inner_start;
+            let mut j = seg;
+            loop {
+                let Some(off) = bytes[j..].iter().position(|&c| c == b'"') else {
+                    return Err(AppError::Invalid(format!("第 {quote_line} 行有一个引号没有配对的结束引号，文件可能不完整")));
+                };
+                let q = j + off;
+                if q + 1 < n && bytes[q + 1] == b'"' {
+                    field.push_str(&text[seg..q]);
+                    field.push('"');
+                    seg = q + 2;
+                    j = q + 2;
+                } else {
+                    field.push_str(&text[seg..q]);
+                    if bytes[inner_start..q].contains(&b'\n') {
+                        line += bytes[inner_start..q].iter().filter(|&&c| c == b'\n').count();
+                    }
+                    i = q + 1;
+                    break;
+                }
+            }
+        }
+        // 普通字符（引号闭合之后剩下的、以及不以引号开头的字段）：引号在这里是普通字符
+        let start = i;
+        while i < n {
+            let c = bytes[i];
+            if c == delim || c == b'\r' || c == b'\n' {
+                break;
+            }
+            i += 1;
+        }
+        if i > start {
+            field.push_str(&text[start..i]);
+        }
+        if i >= n {
+            break;
+        }
+        if bytes[i] == delim {
+            row.push(std::mem::take(&mut field));
+            was_quoted = false;
+            i += 1;
+        } else {
+            if bytes[i] == b'\r' && i + 1 < n && bytes[i + 1] == b'\n' {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            line += 1;
+            end_row(&mut row, &mut field, &mut was_quoted, &mut rows, &mut blanks);
+        }
+    }
+    if !field.is_empty() || !row.is_empty() || was_quoted {
+        end_row(&mut row, &mut field, &mut was_quoted, &mut rows, &mut blanks);
+    }
+    Ok((rows, blanks))
+}
+
+/// 分隔符不是 ASCII 字符时的逐字符版本（原来的写法）
+fn parse_csv_lines_chars(text: &str, delimiter: char) -> AppResult<(Vec<Vec<String>>, Vec<usize>)> {
     let mut rows: Vec<Vec<String>> = Vec::new();
     let mut blanks: Vec<usize> = Vec::new();
     let mut row: Vec<String> = Vec::new();
@@ -795,7 +962,64 @@ pub struct ImportSummary {
     pub elapsed_ms: u64,
 }
 
+/// 一条多行 INSERT 的开头（`INSERT INTO 表 (列…) VALUES `）和每一列怎么对应
+struct InsertPlan<'a> {
+    d: &'a dyn Dialect,
+    head: String,
+    /// (文件里的列号, 表里的列名, 是否数字列)
+    used: Vec<(usize, &'a str, bool)>,
+    width: usize,
+    empty_as_null: bool,
+}
+
+impl<'a> InsertPlan<'a> {
+    fn new(d: &'a dyn Dialect, target: &str, cols: &'a [super::ColumnInfo], mapping: &'a [Option<String>], empty_as_null: bool) -> AppResult<Self> {
+        let mut used: Vec<(usize, &'a str, bool)> = Vec::new();
+        for (i, m) in mapping.iter().enumerate() {
+            let Some(name) = m.as_deref().filter(|n| !n.is_empty()) else { continue };
+            let c = cols.iter().find(|c| c.name == name).ok_or_else(|| AppError::Invalid(format!("表里没有列 {name}")))?;
+            if used.iter().any(|u| u.1 == name) {
+                return Err(AppError::Invalid(format!("表的列 {name} 被对应了两次")));
+            }
+            used.push((i, name, d.is_numeric_type(&c.type_name)));
+        }
+        if used.is_empty() {
+            return Err(AppError::Invalid("至少要选一列导入".into()));
+        }
+        let head = format!("INSERT INTO {target} ({}) VALUES ", used.iter().map(|u| d.quote_ident(u.1)).collect::<Vec<_>>().join(", "));
+        Ok(Self { d, head, used, width: mapping.len(), empty_as_null })
+    }
+
+    /// 把一行拼到 `sql` 后面（`sep` = 不是这一批的第一行时先写 ", "）。`line` 是这一行在文件里的行号（从 1 开始，报错用）
+    fn push_row(&self, sql: &mut String, row: &[String], sep: bool, line: usize) -> AppResult<()> {
+        if row.len() > self.width {
+            return Err(AppError::Invalid(format!("第 {line} 行数据有 {} 列，比表头多（{} 列）。可能是分隔符或引号不对", row.len(), self.width)));
+        }
+        if sep {
+            sql.push_str(", ");
+        }
+        sql.push('(');
+        for (k, (i, _, numeric)) in self.used.iter().enumerate() {
+            if k > 0 {
+                sql.push_str(", ");
+            }
+            // 这一行比表头短：缺的列当空
+            let v = row.get(*i).map(String::as_str).unwrap_or("");
+            if v.is_empty() && (self.empty_as_null || *numeric) {
+                sql.push_str("NULL");
+            } else if *numeric && edit::is_plain_number(v.trim()) {
+                sql.push_str(v.trim());
+            } else {
+                self.d.quote_str_into(v, sql);
+            }
+        }
+        sql.push(')');
+        Ok(())
+    }
+}
+
 /// 把数据行拼成若干条多行 INSERT；返回 (语句, 这条语句覆盖的数据行范围 从 1 开始)
+#[cfg(test)]
 pub fn build_inserts(
     d: &dyn Dialect,
     target: &str,
@@ -805,47 +1029,15 @@ pub fn build_inserts(
     empty_as_null: bool,
     batch: usize,
 ) -> AppResult<Vec<(String, (usize, usize))>> {
-    // (文件里的列号, 表里的列名, 是否数字列)
-    let mut used: Vec<(usize, &str, bool)> = Vec::new();
-    for (i, m) in mapping.iter().enumerate() {
-        let Some(name) = m.as_deref().filter(|n| !n.is_empty()) else { continue };
-        let c = cols.iter().find(|c| c.name == name).ok_or_else(|| AppError::Invalid(format!("表里没有列 {name}")))?;
-        if used.iter().any(|u| u.1 == name) {
-            return Err(AppError::Invalid(format!("表的列 {name} 被对应了两次")));
-        }
-        used.push((i, name, d.is_numeric_type(&c.type_name)));
-    }
-    if used.is_empty() {
-        return Err(AppError::Invalid("至少要选一列导入".into()));
-    }
-    let head = format!("INSERT INTO {target} ({}) VALUES ", used.iter().map(|u| d.quote_ident(u.1)).collect::<Vec<_>>().join(", "));
+    let plan = InsertPlan::new(d, target, cols, mapping, empty_as_null)?;
+    let batch = batch.max(1);
     let mut out = Vec::new();
-    for (bi, chunk) in rows.chunks(batch.max(1)).enumerate() {
-        let mut sql = head.clone();
+    for (bi, chunk) in rows.chunks(batch).enumerate() {
+        let mut sql = plan.head.clone();
         for (ri, row) in chunk.iter().enumerate() {
-            let line = bi * batch.max(1) + ri + 1;
-            if row.len() > mapping.len() {
-                return Err(AppError::Invalid(format!("第 {line} 行数据有 {} 列，比表头多（{} 列）。可能是分隔符或引号不对", row.len(), mapping.len())));
-            }
-            if ri > 0 {
-                sql.push_str(", ");
-            }
-            sql.push('(');
-            for (k, (i, _, numeric)) in used.iter().enumerate() {
-                if k > 0 {
-                    sql.push_str(", ");
-                }
-                // 这一行比表头短：缺的列当空
-                let v = row.get(*i).map(String::as_str).unwrap_or("");
-                if v.is_empty() && (empty_as_null || *numeric) {
-                    sql.push_str("NULL");
-                } else {
-                    sql.push_str(&edit::literal(d, &J::String(v.to_string()), *numeric)?);
-                }
-            }
-            sql.push(')');
+            plan.push_row(&mut sql, row, ri > 0, bi * batch + ri + 1)?;
         }
-        let first = bi * batch.max(1) + 1;
+        let first = bi * batch + 1;
         out.push((sql, (first, first + chunk.len() - 1)));
     }
     Ok(out)
@@ -889,25 +1081,50 @@ impl DbManager {
         if cols.is_empty() {
             return Err(AppError::NotFound(format!("表 {schema}.{table} 不存在或没有列")));
         }
-        let statements = build_inserts(d, &d.qualified(&schema, &table), &cols, &opts.mapping, &parsed.rows, opts.empty_as_null, IMPORT_BATCH)?;
+        // 一次只拼一批、执行完再拼下一批（原来先全部拼好放进内存，再一批一批发）
+        let plan = InsertPlan::new(d, &d.qualified(&schema, &table), &cols, &opts.mapping, opts.empty_as_null)?;
         let tx = Flavor::of(&s.driver).tx();
         let _gate = s.gate.write().await;
         if let Some((begin, _, _)) = tx {
             edit::run(&s, begin, &schema).await.map_err(|e| AppError::Sql(format!("无法开始事务，没有导入任何数据：{e}")))?;
         }
+        let total = parsed.rows.len();
+        let mut start = 0usize;
         let mut done = 0u64;
         let mut failure: Option<String> = None;
-        for (sql, (a, b)) in &statements {
+        let mut sql = String::with_capacity(64 * 1024);
+        // 第一批走平时那条路（核对 / 切换当前库）；之后这批连接一直拿着写锁，库不会变，不用每批再问一次
+        let mut checked = false;
+        while start < total {
             if cancel.load(Ordering::Relaxed) {
                 failure = Some("已取消".into());
                 break;
             }
-            if let Err(e) = edit::run(&s, sql, &schema).await {
-                failure = Some(format!("第 {a}–{b} 行数据导入失败：{e}"));
+            sql.clear();
+            sql.push_str(&plan.head);
+            let mut end = start;
+            while end < total && end - start < IMPORT_BATCH {
+                if end > start && sql.len() >= IMPORT_BATCH_BYTES {
+                    break;
+                }
+                if let Err(e) = plan.push_row(&mut sql, &parsed.rows[end], end > start, end + 1) {
+                    failure = Some(format!("第 {} 行数据导入失败：{e}", end + 1));
+                    break;
+                }
+                end += 1;
+            }
+            if failure.is_some() {
                 break;
             }
-            done = *b as u64;
+            let r = if checked { edit::run_in_current(&s, &sql).await } else { edit::run(&s, &sql, &schema).await };
+            checked = true;
+            if let Err(e) = r {
+                failure = Some(format!("第 {}–{} 行数据导入失败：{e}", start + 1, end));
+                break;
+            }
+            done = end as u64;
             progress(done);
+            start = end;
         }
         if let Some(reason) = failure {
             let tail = match tx {
