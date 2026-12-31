@@ -35,12 +35,20 @@ fn vendor_name(vid: u16) -> &'static str {
     }
 }
 
-/// 列出串口。macOS 上同一个口有 /dev/tty.* 和 /dev/cu.* 两个，只留 cu（打开 tty 会等 DCD 信号卡住）
-pub fn list_ports() -> Result<Vec<SerialPortEntry>, String> {
-    let ports = serialport::available_ports().map_err(|e| format!("列不出串口：{e}"))?;
+/// macOS 自带的两个虚拟口：蓝牙接入口、内核调试口。不是真的串口设备，列在「串口」里只会让人以为插着东西（还会被自动选中）
+fn is_virtual_port(name: &str) -> bool {
+    matches!(name.rsplit('/').next().unwrap_or(name), "cu.Bluetooth-Incoming-Port" | "cu.debug-console")
+}
+
+/// 把系统列出来的串口整理成给界面用的清单（`list_ports` 和单元测试共用）
+fn port_entries(ports: Vec<serialport::SerialPortInfo>) -> Vec<SerialPortEntry> {
     let mut out = Vec::new();
     for p in ports {
+        // macOS 上同一个口有 /dev/tty.* 和 /dev/cu.* 两个，只留 cu（打开 tty 会等 DCD 信号卡住）
         if cfg!(target_os = "macos") && p.port_name.starts_with("/dev/tty.") {
+            continue;
+        }
+        if is_virtual_port(&p.port_name) {
             continue;
         }
         let (label, vid, pid) = match &p.port_type {
@@ -58,7 +66,57 @@ pub fn list_ports() -> Result<Vec<SerialPortEntry>, String> {
     }
     // USB 串口排前面（模组几乎都是 USB 转串口），蓝牙那类排后面
     out.sort_by_key(|e| (e.vid.is_none(), e.path.clone()));
-    Ok(out)
+    out
+}
+
+/// 把 `extra` 里 `listed` 没有的口补进去（按路径去重）
+fn merge_missing(listed: &mut Vec<serialport::SerialPortInfo>, extra: Vec<serialport::SerialPortInfo>) {
+    let have: std::collections::HashSet<String> = listed.iter().map(|p| p.port_name.clone()).collect();
+    for p in extra {
+        if !have.contains(&p.port_name) {
+            listed.push(p);
+        }
+    }
+}
+
+/// macOS 的 /dev/cu.*（IOKit 没列出来的口也带上；蓝牙 / 调试口不要）
+#[cfg(target_os = "macos")]
+fn dev_cu_ports() -> Vec<serialport::SerialPortInfo> {
+    let mut out = Vec::new();
+    if let Ok(rd) = std::fs::read_dir("/dev") {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name.starts_with("cu.") {
+                let path = format!("/dev/{name}");
+                if !is_virtual_port(&path) {
+                    out.push(serialport::SerialPortInfo { port_name: path, port_type: SerialPortType::Unknown });
+                }
+            }
+        }
+    }
+    out
+}
+
+/// 列出串口
+pub fn list_ports() -> Result<Vec<SerialPortEntry>, String> {
+    let mut ports = match serialport::available_ports() {
+        Ok(p) => p,
+        Err(e) => {
+            // macOS 上 IOKit 枚举出错时退回看 /dev/cu.*，总比一个口都列不出来强
+            #[cfg(target_os = "macos")]
+            {
+                let extra = dev_cu_ports();
+                if !extra.is_empty() {
+                    return Ok(port_entries(extra));
+                }
+            }
+            return Err(format!("列不出串口：{e}"));
+        }
+    };
+    // macOS 上 IOKit 没列出来、但 /dev/cu.* 确实存在的口也带上（用户报「读不到我的串口」时的兜底）
+    #[cfg(target_os = "macos")]
+    merge_missing(&mut ports, dev_cu_ports());
+    Ok(port_entries(ports))
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -459,6 +517,44 @@ mod tests {
         assert!(is_merged_image(&d));
         // 名字像 app，也按内容放 0x0（初版按文件名放到 0x10000 是第一次真机失败的原因）
         assert_eq!(guess_address("iflash-juqiao-c3-3.0.1.bin", "ESP32-C3", Some(&d)), Some(0));
+    }
+
+    #[test]
+    fn virtual_ports_are_not_listed_as_serial_ports() {
+        let info = |name: &str, kind: SerialPortType| serialport::SerialPortInfo { port_name: name.into(), port_type: kind };
+        let usb = |vid: u16, pid: u16, product: &str| {
+            SerialPortType::UsbPort(UsbPortInfo { vid, pid, serial_number: None, manufacturer: None, product: Some(product.into()) })
+        };
+        let listed = port_entries(vec![
+            info("/dev/cu.Bluetooth-Incoming-Port", SerialPortType::BluetoothPort),
+            info("/dev/cu.debug-console", SerialPortType::Unknown),
+            info("/dev/cu.usbserial-110", usb(0x10c4, 0xea60, "CP2102")),
+            info("/dev/tty.usbserial-110", usb(0x10c4, 0xea60, "CP2102")),
+            info("/dev/cu.usbmodem1101", usb(0x303a, 0x1001, "USB JTAG/serial debug unit")),
+            info("/dev/ttyS0", SerialPortType::Unknown),
+        ]);
+        let names: Vec<&str> = listed.iter().map(|p| p.path.as_str()).collect();
+        // 蓝牙 / 调试口不列出来：不然没插设备时会被自动选中（macOS 上就一直是「蓝牙串口」），用户以为读不到自己的口
+        assert!(!names.iter().any(|n| n.contains("Bluetooth-Incoming-Port") || n.contains("debug-console")), "{names:?}");
+        // macOS 只留 cu.，tty. 不要
+        assert!(!names.iter().any(|n| n.starts_with("/dev/tty.")), "{names:?}");
+        assert!(names.contains(&"/dev/cu.usbserial-110") && names.contains(&"/dev/cu.usbmodem1101"), "{names:?}");
+        // USB 串口排前面
+        assert_eq!(&names[..2], &["/dev/cu.usbmodem1101", "/dev/cu.usbserial-110"], "{names:?}");
+        assert_eq!(listed[1].label, "CP210x · CP2102（10C4:EA60）");
+        assert_eq!((listed[1].vid, listed[1].pid), (Some(0x10c4), Some(0xea60)));
+        if !cfg!(target_os = "macos") {
+            assert!(names.contains(&"/dev/ttyS0"), "{names:?}");
+        }
+    }
+
+    #[test]
+    fn dev_scan_only_adds_what_iokit_missed() {
+        let info = |name: &str| serialport::SerialPortInfo { port_name: name.into(), port_type: SerialPortType::Unknown };
+        let mut listed = vec![info("/dev/cu.usbserial-110")];
+        merge_missing(&mut listed, vec![info("/dev/cu.usbserial-110"), info("/dev/cu.usbmodem1101")]);
+        let names: Vec<&str> = listed.iter().map(|p| p.port_name.as_str()).collect();
+        assert_eq!(names, ["/dev/cu.usbserial-110", "/dev/cu.usbmodem1101"]);
     }
 
     #[test]

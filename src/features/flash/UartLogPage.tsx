@@ -1,8 +1,9 @@
 // 串口日志：从串口收设备的日志，实时落盘（每行带毫秒时间戳）、按大小 / 时间分割、关键字命中记进事件文件、断线自动重连。
 // 从用户自己的 UartLogger（Go，Windows）搬过来；采集在后端的线程里跑（src-tauri/src/uartlog/），
 // 这一页只是看和操作：离开烧录工作区、切到别的页，采集照常进行，回来时从后端取回屏幕上的内容和事件。
+import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import { listen } from "@tauri-apps/api/event";
-import { Bookmark, FilePlus2, FolderOpen, Loader2, Pause, Play, RefreshCw, Send, Square, Trash2 } from "lucide-react";
+import { Bookmark, Check, ChevronDown, FilePlus2, FolderOpen, Loader2, Pause, Play, RefreshCw, Send, Square, Trash2 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 
 import { Button, Checkbox, ConfirmDialog, FormError, Select, TextInput } from "../../components/ui";
@@ -52,6 +53,8 @@ function loadSettings(): UartSettings {
 /** 屏幕上最多留多少字（后端也只留 80 万字节；文件里是全的） */
 const SCREEN_MAX = 600_000;
 const AUTOREFRESH_MS = 2000;
+/** macOS 自带的虚拟口（和 src-tauri/src/flash/esp.rs 的 is_virtual_port 同一份名单）：后端不再列出来，旧设置里存着的当成没选 */
+const VIRTUAL_PORTS = new Set(["/dev/cu.Bluetooth-Incoming-Port", "/dev/cu.debug-console"]);
 
 const human = (n: number) => (n >= 1 << 30 ? `${(n / (1 << 30)).toFixed(2)} GB` : n >= 1 << 20 ? `${(n / (1 << 20)).toFixed(1)} MB` : n >= 1024 ? `${(n / 1024).toFixed(1)} KB` : `${n} B`);
 const duration = (s: number) => {
@@ -114,6 +117,7 @@ export function UartLogPage() {
   const [error, setError] = useState<string | null>(null);
   const [confirmStop, setConfirmStop] = useState(false);
   const [ports, setPorts] = useState<SerialPortEntry[] | null>(null);
+  const [portErr, setPortErr] = useState<string | null>(null);
   const [mark, setMark] = useState("");
   const [sendText, setSendText] = useState("");
   const [looping, setLooping] = useState(false);
@@ -177,10 +181,17 @@ export function UartLogPage() {
     flashApi
       .serialPorts()
       .then((list) => {
+        setPortErr(null);
         setPorts((prev) => (prev && prev.length === list.length && prev.every((x, i) => x.path === list[i].path && x.label === list[i].label) ? prev : list));
         setS((o) => {
-          if (o.port || !list.length) return o;
-          const n = { ...o, port: list[0].path };
+          // 旧版本没插设备时自动选上、存下来的 macOS 虚拟口（蓝牙 / 调试口）：当成没选
+          const cur = VIRTUAL_PORTS.has(o.port) ? "" : o.port;
+          // 选着的口还在就不动；没选、或者选着的口不在了（拔了）：自动换成检测到的第一个 USB 串口
+          if (cur && list.some((p) => p.path === cur)) return cur === o.port ? o : { ...o, port: cur };
+          const pick = list.find((p) => p.vid != null);
+          const next = pick ? pick.path : cur;
+          if (next === o.port) return o;
+          const n = { ...o, port: next };
           try {
             localStorage.setItem(UARTLOG_KEY, JSON.stringify(n));
           } catch {
@@ -189,7 +200,10 @@ export function UartLogPage() {
           return n;
         });
       })
-      .catch(() => setPorts([]));
+      .catch((e) => {
+        setPortErr(errorMessage(e));
+        setPorts([]);
+      });
   useEffect(() => {
     void loadPorts();
     if (running) return;
@@ -300,29 +314,67 @@ export function UartLogPage() {
         <div className="mb-1 text-[12px] font-medium">串口</div>
         <Field label="串口">
           <span className="flex gap-1">
-            <TextInput list="uartlog-ports" value={s.port} disabled={lock} placeholder="/dev/cu.usbserial-… 或 COM3" onChange={(e) => set({ port: e.target.value })} aria-label="串口" data-uart-port />
-            <datalist id="uartlog-ports">
-              {(ports ?? []).map((p) => (
-                <option key={p.path} value={p.path}>
-                  {p.label}
-                </option>
-              ))}
-            </datalist>
+            <TextInput value={s.port} disabled={lock} placeholder="/dev/cu.usbserial-… 或 COM3" onChange={(e) => set({ port: e.target.value })} aria-label="串口" data-uart-port />
+            {/* 检测到的串口：点开就是一个看得见的列表（原来用 datalist，WKWebView 里点了不出列表、要打字才出，等于没有） */}
+            <DropdownMenu.Root>
+              <DropdownMenu.Trigger asChild>
+                <button className="shrink-0 rounded border border-line bg-bg px-1 text-muted hover:bg-hover hover:text-fg disabled:opacity-60" title="从检测到的串口里选" aria-label="选择串口" disabled={lock} data-uart-port-pick>
+                  <ChevronDown size={13} />
+                </button>
+              </DropdownMenu.Trigger>
+              <DropdownMenu.Portal>
+                <DropdownMenu.Content align="start" sideOffset={4} className="z-50 max-h-[320px] w-[300px] overflow-auto rounded-md border border-line bg-bg p-1 text-[12px] shadow-lg" data-uart-port-menu>
+                  {ports === null ? (
+                    <div className="px-2 py-1 text-muted">正在读取串口…</div>
+                  ) : ports.length === 0 ? (
+                    <div className="px-2 py-1 text-muted">{portErr ?? "没有找到串口（插上后会自动出现）"}</div>
+                  ) : (
+                    ports.map((p) => (
+                      <DropdownMenu.Item key={p.path} className="flex cursor-default items-center gap-2 rounded px-2 py-1 outline-none data-[highlighted]:bg-accent data-[highlighted]:text-white" onSelect={() => set({ port: p.path })}>
+                        <span className="min-w-0 flex-1">
+                          <span className="block truncate font-medium">{p.label}</span>
+                          <span className="block truncate font-mono text-[11px] opacity-70">{p.path}</span>
+                        </span>
+                        {p.path === s.port && <Check size={13} className="shrink-0" />}
+                      </DropdownMenu.Item>
+                    ))
+                  )}
+                  <DropdownMenu.Separator className="my-1 h-px bg-line" />
+                  <DropdownMenu.Item className="cursor-default rounded px-2 py-1 outline-none data-[highlighted]:bg-accent data-[highlighted]:text-white" onSelect={() => void loadPorts()}>
+                    重新读取串口列表
+                  </DropdownMenu.Item>
+                </DropdownMenu.Content>
+              </DropdownMenu.Portal>
+            </DropdownMenu.Root>
             <button className="rounded p-1 text-muted hover:bg-hover hover:text-fg" title="刷新串口列表" aria-label="刷新串口列表" disabled={lock} onClick={() => void loadPorts()}>
               <RefreshCw size={13} />
             </button>
           </span>
         </Field>
         <div className="-mt-1 mb-1 pl-[80px] text-[11px] leading-snug text-muted" data-uart-port-hint>
-          {ports && ports.length === 0 ? "没有找到串口（插上后会自动出现）" : !portKnown ? "现在没插着——开始采集后会一直等它插上" : (ports?.find((p) => p.path === s.port)?.label ?? "")}
+          {portErr ? <span className="text-danger">{portErr}</span> : s.port && !portKnown ? "现在没插着——开始采集后会一直等它插上" : ports && ports.length === 0 ? "没有找到串口（插上后会自动出现）" : (ports?.find((p) => p.path === s.port)?.label ?? "")}
         </div>
         <Field label="波特率">
-          <TextInput list="uartlog-bauds" value={String(s.baud)} disabled={lock} onChange={(e) => set({ baud: num(e.target.value) })} aria-label="波特率" />
-          <datalist id="uartlog-bauds">
-            {[9600, 19200, 38400, 57600, 115200, 230400, 460800, 921600, 1500000, 2000000].map((b) => (
-              <option key={b} value={b} />
-            ))}
-          </datalist>
+          <span className="flex gap-1">
+            <TextInput value={String(s.baud)} disabled={lock} onChange={(e) => set({ baud: num(e.target.value) })} aria-label="波特率" />
+            <DropdownMenu.Root>
+              <DropdownMenu.Trigger asChild>
+                <button className="shrink-0 rounded border border-line bg-bg px-1 text-muted hover:bg-hover hover:text-fg disabled:opacity-60" title="常用波特率" aria-label="选择波特率" disabled={lock} data-uart-baud-pick>
+                  <ChevronDown size={13} />
+                </button>
+              </DropdownMenu.Trigger>
+              <DropdownMenu.Portal>
+                <DropdownMenu.Content align="start" sideOffset={4} className="z-50 rounded-md border border-line bg-bg p-1 text-[12px] shadow-lg" data-uart-baud-menu>
+                  {[9600, 19200, 38400, 57600, 115200, 230400, 460800, 921600, 1500000, 2000000].map((b) => (
+                    <DropdownMenu.Item key={b} className="flex cursor-default items-center gap-2 rounded px-2 py-1 outline-none data-[highlighted]:bg-accent data-[highlighted]:text-white" onSelect={() => set({ baud: b })}>
+                      <span className="flex-1">{b}</span>
+                      {s.baud === b && <Check size={13} className="shrink-0" />}
+                    </DropdownMenu.Item>
+                  ))}
+                </DropdownMenu.Content>
+              </DropdownMenu.Portal>
+            </DropdownMenu.Root>
+          </span>
         </Field>
         <div className="mb-1.5 grid grid-cols-3 gap-1.5 pl-[80px]">
           <span title="数据位">

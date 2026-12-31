@@ -312,7 +312,7 @@ test("串口日志：开始采集、收数据、关键字事件、标记、发�
   // 没开始采集：发送、标记点不了
   await expect(p.getByRole("button", { name: "插入标记" })).toBeDisabled();
   await expect(p.locator('[data-uart-status="stopped"]')).toContainText("未采集");
-  await p.getByLabel("波特率").fill("921600");
+  await p.getByLabel("波特率", { exact: true }).fill("921600");
   await p.getByLabel("编码").selectOption("utf8");
   await p.getByRole("button", { name: "开始采集" }).click();
   await expect(p.locator('[data-uart-status="connected"]')).toContainText("921600-8N1");
@@ -320,7 +320,7 @@ test("串口日志：开始采集、收数据、关键字事件、标记、发�
   expect(m.uartStarts?.[0]).toMatchObject({ port: "/dev/cu.usbserial-110", baud: 921600, encoding: "utf8" });
   expect(m.uartStarts?.[0]).not.toHaveProperty("sendHex");
   // 采集中设置锁住
-  await expect(p.getByLabel("波特率")).toBeDisabled();
+  await expect(p.getByLabel("波特率", { exact: true })).toBeDisabled();
   await expect(p.locator("[data-uart-screen]")).toContainText("开始采集 /dev/cu.usbserial-110");
 
   // 设备发来数据、关键字命中
@@ -380,7 +380,50 @@ test("串口日志：开始采集、收数据、关键字事件、标记、发�
   await p.getByRole("button", { name: "停止采集" }).click();
   await page.getByRole("dialog").getByRole("button", { name: "停止" }).click();
   await expect(p.locator('[data-uart-status="stopped"]')).toBeVisible();
-  await expect(p.getByLabel("波特率")).toBeEnabled();
+  await expect(p.getByLabel("波特率", { exact: true })).toBeEnabled();
   // 设置记住了
   expect(await page.evaluate(() => JSON.parse(localStorage.getItem("qimen.uartlog") ?? "{}").baud)).toBe(921600);
+});
+
+test("串口日志：没插设备时不乱选，插上自动选中，点开列表能选串口和波特率", async ({ page }) => {
+  // 一开始没有串口：不能自动填上什么（原来没插设备时会把蓝牙口填进去、插上设备也不换）
+  // 旧版本自动选上并存下来的蓝牙口：不算「选着的口还在」
+  await page.evaluate(() => localStorage.setItem("qimen.uartlog", JSON.stringify({ port: "/dev/cu.Bluetooth-Incoming-Port" })));
+  await page.reload();
+  // 刷新会把 mock 重置回默认（有一个 CP2102），要在进烧录页之前改掉
+  await setMock(page, { flashPorts: [] });
+  await openFlash(page);
+  await nav(page, "串口日志");
+  const p = page.locator('[data-flash-page="uartlog"]');
+  const port = p.getByLabel("串口", { exact: true });
+  await expect(p.locator("[data-uart-port-hint]")).toContainText("没有找到串口");
+  // 插上：不点刷新，自己出现并选中第一个 USB 串口
+  await setMock(page, {
+    flashPorts: [
+      { path: "/dev/cu.usbserial-110", label: "CP210x · CP2102（10C4:EA60）", vid: 0x10c4, pid: 0xea60 },
+      { path: "/dev/cu.usbmodem1101", label: "ESP USB · USB JTAG/serial debug unit（303A:1001）", vid: 0x303a, pid: 0x1001 },
+    ],
+  });
+  await expect(port).toHaveValue("/dev/cu.usbserial-110", { timeout: 8000 });
+  await expect(p.locator("[data-uart-port-hint]")).toContainText("CP2102");
+  // 点开列表：两个口都看得见（带名字和路径），选另一个
+  await p.locator("[data-uart-port-pick]").click();
+  const menu = page.locator("[data-uart-port-menu]");
+  await expect(menu).toContainText("CP210x · CP2102（10C4:EA60）");
+  await expect(menu).toContainText("/dev/cu.usbmodem1101");
+  await menu.getByRole("menuitem", { name: /usbmodem1101/ }).click();
+  await expect(port).toHaveValue("/dev/cu.usbmodem1101");
+  await expect(p.locator("[data-uart-port-hint]")).toContainText("ESP USB");
+  // 拔掉：说清现在没插着；插上另一个 USB 口时自动换过去
+  await setMock(page, { flashPorts: [] });
+  await expect(p.locator("[data-uart-port-hint]")).toContainText("现在没插着", { timeout: 8000 });
+  await expect(port).toHaveValue("/dev/cu.usbmodem1101");
+  await setMock(page, { flashPorts: [{ path: "/dev/cu.usbserial-210", label: "CH340/CH343（1A86:7523）", vid: 0x1a86, pid: 0x7523 }] });
+  await expect(port).toHaveValue("/dev/cu.usbserial-210", { timeout: 8000 });
+  // 波特率：点开常用值列表选一个
+  const baud = p.getByLabel("波特率", { exact: true });
+  await baud.fill("115200");
+  await p.locator("[data-uart-baud-pick]").click();
+  await page.locator("[data-uart-baud-menu]").getByRole("menuitem", { name: "921600" }).click();
+  await expect(baud).toHaveValue("921600");
 });
