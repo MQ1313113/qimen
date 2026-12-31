@@ -630,6 +630,24 @@
     pushChannel(output, bytes(`Welcome to ${host}\r\n\x1b[32mroot@${host}\x1b[0m:~# `));
   }
 
+  // ---- MQ 调试（工具 › MQ 调试）的辅助 ----
+  const mqDb = () => (db.mq ??= { sessions: {}, connects: [], published: [], subscribed: [], unsubscribed: [], disconnected: [] });
+  const mqHex = (text) => Array.from(new TextEncoder().encode(text), (b) => b.toString(16).padStart(2, "0")).join("");
+  const mqBytes = (payload, format) => {
+    if (format === "hex") {
+      const h = payload.replace(/\s+/g, "").toLowerCase();
+      return { hex: h, text: null, bytes: h.length / 2 };
+    }
+    if (format === "base64") {
+      const bin = atob(payload.trim());
+      return { hex: Array.from(bin, (c) => c.charCodeAt(0).toString(16).padStart(2, "0")).join(""), text: null, bytes: bin.length };
+    }
+    return { hex: mqHex(payload), text: payload, bytes: new TextEncoder().encode(payload).length };
+  };
+  const mqMsg = (direction, topic, payload, format, qos, retain, detail) => {
+    const b = mqBytes(payload, format);
+    return { direction, topic, payloadHex: b.hex, text: b.text, bytes: b.bytes, qos, retain, dup: false, packetId: 0, ts: Date.now(), ...(detail ? { detail } : {}) };
+  };
   const handlers = {
     list_tree: () => ({ groups: db.groups, connections: db.connections.map(withSecrets) }),
     create_group: ({ name, parentId }) => {
@@ -2906,6 +2924,102 @@
       if (!pattern || /[\r\n]/.test(pattern)) return err("git", "忽略规则不能为空，也不能带换行");
       gitDb().ignored.push({ id, pattern });
     },
+    // ---- MQ 调试（工具 › MQ 调试）----
+    // db.mq：会话、连接 / 发布 / 订阅记录；db.mqFail：连接时报这个错；db.mqEcho：发布之后服务器把同一条消息送回来；
+    // db.mqSubDeny：订阅被拒（回 0x87）；db.mqPubFail：发布时报这个错；db.mqDeliver(topic, text)：服务器推一条消息下来；db.mqDrop(reason)：连接被断开
+    mq_connect: async ({ sessionId, config, events }) => {
+      const m = mqDb();
+      m.connects.push(config);
+      if (db.mqFail) return err("mq", db.mqFail);
+      if (!config.host) return err("mq", "服务器地址不能为空");
+      const kind = config.kind || "mqtt";
+      const clientId = kind === "rabbitmq" ? "" : kind === "rocketmq" ? `${config.host}:${config.port}` : config.clientId || `qimen-${Math.random().toString(16).slice(2, 14)}`;
+      m.sessions[sessionId] = { config, kind, events, clientId, subs: {}, seq: 0 };
+      if (kind === "rabbitmq") return { protocol: "AMQP 0-9-1", sessionPresent: false, clientId, server: "RabbitMQ 4.4.2 (mock)" };
+      if (kind === "rocketmq") return { protocol: "RocketMQ", sessionPresent: false, clientId };
+      return { protocol: config.version === 5 ? "5.0" : "3.1.1", sessionPresent: false, clientId };
+    },
+    mq_publish: ({ sessionId, topic, payload, format, qos, retain, exchange, tag, key }) => {
+      const m = mqDb();
+      const s = m.sessions[sessionId];
+      if (!s) return err("mq", "连接尚未建立");
+      if (db.mqPubFail) return err("mq", db.mqPubFail);
+      const kind = s.kind;
+      if (kind === "rabbitmq") {
+        if (!topic) return err("mq", "路由键不能为空");
+        if (!exchange && db.mqUnroutable) return err("mq", "消息没有路由到任何队列：没有和这个路由键对得上的队列（默认交换机按队列名找，交换机要先把队列绑上去）");
+        if (format === "hex" && !/^\s*([0-9a-fA-F]{2}\s*)*$/.test(payload)) return err("mq", "HEX 内容格式不对：只能是两位一组的十六进制");
+        const q = exchange ? (db.mqBindTo || topic) : topic;
+        const seq = s.seq++;
+        m.published.push({ sessionId, topic, payload, format, qos: 0, retain: false, exchange: exchange || "", tag: "", key: "" });
+        pushChannel(s.events, { kind: "message", message: mqMsg("out", q, payload, format, 0, false, `交换机 ${exchange || "(默认)"} · 路由键 ${topic} · 队列 ${q}`) });
+        if (db.mqEcho) {
+          const echo = db.mqEcho === true ? payload : db.mqEcho;
+          setTimeout(() => {
+            if (m.sessions[sessionId] === s) pushChannel(s.events, { kind: "message", message: mqMsg("in", topic, echo, format, 0, false, `队列 ${q} · 投递标签 ${seq + 1}`) });
+          }, 5);
+        }
+        return;
+      }
+      if (kind === "rocketmq") {
+        if (!topic) return err("mq", "发布主题不能为空");
+        if (format === "hex" && !/^\s*([0-9a-fA-F]{2}\s*)*$/.test(payload)) return err("mq", "HEX 内容格式不对：只能是两位一组的十六进制");
+        const off = s.seq++;
+        const bits = [...(tag ? [`标签 ${tag}`] : []), ...(key ? [`键 ${key}`] : []), `队列 0 · 偏移 ${off}`, `msgId 7F00000100000000${String(off).padStart(4, "0")}`];
+        m.published.push({ sessionId, topic, payload, format, qos: 0, retain: false, exchange: "", key: key || "", tag: tag || "" });
+        pushChannel(s.events, { kind: "message", message: mqMsg("out", topic, payload, format, 0, false, bits.join(" · ")) });
+        if (db.mqEcho) {
+          const echo = db.mqEcho === true ? payload : db.mqEcho;
+          setTimeout(() => {
+            if (m.sessions[sessionId] === s) {
+              const inTag = tag || "";
+              for (const [subTopic, sub] of Object.entries(s.subs)) {
+                if (subTopic !== topic || db.mqTagDrop === inTag) continue;
+                const want = sub.tag && sub.tag !== "*" ? sub.tag.split("||").map((x) => x.trim()) : null;
+                if (want && !want.includes(inTag)) continue;
+                pushChannel(s.events, { kind: "message", message: mqMsg("in", topic, echo, format, 0, false, [...(inTag ? [`标签 ${inTag}`] : []), `队列 0 · 偏移 ${off}`].join(" · ")) });
+              }
+            }
+          }, 5);
+        }
+        return;
+      }
+      if (!topic) return err("mq", "发布主题不能为空");
+      if (format === "hex" && !/^\s*([0-9a-fA-F]{2}\s*)*$/.test(payload)) return err("mq", "HEX 内容格式不对：只能是两位一组的十六进制");
+      m.published.push({ sessionId, topic, payload, format, qos, retain });
+      pushChannel(s.events, { kind: "message", message: mqMsg("out", topic, payload, format, qos, retain) });
+      if (db.mqEcho) {
+        const echo = db.mqEcho === true ? payload : db.mqEcho;
+        setTimeout(() => {
+          if (m.sessions[sessionId] === s) pushChannel(s.events, { kind: "message", message: mqMsg("in", topic, echo, format, qos, false) });
+        }, 5);
+      }
+    },
+    mq_subscribe: ({ sessionId, topic, qos, tag }) => {
+      const m = mqDb();
+      const s = m.sessions[sessionId];
+      if (!s) return err("mq", "连接尚未建立");
+      m.subscribed.push({ sessionId, topic, qos, ...(tag != null ? { tag } : {}) });
+      if (db.mqSubDeny) return [0x87];
+      s.subs[topic] = { qos, tag: tag || "*" };
+      if (db.mqSubNotice) pushChannel(s.events, { kind: "notice", reason: db.mqSubNotice });
+      return s.kind === "mqtt" ? [qos] : [0];
+    },
+    mq_unsubscribe: ({ sessionId, topic }) => {
+      const m = mqDb();
+      const s = m.sessions[sessionId];
+      if (!s) return err("mq", "连接尚未建立");
+      m.unsubscribed.push({ sessionId, topic });
+      delete s.subs[topic];
+      return [0];
+    },
+    mq_disconnect: ({ sessionId }) => {
+      const m = mqDb();
+      if (m.sessions[sessionId]) {
+        delete m.sessions[sessionId];
+        m.disconnected.push(sessionId);
+      }
+    },
     "plugin:opener|reveal_item_in_dir": ({ paths }) => void (db.revealed = paths[0]),
     "plugin:path|resolve_directory": ({ directory }) => (directory === 7 ? "/Users/test/Downloads" : "/Users/test"),
     "plugin:dialog|save": ({ options }) => `/Users/test/Downloads/${(options?.defaultPath ?? "file").split("/").pop()}`,
@@ -2954,6 +3068,30 @@
   };
   // 测试用：模拟后端发来一个事件（比如 macOS 应用菜单里点了「设置…」）
   db.emitEvent = emit;
+  // MQ：服务器推一条消息下来 / 连接被断开（给最后一个连上的会话）
+  db.mqDeliver = (topic, text, qos = 0, detail) => {
+    const m = mqDb();
+    const ids = Object.keys(m.sessions);
+    const s = m.sessions[ids[ids.length - 1]];
+    if (s) pushChannel(s.events, { kind: "message", message: mqMsg("in", topic, text, "text", qos, false, detail) });
+  };
+  // MQ：服务器发来一条提醒（不是错误，连接还在）
+  db.mqNotice = (text) => {
+    const m = mqDb();
+    const ids = Object.keys(m.sessions);
+    const s = m.sessions[ids[ids.length - 1]];
+    if (s) pushChannel(s.events, { kind: "notice", reason: text });
+  };
+  // MQ：当前会话里订阅的标签（测 RocketMQ 订阅结果用）不删
+  db.mqDrop = (reason = "连接被服务器断开") => {
+    const m = mqDb();
+    const ids = Object.keys(m.sessions);
+    const sid = ids[ids.length - 1];
+    const s = m.sessions[sid];
+    if (!s) return;
+    delete m.sessions[sid];
+    pushChannel(s.events, { kind: "closed", reason });
+  };
   db.uartFeed = (text, notice) => {
     db.uartDisplay = (db.uartDisplay ?? "") + text;
     if (db.uart) db.uart.rx += text.length;

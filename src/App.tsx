@@ -12,6 +12,7 @@ import { FlashWorkspace } from "./features/flash/FlashWorkspace";
 import { StressWorkspace } from "./features/stress/StressWorkspace";
 import { ToolsHome } from "./features/nav/ToolsHome";
 import { GitWorkspace } from "./features/git/GitWorkspace";
+import { MqWorkspace } from "./features/mq/MqWorkspace";
 import { rememberWorkspace, WorkspaceNav, workspaceTitle, type Workspace } from "./features/nav/WorkspaceNav";
 import { QuickOpen } from "./features/connections/QuickOpen";
 import { TooltipLayer } from "./components/TooltipLayer";
@@ -240,6 +241,7 @@ export default function App() {
             {workspace === "flash" && <FlashWorkspace sidebarWidth={sidebar} switcher={nav} />}
             {workspace === "stress" && <StressWorkspace sidebarWidth={sidebar} switcher={nav} />}
             {workspace === "git" && <GitWorkspace sidebarWidth={sidebar} switcher={nav} />}
+            {workspace === "mq" && <MqWorkspace sidebarWidth={sidebar} switcher={nav} />}
             {workspace === "tools" && <ToolsHome sidebarWidth={sidebar} switcher={nav} onOpen={(w) => { rememberWorkspace(w); setWorkspace(w); }} />}
           </div>
         )}

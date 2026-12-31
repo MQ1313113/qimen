@@ -11,6 +11,7 @@ mod importer;
 mod jdbc_bridge;
 mod logging;
 mod model;
+mod mq;
 mod redis;
 mod secret;
 mod ssh;
@@ -66,6 +67,7 @@ pub fn run() {
             app.manage(stress::StressManager::new());
             app.manage(updater::UpdaterState::new());
             app.manage(git::GitManager::new(data_dir.join("git-repos.json")));
+            app.manage(mq::MqManager::new());
             // 开发版（debug）和装好的正式版用不同的数据目录（标识符 com.qimen.app.dev，见 tauri.dev.conf.json）和备份文件夹，互不干扰
             let backup_name = if cfg!(debug_assertions) { "Qimen备份-dev" } else { "Qimen备份" };
             let backup_dir = paths.document_dir().map(|d| d.join(backup_name)).unwrap_or_else(|_| data_dir.join("..").join(backup_name));
@@ -119,6 +121,11 @@ pub fn run() {
             commands::snippet_delete,
             commands::app_paths,
             updater::app_version,
+            mq::mq_connect,
+            mq::mq_publish,
+            mq::mq_subscribe,
+            mq::mq_unsubscribe,
+            mq::mq_disconnect,
             git::git_version,
             git::git_repos,
             git::git_repo_add,

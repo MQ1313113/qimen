@@ -77,6 +77,8 @@ tokio-util = { version = "0.7", features = ["compat"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pki-types = "1"
 webpki-roots = "1"
+# MQ 调试工具的 MQTT over TLS（ring 后端，不引入 aws-lc-rs）
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 hex = "0.4"
 # 部署包清单 pack.toml（tauri 的构建依赖里本来就有它）
 toml = "1"

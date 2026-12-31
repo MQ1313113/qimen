@@ -1809,3 +1809,83 @@ export const gitApi = {
   identitySet: (id: string, name: string, email: string, global: boolean) => invoke<void>("git_identity_set", { id, name, email, global }),
   ignoreAdd: (id: string, pattern: string) => invoke<void>("git_ignore_add", { id, pattern }),
 };
+
+// ---------- MQ 调试（src-tauri/src/mq/）----------
+
+/** 连接类型：MQTT（标准）/ EMQX（走标准 MQTT 协议）/ RabbitMQ（AMQP 0-9-1）/ RocketMQ（remoting） */
+export type MqKind = "mqtt" | "emqx" | "rabbitmq" | "rocketmq";
+
+/** MQ 连接设置（字段名和后端 MqConfig 一致，camelCase） */
+export interface MqConfig {
+  kind: MqKind;
+  host: string;
+  port: number;
+  clientId: string;
+  username: string;
+  password: string;
+  keepAlive: number;
+  cleanSession: boolean;
+  /** 4 = MQTT 3.1.1，5 = MQTT 5.0 */
+  version: 4 | 5;
+  tls: boolean;
+  tlsVerify: boolean;
+  tlsCaPath: string;
+  /** RabbitMQ 的虚拟主机（留空 = "/"） */
+  vhost: string;
+  /** RocketMQ 的消费组（留空 = "qimen-debug"） */
+  group: string;
+}
+export interface MqInfo {
+  protocol: string;
+  sessionPresent: boolean;
+  clientId: string;
+  /** 服务器的自我介绍（RabbitMQ 的产品和版本） */
+  server?: string;
+}
+export interface MqMessage {
+  direction: "in" | "out";
+  topic: string;
+  /** 有效载荷的十六进制（小写） */
+  payloadHex: string;
+  /** 有效载荷是合法 UTF-8 时给文本 */
+  text: string | null;
+  bytes: number;
+  qos: number;
+  retain: boolean;
+  dup: boolean;
+  packetId: number | null;
+  /** 毫秒时间戳 */
+  ts: number;
+  /** 附加说明（RabbitMQ：交换机 / 路由键 / 类型 / headers；RocketMQ：标签 / 键 / 队列） */
+  detail?: string;
+}
+export type MqEvent = { kind: "closed"; reason: string } | { kind: "message"; message: MqMessage } | { kind: "notice"; reason: string };
+export type MqPayloadFormat = "text" | "json" | "hex" | "base64";
+/** 发布时的附加参数：RabbitMQ 用 exchange；RocketMQ 用 tag / key */
+export interface MqPublishOpts {
+  exchange?: string;
+  tag?: string;
+  key?: string;
+}
+
+export const mqApi = {
+  /** 连上并等到握手完成才返回；之后的消息和断线经 events 送来 */
+  connect: (sessionId: string, config: MqConfig, events: Channel<MqEvent>) => invoke<MqInfo>("mq_connect", { sessionId, config, events }),
+  /** MQTT：QoS 0 直接返回，QoS 1 / 2 等服务器确认；RabbitMQ：等发布确认；RocketMQ：等发送结果 */
+  publish: (sessionId: string, topic: string, payload: string, format: MqPayloadFormat, qos: number, retain: boolean, opts?: MqPublishOpts) =>
+    invoke<void>("mq_publish", {
+      sessionId,
+      topic,
+      payload,
+      format,
+      qos,
+      retain,
+      exchange: opts?.exchange ?? null,
+      tag: opts?.tag ?? null,
+      key: opts?.key ?? null,
+    }),
+  /** 返回服务器给的结果码（MQTT：0/1/2 = 授予的 QoS，≥ 0x80 = 失败）。`tag` 只给 RocketMQ（按标签过滤） */
+  subscribe: (sessionId: string, topic: string, qos: number, tag?: string) => invoke<number[]>("mq_subscribe", { sessionId, topic, qos, tag: tag ?? null }),
+  unsubscribe: (sessionId: string, topic: string) => invoke<number[]>("mq_unsubscribe", { sessionId, topic }),
+  disconnect: (sessionId: string) => invoke<void>("mq_disconnect", { sessionId }),
+};

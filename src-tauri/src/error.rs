@@ -64,6 +64,10 @@ pub enum AppError {
     /// git 命令失败 / 被拒绝（话已经整理成给用户看的中文）
     #[error("{0}")]
     Git(String),
+
+    /// MQ 调试工具：连不上 / 服务器拒绝 / 发送失败（话已经整理成给用户看的中文）
+    #[error("{0}")]
+    Mq(String),
 }
 
 impl AppError {
@@ -87,6 +91,7 @@ impl AppError {
             AppError::NotStarted(_) => "not_started",
             AppError::Update(_) => "update",
             AppError::Git(_) => "git",
+            AppError::Mq(_) => "mq",
         }
     }
 }
