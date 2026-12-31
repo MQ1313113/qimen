@@ -1310,6 +1310,7 @@ note = "应用直连。业务账号没填时还没有给应用用的账号：在
 [[endpoint]]
 label = "管理连接（建库等管理操作）"
 kind = "console"
+badge = "管理账号"
 on = ["db"]
 layouts = ["single"]
 scheme = "mysql"
@@ -1321,6 +1322,7 @@ note = "别的电脑用这个账号连（来源由「管理账号允许的来源
 [[endpoint]]
 label = "root（超级管理员）"
 kind = "console"
+badge = "超级管理员"
 on = ["db"]
 layouts = ["single"]
 scheme = "mysql"
@@ -1366,6 +1368,7 @@ vip = "VIP"
 [[endpoint]]
 label = "root（超级管理员）"
 kind = "console"
+badge = "超级管理员"
 on = ["router"]
 layouts = ["local", "cluster"]
 scheme = "mysql"
@@ -1378,6 +1381,7 @@ note = "经 Router 连到主节点。来源由「root 允许的来源」决定�
 [[endpoint]]
 label = "集群管理（MySQL Shell）"
 kind = "console"
+badge = "集群管理"
 on = ["router"]
 layouts = ["local", "cluster"]
 scheme = "mysql"

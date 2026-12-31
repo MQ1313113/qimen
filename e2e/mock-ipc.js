@@ -156,6 +156,7 @@
           { label: "HTTP 接口", kind: "service", scheme: "http", port: "${CH_HTTP_PORT}", path: null, on: ["ch"], layouts: [], user: "${APP_USER}", password: "APP_PASSWORD", vip: null, when: null, unless: null, note: "JDBC / HTTP 客户端用" },
           { label: "HTTP 接口（入口）", kind: "service", scheme: "http", port: "${CH_HTTP_PORT}", path: null, on: ["proxy"], layouts: [], user: "${APP_USER}", password: "APP_PASSWORD", vip: "VIP", when: null, unless: null, note: null },
           { label: "网页查询界面", kind: "console", scheme: "http", port: "${CH_HTTP_PORT}", path: "/play", on: ["ch"], layouts: [], user: "default", password: "DEFAULT_PASSWORD", vip: null, when: null, unless: null, note: null },
+          { label: "只读账号接口", kind: "service", scheme: "http", port: "${CH_HTTP_PORT}", path: null, on: ["ch"], layouts: [], user: "reader", password: null, vip: null, when: null, unless: null, note: "只能查，不能改", badge: "只读账号" },
           { label: "只有集群才有的", kind: "service", scheme: null, port: "9999", path: null, on: ["ch"], layouts: ["local"], user: null, password: null, vip: null, when: null, unless: null, note: null },
         ],
       },
@@ -193,7 +194,7 @@
   };
   /** 和后端 `Pack::check_nodes` 同一套规则的简化版 */
   const deployProblems = (d) => {
-    const pack = deployPacks.find((e) => e.id === d.packId)?.pack;
+    const pack = (db.deployPacks ?? deployPacks).find((e) => e.id === d.packId)?.pack;
     if (!pack) return [`未找到：部署包「${d.packId}」（没有安装，或者它的清单有问题）`];
     const out = [];
     const name = (x) => db.connections.find((c) => c.id === x.connId)?.name ?? "（已删除）";
@@ -1977,7 +1978,7 @@
     deploy_save: ({ id: did, input, secrets }) => {
       db.deployments ??= [];
       db.deploySecrets ??= {};
-      const pack = deployPacks.find((e) => e.id === input.packId)?.pack;
+      const pack = (db.deployPacks ?? deployPacks).find((e) => e.id === input.packId)?.pack;
       if (!pack) return err("not_found", `未找到：部署包「${input.packId}」（没有安装，或者它的清单有问题）`);
       const project = (input.project ?? "").trim() || "默认";
       if (!ensureProjects().some((p) => p.name === project)) db.deployProjects.push({ id: `proj-${++n}`, name: project, sort: db.deployProjects.length });
@@ -2087,7 +2088,7 @@
       const d = (db.deployments ?? []).find((x) => x.id === req.deployId);
       // 还没开始就被拒绝的（参数不对、正在执行别的命令…）是单独一类 not_started：界面不把它记成一次失败的执行
       if (!d) return err("not_started", "未找到：部署（可能已被删除）");
-      const pack = deployPacks.find((e) => e.id === d.packId).pack;
+      const pack = (db.deployPacks ?? deployPacks).find((e) => e.id === d.packId).pack;
       const cmd = pack.commands.find((c) => c.id === req.command);
       const problems = deployProblems(d);
       for (const p of cmd.params) if (p.required && !req.params[p.key]) problems.push(`「${p.label}」不能为空`);

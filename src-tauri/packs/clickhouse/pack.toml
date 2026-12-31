@@ -1225,6 +1225,42 @@ vip = "VIP"
 when = "TLS_CERT"
 
 [[endpoint]]
+label = "HTTP 接口（只读账号）"
+kind = "service"
+on = ["ch"]
+layouts = ["single", "cluster"]
+scheme = "http"
+port = "${CH_HTTP_PORT}"
+user = "${RO_USER}"
+password = "RO_PASSWORD"
+badge = "只读账号"
+note = "只读账号：只能查，不能改（建表、写数据都不行）"
+
+[[endpoint]]
+label = "Native（TCP）接口（只读账号）"
+kind = "service"
+on = ["ch"]
+layouts = ["single", "cluster"]
+scheme = "clickhouse"
+port = "${CH_TCP_PORT}"
+user = "${RO_USER}"
+password = "RO_PASSWORD"
+badge = "只读账号"
+note = "只读账号：只能查，不能改（建表、写数据都不行）"
+
+[[endpoint]]
+label = "HTTP 接口（只读账号，入口）"
+kind = "service"
+on = ["proxy"]
+scheme = "http"
+port = "${PROXY_HTTP_PORT}"
+user = "${RO_USER}"
+password = "RO_PASSWORD"
+vip = "VIP"
+badge = "只读账号"
+note = "只读账号：只能查，不能改（建表、写数据都不行）"
+
+[[endpoint]]
 label = "网页查询界面（Play）"
 kind = "console"
 on = ["ch"]

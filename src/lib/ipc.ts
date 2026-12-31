@@ -1147,6 +1147,8 @@ export interface DeployEndpoint {
   when?: string | null;
   unless?: string | null;
   note?: string | null;
+  /** 连接信息里这一行前面的小标签（「管理账号」「超级管理员」「只读账号」…）；不写按 kind 用默认的 */
+  badge?: string | null;
 }
 
 /** 部署包列表里的一项；清单有问题的包 `pack` 为 null、`error` 是原因 */

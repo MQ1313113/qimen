@@ -227,11 +227,14 @@ test("部署：新建（草稿 → 补齐）、参数校验、安装的进度和
   // 「连接信息」在部署页面上就有入口（原来只能从项目的右键菜单或拓扑图里进）
   await detail.getByRole("button", { name: "连接信息", exact: true }).click();
   const info = page.getByRole("dialog", { name: "「订单集群」的连接信息" });
-  // 有入口节点：主接口是入口；节点直连的 HTTP 接口收在「其它接口」里，点开才看得到
+  // 有入口节点：主接口是入口；节点直连的 HTTP 接口（同一个业务账号的另一个接口）也直接列出来，不再折叠
   await expect(info.locator("[data-conn-primary]")).toHaveAttribute("data-conn-row", "HTTP 接口（入口）");
   await expect(info.locator("[data-conn-primary]")).toContainText("http://10.0.0.13:8123");
-  await info.locator("[data-conn-more]").click();
-  await expect(info.locator('[data-conn-row="HTTP 接口"]')).toContainText("http://10.0.0.11:8123");
+  await expect(info.locator("[data-conn-more]")).toHaveCount(0);
+  const directHttp = info.locator('[data-conn-row="HTTP 接口"]');
+  await expect(directHttp).toContainText("http://10.0.0.11:8123");
+  await expect(directHttp.locator("[data-conn-badge]")).toHaveText("服务接口");
+  await expect(info.locator('[data-conn-row="网页查询界面"] [data-conn-badge]')).toHaveText("管理界面");
   await info.getByText("关闭", { exact: true }).click();
   await expect(info).toBeHidden();
   // 输出按步骤分段：换了一步有一行步骤名
@@ -2292,10 +2295,28 @@ test("部署：命令只在某类站点下可用时按钮灰掉并写明原因�
   await expect(runPanel(page)).toBeVisible();
 });
 
-test("部署：连接信息——每套先给一个「应用连这个」，重复的合并，VIP 优先、节点直连折起来，其它接口收起来", async ({ page }) => {
+test("部署：连接信息——每套先给一个「应用连这个」，每个接口 / 账号都直接列出来（不再折叠），没地址的内部账号和密钥也不漏，重复的合并，VIP 优先、节点直连折起来", async ({ page }) => {
   await newSshConn(page, "ci-1", "10.0.0.21", "连接信息");
   await newSshConn(page, "ci-2", "10.0.0.22", "连接信息");
   await newSshConn(page, "ci-3", "10.0.0.23", "连接信息");
+  // 给演示包加几项没挂在连接点上的密码（内部密钥、配对的账号 / 密码、只属于别的部署方式的）和一条带「管理员账号」标签的连接点
+  await page.evaluate(async () => {
+    const ipc = (window as unknown as { __TAURI_INTERNALS__: { invoke: (cmd: string, args: unknown) => Promise<unknown> } }).__TAURI_INTERNALS__;
+    const packs = (await ipc.invoke("deploy_packs", {})) as { id: string; pack: { params: Record<string, unknown>[]; endpoints: Record<string, unknown>[] } }[];
+    const ck = packs.find((e) => e.id === "clickhouse")!.pack;
+    const base = { default: null, required: false, pattern: null, min: null, max: null, options: [], optionLabels: [], group: "账号", hint: null, generate: null, layouts: [], optionsFrom: null };
+    ck.params.push({ ...base, key: "CLUSTER_SECRET", label: "集群节点间认证密钥", type: "password", generate: "alnum:16", hint: "节点之间互相认证用，自动生成即可" });
+    ck.params.push({ ...base, key: "ROUTER_USER", label: "Router 账号", type: "string", default: "mysqlrouter" });
+    ck.params.push({ ...base, key: "ROUTER_PASSWORD", label: "Router 账号密码", type: "password", generate: "password:24", hint: "留空会自动生成" });
+    ck.params.push({ ...base, key: "AUTH_USER", label: "访问要输入的账号", type: "string", default: "", group: "访问控制" });
+    ck.params.push({ ...base, key: "AUTH_PASSWORD", label: "访问要输入的密码", type: "password", generate: "alnum:16", group: "访问控制", hint: "填了上面的账号才用。留空自动生成" });
+    ck.params.push({ ...base, key: "LOCAL_PW", label: "只在单机集群里的口令", type: "password", generate: "alnum:12", layouts: ["local"] });
+    ck.params.push({ ...base, key: "PROXY_PW", label: "入口专用口令", type: "password", generate: "alnum:12" });
+    ck.endpoints.push({ label: "管理接口（管理员账号）", kind: "console", scheme: "http", port: "${CH_HTTP_PORT}", path: null, on: ["ch"], layouts: [], user: "admin", password: "DEFAULT_PASSWORD", vip: null, when: null, unless: null, note: "超级管理员", badge: "管理员账号" });
+    // 挂在连接点上、但只有「入口节点」才有的口令：没有入口的部署里它落到「其它账号和密钥」，有入口的在连接点那一行、不重复列
+    ck.endpoints.push({ label: "入口专用接口", kind: "console", scheme: "http", port: "${CH_HTTP_PORT}", path: null, on: ["proxy"], layouts: [], user: "proxyadmin", password: "PROXY_PW", vip: null, when: null, unless: null, note: null, badge: "入口账号" });
+    (window as unknown as { __QIMEN_MOCK__: { deployPacks?: unknown } }).__QIMEN_MOCK__.deployPacks = packs;
+  });
   await openDeploy(page);
   const ch = (conn: string, replica: string, kid: string): NodePlan => ({ conn, roles: ["数据节点", "协调节点"], fields: { 分片号: "1", 副本号: replica, "Keeper 编号": kid } });
   await createDeployment(page, "双节点", [ch("ci-1", "1", "1"), ch("ci-2", "2", "2")], "连接信息");
@@ -2319,23 +2340,63 @@ test("部署：连接信息——每套先给一个「应用连这个」，重�
   await expect(primary.locator("[data-conn-addr]")).toHaveText([/http:\/\/10\.0\.0\.21:8123.*ci-1/, /http:\/\/10\.0\.0\.22:8123.*ci-2/]);
   await expect(primary.locator("[data-conn-user]")).toHaveText("app");
   await expect(two.locator('[data-conn-row="网页查询界面"]')).toContainText("管理界面");
-  await expect(two.locator("[data-conn-others]")).toHaveCount(0);
+  await expect(two.locator('[data-conn-row="网页查询界面"] [data-conn-badge]')).toHaveText("管理界面");
+  // 一个账号一行：清单里写了 badge 的（只读账号）直接列出来，标签写的就是哪种账号
+  const ro = two.locator('[data-conn-row="只读账号接口"]');
+  await expect(ro.locator("[data-conn-badge]")).toHaveText("只读账号");
+  await expect(ro.locator("[data-conn-user]")).toHaveText("reader");
+  await expect(two.locator("[data-conn-more]")).toHaveCount(0);
+  // 清单里带 badge 的连接点（管理员账号）：标签就写「管理员账号」
+  const adminRow = two.locator('[data-conn-row="管理接口（管理员账号）"]');
+  await expect(adminRow.locator("[data-conn-badge]")).toHaveText("管理员账号");
+  await expect(adminRow).toContainText("超级管理员");
+  // 没挂在连接点上的密码参数也列出来（「其它账号和密钥」）：配对的账号显示出来（PASSWORD ↔ 同名的 USER 参数），没填账号的写明现在用不上，只属于别的部署方式的不列；
+  // 挂在连接点上、但只有入口节点才有的「入口专用口令」，这里没有入口节点 → 落到这里，不漏
+  const sec = two.locator("[data-conn-secrets]");
+  await expect(sec.locator("[data-conn-secret]")).toHaveCount(4);
+  await expect(sec.locator('[data-conn-secret="入口专用口令"] [data-conn-badge]')).toHaveText("密钥");
+  await expect(two.locator('[data-conn-row="入口专用接口"]')).toHaveCount(0);
+  const keyRow = sec.locator('[data-conn-secret="集群节点间认证密钥"]');
+  await expect(keyRow.locator("[data-conn-badge]")).toHaveText("密钥");
+  await expect(keyRow).toContainText("节点之间互相认证用");
+  const routerRow = sec.locator('[data-conn-secret="Router 账号密码"]');
+  await expect(routerRow.locator("[data-conn-badge]")).toHaveText("账号");
+  await expect(routerRow.locator("[data-conn-user]")).toHaveText("mysqlrouter");
+  await expect(sec.locator('[data-conn-secret="访问要输入的密码"]')).toContainText("还没有填「访问要输入的账号」，这个现在用不上");
+  await expect(sec.locator('[data-conn-secret="只在单机集群里的口令"]')).toHaveCount(0);
+  // 复制密码：复制的是部署里保存的那个，不在界面上显示
+  await routerRow.getByRole("button", { name: "复制密码" }).click();
+  await expect(info.locator("[data-conn-note]")).toContainText("已复制「双节点」的「Router 账号密码」");
+  const copied = await mock(page);
+  const twoDep = copied.deployments!.find((d) => d.name === "双节点")!;
+  expect(copied.clipboard).toBe(copied.deploySecrets![twoDep.id].ROUTER_PASSWORD);
+  await expect(two).not.toContainText(copied.clipboard!);
+  // 「复制全部」的文字版里也有这一段（不含密码）
+  await info.getByRole("button", { name: "复制全部（不含密码）" }).click();
+  await expect
+    .poll(() => page.evaluate(() => (window as unknown as { __QIMEN_MOCK__: { clipboard: string } }).__QIMEN_MOCK__.clipboard))
+    .toContain("其它账号和密钥");
+  const allText = await page.evaluate(() => (window as unknown as { __QIMEN_MOCK__: { clipboard: string } }).__QIMEN_MOCK__.clipboard);
+  expect(allText).toContain("Router 账号密码（账号：mysqlrouter）");
 
-  // 带入口（没有 VIP）：主接口是入口；节点直连的 HTTP 接口收在「其它接口」里，点开才看得到
+  // 带入口（没有 VIP）：主接口是入口；节点直连的 HTTP 接口（同一个业务账号）直接列在下面，不用点开
   const viaProxy = info.locator('[data-conn-deploy="带入口"]');
   await expect(viaProxy.locator("[data-conn-primary]")).toHaveAttribute("data-conn-row", "HTTP 接口（入口）");
   await expect(viaProxy.locator("[data-conn-primary]")).toContainText("http://10.0.0.22:8123");
-  await expect(viaProxy.locator('[data-conn-row="HTTP 接口"]')).toHaveCount(0);
-  await expect(viaProxy.locator("[data-conn-more]")).toContainText("其它接口（1 个）：HTTP 接口");
-  await viaProxy.locator("[data-conn-more]").click();
+  await expect(viaProxy.locator("[data-conn-more]")).toHaveCount(0);
   await expect(viaProxy.locator('[data-conn-row="HTTP 接口"]')).toContainText("http://10.0.0.21:8123");
+  await expect(viaProxy.locator('[data-conn-row="HTTP 接口"] [data-conn-badge]')).toHaveText("服务接口");
+  // 有入口节点的部署：挂在入口节点上的账号在连接点那一行列出来（带标签），不会又出现在「其它账号和密钥」里
+  await expect(viaProxy.locator('[data-conn-row="入口专用接口"] [data-conn-badge]')).toHaveText("入口账号");
+  await expect(viaProxy.locator('[data-conn-row="入口专用接口"] [data-conn-user]')).toHaveText("proxyadmin");
+  await expect(viaProxy.locator('[data-conn-secret="入口专用口令"]')).toHaveCount(0);
 
   // 单机合并：同一台机器上既是数据节点又是入口节点，「HTTP 接口」和「HTTP 接口（入口）」地址、端口、账号完全一样 → 只留一行
   const one = info.locator('[data-conn-deploy="单机合并"]');
   await expect(one.locator('[data-conn-row="HTTP 接口（入口）"]')).toHaveCount(0);
   await expect(one.locator('[data-conn-row="HTTP 接口"]')).toHaveCount(1);
   await expect(one.locator("[data-conn-primary]")).toHaveAttribute("data-conn-row", "HTTP 接口");
-  await expect(one.locator("[data-conn-others]")).toHaveCount(0);
+  await expect(one.locator("[data-conn-more]")).toHaveCount(0);
   await page.screenshot({ path: "e2e/shots/21b-deploy-conn-info-arranged.png" });
   await dlg.getByRole("button", { name: "关闭" }).click();
 

@@ -27,7 +27,22 @@ export interface ConnRow {
   /** 密码已经保存在部署里了（可以复制） */
   hasPassword: boolean;
   note: string | null;
+  /** 清单里给这一行写的小标签（如「管理账号」「超级管理员」「只读账号」）；不写就按 kind 用默认的「管理界面」/「服务接口」 */
+  badge: string | null;
   addrs: ConnAddr[];
+}
+/** 没有对应连接点（端口 / 地址）的账号和密钥：内部认证用的口令、另外加的账号、网站的访问密码…也要看得到、能复制 */
+export interface SecretRow {
+  label: string;
+  /** 配对的账号（Router 账号、网站访问账号这种：同一个密码参数把 PASSWORD 换成 USER 的那个参数）；没有是空的 */
+  user: string;
+  passwordKey: string;
+  passwordLabel: string;
+  /** 密码已经保存在部署里了（可以复制） */
+  hasPassword: boolean;
+  note: string | null;
+  /** 「账号」或「密钥」 */
+  badge: string;
 }
 export interface ConnGroup {
   deployment: Deployment;
@@ -35,7 +50,9 @@ export interface ConnGroup {
   layoutLabel: string;
   /** 这个包没有声明连接点（如「服务器准备」）时是空的 */
   rows: ConnRow[];
-  /** 为什么一条都没有（没选服务器 / 包不可用）；有连接点时是 null */
+  /** 剩下没被任何连接点用到的密码类参数（内部口令、VIP 口令、另外加的账号…）：全列出来，不漏 */
+  secrets: SecretRow[];
+  /** 为什么一条都没有（没选服务器 / 包不可用）；有连接点或账号时是 null */
   empty: string | null;
 }
 
@@ -67,14 +84,18 @@ function sameConn(a: ConnRow, b: ConnRow): boolean {
   return a.addrs.map(key).sort().join("\n") === b.addrs.map(key).sort().join("\n");
 }
 
-/** 一套部署的连接点怎么摆：先给一个「应用连这个」（主接口），管理界面另列，其它接口收起来。纯计算，方便单独测 */
+/** 一套部署的连接点怎么摆：先给一个「应用连这个」（主接口），其余每一条（每个账号、每个接口）都直接列出来，不折叠。纯计算，方便单独测 */
 export interface ConnView {
   /** 主接口：有 VIP 的优先，其次是入口（代理），再次是第一个服务接口 */
   primary: ConnRow | null;
-  /** 管理界面（浏览器打开） */
+  /** 管理/运维用的连接点（网页管理界面、管理账号、root、只读账号…），排在其它服务接口前面 */
   consoles: ConnRow[];
-  /** 其它服务接口（给特定客户端用，一般用不上） */
+  /** 其它服务接口（同一种服务账号的别的端口 / 协议，如 Native 接口、只读入口） */
   others: ConnRow[];
+}
+/** 一行的小标签：清单里写了 badge 用写的，否则 console 是「管理界面」、service 是「服务接口」 */
+export function badgeOf(r: ConnRow): string {
+  return r.badge ?? (r.kind === "console" ? "管理界面" : "服务接口");
 }
 export function arrangeConnRows(rows: ConnRow[]): ConnView {
   const services = rows.filter((r) => r.kind === "service");
@@ -127,11 +148,42 @@ export function connRowsOf(d: Deployment, pack: DeployPack, connections: Connect
       passwordLabel: pw?.label ?? "密码",
       hasPassword: !!e.password && d.secretKeys.includes(e.password),
       note: e.note ?? null,
+      badge: e.badge?.trim() || null,
       addrs,
     });
   }
   // 同一个连接只留一行（单机集群里节点和入口在同一台机器上时，两行的地址、端口、账号一模一样）
   return rows.filter((r, i) => rows.findIndex((x) => sameConn(x, r)) === i);
+}
+
+/**
+ * 上面连接点没列出来的密码类参数（内部认证用的口令、VIP 口令、另外加的账号、网站的访问密码…）：
+ * 连接点是给「外面连得上的接口」用的，这些没有自己的端口和地址，但账号 / 密码也得在连接信息里看得到、能复制。
+ * 判断「列没列出来」看的是这次真的画出来的连接点（`rows`）：清单里写了连接点、但这种部署方式 / 这几台角色上没有它
+ * 的那些密码（没有 Router 时的 root 密码、没有入口时的状态页密码…）也落到这里，不能悄悄漏掉。
+ * 配对的账号：同一个密码参数把 PASSWORD 换成 USER 的那个 string 参数（ROUTER_PASSWORD ↔ ROUTER_USER、AUTH_PASSWORD ↔ AUTH_USER）
+ */
+export function secretRowsOf(d: Deployment, pack: DeployPack, rows: ConnRow[]): SecretRow[] {
+  const shown = new Set(rows.map((r) => r.passwordKey).filter((k): k is string => !!k));
+  const out: SecretRow[] = [];
+  for (const p of pack.params) {
+    if (p.type !== "password" || shown.has(p.key)) continue;
+    if (p.layouts.length > 0 && !p.layouts.includes(d.layout)) continue;
+    const userKey = p.key.replace(/PASSWORD$/, "USER");
+    const up = userKey !== p.key ? pack.params.find((x) => x.key === userKey && x.type === "string") : undefined;
+    const user = up ? valueOf(pack, d, up.key).trim() : "";
+    const missing = up && !user ? up.label : null;
+    out.push({
+      label: p.label,
+      user,
+      passwordKey: p.key,
+      passwordLabel: p.label,
+      hasPassword: d.secretKeys.includes(p.key),
+      note: missing ? `还没有填「${missing}」，这个现在用不上。${p.hint ?? ""}`.trim() : p.hint,
+      badge: user || missing || /账号/.test(p.label) ? "账号" : "密钥",
+    });
+  }
+  return out;
 }
 
 export function buildConnInfo(deployments: Deployment[], packs: DeployPackEntry[], connections: Connection[]): ConnGroup[] {
@@ -140,12 +192,20 @@ export function buildConnInfo(deployments: Deployment[], packs: DeployPackEntry[
     .map((d) => {
       const pack = packs.find((e) => e.id === d.packId)?.pack ?? null;
       const rows = pack ? connRowsOf(d, pack, connections) : [];
+      const secrets = pack ? secretRowsOf(d, pack, rows) : [];
       let empty: string | null = null;
       if (!pack) empty = `包「${d.packId}」不可用，算不出连接信息`;
       else if ((pack.endpoints ?? []).length === 0) empty = "这类部署不是一个对外的服务，没有连接信息";
       else if (d.nodes.length === 0) empty = "还没有选服务器";
       else if (rows.length === 0) empty = "按现在的参数，没有对外的连接点";
-      return { deployment: d, packName: pack?.meta.name ?? d.packId, layoutLabel: pack?.layouts.find((l) => l.id === d.layout)?.label ?? "", rows, empty };
+      return {
+        deployment: d,
+        packName: pack?.meta.name ?? d.packId,
+        layoutLabel: pack?.layouts.find((l) => l.id === d.layout)?.label ?? "",
+        rows,
+        secrets,
+        empty,
+      };
     });
 }
 
@@ -153,16 +213,24 @@ export function buildConnInfo(deployments: Deployment[], packs: DeployPackEntry[
 export function connInfoText(project: string, groups: ConnGroup[]): string {
   const out: string[] = [`「${project}」的连接信息（不含密码；密码在 Qimen 的部署页面上复制）`, ""];
   for (const g of groups) {
-    if (g.rows.length === 0) continue;
+    if (g.rows.length === 0 && g.secrets.length === 0) continue;
     const { primary, consoles, others } = arrangeConnRows(g.rows);
     out.push(`## ${g.deployment.name}${g.packName !== g.deployment.name ? `（${g.packName}）` : ""}${g.layoutLabel ? ` · ${g.layoutLabel}` : ""}`);
     for (const r of [...(primary ? [primary] : []), ...consoles, ...others]) {
-      const tag = r === primary ? "【应用连这个】" : r.kind === "console" ? "[管理界面] " : "[其它接口] ";
+      const tag = r === primary ? "【应用连这个】" : `[${badgeOf(r)}] `;
       out.push(`- ${tag}${r.label}`);
       for (const a of r.addrs) out.push(`    ${a.kind}${a.kind === "VIP" ? "" : `（${a.server}）`}：${a.url}`);
       if (r.user) out.push(`    账号：${r.user}`);
       if (r.passwordKey) out.push(`    密码：${r.hasPassword ? `见 Qimen「${g.deployment.name}」的「${r.passwordLabel}」` : "还没有设置"}`);
       if (r.note) out.push(`    说明：${r.note}`);
+    }
+    if (g.secrets.length > 0) {
+      out.push("- 其它账号和密钥（没有连接地址：内部认证、口令、另外加的账号…）");
+      for (const s of g.secrets) {
+        out.push(`    [${s.badge}] ${s.label}${s.user ? `（账号：${s.user}）` : ""}`);
+        out.push(`      密码：${s.hasPassword ? `见 Qimen「${g.deployment.name}」的「${s.passwordLabel}」` : "还没有设置"}`);
+        if (s.note) out.push(`      说明：${s.note}`);
+      }
     }
     out.push("");
   }
@@ -191,7 +259,9 @@ function ConnRowHead(props: { r: ConnRow; badge: string; badgeCls: string; onCop
   const r = props.r;
   return (
     <div className="flex items-center gap-2">
-      <span className={`shrink-0 rounded px-1 text-[10px] ${props.badgeCls}`}>{props.badge}</span>
+      <span className={`shrink-0 rounded px-1 text-[10px] ${props.badgeCls}`} data-conn-badge={props.badge}>
+        {props.badge}
+      </span>
       <span className="font-medium">{r.label}</span>
       <span className="text-muted">端口 {r.port}</span>
       <span className="ml-auto flex shrink-0 items-center gap-2">
@@ -223,12 +293,11 @@ export function ConnInfoPanel(props: { project: string; deployments: Deployment[
   const [note, setNote] = useState<{ text: string; error?: boolean } | null>(null);
   const [open, setOpen] = useState<Record<string, boolean>>({});
   const toggle = (k: string) => setOpen((o) => ({ ...o, [k]: !o[k] }));
-  const withRows = groups.filter((g) => g.rows.length > 0);
-  const copyPassword = async (g: ConnGroup, r: ConnRow) => {
-    if (!r.passwordKey) return;
+  const withRows = groups.filter((g) => g.rows.length > 0 || g.secrets.length > 0);
+  const copyPassword = async (g: ConnGroup, key: string, label: string) => {
     try {
-      await deployApi.copySecret(g.deployment.id, r.passwordKey);
-      setNote({ text: `已复制「${g.deployment.name}」的「${r.passwordLabel}」，30 秒后自动清空剪贴板` });
+      await deployApi.copySecret(g.deployment.id, key);
+      setNote({ text: `已复制「${g.deployment.name}」的「${label}」，30 秒后自动清空剪贴板` });
     } catch (e) {
       setNote({ text: errorMessage(e), error: true });
     }
@@ -242,7 +311,7 @@ export function ConnInfoPanel(props: { project: string; deployments: Deployment[
     <div className="text-[12px]" data-conn-info={props.project}>
       <div className="mb-2 flex items-start gap-2">
         <div className="min-w-0 flex-1 text-muted">
-          业务系统对接时用：每套部署先给一个「应用连这个」（主接口），不知道用哪个就先用它；管理界面列在下面，其它接口收起来了（点开看）。
+          每套部署先给一个「应用连这个」（主接口），不知道用哪个就先用它；下面把每个接口、每个账号都列出来（业务账号、管理账号、root、只读账号、监控账号、API Key、管理员账号、管理界面…），看标签就知道是哪种账号。没有连接地址的内部口令、另外加的账号、网站的访问密码也在每套部署的「其它账号和密钥」里，一个都不漏。
           密码不在界面上显示，点「复制密码」直接放进剪贴板（30 秒后自动清空）。这里是按 Qimen 里保存的部署算出来的，不代表服务现在在不在运行。
         </div>
         <Button
@@ -266,7 +335,8 @@ export function ConnInfoPanel(props: { project: string; deployments: Deployment[
         const direct = primary ? primary.addrs.filter((a) => a.kind !== "VIP") : [];
         const foldDirect = vips.length > 0 && direct.length > 0;
         const directKey = `${g.deployment.id}|direct`;
-        const othersKey = `${g.deployment.id}|others`;
+        // 除主接口外全部直接列出来（管理界面、管理账号、root、只读账号、其它接口…），每个账号一行，不再折叠
+        const rest = [...consoles, ...others];
         return (
           <section key={g.deployment.id} className="mb-3 rounded border border-line" data-conn-deploy={g.deployment.name}>
             <header className="flex items-center gap-2 border-b border-line bg-panel px-2 py-1.5">
@@ -282,7 +352,7 @@ export function ConnInfoPanel(props: { project: string; deployments: Deployment[
             {g.empty && <div className="px-2 py-2 text-muted">{g.empty}</div>}
             {primary && (
               <div className="border-b border-line/60 bg-accent/5 px-2 py-2 last:border-b-0" data-conn-primary data-conn-row={primary.label}>
-                <ConnRowHead r={primary} badge="应用连这个" badgeCls="bg-accent text-white" onCopyPassword={() => void copyPassword(g, primary)} />
+                <ConnRowHead r={primary} badge="应用连这个" badgeCls="bg-accent text-white" onCopyPassword={() => primary.passwordKey && void copyPassword(g, primary.passwordKey, primary.passwordLabel)} />
                 <div className="mt-1 space-y-0.5">
                   {(foldDirect ? vips : primary.addrs).map((a) => (
                     <AddrLine key={`${a.kind}-${a.server}-${a.host}`} a={a} onCopy={copyAddr} />
@@ -305,48 +375,60 @@ export function ConnInfoPanel(props: { project: string; deployments: Deployment[
                 {primary.note && <div className="mt-1 text-[11px] text-muted">{primary.note}</div>}
               </div>
             )}
-            {consoles.map((r) => (
-              <div key={r.label} className="border-b border-line/60 px-2 py-1.5 last:border-b-0" data-conn-row={r.label}>
-                <ConnRowHead r={r} badge="管理界面" badgeCls="bg-accent/15 text-accent" onCopyPassword={() => void copyPassword(g, r)} />
-                <div className="mt-1 space-y-0.5">
-                  {r.addrs.map((a) => (
-                    <AddrLine key={`${a.kind}-${a.server}-${a.host}`} a={a} onCopy={copyAddr} />
-                  ))}
+            {rest.map((r, i) => {
+              const badge = badgeOf(r);
+              const badgeCls = r.kind === "console" ? "bg-accent/15 text-accent" : "bg-hover text-muted";
+              return (
+                <div key={`${r.kind}-${r.label}-${i}`} className="border-b border-line/60 px-2 py-1.5 last:border-b-0" data-conn-row={r.label}>
+                  <ConnRowHead r={r} badge={badge} badgeCls={badgeCls} onCopyPassword={() => r.passwordKey && void copyPassword(g, r.passwordKey, r.passwordLabel)} />
+                  <div className="mt-1 space-y-0.5">
+                    {r.addrs.map((a) => (
+                      <AddrLine key={`${a.kind}-${a.server}-${a.host}`} a={a} onCopy={copyAddr} />
+                    ))}
+                  </div>
+                  {r.note && <div className="mt-1 text-[11px] text-muted">{r.note}</div>}
                 </div>
-                {r.note && <div className="mt-1 text-[11px] text-muted">{r.note}</div>}
-              </div>
-            ))}
-            {others.length > 0 && (
-              <div className="px-2 py-1.5" data-conn-others>
-                <button
-                  className="flex w-full items-center gap-1 rounded py-0.5 text-left text-muted hover:bg-hover hover:text-fg"
-                  aria-expanded={!!open[othersKey]}
-                  data-conn-more
-                  onClick={() => toggle(othersKey)}
-                >
-                  <ChevronRight size={11} className={`shrink-0 ${open[othersKey] ? "rotate-90" : ""}`} />
-                  <span className="shrink-0">其它接口（{others.length} 个）：</span>
-                  <span className="min-w-0 truncate">{others.map((r) => r.label).join("、")}</span>
-                </button>
-                {open[othersKey] &&
-                  others.map((r) => (
-                    <div key={r.label} className="mt-1.5 border-t border-line/40 pt-1.5" data-conn-row={r.label}>
-                      <ConnRowHead r={r} badge="其它接口" badgeCls="bg-hover text-muted" onCopyPassword={() => void copyPassword(g, r)} />
-                      <div className="mt-1 space-y-0.5">
-                        {r.addrs.map((a) => (
-                          <AddrLine key={`${a.kind}-${a.server}-${a.host}`} a={a} onCopy={copyAddr} />
-                        ))}
-                      </div>
-                      {r.note && <div className="mt-1 text-[11px] text-muted">{r.note}</div>}
+              );
+            })}
+            {g.secrets.length > 0 && (
+              <div className="border-t border-line/60 bg-panel/40 px-2 py-1.5" data-conn-secrets>
+                <div className="mb-1 text-[11px] text-muted">其它账号和密钥（没有连接地址：内部认证用的口令、另外加的账号、网站的访问密码…）</div>
+                {g.secrets.map((s) => (
+                  <div key={s.passwordKey} className="border-b border-line/40 py-1 last:border-b-0" data-conn-secret={s.label}>
+                    <div className="flex items-center gap-2">
+                      <span className={`shrink-0 rounded px-1 text-[10px] ${s.badge === "账号" ? "bg-accent/15 text-accent" : "bg-hover text-muted"}`} data-conn-badge={s.badge}>
+                        {s.badge}
+                      </span>
+                      <span className="font-medium">{s.label}</span>
+                      {s.user && (
+                        <span>
+                          <span className="text-muted">账号 </span>
+                          <span className="font-mono select-text" data-conn-user>
+                            {s.user}
+                          </span>
+                        </span>
+                      )}
+                      <span className="ml-auto flex shrink-0 items-center gap-2">
+                        {s.hasPassword ? (
+                          <Button onClick={() => void copyPassword(g, s.passwordKey, s.passwordLabel)}>
+                            <Copy size={12} /> 复制密码
+                          </Button>
+                        ) : (
+                          <span className="text-muted">密码还没有设置</span>
+                        )}
+                      </span>
                     </div>
-                  ))}
+                    {s.note && <div className="mt-0.5 text-[11px] text-muted">{s.note}</div>}
+                  </div>
+                ))}
               </div>
             )}
           </section>
         );
       })}
       <div className="text-[11px] text-muted">
-        「应用连这个」优先选入口（有 VIP 用 VIP，没有入口就用节点直连）；「外网」是外面连服务用的地址（部署里填的外网地址，没填就是连接的主机地址），「内网」是部署里填的内网地址（服务之间互相访问用），两个一样时只列一个「地址」。同一个机房里的业务系统用内网地址。
+        「应用连这个」优先选入口（有 VIP 用 VIP，没有入口就用节点直连）；每个账号（业务账号、管理账号、root、只读账号、监控账号、管理员账号、API Key…）各列一行，标签写的是哪种账号，端口和接口不同就分别列出；没有连接地址的内部口令、另外加的账号、网站的访问密码在每套部署最下面的「其它账号和密钥」里。
+        「外网」是外面连服务用的地址（部署里填的外网地址，没填就是连接的主机地址），「内网」是部署里填的内网地址（服务之间互相访问用），两个一样时只列一个「地址」。同一个机房里的业务系统用内网地址。
         装好之后在服务器上另外改过的账号、密码、端口，以服务器为准。
       </div>
     </div>

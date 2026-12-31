@@ -1030,6 +1030,30 @@ password = "APP_PASSWORD"
 note = "单机集群：三个 broker 各一个对外端口，bootstrap.servers 里三个都写上"
 
 [[endpoint]]
+label = "Kafka（管理员账号）"
+kind = "console"
+on = ["broker"]
+layouts = ["single", "cluster"]
+scheme = "kafka"
+port = "${BROKER_PORT}"
+user = "${ADMIN_USER}"
+password = "ADMIN_PASSWORD"
+badge = "管理员账号"
+note = "超级管理员（SASL/SCRAM，super.users）：建 topic、改权限等管理操作用，节点之间互相认证也用它。业务系统请用业务账号"
+
+[[endpoint]]
+label = "Kafka（管理员账号，对外端口）"
+kind = "console"
+on = ["broker"]
+layouts = ["local"]
+scheme = "kafka"
+port = "${EXTERNAL_PORT_1},${EXTERNAL_PORT_2},${EXTERNAL_PORT_3}"
+user = "${ADMIN_USER}"
+password = "ADMIN_PASSWORD"
+badge = "管理员账号"
+note = "单机集群：三个 broker 各一个对外端口，和业务账号用同一个 bootstrap"
+
+[[endpoint]]
 label = "管理界面（Kafka UI）"
 kind = "console"
 on = ["ui"]

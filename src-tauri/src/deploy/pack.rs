@@ -90,6 +90,9 @@ pub struct Endpoint {
     /// 给人看的补充说明
     #[serde(default)]
     pub note: Option<String>,
+    /// 连接信息里这一行前面的小标签（如「管理账号」「超级管理员」「只读账号」）；不写就按 kind 显示「管理界面」/「服务接口」
+    #[serde(default)]
+    pub badge: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1006,6 +1009,11 @@ impl Pack {
             let at = format!("第 {} 个连接点（[[endpoint]]）", i + 1);
             if e.label.trim().is_empty() {
                 errs.push(format!("{at}：缺少 label"));
+            }
+            if let Some(b) = &e.badge
+                && (b.trim().is_empty() || b.contains('\n'))
+            {
+                errs.push(format!("{at}：badge 不能是空的，也不能换行"));
             }
             if e.port.trim().is_empty() {
                 errs.push(format!("{at}：缺少 port"));

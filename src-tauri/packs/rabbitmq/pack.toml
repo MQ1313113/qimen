@@ -1109,6 +1109,30 @@ password = "ADMIN_PASSWORD"
 vip = "VIP"
 
 [[endpoint]]
+label = "管理界面（监控账号）"
+kind = "console"
+on = ["rabbit"]
+layouts = ["single", "cluster"]
+scheme = "http"
+port = "${MGMT_PORT}"
+user = "${MONITOR_USER}"
+password = "MONITOR_PASSWORD"
+badge = "监控账号"
+note = "给监控系统（Prometheus 等）看队列、连接等指标用，业务系统不用它"
+
+[[endpoint]]
+label = "管理界面（监控账号，入口）"
+kind = "console"
+on = ["proxy"]
+scheme = "http"
+port = "${PROXY_MGMT_PORT}"
+user = "${MONITOR_USER}"
+password = "MONITOR_PASSWORD"
+vip = "VIP"
+badge = "监控账号"
+note = "给监控系统（Prometheus 等）看队列、连接等指标用，业务系统不用它"
+
+[[endpoint]]
 label = "HAProxy 状态页"
 kind = "console"
 on = ["proxy"]

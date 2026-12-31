@@ -1089,6 +1089,38 @@ password = "APP_PASSWORD"
 note = "直连的老式客户端用；多台时用分号隔开都写上"
 
 [[endpoint]]
+label = "Proxy（gRPC，管理员账号）"
+kind = "console"
+on = ["grpc"]
+scheme = "grpc"
+port = "${GRPC_PORT}"
+user = "${ADMIN_USER}"
+password = "ADMIN_PASSWORD"
+badge = "管理员账号"
+note = "超级用户（AccessKey / SecretKey）：建 topic、改权限等管理操作用；broker 之间、Proxy、管理界面后台也用它互相认证。业务系统请用业务账号"
+
+[[endpoint]]
+label = "Proxy（Remoting，管理员账号）"
+kind = "console"
+on = ["grpc"]
+port = "${PROXY_REMOTING_PORT}"
+user = "${ADMIN_USER}"
+password = "ADMIN_PASSWORD"
+badge = "管理员账号"
+note = "同上，老版 Remoting 客户端用的端口"
+
+[[endpoint]]
+label = "NameServer（管理员账号）"
+kind = "console"
+on = ["namesrv"]
+layouts = ["single", "cluster"]
+port = "${NAMESRV_PORT}"
+user = "${ADMIN_USER}"
+password = "ADMIN_PASSWORD"
+badge = "管理员账号"
+note = "同上，直连 NameServer 的老式客户端"
+
+[[endpoint]]
 label = "管理界面（Dashboard）"
 kind = "console"
 on = ["dashboard"]

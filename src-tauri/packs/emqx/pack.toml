@@ -147,7 +147,7 @@ group = "账号"
 type = "password"
 generate = "alnum:16"
 pattern = "[A-Za-z0-9]{8,}"
-hint = "Qimen 查状态、建账号时调 EMQX 管理接口用，自动生成即可"
+hint = "调 EMQX 管理接口用（和 Dashboard 同一个端口（默认 18083），路径 /api/v5）：用户名填它，密码填「管理接口 Secret」。Qimen 查状态、建 MQTT 账号也用它。自动生成即可"
 
 [[param]]
 key = "API_SECRET"
@@ -156,7 +156,7 @@ group = "账号"
 type = "password"
 generate = "password:24"
 pattern = "[A-Za-z0-9]{8,}"
-hint = "自动生成即可"
+hint = "调 EMQX 管理接口的密码（用户名填「管理接口 Key」）。自动生成即可"
 
 [[param]]
 key = "ALLOW_ANONYMOUS"
